@@ -21,18 +21,18 @@
 
 ## 2. 采集器最小契约（`apps/server/adapters/agent-watcher`）
 
-唯一启用的研发真源适配器须实现以下最小接口（**W1-01 候选推荐：`T3 Code (Beta) 0.1.13` 只读 `~/.t3/userdata/statev2.sqlite`，待 W1-02 实测两条真实轨迹后最终锁定**）：
+唯一启用的研发真源适配器已锁定为 **`T3 Code (Beta) 0.1.13`**（只读 `~/.t3/userdata/statev2.sqlite`，W1-02 两条真实轨迹与 W1-03 27 项恢复测试验证通过，Grok 4.7 复审 `APPROVE`）：
 
-- `probe()`: 使用 SQLite `mode=ro` + `query_only` 短读事务校验主库与 WAL/SHM 可读性、表与 `application_event_version=2`、事件与 `thread-projections` 水位（**严禁对实时变动库使用 `immutable=1`**）；返回来源产品标识、版本、读取方式、已验证能力与健康状态。
-- `snapshot()`: 在同一读事务内获取事件高水位、`thread-projections` 水位及运行/尝试/项目投影，建立初始基线（历史终态仅补齐视图）；若无法证明当前活动集合完整，必须显式返回未知/不完整标记，不得伪造待机或完成。
-- `watch(cursor)`（监听 + 定时兜底，单飞不重入）: 监听主库/WAL/父目录变化触发单飞读取，按 `orchestration_events.sequence > cursor` 升序分页，并以定时查询兜底漏报与文件替换；游标记录数据库世代、来源 `sequence` 与事件锚点，用于检测裁剪越界与换库重置。
+- `probe()`: 使用 SQLite `mode=ro` + `PRAGMA query_only = ON` 短读事务校验主库与 WAL/SHM 可读性、表与 `application_event_version=2`、事件与 `thread-projections` 水位（**严禁对实时变动库使用 `immutable=1`**）；返回来源产品标识、版本、读取方式、已验证能力与健康状态。
+- `snapshot()`: 在同一只读事务内获取事件高水位、`thread-projections` 水位及运行/尝试/项目投影，建立初始基线（历史终态仅补齐视图）；若无法证明当前活动集合完整，必须显式返回未知/不完整标记，不得伪造待机或完成。
+- `watch(cursor)`（监听 + 定时兜底，单飞不重入）: 监听主库/WAL/父目录变化触发单飞读取（W1-02 实测 WAL 可见延迟 **3～4 ms**），并在 rename/error 后自动重新挂接文件监听；按 `orchestration_events.sequence > cursor` 升序分页，默认兜底轮询 `250 ms`（可配置最高 `1000 ms`）；游标记录数据库世代、来源 `sequence`、事件锚点与已终结尝试 `terminalTimes`（重同步与 `superseded` 路径均保留历史终态去重记忆）。
 
-### 2.1 首选真源字段映射草案（T3 Code 0.1.13 · 待 W1-02 实测锁定）
+### 2.1 已锁定真源字段映射（T3 Code 0.1.13 · W1-02 实测通过）
 - `source`：固定 `agent-primary`（`probe()` 报告 `T3 Code (Beta) 0.1.13`）。
-- `projectId` / `runId` / `attempt`：`project_id`（通过 `thread_id` 关联，展示映射本地项目别名）、运行事件 `payload.id`、`payload.activeAttemptId` 关联尝试投影取得 `attemptOrdinal`；字段缺失时保持未知待对账。
-- `type`：首次可信 `running` → `task.started`；运行级 `completed` → `task.completed`；运行级 `failed` → `task.failed`（允许直接失败）；`interrupted` → `task.updated`（退出活动数，不推送）。
-- `sourceTime` / `observedAt`：`startedAt` / 首次运行终态 `completedAt`（UTC ISO 8601 毫秒）作为候选 `T0`，`observedAt` 记录采集器首次读到该事件的 UTC 时间。
-- `summary`：默认使用“项目别名 + 短运行号 + 固定安全状态短句”；未证实脱敏的 `thread.title` 不外发，仅经白名单校验且归因于运行终态的 `failure.class`/`failure.code` 可用于细化短原因。
+- `projectId` / `runId` / `attempt`：`project_id`（通过 `thread_id` 关联，外部统一使用 SHA-256 不透明 ID 并支持本地项目别名映射）、运行事件 `payload.id`、`payload.activeAttemptId` 关联尝试投影取得 `attemptOrdinal`；字段缺失或投影落后时保持未知待对账。
+- `type`：首次可信 `running` → `task.started`；运行级 `completed` → `task.completed`；运行级 `failed` → `task.failed`（允许直接失败）；`interrupted` → `task.updated`（退出活动数，不推送）；单步 `tool_call`/`command_execution` 失败不触发运行级失败。
+- `sourceTime` / `observedAt`：`startedAt` / 首次运行终态 `completedAt`（UTC ISO 8601 毫秒）作为候选 `T0`，`observedAt` 记录采集器首次读到该事件的 UTC 时间；同一尝试的后续重复终态事件保留首次 `sourceTime` 并抑制二次通知。
+- `summary`：默认使用“项目别名（或 12 位脱敏短 ID）+ 12 位短运行号 + 固定安全状态短句”；`thread.title`、原始路径、提示词与命令输出严禁进入查询或响应；仅经白名单校验的 `failure.class`/`failure.code` 可细化短原因（当前 0.1.13 失败载荷无 `failure` 对象，默认输出“任务失败”）。
 
 ---
 
