@@ -1,0 +1,9 @@
+packages:
+  - packages/shared
+  - apps/server/adapters/agent-watcher
+
+# T3 Code's Setup Worktree and Verify scripts use npm workspaces without a lockfile.
+useLockfile: false
+linkWorkspacePackages: true
+onlyBuiltDependencies:
+  - better-sqlite3

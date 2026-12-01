@@ -1,0 +1,421 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+import { spawnSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { isWatchCursor, T3CodeWatcher } from "../dist/index.js";
+import {
+  T0, T1, T2, secretPath, secretPrompt, secretToken, projectId,
+  makeSource, makeDatabase, addEvent, addRun, setProjection, setPrunedThrough,
+} from "./fixture.mjs";
+
+const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+
+function createWatcher(source, options) {
+  return new T3CodeWatcher({ databasePath: source.path, pollMs: 20, ...options });
+}
+
+function baseline(watcher) {
+  const snapshot = watcher.snapshot();
+  assert.equal(snapshot.complete, true, JSON.stringify(snapshot));
+  assert.ok(isWatchCursor(snapshot.cursor));
+  return snapshot;
+}
+
+function subscribe(test, watcher, cursor) {
+  const stop = new AbortController();
+  const updates = watcher.watch(cursor, AbortSignal.any([stop.signal, AbortSignal.timeout(3000)]));
+  test.after(async () => {
+    stop.abort();
+    await updates.return();
+  });
+  return updates;
+}
+
+async function next(updates, kind) {
+  const update = await updates.next();
+  assert.equal(update.done, false, "watch timed out before the expected update");
+  assert.equal(update.value.kind, kind, JSON.stringify(update.value));
+  return update.value;
+}
+
+function assertRedacted(value, extra = []) {
+  const serialized = JSON.stringify(value);
+  for (const secret of [secretPath, secretPrompt, secretToken, ...extra]) {
+    assert.ok(!serialized.includes(secret), "raw source content escaped");
+  }
+}
+
+test("probe and initial snapshot read live WAL without changing database or WAL bytes", (t) => {
+  const fixture = makeSource(t);
+  fixture.db.pragma("wal_checkpoint(TRUNCATE)");
+  addRun(fixture.db, "old", "completed");
+  addRun(fixture.db, "current", "running");
+  addRun(fixture.db, "preparing", "preparing", { type: "run.created", startedAt: null });
+
+  const fingerprint = () => [fixture.path, `${fixture.path}-wal`].map((path) =>
+    createHash("sha256").update(readFileSync(path)).digest("hex"));
+  const before = fingerprint();
+  const watcher = createWatcher(fixture);
+  const probe = watcher.probe();
+  assert.equal(probe.health, "healthy");
+  assert.equal(probe.eventVersion, 2);
+  assert.deepEqual(Object.values(probe.checks), Array(6).fill("healthy"));
+  const initial = baseline(watcher);
+  assert.equal(initial.cursor.sequence, probe.watermarks.highSequence);
+  assert.equal(initial.watermarks.projectionSequence, initial.watermarks.highSequence);
+  assert.equal(initial.activeCount, 1);
+  assert.deepEqual(initial.runs.map(({ state }) => state).sort(), ["completed", "pending", "running"]);
+  assert.deepEqual(fingerprint(), before);
+  assertRedacted({ initial, probe }, [fixture.path]);
+});
+
+test("running, failed command step, completion, direct failure and interruption map separately", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture, { pageSize: 2, projectAliases: new Map([[projectId, "契约项目"]]) });
+  const initial = baseline(watcher);
+  const running = addRun(fixture.db, "run-a", "running");
+  const step = addEvent(fixture.db, {
+    type: "node.updated",
+    payload: { status: "failed", kind: "command_execution", output: secretToken },
+  });
+  const completed = addRun(fixture.db, "run-a", "completed", { time: T2 });
+  const failed = addRun(fixture.db, "run-b", "failed", { startedAt: null });
+  const interrupted = addRun(fixture.db, "run-c", "interrupted");
+
+  const updates = subscribe(t, watcher, initial.cursor);
+  const pages = [];
+  for (const sequence of [step, failed, interrupted]) {
+    const page = await next(updates, "changes");
+    assert.equal(page.cursor.sequence, sequence);
+    pages.push(page);
+  }
+  const events = pages.flatMap((page) => page.events);
+  assert.deepEqual(events.map(({ sourceSequence }) => sourceSequence), [running, completed, failed, interrupted]);
+  assert.deepEqual(events.map(({ type, state, shouldNotify, sourceTime }) => [type, state, shouldNotify, sourceTime]), [
+    ["task.started", "running", false, T0],
+    ["task.completed", "completed", true, T2],
+    ["task.failed", "failed", true, T1],
+    ["task.updated", "interrupted", false, T1],
+  ]);
+  assert.equal(events[0].runId, events[1].runId);
+  assert.equal(events[1].schemaVersion, 1);
+  assert.ok(events.every((event) => event.summary.startsWith("契约项目 · #")));
+  assert.equal(baseline(watcher).activeCount, 0);
+  assertRedacted(pages, [fixture.path, "run-a", "run-b", "run-c"]);
+});
+
+test("deduplicates event-id replay and terminal updates, rejects late running, accepts a new attempt", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  const runId = "retry";
+  const first = addRun(fixture.db, runId, "completed", { eventId: "terminal-one" });
+  assert.equal(addRun(fixture.db, runId, "completed", { eventId: "terminal-one", project: false }), null);
+  const duplicate = addRun(fixture.db, runId, "completed", { time: T2, project: false });
+  addRun(fixture.db, runId, "running", { project: false, time: T2 });
+  const retry = addRun(fixture.db, runId, "running", { attempt: 2, time: T2 });
+  const interrupted = addRun(fixture.db, runId, "interrupted", { attempt: 2, time: T2 });
+  const late = addRun(fixture.db, runId, "running", { attempt: 2, project: false, time: T2 });
+
+  const page = await next(subscribe(t, watcher, initial.cursor), "changes");
+  assert.equal(page.cursor.sequence, late);
+  assert.deepEqual(page.events.map((event) => [event.sourceSequence, event.attempt, event.type, event.shouldNotify]), [
+    [first, 1, "task.completed", true],
+    [duplicate, 1, "task.completed", false],
+    [retry, 2, "task.started", false],
+    [interrupted, 2, "task.updated", false],
+  ]);
+  assert.equal(page.events[1].sourceTime, T1);
+  assert.notEqual(page.events[0].eventKey, page.events[1].eventKey);
+});
+
+test("a restarted watcher resumes from a serialized checkpoint and skips historical notifications", async (t) => {
+  const fixture = makeSource(t);
+  addRun(fixture.db, "historical", "failed", { startedAt: null });
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  addRun(fixture.db, "historical", "failed", { project: false, time: T2 });
+  addRun(fixture.db, "current", "running");
+  const first = await next(subscribe(t, watcher, initial.cursor), "changes");
+  assert.deepEqual(first.events.map((event) => [event.state, event.shouldNotify]), [
+    ["failed", false], ["running", false],
+  ]);
+
+  // A physical WAL checkpoint preserves a valid event anchor and file generation.
+  fixture.db.pragma("wal_checkpoint(TRUNCATE)");
+  addRun(fixture.db, "current", "completed", { time: T2 });
+  const saved = JSON.parse(JSON.stringify(first.cursor));
+  const second = await next(subscribe(t, createWatcher(fixture), saved), "changes");
+  assert.deepEqual(second.events.map((event) => [event.state, event.shouldNotify]), [["completed", true]]);
+  assert.equal(second.events[0].runId, first.events[1].runId);
+});
+
+test("WAL writes wake a waiting watcher before its fallback timer", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture, { pollMs: 5000 });
+  const updates = subscribe(t, watcher, baseline(watcher).cursor);
+  const waiting = next(updates, "changes");
+  const sequence = addRun(fixture.db, "file-wake", "running");
+  assert.equal((await waiting).cursor.sequence, sequence);
+});
+
+test("polling resumes progress when filesystem listeners cannot be installed", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const unavailableWatch = t.mock.method(fs, "watch", () => { throw new Error("synthetic watch failure"); });
+  syncBuiltinESMExports();
+  const updates = subscribe(t, watcher, baseline(watcher).cursor);
+  const waiting = next(updates, "changes");
+  try {
+    assert.equal(unavailableWatch.mock.callCount(), 3);
+    const sequence = addRun(fixture.db, "polling", "running");
+    assert.equal((await waiting).cursor.sequence, sequence);
+  } finally {
+    unavailableWatch.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("missing DB and permissions return unknown and retain a valid checkpoint on recovery", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const cursor = baseline(watcher).cursor;
+  const temporaryName = join(fixture.directory, "hidden-file");
+  renameSync(fixture.path, temporaryName);
+  const updates = subscribe(t, watcher, cursor);
+  assert.deepEqual(await next(updates, "health"), { kind: "health", health: "unknown", reason: "file_missing" });
+  assert.equal(watcher.probe().checks.main, "unhealthy");
+  assert.deepEqual(watcher.snapshot(), { health: "unknown", complete: false, reason: "file_missing" });
+  renameSync(temporaryName, fixture.path);
+
+  if (process.getuid?.() !== 0) {
+    for (const [suffix, check] of [["", "main"], ["-wal", "wal"], ["-shm", "shm"]]) {
+      chmodSync(fixture.path + suffix, 0);
+      try {
+        const probe = watcher.probe();
+        assert.equal(probe.reason, "permission_denied");
+        assert.equal(probe.checks[check], "unhealthy");
+      } finally {
+        chmodSync(fixture.path + suffix, 0o600);
+      }
+    }
+  }
+
+  assert.equal((await next(updates, "health")).health, "healthy");
+  addRun(fixture.db, "after-recovery", "completed");
+  assert.equal((await next(updates, "changes")).events[0].shouldNotify, true);
+});
+
+test("probe does not create missing SQLite sidecars", (t) => {
+  const fixture = makeSource(t);
+  fixture.db.close();
+  const watcher = createWatcher(fixture);
+  assert.equal(watcher.probe().reason, "sidecar_missing");
+  assert.equal(existsSync(`${fixture.path}-wal`), false);
+  assert.equal(existsSync(`${fixture.path}-shm`), false);
+});
+
+test("schema and unsupported versions are unhealthy, and a lagging projection cannot claim idle", (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const latest = addEvent(fixture.db, { advance: false });
+  assert.equal(watcher.snapshot().reason, "projection_behind");
+  setProjection(fixture.db, latest);
+  assert.equal(baseline(watcher).activeCount, 0);
+  addEvent(fixture.db, { version: 1 });
+  assert.equal(watcher.probe().reason, "unsupported_event_version");
+  fixture.db.prepare("UPDATE orchestration_events SET application_event_version=2").run();
+  fixture.db.exec("ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN status TO invalid_status");
+  assert.equal(watcher.probe().reason, "schema_mismatch");
+  fixture.db.exec("ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN invalid_status TO status");
+  fixture.db.exec("ALTER TABLE projection_projects RENAME TO hidden_projects");
+  assert.equal(watcher.snapshot().reason, "schema_mismatch");
+  fixture.db.exec("ALTER TABLE hidden_projects RENAME TO projection_projects");
+  assert.equal(baseline(watcher).complete, true);
+});
+
+test("an unresolved association and malformed terminal event block a whole page until repaired", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  const sequence = addRun(fixture.db, "test-run", "completed");
+  const second = addRun(fixture.db, "unresolved", "failed", { startedAt: null });
+  fixture.db.exec("DELETE FROM projection_projects");
+  assert.equal(watcher.snapshot().reason, "projection_incomplete");
+  const updates = subscribe(t, watcher, initial.cursor);
+  assert.equal((await next(updates, "health")).reason, "projection_incomplete");
+
+  fixture.db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, secretPrompt, secretPath);
+  const row = fixture.db.prepare("SELECT payload_json FROM orchestration_events WHERE sequence=?").get(second);
+  fixture.db.prepare("UPDATE orchestration_events SET payload_json=? WHERE sequence=?").run(secretToken, second);
+  assert.equal((await next(updates, "health")).reason, "invalid_run_event");
+
+  fixture.db.prepare("UPDATE orchestration_events SET payload_json=? WHERE sequence=?").run(row.payload_json, second);
+  assert.equal((await next(updates, "health")).health, "healthy");
+  const page = await next(updates, "changes");
+  assert.deepEqual(page.events.map((event) => event.sourceSequence), [sequence, second]);
+});
+
+test("logical prune watermark can cross a cursor even if old rows are retained", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const old = addRun(fixture.db, "old", "running");
+  const initial = baseline(watcher);
+  const gap = addRun(fixture.db, "old", "completed");
+  const newest = addRun(fixture.db, "new", "failed", { startedAt: null });
+  setPrunedThrough(fixture.db, gap);
+  assert.ok(fixture.db.prepare("SELECT 1 FROM orchestration_events WHERE sequence=?").get(old));
+
+  const updates = subscribe(t, watcher, initial.cursor);
+  const resync = await next(updates, "resyncRequired");
+  assert.equal(resync.reason, "history_pruned");
+  assert.equal(resync.snapshot.complete, true);
+  assert.equal(resync.snapshot.cursor.sequence, newest);
+  assert.deepEqual(resync.snapshot.runs.map(({ state }) => state).sort(), ["completed", "failed"]);
+  const after = addRun(fixture.db, "after-gap", "failed", { startedAt: null });
+  const changes = await next(updates, "changes");
+  assert.deepEqual(changes.events.map((event) => [event.sourceSequence, event.shouldNotify]), [[after, true]]);
+});
+
+test("anchor deletion, rewrite and sequence rollback require a new baseline", async (t) => {
+  for (const [reason, change] of [
+    ["anchor_missing", (db, sequence) => {
+      addRun(db, "after", "failed");
+      db.prepare("DELETE FROM orchestration_events WHERE sequence=?").run(sequence);
+    }],
+    ["anchor_changed", (db, sequence) => {
+      db.prepare("UPDATE orchestration_events SET occurred_at=? WHERE sequence=?").run(T2, sequence);
+    }],
+    ["sequence_regressed", (db, sequence) => {
+      db.prepare("DELETE FROM orchestration_events WHERE sequence=?").run(sequence);
+      setProjection(db, 1);
+    }],
+  ]) {
+    await t.test(reason, async (subtest) => {
+      const fixture = makeSource(subtest);
+      addEvent(fixture.db);
+      const sequence = addRun(fixture.db, "old", "completed");
+      const watcher = createWatcher(fixture);
+      const initial = baseline(watcher);
+      change(fixture.db, sequence);
+      const update = await next(subscribe(subtest, watcher, initial.cursor), "resyncRequired");
+      assert.equal(update.reason, reason);
+      assert.equal(update.snapshot.complete, true);
+    });
+  }
+});
+
+test("fully pruned source establishes an anchorless baseline and resumes above its watermark", async (t) => {
+  const fixture = makeSource(t);
+  addRun(fixture.db, "historical", "completed");
+  const last = addEvent(fixture.db);
+  setPrunedThrough(fixture.db, last);
+  fixture.db.exec("DELETE FROM orchestration_events");
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  assert.equal(initial.cursor.anchor, null);
+  assert.equal(initial.cursor.sequence, last);
+  addRun(fixture.db, "fresh", "running");
+  const page = await next(subscribe(t, watcher, initial.cursor), "changes");
+  assert.deepEqual(page.events.map((event) => event.state), ["running"]);
+});
+
+test("database inode replacement reports a gap and withholds historical notifications", async (t) => {
+  const fixture = makeSource(t);
+  addRun(fixture.db, "old", "running");
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  fixture.db.close();
+  renameSync(fixture.path, join(fixture.directory, "retired.sqlite"));
+  const replacement = makeDatabase(fixture.path);
+  t.after(() => replacement.close());
+  addRun(replacement, "unseen", "completed");
+  const updates = subscribe(t, watcher, initial.cursor);
+  const update = await next(updates, "resyncRequired");
+  assert.equal(update.reason, "database_replaced");
+  assert.equal(update.snapshot.complete, true);
+  assert.notEqual(update.snapshot.cursor.generation, initial.cursor.generation);
+  addRun(replacement, "unseen", "completed", { time: T2 });
+  assert.equal((await next(updates, "changes")).events[0].shouldNotify, false);
+});
+
+test("resync waits for a complete replacement projection before advancing its checkpoint", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  addRun(fixture.db, "historical", "completed");
+  setPrunedThrough(fixture.db, 1);
+  fixture.db.exec("DELETE FROM projection_projects");
+
+  const updates = subscribe(t, watcher, initial.cursor);
+  const pending = await next(updates, "resyncRequired");
+  assert.equal(pending.reason, "history_pruned");
+  assert.deepEqual(pending.snapshot, { complete: false, health: "unknown", reason: "projection_incomplete" });
+  fixture.db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, secretPrompt, secretPath);
+
+  const resolved = await next(updates, "resyncRequired");
+  assert.equal(resolved.snapshot.complete, true);
+  assert.equal(resolved.snapshot.cursor.sequence, 1);
+  addRun(fixture.db, "historical", "completed", { time: T2 });
+  assert.equal((await next(updates, "changes")).events[0].shouldNotify, false);
+});
+
+test("only fixed labels and safe aliases leave the watcher", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture, { projectAliases: new Map([[projectId, secretPath]]) });
+  const initial = baseline(watcher);
+  addRun(fixture.db, `run:${secretPath}`, "failed", {
+    failure: { class: "timeout", code: "TIMEOUT", message: `${secretToken} ${secretPrompt}` },
+  });
+  addRun(fixture.db, `run:${secretPrompt}`, "failed", {
+    failure: { class: "permission_denied", code: secretToken, message: secretPath },
+  });
+  addRun(fixture.db, `run:${secretToken}`, "failed", {
+    failure: { class: "__proto__", message: secretPrompt },
+  });
+  const page = await next(subscribe(t, watcher, initial.cursor), "changes");
+  assert.equal(page.events.length, 3);
+  assert.match(page.events[0].summary, /^项目 [0-9a-f]{12} · #[0-9a-f]{12} · 任务失败（超时）$/);
+  for (const event of page.events.slice(1)) assert.match(event.summary, /任务失败$/);
+  assertRedacted({ page, snapshot: baseline(watcher) }, [projectId, fixture.path]);
+  const aliasWatcher = createWatcher(fixture, {
+    projectAliases: new Map([[page.events[0].projectId, "已脱敏项目"]]),
+  });
+  assert.ok(baseline(aliasWatcher).runs.every((run) => run.summary.startsWith("已脱敏项目 · #")));
+});
+
+test("CLI supports probe, snapshot and watch with a saved JSON cursor", async (t) => {
+  const fixture = makeSource(t);
+  const options = ["--database", fixture.path];
+  const run = (command) => spawnSync(process.execPath, [cli, command, ...options], { encoding: "utf8" });
+  const health = run("probe");
+  assert.equal(health.status, 0, health.stderr);
+  assert.equal(JSON.parse(health.stdout).health, "healthy");
+  const baselineOutput = run("snapshot");
+  assert.equal(baselineOutput.status, 0, baselineOutput.stderr);
+  const snapshot = JSON.parse(baselineOutput.stdout);
+
+  const cursorFile = join(fixture.directory, "cursor.json");
+  writeFileSync(cursorFile, JSON.stringify(snapshot.cursor));
+  addRun(fixture.db, "new", "failed");
+  const child = spawn(process.execPath, [cli, "watch", ...options, "--cursor", cursorFile], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => child.kill());
+  const lines = createInterface({ input: child.stdout });
+  const [line] = await once(lines, "line", { signal: AbortSignal.timeout(3000) });
+  const update = JSON.parse(line);
+  assert.equal(update.kind, "changes");
+  assert.equal(update.events[0].type, "task.failed");
+  assertRedacted({ snapshot, update, health: health.stdout }, [fixture.path]);
+  const closed = once(child, "close");
+  child.kill("SIGINT");
+  assert.deepEqual(await closed, [0, null]);
+});

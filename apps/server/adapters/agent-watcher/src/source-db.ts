@@ -1,0 +1,231 @@
+import { accessSync, constants, statSync } from "node:fs";
+import Database from "better-sqlite3";
+import { opaqueId } from "@ai-desk/shared";
+import type { CheckStatus, EventAnchor, SourceCheck, SourceChecks, SourceIssue, SourceWatermarks } from "./contracts.js";
+
+export interface EventHeader {
+  sequence: number;
+  event_id: string;
+  occurred_at: string;
+}
+
+export interface SourceEventRow extends EventHeader {
+  event_type: string;
+  aggregate_kind: string;
+  stream_id: string;
+  run_payload: string | null;
+}
+
+export interface RunRow {
+  run_id: string;
+  thread_id: string;
+  status: string;
+  completed_at: string | null;
+  payload_json: string;
+  thread_project_id: string | null;
+  project_id: string | null;
+}
+
+export interface AttemptRow {
+  attempt_id: string;
+  thread_id: string;
+  run_id: string;
+  attempt_ordinal: number;
+  status: string;
+  payload_json: string;
+}
+
+interface SourceStatements {
+  first: Database.Statement<[], { sequence: number }>;
+  head: Database.Statement<[], EventHeader>;
+  unexpectedVersion: Database.Statement;
+  metadata: Database.Statement<[string], { last_sequence: number; schema_version: number }>;
+  anchor: Database.Statement<[number], EventHeader>;
+  page: Database.Statement<[number, number], SourceEventRow>;
+  runs: Database.Statement<[], RunRow>;
+  attempts: Database.Statement<[], AttemptRow>;
+  resolveAttempt: Database.Statement<[string, string, string], { attempt_ordinal: number; project_id: string }>;
+}
+
+export interface SourceRead {
+  generation: string;
+  observedAt: string;
+  watermarks: SourceWatermarks;
+  head: EventHeader | null;
+  statements: SourceStatements;
+}
+
+export class ReadProblem extends Error {
+  constructor(readonly reason: SourceIssue, readonly check: SourceCheck) {
+    super(reason);
+  }
+}
+
+export function unknownReason(error: unknown): SourceIssue {
+  return error instanceof ReadProblem ? error.reason : sqliteIssue(error);
+}
+
+function sqliteIssue(error: unknown): SourceIssue {
+  const code = error instanceof Database.SqliteError ? error.code : "";
+  if (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED")) return "sqlite_busy";
+  if (code.startsWith("SQLITE_PERM") || code.startsWith("SQLITE_READONLY")) return "permission_denied";
+  if (code === "SQLITE_ERROR" && error instanceof Error && /no such (table|column)/.test(error.message)) {
+    return "schema_mismatch";
+  }
+  return "sqlite_unreadable";
+}
+
+function requireReadable(path: string, check: "main" | "wal" | "shm"): string {
+  try {
+    const stat = statSync(path, { bigint: true });
+    if (!stat.isFile()) throw new ReadProblem("file_unreadable", check);
+    accessSync(path, constants.R_OK);
+    return `${stat.dev}:${stat.ino}`;
+  } catch (error) {
+    if (error instanceof ReadProblem) throw error;
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new ReadProblem(check === "main" ? "file_missing" : "sidecar_missing", check);
+    }
+    if (code === "EACCES" || code === "EPERM") throw new ReadProblem("permission_denied", check);
+    throw new ReadProblem("file_unreadable", check);
+  }
+}
+
+export function isSequence(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function isSourceId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+export function isSourceTime(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
+    && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+}
+
+export function anchorFor(row: EventHeader): EventAnchor {
+  if (!isSequence(row.sequence) || row.sequence === 0 || !isSourceId(row.event_id) || !isSourceTime(row.occurred_at)) {
+    throw new ReadProblem("invalid_watermark", "events");
+  }
+  return { eventId: opaqueId("event", row.event_id), occurredAt: row.occurred_at };
+}
+
+function prepareSource(db: Database.Database): SourceStatements {
+  return {
+    first: db.prepare(`
+      SELECT e.sequence FROM orchestration_events e ORDER BY e.sequence LIMIT 1`),
+    head: db.prepare(`
+      SELECT e.sequence, e.event_id, e.occurred_at FROM orchestration_events e ORDER BY e.sequence DESC LIMIT 1`),
+    unexpectedVersion: db.prepare(`
+      SELECT 1 FROM orchestration_events e
+      WHERE e.application_event_version < 2 OR e.application_event_version > 2
+         OR e.application_event_version IS NULL LIMIT 1`),
+    metadata: db.prepare(`
+      SELECT m.last_sequence, m.schema_version FROM orchestration_v2_projection_metadata m
+      WHERE m.projection_name = ?`),
+    anchor: db.prepare(`
+      SELECT e.sequence, e.event_id, e.occurred_at FROM orchestration_events e WHERE e.sequence = ?`),
+    page: db.prepare(`
+      SELECT e.sequence, e.event_id, e.occurred_at, e.event_type, e.aggregate_kind, e.stream_id,
+        CASE WHEN e.event_type IN ('run.created', 'run.updated') THEN e.payload_json END AS run_payload
+      FROM orchestration_events e
+      WHERE e.sequence > ? ORDER BY e.sequence LIMIT ?`),
+    runs: db.prepare(`
+      SELECT r.run_id, r.thread_id, r.status, r.completed_at, r.payload_json,
+        t.project_id AS thread_project_id, p.project_id
+      FROM orchestration_v2_projection_runs r
+      LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+      LEFT JOIN projection_projects p ON p.project_id = t.project_id
+      ORDER BY r.run_id`),
+    attempts: db.prepare(`
+      SELECT a.attempt_id, a.thread_id, a.run_id, a.attempt_ordinal, a.status, a.payload_json
+      FROM orchestration_v2_projection_run_attempts a ORDER BY a.run_id, a.attempt_ordinal`),
+    resolveAttempt: db.prepare(`
+      SELECT a.attempt_ordinal, p.project_id
+      FROM orchestration_v2_projection_runs r
+      JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id AND a.thread_id = r.thread_id
+      JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+      JOIN projection_projects p ON p.project_id = t.project_id
+      WHERE r.run_id = ? AND a.attempt_id = ? AND r.thread_id = ?`),
+  };
+}
+
+function readHead(generation: string, statements: SourceRead["statements"], checks: Record<SourceCheck, CheckStatus>) {
+  if (statements.unexpectedVersion.get()) throw new ReadProblem("unsupported_event_version", "events");
+  const head = statements.head.get() ?? null;
+  if (head) anchorFor(head);
+  const lowSequence = statements.first.get()?.sequence ?? null;
+  if (lowSequence !== null && (!isSequence(lowSequence) || lowSequence === 0)) {
+    throw new ReadProblem("invalid_watermark", "events");
+  }
+  checks.events = "healthy";
+
+  const projection = statements.metadata.get("thread-projections");
+  const prune = statements.metadata.get("event-log-pruned-through");
+  const prunedThrough = prune?.last_sequence ?? 0;
+  if (!projection || projection.schema_version !== 2 || (prune && prune.schema_version !== 2)
+    || !isSequence(projection.last_sequence) || !isSequence(prunedThrough)) {
+    throw new ReadProblem("invalid_watermark", "projection");
+  }
+  const highSequence = Math.max(head?.sequence ?? 0, prunedThrough);
+  if (projection.last_sequence !== highSequence) {
+    const reason = projection.last_sequence < highSequence ? "projection_behind" : "invalid_watermark";
+    throw new ReadProblem(reason, "projection");
+  }
+  checks.projection = "healthy";
+
+  return {
+    generation,
+    observedAt: new Date().toISOString(),
+    watermarks: { lowSequence, highSequence, projectionSequence: projection.last_sequence, prunedThrough },
+    head,
+    statements,
+  } satisfies SourceRead;
+}
+
+type SourceResult<T> = { ok: true; value: T; checks: SourceChecks } | { ok: false; reason: SourceIssue; checks: SourceChecks };
+
+export function readSource<T>(path: string, query: (read: SourceRead) => T): SourceResult<T> {
+  const checks: Record<SourceCheck, CheckStatus> = {
+    main: "unknown", wal: "unknown", shm: "unknown", schema: "unknown", events: "unknown", projection: "unknown",
+  };
+
+  let db: Database.Database | undefined;
+  let currentCheck: SourceCheck = "main";
+  try {
+    const generation = requireReadable(path, "main");
+    checks.main = "healthy";
+    // Require the live WAL sidecars before opening so the reader does not bootstrap them.
+    requireReadable(`${path}-wal`, "wal");
+    checks.wal = "healthy";
+    requireReadable(`${path}-shm`, "shm");
+    checks.shm = "healthy";
+
+    db = new Database(path, { readonly: true, fileMustExist: true, timeout: 1000 });
+    db.pragma("query_only = ON");
+    const database = db;
+    const value = database.transaction(() => {
+      currentCheck = "schema";
+      if (database.pragma("journal_mode", { simple: true }) !== "wal") {
+        throw new ReadProblem("schema_mismatch", "schema");
+      }
+      const statements = prepareSource(database);
+      checks.schema = "healthy";
+      currentCheck = "events";
+
+      const result = query(readHead(generation, statements, checks));
+      if (requireReadable(path, "main") !== generation) {
+        throw new ReadProblem("database_changed_during_read", "main");
+      }
+      return result;
+    })();
+    return { ok: true, value, checks };
+  } catch (error) {
+    checks[error instanceof ReadProblem ? error.check : currentCheck] = "unhealthy";
+    return { ok: false, reason: unknownReason(error), checks };
+  } finally {
+    db?.close();
+  }
+}

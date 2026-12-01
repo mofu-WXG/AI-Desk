@@ -1,0 +1,20 @@
+{
+  "name": "@ai-desk/agent-watcher",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./dist/index.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "pnpm --filter @ai-desk/shared build && pnpm build && node --test test/*.test.mjs",
+    "watcher": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@ai-desk/shared": "0.0.0",
+    "better-sqlite3": "13.2.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13"
+  }
+}
