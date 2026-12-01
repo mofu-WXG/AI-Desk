@@ -18,6 +18,7 @@ import type { DeskTiming } from "./desk-state.js";
 import { emptyMetrics, runKeyPattern, safeMetrics } from "./safe-data.js";
 import { streamEvents } from "./stream.js";
 import { DeskStore } from "./store.js";
+import { registerUiRoutes } from "./ui-static.js";
 
 const loopback = "127.0.0.1";
 const defaultPort = 4170;
@@ -30,6 +31,7 @@ export interface ServerOptions {
   watcherOptions?: WatcherOptions;
   metricsProvider?: HostMetricsProvider;
   adminToken?: string;
+  uiDistDir?: string;
   timing?: Partial<DeskTiming>;
   now?: () => number;
   port?: number;
@@ -90,7 +92,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let detachMetrics: (() => void) | undefined;
   let outboxCounts = { pendingCount: 0, uncertainCount: 0 };
   let lastKnownSeq = 0;
-  const app = Fastify({ bodyLimit: 4_096, logger: false });
+  const app = Fastify({
+    bodyLimit: 4_096,
+    logger: false,
+    frameworkErrors(error, _request, reply: FastifyReply) {
+      return reply.code(error.statusCode ?? 400).send({ error: "invalid_request" });
+    },
+  });
 
   function getHealth(checkedAt: number) {
     const freshness = deskFreshness(checkedAt, collector.lastObservedAt, collector.sourceKnown, timing);
@@ -183,6 +191,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     routes.addHook("onRequest", async (request, reply) => {
       if (!localOrigin(request)) return reply.code(403).send({ error: "loopback_required" });
     });
+
+    registerUiRoutes(routes, options.uiDistDir);
 
     routes.get("/api/v1/desk", (): DeskSnapshotResponse => {
       const checkedAt = now();
