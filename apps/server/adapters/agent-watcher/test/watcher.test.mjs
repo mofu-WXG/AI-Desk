@@ -421,6 +421,88 @@ test("resync preserves prior terminal deduplication across anchor_changed, histo
   }
 });
 
+test("resync preserves terminal deduplication through superseded and keeps snapshot aligned when projection regresses to running", async (t) => {
+  await t.test("superseded round-trip retains prior terminalTimes", async (subtest) => {
+    const fixture = makeSource(subtest);
+    const watcher = createWatcher(fixture);
+    const initial = baseline(watcher);
+
+    addRun(fixture.db, "superseded-run", "failed", { time: T1, startedAt: null });
+    const completedSeq = addRun(fixture.db, "superseded-run", "completed", { time: T2 });
+    const updates = subscribe(subtest, watcher, initial.cursor);
+    const first = await next(updates, "changes");
+    const attemptKey = Object.keys(first.cursor.attempts)[0];
+
+    // Mark attempt 1 superseded while attempt 2 is active, and trigger resync via anchor_changed.
+    const supersededPayload = JSON.stringify({
+      id: "attempt:superseded-run:1",
+      runId: "superseded-run",
+      attemptOrdinal: 1,
+      status: "superseded",
+    });
+    fixture.db.prepare("UPDATE orchestration_v2_projection_run_attempts SET status='superseded', payload_json=? WHERE attempt_id=?")
+      .run(supersededPayload, "attempt:superseded-run:1");
+    addRun(fixture.db, "superseded-run", "running", { attempt: 2, time: T2 });
+    fixture.db.prepare("UPDATE orchestration_events SET occurred_at=? WHERE sequence=?").run(T0, completedSeq);
+
+    const resyncSuperseded = await next(updates, "resyncRequired");
+    assert.equal(resyncSuperseded.snapshot.complete, true);
+    assert.ok(isWatchCursor(resyncSuperseded.snapshot.cursor));
+    assert.equal(resyncSuperseded.snapshot.cursor.attempts[attemptKey].state, "superseded");
+    assert.equal(resyncSuperseded.snapshot.cursor.attempts[attemptKey].terminalTimes.failed, T1);
+    assert.equal(resyncSuperseded.snapshot.cursor.attempts[attemptKey].terminalTimes.completed, T2);
+
+    // Next resync returns attempt 1 to failed; a subsequent completed must still be deduplicated.
+    const revertedSeq = addRun(fixture.db, "superseded-run", "failed", { attempt: 1, time: T1, startedAt: null });
+    fixture.db.prepare("DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id=?")
+      .run("attempt:superseded-run:2");
+    setPrunedThrough(fixture.db, revertedSeq);
+    const resyncFailed = await next(updates, "resyncRequired");
+    assert.equal(resyncFailed.snapshot.complete, true);
+    assert.ok(isWatchCursor(resyncFailed.snapshot.cursor));
+    assert.equal(resyncFailed.snapshot.cursor.attempts[attemptKey].terminalTimes.completed, T2);
+
+    addRun(fixture.db, "superseded-run", "completed", { attempt: 1, time: "2026-12-01T03:12:09.000Z" });
+    const after = await next(updates, "changes");
+    assert.equal(after.events.length, 1);
+    assert.equal(after.events[0].state, "completed");
+    assert.equal(after.events[0].sourceTime, T2);
+    assert.equal(after.events[0].shouldNotify, false);
+  });
+
+  await t.test("regressed running projection during resync stays terminal in snapshot and activeCount", async (subtest) => {
+    const fixture = makeSource(subtest);
+    const watcher = createWatcher(fixture);
+    const initial = baseline(watcher);
+
+    addRun(fixture.db, "regressed-run", "failed", { time: T1, startedAt: null });
+    const completedSeq = addRun(fixture.db, "regressed-run", "completed", { time: T2 });
+    const updates = subscribe(subtest, watcher, initial.cursor);
+    const first = await next(updates, "changes");
+    const attemptKey = Object.keys(first.cursor.attempts)[0];
+
+    // Regress projection back to running and force resync via anchor_changed.
+    addRun(fixture.db, "regressed-run", "running", { time: T0 });
+    fixture.db.prepare("UPDATE orchestration_events SET occurred_at=? WHERE sequence=?").run(T0, completedSeq);
+
+    const resync = await next(updates, "resyncRequired");
+    assert.equal(resync.snapshot.complete, true);
+    assert.ok(isWatchCursor(resync.snapshot.cursor));
+    assert.equal(resync.snapshot.activeCount, 0);
+    assert.equal(resync.snapshot.runs.length, 1);
+    assert.equal(resync.snapshot.runs[0].state, "completed");
+    assert.equal(resync.snapshot.runs[0].sourceTime, T2);
+    assert.equal(resync.snapshot.cursor.attempts[attemptKey].state, "completed");
+
+    addRun(fixture.db, "regressed-run", "failed", { time: "2026-12-01T03:12:09.000Z", startedAt: null });
+    const after = await next(updates, "changes");
+    assert.equal(after.events.length, 1);
+    assert.equal(after.events[0].state, "failed");
+    assert.equal(after.events[0].sourceTime, T1);
+    assert.equal(after.events[0].shouldNotify, false);
+  });
+});
+
 test("only fixed labels and safe aliases leave the watcher", async (t) => {
   const fixture = makeSource(t);
   const watcher = createWatcher(fixture, { projectAliases: new Map([[projectId, secretPath]]) });

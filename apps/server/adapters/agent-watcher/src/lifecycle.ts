@@ -139,27 +139,30 @@ export function buildBaseline(
       : undefined;
 
     if (state === "superseded") {
-      attempts[checkpointKey] = { state, terminalTimes: {} };
+      attempts[checkpointKey] = { state, terminalTimes: previous ? { ...previous.terminalTimes } : {} };
       continue;
     }
 
     const sourceTime = active ? run.time : timeFor(payload, state, undefined, problem);
+    const alias = aliases.get(run.projectId) ?? aliases.get(key.projectId);
     const hasPreviousTerminal = Boolean(previous && Object.keys(previous.terminalTimes).length > 0);
     if (isTerminal(state)) {
-      attempts[checkpointKey] = {
-        state,
-        terminalTimes: mergeTerminalTimes(previous?.terminalTimes, state, sourceTime),
-      };
-    } else if (hasPreviousTerminal && previous) {
+      const terminalTimes = mergeTerminalTimes(previous?.terminalTimes, state, sourceTime);
+      attempts[checkpointKey] = { state, terminalTimes };
+      runs.push(observe(key, state, terminalTimes[state] ?? sourceTime, read.observedAt, alias, active ? run.failure : payload.failure));
+    } else if (previous?.state === "superseded") {
+      attempts[checkpointKey] = { state: "superseded", terminalTimes: { ...previous.terminalTimes } };
+    } else if (hasPreviousTerminal && previous && isTerminal(previous.state)) {
+      const savedTime = previous.terminalTimes[previous.state] ?? sourceTime;
       attempts[checkpointKey] = {
         state: previous.state,
         terminalTimes: { ...previous.terminalTimes },
       };
+      runs.push(observe(key, previous.state, savedTime, read.observedAt, alias));
     } else {
       attempts[checkpointKey] = { state, terminalTimes: {} };
+      runs.push(observe(key, state, sourceTime, read.observedAt, alias, active ? run.failure : payload.failure));
     }
-    const alias = aliases.get(run.projectId) ?? aliases.get(key.projectId);
-    runs.push(observe(key, state, sourceTime, read.observedAt, alias, active ? run.failure : payload.failure));
   }
 
   if ([...projections.values()].some((run) => !run.hasActiveAttempt)) throw problem;
@@ -297,7 +300,7 @@ export function isWatchCursor(value: unknown): value is WatchCursor {
     const terminalTimes = Object.entries(attempt.terminalTimes);
     if (isTerminal(state)) {
       if (!isSourceTime(attempt.terminalTimes[state])) return false;
-    } else if (terminalTimes.length !== 0) return false;
+    } else if (state !== "superseded" && terminalTimes.length !== 0) return false;
     return terminalTimes.every(([terminal, time]) =>
       (terminal === "completed" || terminal === "failed" || terminal === "interrupted") && isSourceTime(time));
   });
