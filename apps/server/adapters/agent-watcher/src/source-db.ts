@@ -38,7 +38,7 @@ export interface AttemptRow {
 interface SourceStatements {
   first: Database.Statement<[], { sequence: number }>;
   head: Database.Statement<[], EventHeader>;
-  unexpectedVersion: Database.Statement;
+  unexpectedVersion: Database.Statement<[number]>;
   metadata: Database.Statement<[string], { last_sequence: number; schema_version: number }>;
   anchor: Database.Statement<[number], EventHeader>;
   page: Database.Statement<[number, number], SourceEventRow>;
@@ -120,8 +120,9 @@ function prepareSource(db: Database.Database): SourceStatements {
       SELECT e.sequence, e.event_id, e.occurred_at FROM orchestration_events e ORDER BY e.sequence DESC LIMIT 1`),
     unexpectedVersion: db.prepare(`
       SELECT 1 FROM orchestration_events e
-      WHERE e.application_event_version < 2 OR e.application_event_version > 2
-         OR e.application_event_version IS NULL LIMIT 1`),
+      WHERE e.sequence > ?
+        AND (e.application_event_version < 2 OR e.application_event_version > 2
+          OR e.application_event_version IS NULL) LIMIT 1`),
     metadata: db.prepare(`
       SELECT m.last_sequence, m.schema_version FROM orchestration_v2_projection_metadata m
       WHERE m.projection_name = ?`),
@@ -152,8 +153,15 @@ function prepareSource(db: Database.Database): SourceStatements {
   };
 }
 
-function readHead(generation: string, statements: SourceRead["statements"], checks: Record<SourceCheck, CheckStatus>) {
-  if (statements.unexpectedVersion.get()) throw new ReadProblem("unsupported_event_version", "events");
+function readHead(
+  generation: string,
+  statements: SourceRead["statements"],
+  checks: Record<SourceCheck, CheckStatus>,
+  versionCheckAfterSequence: number,
+) {
+  if (statements.unexpectedVersion.get(versionCheckAfterSequence)) {
+    throw new ReadProblem("unsupported_event_version", "events");
+  }
   const head = statements.head.get() ?? null;
   if (head) anchorFor(head);
   const lowSequence = statements.first.get()?.sequence ?? null;
@@ -187,7 +195,11 @@ function readHead(generation: string, statements: SourceRead["statements"], chec
 
 type SourceResult<T> = { ok: true; value: T; checks: SourceChecks } | { ok: false; reason: SourceIssue; checks: SourceChecks };
 
-export function readSource<T>(path: string, query: (read: SourceRead) => T): SourceResult<T> {
+export function readSource<T>(
+  path: string,
+  query: (read: SourceRead) => T,
+  versionCheckAfterSequence = 0,
+): SourceResult<T> {
   const checks: Record<SourceCheck, CheckStatus> = {
     main: "unknown", wal: "unknown", shm: "unknown", schema: "unknown", events: "unknown", projection: "unknown",
   };
@@ -215,7 +227,7 @@ export function readSource<T>(path: string, query: (read: SourceRead) => T): Sou
       checks.schema = "healthy";
       currentCheck = "events";
 
-      const result = query(readHead(generation, statements, checks));
+      const result = query(readHead(generation, statements, checks, versionCheckAfterSequence));
       if (requireReadable(path, "main") !== generation) {
         throw new ReadProblem("database_changed_during_read", "main");
       }

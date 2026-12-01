@@ -7,7 +7,7 @@ import type {
 } from "./contracts.js";
 import { watchForChanges } from "./file-wake.js";
 import { buildBaseline, isWatchCursor, readPage } from "./lifecycle.js";
-import { anchorFor, readSource, unknownReason } from "./source-db.js";
+import { anchorFor, ReadProblem, readSource, unknownReason } from "./source-db.js";
 import type { SourceRead } from "./source-db.js";
 
 export type * from "./contracts.js";
@@ -89,9 +89,12 @@ export class T3CodeWatcher {
         const result = readSource(this.#path, (read) => {
           const gap = findGap(read, cursor);
           if (gap) {
+            if (read.statements.unexpectedVersion.get(0)) {
+              throw new ReadProblem("unsupported_event_version", "events");
+            }
             let snapshot: Snapshot;
             try {
-              snapshot = buildBaseline(read, this.#aliases);
+              snapshot = buildBaseline(read, this.#aliases, cursor.attempts);
             } catch (error) {
               snapshot = incomplete(unknownReason(error));
             }
@@ -104,7 +107,7 @@ export class T3CodeWatcher {
             ? readPage(read, cursor, this.#pageSize, this.#aliases)
             : null;
           return { kind: "page", page, observedAt: read.observedAt, highSequence: read.watermarks.highSequence } as const;
-        });
+        }, lastIssue ? 0 : cursor.sequence);
 
         if (!result.ok) {
           if (result.reason !== lastIssue || lastGap) {

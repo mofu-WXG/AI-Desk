@@ -92,7 +92,24 @@ function readRunProjections(read: SourceRead, problem: ReadProblem) {
   return runs;
 }
 
-export function buildBaseline(read: SourceRead, aliases: ReadonlyMap<string, string>): CompleteSnapshot {
+function mergeTerminalTimes(
+  previous: AttemptCheckpoint["terminalTimes"] | undefined,
+  currentState: LifecycleState,
+  currentTime?: string,
+): AttemptCheckpoint["terminalTimes"] {
+  const merged: Partial<Record<TerminalState, string>> = previous ? { ...previous } : {};
+  if (isTerminal(currentState) && currentTime) {
+    const existing = merged[currentState];
+    merged[currentState] = existing && existing < currentTime ? existing : currentTime;
+  }
+  return merged;
+}
+
+export function buildBaseline(
+  read: SourceRead,
+  aliases: ReadonlyMap<string, string>,
+  previousAttempts?: Readonly<Record<string, AttemptCheckpoint>>,
+): CompleteSnapshot {
   const problem = new ReadProblem("projection_incomplete", "projection");
   const projections = readRunProjections(read, problem);
   const attempts: Record<string, AttemptCheckpoint> = {};
@@ -117,21 +134,46 @@ export function buildBaseline(read: SourceRead, aliases: ReadonlyMap<string, str
     if (!active && (state === "running" || state === "pending")) throw problem;
     if (active) run.hasActiveAttempt = true;
 
+    const previous = previousAttempts && Object.hasOwn(previousAttempts, checkpointKey)
+      ? previousAttempts[checkpointKey]
+      : undefined;
+
     if (state === "superseded") {
       attempts[checkpointKey] = { state, terminalTimes: {} };
       continue;
     }
 
     const sourceTime = active ? run.time : timeFor(payload, state, undefined, problem);
-    attempts[checkpointKey] = {
-      state,
-      terminalTimes: isTerminal(state) ? { [state]: sourceTime } : {},
-    };
+    const hasPreviousTerminal = Boolean(previous && Object.keys(previous.terminalTimes).length > 0);
+    if (isTerminal(state)) {
+      attempts[checkpointKey] = {
+        state,
+        terminalTimes: mergeTerminalTimes(previous?.terminalTimes, state, sourceTime),
+      };
+    } else if (hasPreviousTerminal && previous) {
+      attempts[checkpointKey] = {
+        state: previous.state,
+        terminalTimes: { ...previous.terminalTimes },
+      };
+    } else {
+      attempts[checkpointKey] = { state, terminalTimes: {} };
+    }
     const alias = aliases.get(run.projectId) ?? aliases.get(key.projectId);
     runs.push(observe(key, state, sourceTime, read.observedAt, alias, active ? run.failure : payload.failure));
   }
 
   if ([...projections.values()].some((run) => !run.hasActiveAttempt)) throw problem;
+
+  if (previousAttempts) {
+    for (const [checkpointKey, previous] of Object.entries(previousAttempts)) {
+      if (!Object.hasOwn(attempts, checkpointKey) && Object.keys(previous.terminalTimes).length > 0) {
+        attempts[checkpointKey] = {
+          state: previous.state,
+          terminalTimes: { ...previous.terminalTimes },
+        };
+      }
+    }
+  }
 
   const sequence = read.watermarks.highSequence;
   return {
@@ -168,7 +210,13 @@ function transition(previous: AttemptCheckpoint | undefined, state: Exclude<RunS
   }
 
   const firstTime = previous?.terminalTimes[state];
-  if (previous && firstTime) return { checkpoint: previous, time: firstTime, shouldNotify: false };
+  if (previous && firstTime) {
+    return {
+      checkpoint: previous.state === state ? previous : { state, terminalTimes: previous.terminalTimes },
+      time: firstTime,
+      shouldNotify: false,
+    };
+  }
 
   return {
     checkpoint: { state, terminalTimes: { ...terminalTimes, [state]: time } },

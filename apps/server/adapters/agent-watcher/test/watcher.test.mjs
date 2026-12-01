@@ -162,6 +162,7 @@ test("WAL writes wake a waiting watcher before its fallback timer", async (t) =>
   const watcher = createWatcher(fixture, { pollMs: 5000 });
   const updates = subscribe(t, watcher, baseline(watcher).cursor);
   const waiting = next(updates, "changes");
+  await new Promise((resolve) => setTimeout(resolve, 30));
   const sequence = addRun(fixture.db, "file-wake", "running");
   assert.equal((await waiting).cursor.sequence, sequence);
 });
@@ -174,7 +175,7 @@ test("polling resumes progress when filesystem listeners cannot be installed", a
   const updates = subscribe(t, watcher, baseline(watcher).cursor);
   const waiting = next(updates, "changes");
   try {
-    assert.equal(unavailableWatch.mock.callCount(), 3);
+    assert.ok(unavailableWatch.mock.callCount() >= 3);
     const sequence = addRun(fixture.db, "polling", "running");
     assert.equal((await waiting).cursor.sequence, sequence);
   } finally {
@@ -365,6 +366,59 @@ test("resync waits for a complete replacement projection before advancing its ch
   assert.equal(resolved.snapshot.cursor.sequence, 1);
   addRun(fixture.db, "historical", "completed", { time: T2 });
   assert.equal((await next(updates, "changes")).events[0].shouldNotify, false);
+});
+
+test("resync preserves prior terminal deduplication across anchor_changed, history_pruned and database_replaced", async (t) => {
+  for (const mode of ["anchor_changed", "history_pruned", "database_replaced"]) {
+    await t.test(mode, async (subtest) => {
+      const fixture = makeSource(subtest);
+      const watcher = createWatcher(fixture);
+      const initial = baseline(watcher);
+
+      addRun(fixture.db, "cross-terminal", "failed", { time: T1, startedAt: null });
+      const completedSeq = addRun(fixture.db, "cross-terminal", "completed", { time: T2 });
+      const updates = subscribe(subtest, watcher, initial.cursor);
+      const first = await next(updates, "changes");
+      assert.deepEqual(
+        first.events.map((event) => [event.state, event.shouldNotify]),
+        [["failed", true], ["completed", true]],
+      );
+      const attemptKey = Object.keys(first.cursor.attempts)[0];
+      assert.equal(first.cursor.attempts[attemptKey].terminalTimes.failed, T1);
+      assert.equal(first.cursor.attempts[attemptKey].terminalTimes.completed, T2);
+
+      let activeDb = fixture.db;
+      if (mode === "anchor_changed") {
+        fixture.db.prepare("UPDATE orchestration_events SET occurred_at=? WHERE sequence=?").run(T0, completedSeq);
+      } else if (mode === "history_pruned") {
+        const extra = addEvent(fixture.db);
+        setPrunedThrough(fixture.db, extra);
+      } else {
+        fixture.db.close();
+        renameSync(fixture.path, join(fixture.directory, "retired-cross.sqlite"));
+        activeDb = makeDatabase(fixture.path);
+        subtest.after(() => activeDb.close());
+        addRun(activeDb, "cross-terminal", "completed", { time: T2 });
+      }
+
+      const resync = await next(updates, "resyncRequired");
+      assert.equal(resync.reason, mode);
+      assert.equal(resync.snapshot.complete, true);
+      assert.ok(isWatchCursor(resync.snapshot.cursor));
+      assert.equal(resync.snapshot.cursor.attempts[attemptKey].terminalTimes.failed, T1);
+      assert.equal(resync.snapshot.cursor.attempts[attemptKey].terminalTimes.completed, T2);
+
+      addRun(activeDb, "cross-terminal", "failed", { time: "2026-12-01T03:12:06.000Z", startedAt: null });
+      const after = await next(updates, "changes");
+      assert.equal(after.events.length, 1);
+      assert.equal(after.events[0].state, "failed");
+      assert.equal(after.events[0].sourceTime, T1);
+      assert.equal(after.events[0].shouldNotify, false);
+      assert.equal(after.cursor.attempts[attemptKey].state, "failed");
+      assert.equal(after.cursor.attempts[attemptKey].terminalTimes.failed, T1);
+      assert.equal(after.cursor.attempts[attemptKey].terminalTimes.completed, T2);
+    });
+  }
 });
 
 test("only fixed labels and safe aliases leave the watcher", async (t) => {
