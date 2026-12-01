@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { startServer } from "./server.js";
 
@@ -12,6 +13,7 @@ try {
     watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
     metricsProvider: createMacHostMetricsProvider(),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN,
+    uiDistDir: process.env.AI_DESK_UI_DIST ?? fileURLToPath(new URL("../../ui/dist", import.meta.url)),
   });
   const address = app.server.address();
   if (address && typeof address !== "string") {
