@@ -1,7 +1,7 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
 > 当前阶段：**W1～W4 · V0.5 研发感知副屏**
-> 阶段状态：**W3 并行开发进行中（`/desk` 1280×720 副屏 + `/console` 桌面诊断面板 + 静态托管）**
+> 阶段状态：**W3 已全部完成并验证通过（95/95 绿 + 全栈真机冒烟通过），待确认启动 W4 冲刺 V0.5 实机验收**
 > 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)。
 
 ---
@@ -13,8 +13,8 @@
 | W0 | 方案导入、T3 Code 多模型与 Worktree 配置、`AGENTS.md` / `SPEC.md` / `TASKS.md` 与 GitHub 建仓同步 | 已完成 | 主控（Gemini 4 Neon）+ 项目负责人 |
 | W1 | 真源勘验与锁定（T3 Code 0.1.13）、最小只读探针与 Grok 审查、两条真实轨迹实测、副屏实测与飞书通道锁定 | 已达标（仅剩外接麦克风插上补测，不阻塞后续） | Codex 6.2 + Grok 4.7 + 主控 + 项目负责人 |
 | W2 | Fastify 单进程、SQLite 4 表事务与游标持久化、归一化状态机、`outbox` 骨架、主机指标与健康检查 | 已完成 | Codex 6.2 + DeepSeek Flash + Grok 4.7 + 主控 |
-| W3（当前） | `/desk`（实机 `1280×720` 副屏、三态像素形象、远距大字号、断线/过期态）与 `/console`（时间线/健康/诊断）联调与视觉验收 | 进行中 | Gemini 4 Neon + Codex 6.2 + Grok 4.7 审查 |
-| W4 | 接入唯一手机推送通道、`outbox` 重试/幂等、launchd 自启部署、T0～T4 实机时延验收与签收 | 待启动 | Codex 6.2 + Grok 4.7 + 项目负责人（真机） |
+| W3 | `/desk`（实机 `1280×720` 副屏、三态像素形象、远距大字号、断线/过期态）与 `/console`（时间线/健康/诊断）及静态托管 | 已完成 | Gemini 4 Neon + Codex 6.2 + Grok 4.7 审查 |
+| W4（下一阶段） | 接入真实飞书群自定义机器人 Webhook（macOS Keychain 凭据 + HMAC-SHA256 签名 + outbox 投递循环 + `uncertain` 保护）、macOS `launchd` LaunchAgent 部署、`T0～T4 ≤ 5.0s` 真机锁屏验收 | 待确认启动 | Codex 6.2 + Grok 4.7 + 项目负责人（真机） |
 
 ---
 
@@ -58,10 +58,10 @@
 
 | 编号 | 任务 | 负责模型 / 所有权 | 交付物 / 完成判据 | 状态 |
 | --- | --- | --- | --- | --- |
-| W3-01 | 搭建 `apps/ui`（React + Vite + Tailwind CSS + TS），实现 `/desk`（实机 `1280×720` 副屏、三态像素形象、WS 增量/断线冻结与退避重连、主机指标与趋势线）与 `/console`（时间线分页、分项健康、告警已读、测试通知确认入口）及状态单测 | Antigravity · Gemini 4 Neon（分支 `feat/ui-desk-console` · `apps/ui/**`） | `typecheck` / `build` / UI 状态与 WS 还原单测全绿 | 进行中 |
-| W3-02 | 为 `apps/server` 增加安全静态 UI 托管（托管 `apps/ui/dist`，`/` 跳转 `/desk`，`/desk` 与 `/console` SPA 回退，严防路径穿越，`/api/*` 保持 JSON 错误）与单测 | Codex 6.2（worktree · `apps/server/**`） | 静态资源、SPA 回退、路径穿越拦截与现有 15 项服务测试全绿 | 进行中 |
-| W3-03 | 独立只读审查 W3 变更（前端 WS 去重/断线保护/脱敏 + 服务端静态托管安全边界） | Grok 4.7（只读） | 无未关闭 P0/P1，`APPROVE` | 待启动 |
-| W3-04 | 集成 `apps/ui` 与 `apps/server`，更新 T3 Code `Dev` 快捷脚本，端到端冒烟并合入 `main` | 主控（Gemini 4 Neon） | 全仓 `typecheck` / `build` / `test` 全绿，真实服务可访问 `/desk` 与 `/console` | 待启动 |
+| W3-01 | 搭建 `apps/ui`（React + Vite + Tailwind CSS + TS），实现 `/desk`（实机 `1280×720` 副屏、三态像素形象、WS 增量/断线冻结与退避重连、主机指标与趋势线）与 `/console`（时间线分页、分项健康、告警已读、测试通知确认入口）及状态单测 | Antigravity · Gemini 4 Neon（`apps/ui/**`） | 8 项前端状态/WS/冻结/地板分页单测全绿，Vite 生产构建通过，通过 Grok 4.7 审查与复审 `APPROVE`（`8cf7fc0`） | 已完成 |
+| W3-02 | 为 `apps/server` 增加安全静态 UI 托管（托管 `apps/ui/dist`，`/` 跳转 `/desk`，`/desk` 与 `/console` SPA 回退，严防路径穿越，`/api/*` 保持 JSON 错误）与单测 | Codex 6.2（worktree · `apps/server/**`） | 19/19 服务端测试通过，一次通过 Grok 4.7 审查 `APPROVE`（`1dbd627`） | 已完成 |
+| W3-03 | 独立只读审查 W3 变更（前端 WS 去重/断线保护/脱敏 + 服务端静态托管安全边界） | Grok 4.7 + Grok 4.7 Fast（只读） | 两路均无未关闭 P0/P1，双 `APPROVE` 签收 | 已完成 |
+| W3-04 | 集成 `apps/ui` 与 `apps/server`，新增 T3 Code `Run AI Desk (Live)` 快捷脚本，全栈真机冒烟并合入 `main` | 主控（Gemini 4 Neon） | 全仓 `typecheck` / `build` / **95/95 测试全绿**；真机实测 `/` 302、`/desk` 200、`/console` 200、`/assets/*.js` 200、穿越拦截 404、`/api/v1/desk` 200 | 已完成 |
 
 ---
 
@@ -97,9 +97,10 @@
 ## 6. 决策记录、阻塞项与模型升级日志
 
 ### 当前阻塞 / 待确认
-- **W2 已全部收口，待负责人确认启动 W3 前端界面开发（`/desk` 与 `/console`）**：
-  - 后端单进程（Fastify + SQLite 4 表事务 + `T3CodeWatcher` + `@ai-desk/host-metrics`）已集成至 `main`，全仓 **83/83 测试全绿**，真机只读冒烟通过；
-  - 遗留非阻塞项：外接麦克风接入补测与一次 WOKYIS M5 全屏/休眠唤醒实拍（可于 W3 联调副屏页面时一并完成 `H01`）。
+- **W3 已全部收口，待负责人确认启动 W4（最后一周 · V0.5 飞书推送 + launchd 部署 + 5 秒实机验收）**：
+  - 全栈（`shared` + `agent-watcher` + `host-metrics` + `server` + `ui`）已合入 `main`，**95/95 测试全绿**；
+  - 现已可在 T3 Code 快捷脚本点击 **`Run AI Desk (Live)`** 一键在 `http://127.0.0.1:4170/desk` 和 `/console` 查看真机运行效果（并可在 WOKYIS M5 5 英寸副屏上全屏查看远距可读性，顺手完成 `H01`）；
+  - 启动 W4 接通真实飞书推送时，我将通过 T3 Code 私密卡片（`request_secret`）接收你的飞书机器人 Webhook 与签名密钥并直接写入 macOS Keychain。
 
 ### 模型升级日志（按 `AGENTS.md` 4.2 登记）
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |
