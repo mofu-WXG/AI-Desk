@@ -1,6 +1,7 @@
 packages:
-  - packages/shared
-  - apps/server/adapters/agent-watcher
+  - packages/*
+  - apps/*
+  - apps/server/adapters/*
 
 # T3 Code's Setup Worktree and Verify scripts use npm workspaces without a lockfile.
 useLockfile: false

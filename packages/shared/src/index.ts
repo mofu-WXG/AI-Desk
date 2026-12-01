@@ -33,6 +33,147 @@ export interface TaskEvent extends RunObservation {
 
 export type NormalizedTaskEvent = TaskEvent & { seq: number };
 
+export type OutboxState =
+  | "pending"
+  | "sending"
+  | "accepted"
+  | "failed_retryable"
+  | "failed_permanent"
+  | "uncertain";
+
+export type ComponentHealth = "healthy" | "stale" | "offline" | "degraded" | "unknown";
+export type FreshnessStatus = "fresh" | "stale" | "offline" | "unknown";
+export type DeskVisualState = "source_issue" | "alert" | "running" | "completed" | "idle";
+export type NotifyChannel = "feishu";
+
+export interface HostCpuMetric {
+  percent: number | null;
+  sampledAt: string | null;
+  reason?: string;
+}
+
+export interface HostMemoryMetric {
+  usedBytes: number | null;
+  totalBytes: number | null;
+  usedPercent: number | null;
+  sampledAt: string | null;
+  reason?: string;
+}
+
+export interface HostDiskMetric {
+  volume: string;
+  usedBytes: number | null;
+  totalBytes: number | null;
+  usedPercent: number | null;
+  sampledAt: string | null;
+  reason?: string;
+}
+
+export interface HostMetricsSnapshot {
+  hostLabel: string;
+  cpu: HostCpuMetric;
+  memory: HostMemoryMetric;
+  disk: HostDiskMetric;
+}
+
+export interface HostMetricsProvider {
+  start(): void;
+  stop(): void;
+  getSnapshot(): HostMetricsSnapshot;
+  onUpdate(listener: (snapshot: HostMetricsSnapshot) => void): () => void;
+}
+
+export interface ComponentStatusDetail {
+  status: ComponentHealth;
+  lastOkAt: string | null;
+  reason?: string;
+}
+
+export interface NotifierHealthDetail extends ComponentStatusDetail {
+  channel: NotifyChannel;
+  pendingCount: number;
+  uncertainCount: number;
+}
+
+export interface DeskHealthSummary {
+  overall: ComponentHealth;
+  server: ComponentStatusDetail;
+  storage: ComponentStatusDetail;
+  watcher: ComponentStatusDetail;
+  notifier: NotifierHealthDetail;
+}
+
+export interface DeskFreshness {
+  status: FreshnessStatus;
+  lastObservedAt: string | null;
+  staleAfterMs: number;
+  offlineAfterMs: number;
+}
+
+export interface DeskRunCard extends RunObservation {
+  acknowledged?: boolean;
+}
+
+export interface StoredEvent {
+  schemaVersion: typeof schemaVersion;
+  seq: number;
+  eventKey: string;
+  runKey: string | null;
+  type: EventType;
+  source: string;
+  projectId: string | null;
+  runId: string | null;
+  attempt: number | null;
+  state: RunState | null;
+  sourceTime: string | null;
+  observedAt: string;
+  summary: string;
+  delayed?: boolean;
+}
+
+export interface DeskSnapshotResponse {
+  schemaVersion: typeof schemaVersion;
+  seq: number;
+  generatedAt: string;
+  visualState: DeskVisualState;
+  activeCount: number;
+  focusRun: DeskRunCard | null;
+  runs: DeskRunCard[];
+  latestEvent: StoredEvent | null;
+  metrics: HostMetricsSnapshot;
+  health: DeskHealthSummary;
+  freshness: DeskFreshness;
+}
+
+export interface EventsPageResponse {
+  schemaVersion: typeof schemaVersion;
+  events: StoredEvent[];
+  nextAfter: number;
+  hasMore: boolean;
+  resyncRequired: boolean;
+}
+
+export interface HealthResponse {
+  schemaVersion: typeof schemaVersion;
+  status: ComponentHealth;
+  checkedAt: string;
+  components: DeskHealthSummary;
+}
+
+export interface NotifyTestResponse {
+  ok: boolean;
+  diagnosticId: string;
+  status: "queued" | "dry_run" | "rejected";
+  message: string;
+}
+
+export type StreamServerMessage =
+  | { kind: "event"; event: StoredEvent }
+  | { kind: "metrics"; metrics: HostMetricsSnapshot }
+  | { kind: "health"; health: DeskHealthSummary; freshness: DeskFreshness; checkedAt: string }
+  | { kind: "resync"; reason: string; seq: number }
+  | { kind: "heartbeat"; seq: number; sentAt: string };
+
 const stateLabels: Record<RunState, string> = {
   pending: "任务准备中",
   running: "任务运行中",

@@ -1,7 +1,7 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
 > 当前阶段：**W1～W4 · V0.5 研发感知副屏**
-> 阶段状态：**W1 核心里程碑已达标（真源/探针/飞书/副屏分辨率全锁定），待确认启动 W2**
+> 阶段状态：**W2 并行开发进行中（后端核心 + 主机指标模块并行）**
 > 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)。
 
 ---
@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | W0 | 方案导入、T3 Code 多模型与 Worktree 配置、`AGENTS.md` / `SPEC.md` / `TASKS.md` 与 GitHub 建仓同步 | 已完成 | 主控（Gemini 4 Neon）+ 项目负责人 |
 | W1 | 真源勘验与锁定（T3 Code 0.1.13）、最小只读探针与 Grok 审查、两条真实轨迹实测、副屏实测与飞书通道锁定 | 已达标（仅剩外接麦克风插上补测，不阻塞 W2） | Codex 6.2 + Grok 4.7 + 主控 + 项目负责人 |
-| W2（下一阶段） | Fastify 单进程、SQLite 4 表事务与游标持久化、归一化状态机、`outbox` 骨架、主机指标与健康检查 | 待确认启动 | Codex 6.2 + DeepSeek Flash + Grok 4.7 审查 |
+| W2（当前） | Fastify 单进程、SQLite 4 表事务与游标持久化、归一化状态机、`outbox` 骨架、主机指标与健康检查 | 进行中 | Codex 6.2 + DeepSeek Flash + Grok 4.7 审查 |
 | W3 | `/desk`（800×480 副屏、三态像素形象、断线/过期态）与 `/console`（历史/健康/诊断）联调与视觉验收 | 待启动 | Gemini 4 Neon + Grok 4.7 审查 |
 | W4 | 接入唯一手机推送通道、`outbox` 重试/幂等、launchd 自启部署、T0～T4 实机时延验收与签收 | 待启动 | Codex 6.2 + Grok 4.7 + 项目负责人（真机） |
 
@@ -42,7 +42,19 @@
 
 ---
 
-## 4. W1-01 本机研发真源勘验结论（2026-12-01 · Codex 6.2 只读）
+## 4. W2 任务拆解（并行 Worktree 开发）
+
+| 编号 | 任务 | 负责模型 / 所有权 | 交付物 / 完成判据 | 状态 |
+| --- | --- | --- | --- | --- |
+| W2-01 | 锁定 W2 共享契约（`@ai-desk/shared` 响应/WS/健康/指标类型与 workspace globs） | 主控（Gemini 4 Neon） | `packages/shared` 与根配置类型检查通过并推送 `main` | 已完成 |
+| W2-02 | 实现 `apps/server` 单进程核心服务（Fastify 回环 `127.0.0.1` + SQLite 4 表同事务写入与 `EventEmitter` 广播 + `agent-watcher` 接入 + 5 个 API/WS 端点 + 30 天保留窗口淘汰） | Codex 6.2（worktree · `apps/server/**`） | 事务一致性、去重、重启续读、WS 无漏无重、同源/限流与脱敏测试全绿 | 进行中 |
+| W2-03 | 实现 `packages/host-metrics` macOS 主机指标采集模块（CPU 2s 差值、内存 `total - available` + 总量、APFS `/System/Volumes/Data` 30s 磁盘采样及不可读降级 `null`） | OpenCode DeepSeek V4.1 Flash（worktree · `packages/host-metrics/**`） | 纯函数解析测试 + 定时采样/降级单测全绿，实现 `HostMetricsProvider` 契约 | 进行中 |
+| W2-04 | 独立只读审查 W2 全部变更（事务/并发/脱敏/回环安全/5s 时延） | Grok 4.7（只读） | 无未关闭 P0/P1，`APPROVE` | 待启动 |
+| W2-05 | 集成 `apps/server` 与 `packages/host-metrics`，端到端冒烟（含真实 `statev2.sqlite` 只读联调）并合入 `main` | 主控 + Codex 6.2 | 全仓 `typecheck` / `build` / `test` 全绿并同步 GitHub | 待启动 |
+
+---
+
+## 5. W1-01 本机研发真源勘验结论（2026-12-01 · Codex 6.2 只读）
 
 - **唯一推荐进入 W1-02**：**T3 Code (Beta) 0.1.13**（主库 `~/.t3/userdata/statev2.sqlite` + WAL/SHM，严格 `mode=ro` + `query_only` 沙盒只读验证通过，12 次查询中位耗时约 `2.5 ms`、最大约 `3.9 ms`）。
 - **候选对比与拒选理由**（三者均已安装且以 UID `501` 运行）：
