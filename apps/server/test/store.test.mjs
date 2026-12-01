@@ -79,8 +79,9 @@ test("new event IDs, conflicting terminal states and late running events preserv
   equal(desk.runs.find((run) => runKey(run) === runKey(completed)).state, "failed");
   equal(desk.runs.find((run) => runKey(run) === runKey(completed)).sourceTime, dateAt(at + 3));
   const db = reader();
-  deepEqual(db.prepare("SELECT terminal_state, attempt, channel FROM outbox ORDER BY attempt").all(), [
+  deepEqual(db.prepare("SELECT terminal_state, attempt, channel FROM outbox ORDER BY attempt, terminal_state").all(), [
     { terminal_state: "completed", attempt: 1, channel: "feishu" },
+    { terminal_state: "failed", attempt: 1, channel: "feishu" },
     { terminal_state: "failed", attempt: 2, channel: "feishu" },
   ]);
 });
@@ -116,6 +117,9 @@ test("retention preserves unfinished outbox rows and recent deduplication while 
   equal(saved.anchor.eventId, events.at(-1).eventKey);
   equal(db.prepare("SELECT pruned_through FROM source_offsets").get().pruned_through, 5);
   deepEqual(store.readEvents(4, 2), {
+    schemaVersion: 1, events: [], resyncRequired: true, hasMore: true, nextAfter: 5,
+  });
+  deepEqual(store.readEvents(99, 2), {
     schemaVersion: 1, events: [], resyncRequired: true, hasMore: false, nextAfter: 7,
   });
   deepEqual(store.readEvents(5, 2).events.map(({ seq }) => seq), [6, 7]);

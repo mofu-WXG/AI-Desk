@@ -50,8 +50,7 @@ const schema = `
     attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, provider_ack_at TEXT, error_class TEXT,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (event_key, channel),
-    UNIQUE (source, project_id, run_id, attempt, terminal_state, channel),
-    UNIQUE (source, project_id, run_id, attempt, channel)
+    UNIQUE (source, project_id, run_id, attempt, terminal_state, channel)
   );
   CREATE INDEX IF NOT EXISTS outbox_state ON outbox (state, next_try_at);
 `;
@@ -270,7 +269,7 @@ export class DeskStore {
         if (!event) continue;
 
         updateRun.run({ ...run, updatedAt });
-        if (notifiable && previous?.state !== "completed" && previous?.state !== "failed") {
+        if (notifiable) {
           const payloadJson = JSON.stringify({ runId: run.runId, summary: run.summary, ...(delayed ? { delayed } : {}) });
           enqueue.run({ ...run, eventKey: event.eventKey, updatedAt, payloadJson });
         }
@@ -301,7 +300,10 @@ export class DeskStore {
     return this.#access(this.#db.transaction((): EventsPageResponse => {
       const highSequence = this.#highSequence();
       const floor = this.#offset(false)?.prunedThrough ?? 0;
-      if (after < floor || after > highSequence) {
+      if (after < floor) {
+        return { schemaVersion, events: [], nextAfter: floor, hasMore: highSequence > floor, resyncRequired: true };
+      }
+      if (after > highSequence) {
         return { schemaVersion, events: [], nextAfter: highSequence, hasMore: false, resyncRequired: true };
       }
       const rows = this.#db.prepare<[number, number, number], EventRow>(`
@@ -322,7 +324,7 @@ export class DeskStore {
 
   acknowledge(key: string): boolean {
     const [, projectId, runId, attempt] = key.split(":");
-    return this.#access(() => this.#db.prepare(`
+    return this.#write(() => this.#db.prepare(`
       UPDATE runs SET acknowledged = 1
       WHERE source = ? AND project_id = ? AND run_id = ? AND attempt = ? AND state = 'failed'
     `).run(source, projectId, runId, Number(attempt)).changes > 0);

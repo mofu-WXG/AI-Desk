@@ -84,9 +84,11 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     do {
       const page = store.readEvents(lastSequence, pageSize, replayHead);
       if (page.resyncRequired) {
-        if (!send({ kind: "resync", reason: "cursor_outside_retention", seq: page.nextAfter })) return;
+        const reason = lastSequence > replayHead ? "cursor_ahead_of_store" : "cursor_outside_retention";
+        if (!send({ kind: "resync", reason, seq: page.nextAfter })) return;
         lastSequence = page.nextAfter;
-        break;
+        if (reason === "cursor_ahead_of_store" || !page.hasMore) break;
+        continue;
       }
       for (const event of page.events) {
         if (!deliver(event)) return;

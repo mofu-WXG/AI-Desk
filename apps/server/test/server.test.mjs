@@ -178,15 +178,23 @@ test("HTTP event pagination and WebSocket signal resync for cursors outside reta
     db.prepare("UPDATE source_offsets SET pruned_through = 2").run();
   })();
   const outside = await json(app, `${historyPath}?after=1`);
-  deepEqual(outside, { schemaVersion: 1, events: [], nextAfter: 3, hasMore: false, resyncRequired: true });
+  deepEqual(outside, { schemaVersion: 1, events: [], nextAfter: 2, hasMore: true, resyncRequired: true });
   deepEqual((await json(app, `${historyPath}?after=2`)).events.map(({ seq }) => seq), [3]);
   const { messages } = socketFor(t, app, 1);
   const resync = await until(() => messages.find(({ kind }) => kind === "resync"));
-  equal(resync.seq, 3);
+  equal(resync.reason, "cursor_outside_retention");
+  equal(resync.seq, 2);
+  const replayed = await until(() => messages.filter(({ kind }) => kind === "event"), (events) => events.length >= 1);
+  equal(replayed[0].event.seq, 3);
   addRun(f.sourceDb, "live", "running", { time: when, startedAt: when });
-  const [event] = await until(() => messages.filter(({ kind }) => kind === "event"), (events) => events.length > 0);
-  equal(event.event.seq, 4);
+  const events = await until(() => messages.filter(({ kind }) => kind === "event"), (items) => items.length >= 2);
+  deepEqual(events.map(({ event }) => event.seq), [3, 4]);
   await until(() => messages.find(({ kind }) => kind === "heartbeat"));
+
+  const { messages: aheadMessages } = socketFor(t, app, 99);
+  const aheadResync = await until(() => aheadMessages.find(({ kind }) => kind === "resync"));
+  equal(aheadResync.reason, "cursor_ahead_of_store");
+  equal(aheadResync.seq, 4);
 });
 
 test("local notify test requires matching origin, admin session and confirmation, then rate limits", async (t) => {
@@ -199,7 +207,14 @@ test("local notify test requires matching origin, admin session and confirmation
     headers: { ...(origin ? { origin } : {}), ...(authorization ? { authorization } : {}) },
   });
   const authorization = `Bearer ${token}`;
-  for (const origin of [undefined, "https://localhost", "http://127.0.0.1", "http://localhost:81", "http://invalid.example"]) {
+  for (const origin of [
+    undefined,
+    "https://localhost",
+    "http://127.0.0.1",
+    "http://127.0.0.1.evil.com",
+    "http://localhost:81",
+    "http://invalid.example",
+  ]) {
     equal((await send(origin, authorization)).statusCode, 403);
   }
   equal((await send("http://localhost")).statusCode, 401);
@@ -315,4 +330,33 @@ test("periodic retention restarts the watcher at the compacted cursor before com
   await until(() => json(app, deskPath), (desk) => desk.seq === old.seq + 1);
   ok(!Object.hasOwn(checkpoint().attempts, old.runKey));
   equal(checkpoint().sequence, 2);
+});
+
+test("desk returns partial degraded response with metrics and server health when storage read fails", async (t) => {
+  const f = setup(t);
+  const when = dateAt(Date.now());
+  const metricsProvider = {
+    start() {},
+    stop() {},
+    getSnapshot() {
+      return {
+        hostLabel: "Mac mini M4",
+        cpu: { percent: 18.5, sampledAt: when },
+        memory: { usedBytes: 8_000, totalBytes: 16_000, usedPercent: 50, sampledAt: when },
+        disk: { volume: "/System/Volumes/Data", usedBytes: 100, totalBytes: 200, usedPercent: 50, sampledAt: when },
+      };
+    },
+    onUpdate() { return () => {}; },
+  };
+  const app = await f.start({ metricsProvider });
+  const db = f.reader();
+  db.exec("DROP TABLE runs");
+  const desk = await json(app, deskPath);
+  equal(desk.visualState, "source_issue");
+  equal(desk.health.server.status, "healthy");
+  equal(desk.health.storage.status, "degraded");
+  equal(desk.health.storage.reason, "storage_unavailable");
+  equal(desk.metrics.cpu.percent, 18.5);
+  deepEqual(desk.runs, []);
+  equal(desk.latestEvent, null);
 });

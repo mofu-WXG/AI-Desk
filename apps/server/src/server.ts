@@ -89,6 +89,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let metricsRevision = 0;
   let detachMetrics: (() => void) | undefined;
   let outboxCounts = { pendingCount: 0, uncertainCount: 0 };
+  let lastKnownSeq = 0;
   const app = Fastify({ bodyLimit: 4_096, logger: false });
 
   function getHealth(checkedAt: number) {
@@ -185,13 +186,31 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.get("/api/v1/desk", (): DeskSnapshotResponse => {
       const checkedAt = now();
-      const { seq, runs, latestEvent, outbox } = store.readDesk();
-      outboxCounts = outbox;
-      const { health, freshness } = getHealth(checkedAt);
-      return {
-        schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, health, freshness,
-        ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
-      };
+      try {
+        const { seq, runs, latestEvent, outbox } = store.readDesk();
+        lastKnownSeq = seq;
+        outboxCounts = outbox;
+        const { health, freshness } = getHealth(checkedAt);
+        return {
+          schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, health, freshness,
+          ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
+        };
+      } catch {
+        const { health, freshness } = getHealth(checkedAt);
+        return {
+          schemaVersion,
+          seq: lastKnownSeq,
+          generatedAt: new Date(checkedAt).toISOString(),
+          visualState: "source_issue",
+          activeCount: 0,
+          focusRun: null,
+          runs: [],
+          latestEvent: null,
+          metrics,
+          health,
+          freshness,
+        };
+      }
     });
 
     routes.get<{ Querystring: { after?: string; limit?: string } }>(
