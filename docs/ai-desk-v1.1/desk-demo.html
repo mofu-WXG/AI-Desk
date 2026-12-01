@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>AI Desk · 副屏交互原型</title>
+<style>
+:root{--ink:#202928;--muted:#5b6864;--line:#d6dbd3;--paper:#f5f5ef;--mono:"IBM Plex Mono","SFMono-Regular",Consolas,monospace;--sans:"Inter",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);font-family:var(--sans);background:var(--paper);font-synthesis:none}
+*{box-sizing:border-box}body{margin:0}.icons{height:0;width:0;overflow:hidden;position:absolute}.i{display:inline-block;width:19px;height:19px;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}button{font:inherit;color:inherit;cursor:pointer}button:focus-visible,summary:focus-visible{outline:3px solid #c46734;outline-offset:3px}button:disabled{opacity:.45;cursor:default}h1,h2,h3,p{margin:0}.bar{border-bottom:1px solid var(--line);background:#fafbf6}.bar-in,.shell{max-width:1370px;padding-inline:clamp(18px,4.5vw,72px);margin:auto}.bar-in{min-height:66px;display:flex;align-items:center;justify-content:space-between;gap:10px}.brand,.brandmark,.tool,.section-name,.row,.clockbox,.system-label,.switchrow,.screen-top,.screen-bottom,.activity-top,.message-title,.panel-head,.housing-base,.signal,.phone-head,.timing,.smallgroup{display:flex;align-items:center;gap:9px}.brand{font-weight:750;font-size:21px;letter-spacing:-.06em}.brandmark{width:31px;height:31px;justify-content:center;background:#23332d;border-radius:8px;color:#d5f2b7}.brandmark .i{width:21px;height:21px;stroke-width:2}.divider{width:1px;height:18px;background:var(--line);margin:0 7px}.version{font:11px var(--mono);letter-spacing:.01em;color:var(--muted)}.tool,.softbtn{border:1px solid #cdd2c9;background:#fcfcf9;border-radius:8px;padding:8px 12px;font-size:13px;font-weight:580}.tool:hover,.softbtn:hover{background:#eef0e8}.tool .i{width:16px;height:16px}.shell{padding-bottom:35px}.intro{padding:32px 0 22px;display:flex;align-items:end;justify-content:space-between;gap:20px}.intro h1{font-size:clamp(28px,3.3vw,44px);line-height:1.15;letter-spacing:-.04em;font-weight:730}.intro p{color:var(--muted);font-size:14px;margin-top:10px;line-height:1.55}.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,.40fr);gap:20px;align-items:stretch}.stage{border:1px solid var(--line);border-radius:16px;background-color:#e8ebe2;background-image:radial-gradient(#b7c1b59c .75px,transparent .85px);background-size:9px 9px;padding:clamp(12px,2.5vw,35px);display:flex;align-items:center;justify-content:center;min-width:0}.housing{min-width:0;width:100%;max-width:930px;padding:clamp(8px,1.2vw,17px) clamp(8px,1.2vw,17px) 0;background:linear-gradient(135deg,#f9f8ef,#e0e0d4 78%);border:1px solid #b4b8ac;border-radius:16px;box-shadow:inset 0 1px 1px white,0 7px 0 -4px #a8ae9f,0 12px 20px -9px #51604948}.glass{container-type:inline-size;width:100%;aspect-ratio:5 / 3;border-radius:9px;background:#171f1c;color:#f1f5ed;position:relative;overflow:hidden;box-shadow:0 0 0 2px #434b41;--status:#c7ee99;--status-soft:#263229}
+.glass[data-face=idle]{--status:#acd8dc;--status-soft:#243437}.glass[data-face=alert]{--status:#ffc18a;--status-soft:#3b2e24}.screen{height:100%;padding:2.8cqw 3.25cqw 2.35cqw;display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;gap:2cqw;font-size:2cqw}.screen-top{justify-content:space-between;padding-bottom:1.65cqw;border-bottom:1px solid #415046;gap:1cqw}.deskmark{font-weight:760;letter-spacing:-.06em;font-size:3.1cqw;color:#f3f6ed;line-height:1}.sample-chip{border:1px solid #58675b;border-radius:.7cqw;padding:.4cqw .8cqw;color:#d0dbca;font-size:1.6cqw;letter-spacing:.04em}.clockbox{gap:1.4cqw}.clock{font:3.2cqw/1 var(--mono);letter-spacing:-.06em}.signal{gap:.85cqw;font-size:1.7cqw;color:#c5cfc6}.dot{display:inline-block;width:.8cqw;height:.8cqw;border-radius:50%;background:#bfdfa1;flex:none}.dot.warn{background:#ffb67b}.screen-body{min-height:0;display:grid;grid-template-columns:minmax(0,1.63fr) minmax(0,1fr);gap:2.6cqw}.primary{min-width:0;display:flex;flex-direction:column;justify-content:space-between;padding:.6cqw 0}.project{display:flex;align-items:center;gap:.9cqw;color:#c8d3c8;font-size:2cqw;line-height:1.3}.project .i{width:2.2cqw;height:2.2cqw}.hero{display:flex;align-items:center;gap:2.2cqw}.avatar{width:17cqw;height:15cqw;image-rendering:pixelated;flex:none}.state-title{font-size:5.4cqw;line-height:1.15;letter-spacing:-.06em;font-weight:700;color:var(--status)}.substate{font:1.92cqw/1.5 var(--mono),var(--sans);color:#ced8ce;margin-top:1cqw}.task{min-width:0;padding-top:1cqw}.task-label{font:1.65cqw var(--mono),var(--sans);color:#9cae9f}.task-name{font-weight:620;font-size:2.8cqw;line-height:1.42;margin-top:.5cqw;overflow-wrap:anywhere}.host{padding:1.8cqw 1.9cqw;border:1px solid #3c4940;border-radius:1.4cqw;background:#202a24;display:flex;flex-direction:column;justify-content:space-between;gap:.6cqw;min-height:0}.system-label{justify-content:space-between;color:#e4ebdf;font-size:1.95cqw;font-weight:650}.system-label .i{width:2.3cqw;height:2.3cqw;color:#a4b6a9}.metric{display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:1cqw;row-gap:.55cqw}.metric .key{color:#c3d0c3;font-size:1.85cqw}.metric .val{font:2.1cqw var(--mono);font-weight:620;letter-spacing:-.04em;color:#eaf1e7}.metric .val small{font:1.5cqw var(--mono);color:#b9c8b9}.meter{grid-column:1/-1;height:.55cqw;background:#37453a;border-radius:5px;overflow:hidden}.meter i{display:block;height:100%;background:#92b695;border-radius:5px}.spark{grid-column:1/-1;height:2.5cqw;width:100%;display:block}.event-band{display:flex;align-items:center;gap:1.3cqw;padding:1.15cqw 1.6cqw;background:var(--status-soft);border-left:.45cqw solid var(--status);border-radius:.4cqw;min-width:0}.event-band .i{width:2.1cqw;height:2.1cqw;color:var(--status)}.event-band span{font-size:1.98cqw;color:#e6eee2;line-height:1.45}.screen-bottom{justify-content:space-between;gap:1cqw;color:#a7b9ac;font-size:1.55cqw}.screen-bottom .signal{font-size:1.6cqw}.screen-bottom .signal+.signal{margin-left:1.25cqw}.screen-bottom .smallgroup{gap:0}.sample-time{font:1.55cqw var(--mono),var(--sans)}.housing-base{justify-content:space-between;height:32px;padding:0 3px;color:#566055;font-size:10px;letter-spacing:.01em}.vents{height:5px;width:46px;background:repeating-linear-gradient(90deg,#899082 0 3px,transparent 3px 7px);border-radius:2px}.side,.below>section{border:1px solid var(--line);border-radius:16px;background:#fffefa;padding:19px}.panel-head{justify-content:space-between;gap:10px}.panel-head h2{font-size:16px;font-weight:700;letter-spacing:-.02em}.panel-head .i{width:17px;height:17px}.panel-head .note,.note{font-size:11px;color:var(--muted)}.scenarios{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:15px 0}.scene{border:1px solid #d5dacf;border-radius:9px;padding:11px 9px;background:#fafbf6;display:flex;align-items:center;gap:8px;font-weight:590;font-size:14px;text-align:left;justify-content:flex-start}.scene .i{width:16px;height:16px}.scene[aria-pressed=true]{background:#26382f;color:#ecf8e4;border-color:#26382f}.scene:hover:not([aria-pressed=true]){background:#edf0e7}.switchrow{justify-content:space-between;align-items:center;min-height:42px;border-top:1px solid #e3e6dd;font-size:13px}.switch{display:inline-flex;align-items:center;gap:6px;border:1px solid #c6d1c3;border-radius:25px;background:#eaf1e6;color:#304d36;font-size:12px;padding:5px 9px}.switch .i{width:14px;height:14px}.switch[aria-pressed=false]{background:#fff0e4;border-color:#e8bf98;color:#76411f}.aux{display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-top:1px solid #e3e6dd;padding-top:13px}.play{border:0;background:#26382f;color:white;display:inline-flex;align-items:center;justify-content:center;gap:8px;font-size:13px;border-radius:8px;padding:10px 13px;flex:1}.play .i{width:15px;height:15px}.softbtn{font-size:12px}.side-foot{color:var(--muted);font-size:11px;margin-top:10px;line-height:1.55;min-height:17px}.phone-panel{margin-top:14px;border-top:1px solid var(--line);padding-top:14px}.phone-panel .panel-head h2{font-size:14px}.below{display:grid;grid-template-columns:1fr;gap:20px;margin-top:18px}.below>section{min-width:0}.activity-top{justify-content:space-between}.events{list-style:none;padding:0;margin:12px 0 0;max-height:200px;overflow:auto}.events li{display:grid;grid-template-columns:66px 1fr auto;gap:10px;align-items:baseline;padding:8px 0;border-top:1px solid #e4e7df;font-size:12px;line-height:1.45}.events time,.tiny-mono{font:11px var(--mono);color:var(--muted)}.events .type{font:10px var(--mono);color:#536b5b}.ghost{border:0;background:none;color:#496353;font-size:12px;padding:3px 0;text-decoration:underline;text-underline-offset:3px}.phone-note{margin-top:13px;border:1px solid #d9ded3;background:#f1f4ec;border-radius:12px;padding:12px 14px;min-height:82px}.phone-head{justify-content:space-between;font-size:11px;color:#617064}.phone-head strong{color:#3c5943;font-size:12px}.phone-head .i{width:14px;height:14px}.phone-note p{font-size:13px;margin-top:6px;line-height:1.45}.phone-note b{font-size:14px}.timing{justify-content:space-between;color:#5a685d;font-size:11px;margin-top:9px}.timing strong{font:13px var(--mono);color:#3c5a3d}.timing strong.late{color:#9c451d}.exit-desk{display:none}.sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+body.desk-only{background:#171f1c}body.desk-only .bar,body.desk-only .intro,body.desk-only .side,body.desk-only .below,body.desk-only .housing-base{display:none}body.desk-only .shell,body.desk-only .layout,body.desk-only .stage,body.desk-only .housing{display:contents}body.desk-only .glass{width:min(100vw,166.6667dvh);height:auto;max-height:100dvh;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#171f1c;border-radius:0;box-shadow:none}body.desk-only .exit-desk{display:inline-flex;align-items:center;border:1px solid #536257;border-radius:1cqw;background:#26332a;color:#e0e8dd;font:1.65cqw var(--sans);padding:.65cqw 1cqw}
+@media(min-width:1550px){.intro{padding-top:42px;padding-bottom:25px}}
+@media(max-width:940px){.layout{grid-template-columns:1fr minmax(225px,.42fr);gap:12px}.side,.below>section{padding:14px}.stage{padding:14px}.bar-in,.shell{padding-inline:20px}.intro{padding-top:24px}.scene{padding:9px 6px;font-size:12px;gap:4px}}
+@media(max-width:720px){.layout,.below{grid-template-columns:1fr}.bar-in,.shell{padding-inline:14px}.intro{padding:18px 0 14px}.intro p{font-size:12px}.bar-in{min-height:51px}.tool{font-size:12px}.stage{padding:12px}.housing-base{height:24px}.side{padding:14px}.scenarios{grid-template-columns:repeat(4,1fr);margin:10px 0}.scene{justify-content:center}.below{gap:12px;margin-top:12px}.side-foot{margin-top:6px}.events li{grid-template-columns:59px 1fr auto;font-size:11px}.events .type{font-size:9px}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;animation:none!important}}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="icons" aria-hidden="true"><defs><symbol id="ic-terminal" viewBox="0 0 24 24"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/></symbol><symbol id="ic-expand" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/><path d="M9 21H3v-6"/></symbol><symbol id="ic-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol><symbol id="ic-cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol><symbol id="ic-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol><symbol id="ic-coffee" viewBox="0 0 24 24"><path d="M10 2v2"/><path d="M14 2v2"/><path d="M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1"/><path d="M6 2v2"/></symbol><symbol id="ic-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol><symbol id="ic-triangle" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol><symbol id="ic-pause" viewBox="0 0 24 24"><rect x="14" y="3" width="5" height="18" rx="1"/><rect x="5" y="3" width="5" height="18" rx="1"/></symbol><symbol id="ic-play" viewBox="0 0 24 24"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol><symbol id="ic-list" viewBox="0 0 24 24"><path d="M3 5h.01"/><path d="M3 12h.01"/><path d="M3 19h.01"/><path d="M8 5h13"/><path d="M8 12h13"/><path d="M8 19h13"/></symbol><symbol id="ic-phone" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></symbol><symbol id="ic-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></symbol></defs></svg><!-- Lucide icon license
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+—-
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-->
+<header class="bar"><div class="bar-in">
+<div class="brand"><span class="brandmark"><svg class="i"><use href="#ic-terminal"/></svg></span>AI Desk<span class="divider"></span><span class="version">V0.5 · 交互原型</span></div>
+<button class="tool" id="enter"><svg class="i"><use href="#ic-expand"/></svg>仅看副屏</button>
+</div></header>
+<main class="shell">
+<div class="intro"><div><h1>研发感知副屏</h1><p>切换任务场景，观察副屏与模拟手机通知如何响应。</p></div></div>
+<div class="layout">
+<section class="stage" aria-label="五英寸副屏模型"><div class="housing">
+<div class="glass" id="glass" data-face="running"><div class="screen">
+<div class="screen-top">
+<div class="smallgroup"><span class="deskmark">AI Desk</span><span class="sample-chip">模拟数据</span></div>
+<div class="clockbox"><button class="exit-desk" id="exit">返回演示台</button><time id="clock" class="clock">--:--</time></div>
+</div>
+<div class="screen-body"><div class="primary">
+<div class="project"><svg class="i"><use href="#ic-folder"/></svg><span>AI Desk</span><span aria-hidden="true">/</span><span>Codex 样例</span></div>
+<div class="hero"><canvas class="avatar" id="avatar" width="48" height="40" aria-hidden="true"></canvas>
+<div><h2 id="stateTitle" class="state-title">运行中</h2><p id="substate" class="substate">正在计时</p></div></div>
+<div class="task"><div class="task-label" id="taskLabel">当前任务</div><div id="taskName" class="task-name">校验任务事件契约</div></div>
+</div><div class="host" aria-label="模拟主机指标">
+<div class="system-label"><span>Mac mini M4</span><svg class="i"><use href="#ic-cpu"/></svg></div>
+<div class="metric"><span class="key">CPU</span><span class="val" id="cpu">28%</span><canvas class="spark" id="spark" width="230" height="23" aria-label="模拟 CPU 趋势"></canvas></div>
+<div class="metric"><span class="key">内存</span><span class="val"><span id="mem">9.6</span><small> / 16 GB</small></span><div class="meter"><i id="memBar"></i></div></div>
+<div class="metric"><span class="key">磁盘</span><span class="val">142<small> / 256 GB</small></span><div class="meter"><i style="width:55.5%"></i></div></div>
+</div></div>
+<div class="event-band" role="status" aria-live="polite"><svg class="i"><use id="bandIcon" href="#ic-activity"/></svg><span id="statusNote">收到任务开始事件</span></div>
+<div class="screen-bottom"><div class="smallgroup"><span class="signal"><i class="dot"></i>服务在线</span><span class="signal"><i id="watchDot" class="dot"></i><span id="watchStatus">采集正常</span></span><span class="signal"><i id="pushDot" class="dot"></i><span id="pushStatus">推送可用</span></span></div><span id="sampleTime" class="sample-time"></span></div>
+</div></div><div class="housing-base"><span>WOKYIS M5　·　5 英寸副屏设计预览</span><span class="vents" aria-hidden="true"></span></div>
+</div></section>
+<aside class="side" aria-label="场景控制">
+<div class="panel-head"><h2>场景控制</h2><span class="note">本地演示</span></div>
+<div class="scenarios" aria-label="任务场景">
+<button class="scene" data-scene="idle" aria-pressed="false"><svg class="i"><use href="#ic-coffee"/></svg>待机</button>
+<button class="scene" data-scene="running" aria-pressed="true"><svg class="i"><use href="#ic-activity"/></svg>运行</button>
+<button class="scene" data-scene="completed" aria-pressed="false"><svg class="i"><use href="#ic-check"/></svg>完成</button>
+<button class="scene" data-scene="failed" aria-pressed="false"><svg class="i"><use href="#ic-triangle"/></svg>失败</button>
+</div>
+<div class="switchrow"><span>状态采集</span><button id="sourceSwitch" class="switch" aria-pressed="true" aria-label="状态采集正常，点击模拟断线"></button></div>
+<div class="switchrow"><span>通知通道</span><button id="pushSwitch" class="switch" aria-pressed="true" aria-label="通知通道可用，点击暂停"></button></div>
+<div class="aux"><button id="play" class="play"><svg class="i"><use href="#ic-play"/></svg><span>回放任务流程</span></button><button id="reset" class="softbtn">重置</button></div>
+<p class="side-foot" id="feedback" aria-live="polite">键盘 1–4 切换任务，5 切换采集连接。</p>
+<section class="phone-panel"><div class="panel-head"><h2 class="section-name"><svg class="i"><use href="#ic-phone"/></svg>模拟手机通知</h2><span class="note" id="delivery">等待任务结束</span></div>
+<div class="phone-note"><div class="phone-head"><strong class="smallgroup"><svg class="i"><use href="#ic-bell"/></svg>AI Desk</strong><time id="phoneTime">—</time></div><p><b id="phoneTitle">暂无通知</b></p><p id="phoneBody">任务完成或失败后，在此预览锁屏消息。</p></div>
+<div class="timing"><span>终态发生 → 模拟锁屏可见</span><strong id="latency">—</strong></div>
+</section>
+</aside></div>
+<div class="below">
+<section><div class="panel-head"><h2 class="section-name"><svg class="i"><use href="#ic-list"/></svg>事件记录</h2><button class="ghost" id="repeat" disabled>重放同一终态</button></div><ul class="events" id="events" aria-label="最近处理记录，新事件在前"></ul></section>
+</div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const icon = name => '<svg class="i" aria-hidden="true"><use href="#ic-'+name+'"/></svg>';
+const formatTime = (ms, seconds=true) => new Date(ms).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',...(seconds?{second:'2-digit'}:{}),hour12:false});
+const taskTitle='校验任务事件契约';
+const reason='回归用例未通过：事件去重断言失败';
+const names={idle:'待机',running:'运行中',completed:'已完成',failed:'任务失败'};
+const eventTypes={running:'task.started',completed:'task.completed',failed:'task.failed'};
+const pending=new Map(), dedup=new Set();
+let events=[], notices=[], eventTimers=new Set(), playTimers=[], serial=0, run=null, sourceOK=true, pushOK=true, latestTerminal=null, lastObserved=Date.now(),  note='', lastDelivery='', playing=false;
+function later(fn,delay){
+  const handle=setTimeout(()=>{eventTimers.delete(handle);fn()},delay);
+  eventTimers.add(handle);return handle;
+}
+function log(text,type='observer',at=Date.now()){
+  events.unshift({at,text,type});events=events.slice(0,24);
+  $('events').replaceChildren(...events.map(event=>{
+    const li=document.createElement('li'),time=document.createElement('time'),desc=document.createElement('span'),tag=document.createElement('span');
+    time.textContent=formatTime(event.at);desc.textContent=event.text;tag.className='type';tag.textContent=event.type;li.append(time,desc,tag);return li;
+  }));
+}
+function hint(text){$('feedback').textContent=text;}
+function paintFace(mode){
+ const c=$('avatar'),ctx=c.getContext('2d');ctx.clearRect(0,0,c.width,c.height);
+ const palette={running:['#c7ee99','#8db872','#314b39'],idle:['#b0d9dc','#7eacb0','#2a4646'],alert:['#ffc18a','#bd8b65','#4b382c']}[mode];
+ const [light,mid,dark]=palette, rect=(x,y,w,h,col)=>{ctx.fillStyle=col;ctx.fillRect(x,y,w,h)};
+ rect(8,35,32,2,'#111713');rect(17,29,14,4,mid);rect(13,32,22,2,light);rect(12,34,24,1,mid);
+ rect(8,5,32,2,light);rect(5,7,38,20,light);rect(7,27,34,3,mid);rect(9,30,30,1,dark);
+ rect(8,8,30,14,dark);rect(10,7,26,1,mid);rect(38,8,2,15,mid);rect(8,22,30,1,mid);
+ rect(9,25,13,1,mid);rect(31,25,4,1,dark);rect(37,25,2,1,dark);
+ if(mode==='alert'){rect(14,12,3,1,light);rect(16,13,3,1,light);rect(27,13,3,1,light);rect(29,12,3,1,light);rect(20,18,7,1,light);rect(19,19,1,1,light);rect(27,19,1,1,light);}
+ else if(mode==='idle'){rect(14,14,5,1,light);rect(27,14,5,1,light);rect(21,18,5,1,light);}
+ else{rect(14,11,4,5,light);rect(28,11,4,5,light);rect(20,17,1,1,light);rect(21,18,5,1,light);rect(26,17,1,1,light);}
+}
+function paintMetrics(){
+ const state=run?.state||'idle';const busy=state==='running';
+ const pct=busy?28:state==='failed'?16:8,mem=busy?9.6:8.2;
+ $('cpu').textContent=pct+'%';$('mem').textContent=mem.toFixed(1);$('memBar').style.width=(mem/16*100)+'%';
+ const cv=$('spark'),ctx=cv.getContext('2d'), vals=busy?[13,18,15,24,20,19,29,22,39,26,21,25,18,27,23,30,25,28]:[9,11,13,10,12,14,11,10,16,12,11,9,10,12,15,12,9,pct];
+ ctx.clearRect(0,0,cv.width,cv.height);ctx.beginPath();vals.forEach((v,i)=>{const x=1+i*(cv.width-2)/(vals.length-1),y=cv.height-3-v*.42;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.lineWidth=2;ctx.strokeStyle='#b2d29e';ctx.stroke();
+}
+function renderTime(){
+ const now=Date.now();$('clock').textContent=formatTime(now,false);
+ const sec=run?Math.max(0,Math.floor(((run.endedAt??(sourceOK?now:lastObserved))-run.startedAt)/1000)):0;
+ const mm=String(Math.floor(sec/60)).padStart(2,'0'),ss=String(sec%60).padStart(2,'0');
+ $('substate').textContent=!sourceOK?'最后观测 '+formatTime(lastObserved):run?(run.state==='running'?'已运行 ':'总用时 ')+mm+':'+ss:'当前无活动任务';
+ $('sampleTime').textContent='上次观测 '+formatTime(lastObserved);
+}
+function render(){
+ const state=run?.state||'idle';const face=!sourceOK||state==='failed'?'alert':state==='running'?'running':'idle';
+ $('glass').dataset.face=face;paintFace(face);paintMetrics();
+ $('stateTitle').textContent=sourceOK?names[state]:'状态未知';
+ $('taskLabel').textContent=!sourceOK?'上次已知任务':state==='running'?'当前任务':'最近任务';
+ $('taskName').textContent=run?taskTitle:'等待下一个研发任务';
+ $('statusNote').textContent=sourceOK?note:'采集连接已中断，保留上次状态';
+ $('bandIcon').setAttribute('href','#ic-'+(face==='alert'?'triangle':state==='completed'?'check':'activity'));
+ $('watchDot').classList.toggle('warn',!sourceOK);$('pushDot').classList.toggle('warn',!pushOK);
+ $('watchStatus').textContent=sourceOK?'采集正常':'采集断线';$('pushStatus').textContent=pushOK?'推送可用':'推送暂停';
+ for(const btn of document.querySelectorAll('[data-scene]')){
+   btn.setAttribute('aria-pressed',String(sourceOK&&btn.dataset.scene===state));btn.disabled=!sourceOK;
+ }
+ for(const [id,active,onText,offText,what] of [['sourceSwitch',sourceOK,'正常','断线','状态采集'],['pushSwitch',pushOK,'可用','暂停','通知通道']]){
+   const b=$(id);b.setAttribute('aria-pressed',String(active));b.innerHTML=icon(active?'check':'pause')+(active?onText:offText);b.setAttribute('aria-label',what+'：'+(active?onText:offText)+'，点击切换');
+ }
+ $('repeat').disabled=!latestTerminal||!sourceOK;
+ const b=$('play');b.innerHTML=icon(playing?'pause':'play')+'<span>'+(playing?'停止回放':'回放任务流程')+'</span>';
+ const queued=[...pending.values()].filter(x=>x.stage==='queued').length;
+ $('delivery').textContent=queued?'等待投递 '+queued+' 条':lastDelivery||'等待任务结束';
+ const n=notices[0];
+ $('phoneTitle').textContent=n?'AI Desk · '+names[n.state]:'暂无通知';
+ $('phoneBody').textContent=n?taskTitle+' · '+(n.state==='failed'?reason:'检查通过')+' · '+n.id:'任务完成或失败后，在此预览锁屏消息。';
+ $('phoneTime').textContent=n?formatTime(n.visibleAt):'—';
+ $('latency').textContent=n?((n.visibleAt-n.at)/1000).toFixed(1)+' 秒'+(n.visibleAt-n.at>5000?' · 超过 5 秒':''):'—';
+ $('latency').classList.toggle('late',!!n&&n.visibleAt-n.at>5000);renderTime();
+}
+function flushQueue(){
+ if(!pushOK)return;
+ for(const item of pending.values()){
+  if(item.stage!=='queued')continue;
+  item.stage='sending';lastDelivery='投递中';
+  later(()=>{
+    if(!pushOK){item.stage='queued';render();return}
+    item.stage='accepted';lastDelivery='通道已受理';log(item.id+' · 模拟通道已受理','push.accepted');render();
+    later(()=>{
+       pending.delete(item.key);notices.unshift({...item,visibleAt:Date.now()});lastDelivery='模拟锁屏已显示';
+       log(item.id+' · 模拟手机显示消息','demo.visible');render();
+    },850);
+  },300);
+ }
+}
+function terminalEvent(item){
+ if(dedup.has(item.key)){log(item.id+' · 重复终态已忽略','event.dedup');hint('同一终态沿用原事件，未新增通知。');render();return;}
+ dedup.add(item.key);latestTerminal=item;pending.set(item.key,{...item,stage:'queued'});log(item.id+' · '+names[item.state],eventTypes[item.state],item.at);
+ flushQueue();render();
+}
+function startRun(elapsed=0){
+ const now=Date.now();run={id:'DEMO-'+String(++serial).padStart(3,'0'),state:'running',startedAt:now-elapsed,endedAt:null};
+ log(run.id+' · '+taskTitle,eventTypes.running,now-elapsed);
+}
+function scene(next,seed=false){
+ if(!sourceOK)return;
+ lastObserved=Date.now();
+ if(next==='idle'){
+    run=null;note='采集成功，本次快照中没有活动任务';log('已读取空闲快照','source.snapshot');
+ }else if(next==='running'){
+    startRun(seed?74000:0);note='已收到主力平台的任务开始事件';
+ }else{
+    if(!run||run.state!=='running')startRun(0);
+    run.state=next;run.endedAt=Date.now();note=next==='failed'?reason:'任务检查通过，完成事件已记录';
+    terminalEvent({key:run.id+':1:'+next,id:run.id,state:next,at:run.endedAt});
+ }
+ render();
+}
+function stopPlay(){playTimers.forEach(clearTimeout);playTimers=[];playing=false;render();}
+function toggleSource(){
+ stopPlay();sourceOK=!sourceOK;
+ if(sourceOK){lastObserved=Date.now();note=run?.state==='failed'?reason:'采集已恢复，已核对当前任务快照';log('重新读取任务快照','source.recovered');hint('恢复后按快照对账，不补发重复终态。');}
+ else{log('未取得可信快照','source.offline');hint('采集已中断，副屏不推断任务结束。');}
+ render();
+}
+function togglePush(){
+ pushOK=!pushOK;log('模拟通知通道'+(pushOK?'恢复':'暂停'),'channel.health');if(pushOK)flushQueue();
+ hint(pushOK?'通道已恢复，继续处理待投递通知。':'终态事件仍会入队，恢复后继续投递。');render();
+}
+function reset(){
+ stopPlay();eventTimers.forEach(clearTimeout);eventTimers.clear();pending.clear();dedup.clear();events=[];notices=[];run=null;
+ latestTerminal=null;sourceOK=true;pushOK=true;serial=0;lastDelivery='';lastObserved=Date.now();scene('running',true);
+ hint('键盘 1–4 切换任务，5 切换采集连接。');
+}
+function togglePlay(){
+ if(playing){stopPlay();hint('回放已停止，当前副屏状态已保留。');return}
+ reset();events=[];playing=true;scene('idle');hint('正在回放：待机 → 运行 → 完成 → 模拟锁屏通知。');
+ playTimers.push(setTimeout(()=>scene('running'),850),setTimeout(()=>scene('completed'),2900),setTimeout(()=>{playing=false;render();hint('回放完成。可切换到失败或断线场景。')},4400));
+ render();
+}
+function toggleView(on){document.body.classList.toggle('desk-only',on);(on?$('exit'):$('enter')).focus({preventScroll:true});}
+document.querySelectorAll('[data-scene]').forEach(b=>b.addEventListener('click',()=>{stopPlay();scene(b.dataset.scene);hint('已切换到“'+names[b.dataset.scene]+'”场景。');}));
+$('sourceSwitch').onclick=toggleSource;$('pushSwitch').onclick=togglePush;$('play').onclick=togglePlay;$('reset').onclick=reset;
+$('repeat').onclick=()=>{if(latestTerminal)terminalEvent(latestTerminal)};$('enter').onclick=()=>toggleView(true);$('exit').onclick=()=>toggleView(false);
+document.addEventListener('keydown',e=>{
+ if(e.metaKey||e.ctrlKey||e.altKey||e.repeat)return;
+ if(e.key==='Escape'&&document.body.classList.contains('desk-only')){toggleView(false);return}
+ const mapping={'1':'idle','2':'running','3':'completed','4':'failed'};
+ if(mapping[e.key]&&sourceOK){stopPlay();scene(mapping[e.key]);e.preventDefault()}
+ if(e.key==='5'){toggleSource();e.preventDefault()}
+});
+setInterval(()=>{if(sourceOK)lastObserved=Date.now();renderTime()},1000);
+reset();if(new URLSearchParams(location.search).get('desk')==='1')toggleView(true);
+</script>
+</body>
+</html>
