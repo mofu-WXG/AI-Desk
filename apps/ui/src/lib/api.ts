@@ -94,9 +94,11 @@ export async function sendTestNotification(
       body.message ??
       (res.status === 401
         ? "需要本地管理员会话令牌"
-        : res.status === 429
-          ? "触发限流，请稍后再试"
-          : "测试通知请求被拒绝"),
+        : res.status === 403
+          ? "请求来源未通过同源校验"
+          : res.status === 429
+            ? "触发限流，请稍后再试"
+            : "测试通知请求被拒绝"),
   };
 }
 

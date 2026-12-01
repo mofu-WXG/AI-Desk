@@ -11,27 +11,39 @@ import { formatRunKey } from "./format.js";
 
 export type ConnectionStatus = "connecting" | "live" | "disconnected";
 
+export interface FrozenDeskPresentation {
+  focusRun: DeskRunCard | null;
+  activeCount: number;
+}
+
 export interface DeskClientState {
   snapshot: DeskSnapshotResponse | null;
   events: StoredEvent[];
+  timelineLimit: number;
+  timelineFloorReached: boolean;
   cpuHistory: number[];
   connectionStatus: ConnectionStatus;
   connectionReason: string | null;
+  frozenPresentation: FrozenDeskPresentation | null;
   lastClientSyncAt: number | null;
   needsResync: boolean;
 }
 
 export const MAX_CPU_HISTORY = 24;
-export const MAX_TIMELINE_EVENTS = 120;
+export const DEFAULT_TIMELINE_LIMIT = 120;
+export const MAX_EXPANDED_TIMELINE_LIMIT = 1_000;
 const TERMINAL_HIGHLIGHT_MS = 15_000;
 
 export function createInitialDeskClientState(): DeskClientState {
   return {
     snapshot: null,
     events: [],
+    timelineLimit: DEFAULT_TIMELINE_LIMIT,
+    timelineFloorReached: false,
     cpuHistory: [],
     connectionStatus: "connecting",
     connectionReason: null,
+    frozenPresentation: null,
     lastClientSyncAt: null,
     needsResync: false,
   };
@@ -54,6 +66,11 @@ function isTerminal(state: RunState): boolean {
   return state === "completed" || state === "failed" || state === "interrupted";
 }
 
+/**
+ * Matches backend `apps/server/src/desk-state.ts` selection order 1:1:
+ * unacked failed (15s) -> running -> completed (15s) -> interrupted (15s) -> null.
+ * Only falls back to `byRecent[0]` when freshness is non-fresh (`source_issue`).
+ */
 export function computeDeskPresentation(
   runs: readonly DeskRunCard[],
   freshness: DeskSnapshotResponse["freshness"],
@@ -61,66 +78,128 @@ export function computeDeskPresentation(
   terminalHighlightMs = TERMINAL_HIGHLIGHT_MS,
 ): { visualState: DeskVisualState; activeCount: number; focusRun: DeskRunCard | null } {
   const byRecent = [...runs].sort((a, b) => Date.parse(b.sourceTime) - Date.parse(a.sourceTime));
-  const running = byRecent.filter((run) => run.state === "running");
-  const recentFailed = byRecent.find(
-    (run) =>
-      run.state === "failed" &&
-      !run.acknowledged &&
-      nowMs - Date.parse(run.sourceTime) < terminalHighlightMs,
-  );
-  const recentCompleted = byRecent.find(
-    (run) =>
-      run.state === "completed" &&
-      nowMs - Date.parse(run.sourceTime) < terminalHighlightMs,
-  );
-  const focusRun = recentFailed ?? running[0] ?? recentCompleted ?? byRecent[0] ?? null;
+  const active = byRecent.filter((run) => run.state === "running");
+  const isRecent = (run: DeskRunCard) => nowMs - Date.parse(run.sourceTime) < terminalHighlightMs;
+  const alert = byRecent.find((run) => run.state === "failed" && !run.acknowledged && isRecent(run));
+  const completed = byRecent.find((run) => run.state === "completed" && isRecent(run));
+  const interrupted = byRecent.find((run) => run.state === "interrupted" && isRecent(run));
+  const focusRun = alert ?? active[0] ?? completed ?? interrupted ?? null;
+  const activeCount = active.length;
 
   if (freshness.status !== "fresh") {
-    return { visualState: "source_issue", activeCount: running.length, focusRun };
+    return { visualState: "source_issue", focusRun: focusRun ?? byRecent[0] ?? null, activeCount };
   }
-  if (recentFailed) {
-    return { visualState: "alert", activeCount: running.length, focusRun: recentFailed };
+  if (alert) {
+    return { visualState: "alert", focusRun: alert, activeCount };
   }
-  if (running.length > 0) {
-    return { visualState: "running", activeCount: running.length, focusRun: running[0] ?? null };
+  if (active[0]) {
+    return { visualState: "running", focusRun: active[0], activeCount };
   }
-  if (recentCompleted) {
-    return { visualState: "completed", activeCount: 0, focusRun: recentCompleted };
+  if (completed) {
+    return { visualState: "completed", focusRun: completed, activeCount };
   }
-  return { visualState: "idle", activeCount: 0, focusRun };
+  return { visualState: "idle", focusRun, activeCount };
 }
 
-function mergeEvents(existing: readonly StoredEvent[], incoming: readonly StoredEvent[]): StoredEvent[] {
+function mergeEvents(
+  existing: readonly StoredEvent[],
+  incoming: readonly StoredEvent[],
+  limit: number,
+): StoredEvent[] {
   const bySeq = new Map<number, StoredEvent>();
   for (const event of existing) bySeq.set(event.seq, event);
   for (const event of incoming) bySeq.set(event.seq, event);
   return [...bySeq.values()]
     .sort((a, b) => b.seq - a.seq)
-    .slice(0, MAX_TIMELINE_EVENTS);
+    .slice(0, limit);
+}
+
+function captureFrozenIfNeeded(
+  existingFrozen: FrozenDeskPresentation | null,
+  snapshot: DeskSnapshotResponse | null,
+  connectionStatus: ConnectionStatus,
+  nowMs: number,
+): FrozenDeskPresentation | null {
+  const healthyLive = connectionStatus === "live" && snapshot?.freshness.status === "fresh";
+  if (healthyLive) return null;
+  if (existingFrozen) return existingFrozen;
+  if (!snapshot) return null;
+  const derived = computeDeskPresentation(snapshot.runs, snapshot.freshness, nowMs);
+  return {
+    focusRun: derived.focusRun ?? snapshot.focusRun,
+    activeCount: derived.activeCount,
+  };
+}
+
+export interface ApplySnapshotOptions {
+  /** Allow seq regression only after an explicit `cursor_ahead_of_store` resync. */
+  allowSeqReset?: boolean;
 }
 
 export function applyDeskSnapshot(
   state: DeskClientState,
   snapshot: DeskSnapshotResponse,
   nowMs = Date.now(),
+  options: ApplySnapshotOptions = {},
 ): DeskClientState {
-  const events = snapshot.latestEvent
-    ? mergeEvents(state.events, [snapshot.latestEvent])
+  // Never let a stale in-flight HTTP snapshot roll back newer stream state.
+  if (state.snapshot && snapshot.seq < state.snapshot.seq && !options.allowSeqReset) {
+    return state;
+  }
+
+  // When storage read degrades temporarily, server returns runs: [] with storage: degraded.
+  // Keep the last known runs/focus so the desk never flashes empty/idle during a storage hiccup.
+  let effectiveSnapshot = snapshot;
+  if (
+    state.snapshot &&
+    snapshot.health.storage.status === "degraded" &&
+    snapshot.runs.length === 0 &&
+    state.snapshot.runs.length > 0
+  ) {
+    effectiveSnapshot = {
+      ...snapshot,
+      runs: state.snapshot.runs,
+      activeCount: state.snapshot.activeCount,
+      focusRun: state.snapshot.focusRun,
+      latestEvent: state.snapshot.latestEvent,
+    };
+  }
+
+  const events = effectiveSnapshot.latestEvent
+    ? mergeEvents(state.events, [effectiveSnapshot.latestEvent], state.timelineLimit)
     : state.events;
+
+  const frozenPresentation = captureFrozenIfNeeded(
+    state.frozenPresentation,
+    effectiveSnapshot,
+    state.connectionStatus,
+    nowMs,
+  );
+
   return {
     ...state,
-    snapshot,
+    snapshot: effectiveSnapshot,
     events,
-    cpuHistory: appendCpuSample(state.cpuHistory, snapshot.metrics),
+    cpuHistory: appendCpuSample(state.cpuHistory, effectiveSnapshot.metrics),
+    frozenPresentation,
     lastClientSyncAt: nowMs,
     needsResync: false,
   };
 }
 
-export function applyEventsPage(state: DeskClientState, pageEvents: readonly StoredEvent[]): DeskClientState {
+export function applyEventsPage(
+  state: DeskClientState,
+  pageEvents: readonly StoredEvent[],
+  options: { expandLimit?: boolean; floorReached?: boolean } = {},
+): DeskClientState {
+  const nextLimit = options.expandLimit
+    ? Math.min(MAX_EXPANDED_TIMELINE_LIMIT, Math.max(state.timelineLimit, state.events.length + pageEvents.length))
+    : state.timelineLimit;
   return {
     ...state,
-    events: mergeEvents(state.events, pageEvents),
+    timelineLimit: nextLimit,
+    timelineFloorReached: options.floorReached ?? state.timelineFloorReached,
+    events: mergeEvents(state.events, pageEvents, nextLimit),
   };
 }
 
@@ -128,11 +207,19 @@ export function applyConnectionState(
   state: DeskClientState,
   connectionStatus: ConnectionStatus,
   reason: string | null = null,
+  nowMs = Date.now(),
 ): DeskClientState {
+  const frozenPresentation = captureFrozenIfNeeded(
+    state.frozenPresentation,
+    state.snapshot,
+    connectionStatus,
+    nowMs,
+  );
   return {
     ...state,
     connectionStatus,
     connectionReason: reason,
+    frozenPresentation,
   };
 }
 
@@ -209,15 +296,23 @@ export function applyStreamMessage(
 
   if (message.kind === "health") {
     const derived = computeDeskPresentation(state.snapshot.runs, message.freshness, nowMs);
+    const nextSnapshot: DeskSnapshotResponse = {
+      ...state.snapshot,
+      health: message.health,
+      freshness: message.freshness,
+      ...derived,
+    };
+    const frozenPresentation = captureFrozenIfNeeded(
+      state.frozenPresentation,
+      nextSnapshot,
+      state.connectionStatus,
+      nowMs,
+    );
     return {
       ...state,
       lastClientSyncAt: nowMs,
-      snapshot: {
-        ...state.snapshot,
-        health: message.health,
-        freshness: message.freshness,
-        ...derived,
-      },
+      frozenPresentation,
+      snapshot: nextSnapshot,
     };
   }
 
@@ -233,7 +328,7 @@ export function applyStreamMessage(
     return {
       ...state,
       lastClientSyncAt: nowMs,
-      events: mergeEvents(state.events, [event]),
+      events: mergeEvents(state.events, [event], state.timelineLimit),
       snapshot: {
         ...state.snapshot,
         seq: event.seq,

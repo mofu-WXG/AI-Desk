@@ -73,9 +73,11 @@ export function pixelFaceForDesk(
 export function stateTitleForDesk(
   visualState: DeskVisualState,
   freshness: DeskFreshness["status"],
-  connected: boolean,
+  connectionStatus: "connecting" | "live" | "disconnected",
+  focusState?: RunState | null,
 ): string {
-  if (!connected) return "连接已断开";
+  if (connectionStatus === "connecting") return "正在连接";
+  if (connectionStatus === "disconnected") return "连接已断开";
   if (visualState === "source_issue") {
     if (freshness === "offline") return "采集已离线";
     if (freshness === "stale") return "数据已过期";
@@ -90,7 +92,7 @@ export function stateTitleForDesk(
       return "已完成";
     case "idle":
     default:
-      return "待机";
+      return focusState === "interrupted" ? "任务已中断" : "待机";
   }
 }
 

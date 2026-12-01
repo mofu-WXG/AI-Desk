@@ -33,20 +33,31 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
     ? computeDeskPresentation(snapshot.runs, freshness, nowMs)
     : { visualState: "source_issue" as const, activeCount: 0, focusRun: null };
 
+  const isSourceHealthy = connected && freshness.status === "fresh";
   const effectiveVisual = !connected ? "source_issue" : derived.visualState;
+  const focusRun = !isSourceHealthy && state.frozenPresentation
+    ? state.frozenPresentation.focusRun
+    : derived.focusRun;
+  const activeCount = !isSourceHealthy && state.frozenPresentation
+    ? state.frozenPresentation.activeCount
+    : derived.activeCount;
+
   const face = pixelFaceForDesk(effectiveVisual, connected);
-  const title = stateTitleForDesk(effectiveVisual, freshness.status, connected);
-  const focusRun = derived.focusRun;
+  const title = stateTitleForDesk(effectiveVisual, freshness.status, state.connectionStatus, focusRun?.state);
   const elapsedSec = computeDisplayElapsedSec(focusRun, freshness, state.connectionStatus, nowMs);
 
-  const isSourceHealthy = connected && freshness.status === "fresh";
-  const substateText = !connected
-    ? `最后观测 ${formatTimeWithSeconds(freshness.lastObservedAt)}`
-    : freshness.status !== "fresh"
-      ? `最后观测 ${formatTimeWithSeconds(freshness.lastObservedAt)}`
-      : focusRun
-        ? `${focusRun.state === "running" ? "已运行" : "用时"} ${formatDuration(elapsedSec ?? 0)}`
-        : "当前无活动任务";
+  const substateText =
+    state.connectionStatus === "connecting"
+      ? "正在建立本机实时连接"
+      : !isSourceHealthy
+        ? `最后观测 ${formatTimeWithSeconds(freshness.lastObservedAt)}`
+        : focusRun
+          ? focusRun.state === "running"
+            ? `已运行 ${formatDuration(elapsedSec ?? 0)}`
+            : focusRun.state === "interrupted"
+              ? `中断于 ${formatTimeWithSeconds(focusRun.sourceTime)}`
+              : `用时 ${formatDuration(elapsedSec ?? 0)}`
+          : `最后观测 ${formatTimeWithSeconds(freshness.lastObservedAt)}`;
 
   const taskLabel = !isSourceHealthy
     ? "上次已知任务"
@@ -54,34 +65,39 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
       ? "当前任务"
       : "最近任务";
 
-  const taskSummary = focusRun?.summary ?? "等待下一个研发任务";
+  const taskSummary = focusRun?.summary ?? "当前无活动任务 · 等待下一个研发任务";
   const projectChip = focusRun
     ? `T3 Code / 项目 ${focusRun.projectId.slice(0, 12)}`
     : "T3 Code / 实时观测";
 
-  const bandText = !connected
-    ? state.connectionReason ?? "实时流连接已中断，已冻结计时并保留上次状态"
-    : freshness.status !== "fresh"
-      ? "数据新鲜度异常，保留上次状态且不推断任务终态"
-      : snapshot?.latestEvent?.summary ??
-        (effectiveVisual === "idle"
-          ? "采集正常，当前没有活动研发任务"
-          : "已同步本机最新任务状态");
+  const bandText =
+    state.connectionStatus === "connecting"
+      ? "正在读取本机快照与实时事件流..."
+      : !connected
+        ? state.connectionReason ?? "实时流连接已中断，已冻结计时并保留上次状态"
+        : freshness.status !== "fresh"
+          ? "数据新鲜度异常，保留上次状态且不推断任务终态"
+          : snapshot?.latestEvent?.summary ??
+            (effectiveVisual === "idle"
+              ? "采集正常，当前没有活动研发任务"
+              : "已同步本机最新任务状态");
 
   const metrics = snapshot?.metrics;
   const cpuPercent = metrics?.cpu.percent ?? null;
   const memUsedGiB = formatGiB(metrics?.memory.usedBytes ?? null, 1);
   const memTotalGiB = formatGiB(metrics?.memory.totalBytes ?? null, 0);
+  const memRawPct = metrics?.memory.usedPercent;
   const memBarPct =
-    metrics?.memory.usedPercent !== null && metrics?.memory.usedPercent !== undefined
-      ? Math.max(0, Math.min(100, metrics.memory.usedPercent))
+    typeof memRawPct === "number" && Number.isFinite(memRawPct)
+      ? Math.max(0, Math.min(100, memRawPct))
       : 0;
 
   const diskUsedGiB = formatGiB(metrics?.disk.usedBytes ?? null, 0);
   const diskTotalGiB = formatGiB(metrics?.disk.totalBytes ?? null, 0);
+  const diskRawPct = metrics?.disk.usedPercent;
   const diskBarPct =
-    metrics?.disk.usedPercent !== null && metrics?.disk.usedPercent !== undefined
-      ? Math.max(0, Math.min(100, metrics.disk.usedPercent))
+    typeof diskRawPct === "number" && Number.isFinite(diskRawPct)
+      ? Math.max(0, Math.min(100, diskRawPct))
       : 0;
 
   const health = snapshot?.health;
@@ -115,9 +131,9 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
           <span className="border border-[#58675b] rounded-[0.65cqw] px-[0.8cqw] py-[0.3cqw] text-[#d0dbca] text-[1.4cqw] tracking-[0.03em]">
             T3 Code
           </span>
-          {derived.activeCount > 0 && (
+          {activeCount > 0 && (
             <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.8cqw] py-[0.3cqw] text-[#c7ee99] text-[1.4cqw] font-mono-tabular">
-              运行 {derived.activeCount}
+              运行 {activeCount}
             </span>
           )}
         </div>

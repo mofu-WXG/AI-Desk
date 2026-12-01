@@ -67,7 +67,9 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     try {
       if (value) window.sessionStorage.setItem(SESSION_TOKEN_KEY, value);
       else window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
-      setTokenSavedNotice(value ? "会话令牌已仅存入当前标签页内存（sessionStorage）" : "已清除会话令牌");
+      setTokenSavedNotice(
+        value ? "会话令牌已保存在当前标签页 sessionStorage（关闭标签页后自动清除）" : "已清除会话令牌",
+      );
     } catch {
       setTokenSavedNotice("已保存在当前页面内存");
     }
@@ -111,15 +113,10 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   }
 
   async function handleLoadEarlier() {
-    if (loadingEvents) return;
+    if (loadingEvents || state.timelineFloorReached) return;
     setLoadingEvents(true);
     try {
-      const oldestSeq =
-        state.events.length > 0
-          ? Math.min(...state.events.map((e) => e.seq))
-          : (snapshot?.seq ?? 0);
-      const nextAfter = Math.max(0, oldestSeq - 51);
-      await loadOlderEvents(nextAfter, 50);
+      await loadOlderEvents();
     } finally {
       setLoadingEvents(false);
     }
@@ -375,7 +372,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                 本地管理会话
               </h2>
               <p className="text-xs text-[#5b6864] leading-relaxed">
-                触发测试通知或标记告警已读需要同源校验与本机启动时配置的 <code>AI_DESK_ADMIN_TOKEN</code>。令牌仅保存在当前浏览器标签页内存。
+                触发测试通知或标记告警已读需要同源校验与本机启动时配置的 <code>AI_DESK_ADMIN_TOKEN</code>。令牌仅保存在当前标签页 <code>sessionStorage</code>。
               </p>
               <input
                 type="password"
@@ -441,11 +438,15 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
             <h2 className="font-bold text-base">事件时间线（按 seq 倒序）</h2>
             <button
               type="button"
-              disabled={loadingEvents}
+              disabled={loadingEvents || state.timelineFloorReached}
               onClick={() => void handleLoadEarlier()}
-              className="text-xs font-medium text-[#365242] underline underline-offset-4 hover:text-[#1e3126] disabled:opacity-50 cursor-pointer"
+              className="text-xs font-medium text-[#365242] underline underline-offset-4 hover:text-[#1e3126] disabled:opacity-50 disabled:no-underline cursor-pointer"
             >
-              {loadingEvents ? "加载中..." : "拉取更早事件"}
+              {state.timelineFloorReached
+                ? "已到保留窗口边界"
+                : loadingEvents
+                  ? "加载中..."
+                  : "拉取更早事件"}
             </button>
           </div>
 

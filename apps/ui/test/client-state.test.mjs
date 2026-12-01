@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  DEFAULT_TIMELINE_LIMIT,
   MAX_CPU_HISTORY,
   applyConnectionState,
   applyDeskSnapshot,
+  applyEventsPage,
   applyStreamMessage,
   computeDeskPresentation,
   computeDisplayElapsedSec,
@@ -212,7 +214,159 @@ test("cpu history caps at MAX_CPU_HISTORY and resync flag toggles cleanly", () =
   state = applyConnectionState(state, "disconnected", "ws_closed");
   assert.equal(state.connectionStatus, "disconnected");
   assert.equal(pixelFaceForDesk("running", false), "alert");
-  assert.equal(stateTitleForDesk("running", "fresh", false), "连接已断开");
+  assert.equal(stateTitleForDesk("running", "fresh", "disconnected"), "连接已断开");
+  assert.equal(stateTitleForDesk("running", "fresh", "connecting"), "正在连接");
+});
+
+test("stale HTTP snapshot never rolls back newer stream terminal state, and degraded storage preserves last known runs", () => {
+  const runningRun = {
+    source: "agent-primary",
+    projectId: P1,
+    runId: R1,
+    attempt: 1,
+    state: "running",
+    sourceTime: T0,
+    observedAt: T1,
+    summary: "running",
+  };
+  let state = applyDeskSnapshot(
+    createInitialDeskClientState(),
+    makeSnapshot({ seq: 10, runs: [runningRun], activeCount: 1, focusRun: runningRun, visualState: "running" }),
+    Date.parse(T1),
+  );
+  state = applyConnectionState(state, "live", null, Date.parse(T1));
+
+  // Stream advances to seq 11 completed
+  state = applyStreamMessage(
+    state,
+    {
+      kind: "event",
+      event: {
+        schemaVersion: 1,
+        seq: 11,
+        eventKey: "e11",
+        runKey: `agent-primary:${P1}:${R1}:1`,
+        type: "task.completed",
+        source: "agent-primary",
+        projectId: P1,
+        runId: R1,
+        attempt: 1,
+        state: "completed",
+        sourceTime: T1,
+        observedAt: T1,
+        summary: "completed",
+      },
+    },
+    Date.parse(T1) + 1_000,
+  );
+  assert.equal(state.snapshot.seq, 11);
+  assert.equal(state.snapshot.runs[0].state, "completed");
+
+  // Older HTTP snapshot (seq 10, still running) must be discarded
+  state = applyDeskSnapshot(
+    state,
+    makeSnapshot({ seq: 10, runs: [runningRun], activeCount: 1, focusRun: runningRun, visualState: "running" }),
+    Date.parse(T1) + 2_000,
+  );
+  assert.equal(state.snapshot.seq, 11);
+  assert.equal(state.snapshot.runs[0].state, "completed");
+
+  // Degraded storage snapshot at seq 11 with runs: [] must preserve previous runs
+  const degraded = makeSnapshot({
+    seq: 11,
+    runs: [],
+    activeCount: 0,
+    focusRun: null,
+    visualState: "source_issue",
+    health: {
+      ...makeSnapshot().health,
+      overall: "degraded",
+      storage: { status: "degraded", lastOkAt: T1, reason: "storage_unavailable" },
+    },
+  });
+  state = applyDeskSnapshot(state, degraded, Date.parse(T1) + 3_000);
+  assert.equal(state.snapshot.health.storage.status, "degraded");
+  assert.equal(state.snapshot.runs.length, 1);
+  assert.equal(state.snapshot.runs[0].state, "completed");
+});
+
+test("freezes focusRun on disconnect/stale and matches backend deskState focus order", () => {
+  const fresh = { status: "fresh", lastObservedAt: T1, staleAfterMs: 6_000, offlineAfterMs: 15_000 };
+  const ackedFailed = {
+    source: "agent-primary",
+    projectId: P1,
+    runId: "c".repeat(64),
+    attempt: 1,
+    state: "failed",
+    acknowledged: true,
+    sourceTime: T1,
+    observedAt: T1,
+    summary: "acked failed",
+  };
+  const interrupted = {
+    source: "agent-primary",
+    projectId: P1,
+    runId: R1,
+    attempt: 1,
+    state: "interrupted",
+    sourceTime: "2026-12-01T10:00:08.000Z",
+    observedAt: T1,
+    summary: "interrupted",
+  };
+
+  // Recent interrupted wins over acknowledged failed; after 15s idle focusRun becomes null
+  const pres = computeDeskPresentation([ackedFailed, interrupted], fresh, Date.parse(T1) + 2_000);
+  assert.equal(pres.visualState, "idle");
+  assert.equal(pres.focusRun?.state, "interrupted");
+  assert.equal(stateTitleForDesk("idle", "fresh", "live", "interrupted"), "任务已中断");
+  assert.equal(computeDeskPresentation([ackedFailed, interrupted], fresh, Date.parse(T1) + 20_000).focusRun, null);
+
+  // Freeze focusRun at disconnect moment even after 15s passes
+  const failedAlert = { ...ackedFailed, acknowledged: false };
+  let state = applyDeskSnapshot(
+    createInitialDeskClientState(),
+    makeSnapshot({ runs: [failedAlert], focusRun: failedAlert, visualState: "alert" }),
+    Date.parse(T1) + 1_000,
+  );
+  state = applyConnectionState(state, "live", null, Date.parse(T1) + 1_000);
+  assert.equal(state.frozenPresentation, null);
+  state = applyConnectionState(state, "disconnected", "ws_closed", Date.parse(T1) + 2_000);
+  assert.equal(state.frozenPresentation?.focusRun?.runId, failedAlert.runId);
+  // Recovering live + fresh clears freeze
+  state = applyConnectionState(state, "live", null, Date.parse(T1) + 20_000);
+  assert.equal(state.frozenPresentation, null);
+});
+
+test("expanding older timeline pages preserves events past default 120-event cap", () => {
+  let state = createInitialDeskClientState();
+  const initialEvents = Array.from({ length: DEFAULT_TIMELINE_LIMIT }, (_, i) => ({
+    schemaVersion: 1,
+    seq: i + 51,
+    eventKey: `k-${i + 51}`,
+    runKey: null,
+    type: "source.health",
+    source: "agent-primary",
+    projectId: null,
+    runId: null,
+    attempt: null,
+    state: null,
+    sourceTime: null,
+    observedAt: T1,
+    summary: `evt-${i + 51}`,
+  }));
+  state = applyEventsPage(state, initialEvents);
+  assert.equal(state.events.length, DEFAULT_TIMELINE_LIMIT);
+
+  const olderPage = Array.from({ length: 20 }, (_, i) => ({
+    ...initialEvents[0],
+    seq: i + 31,
+    eventKey: `k-${i + 31}`,
+    summary: `evt-${i + 31}`,
+  }));
+  state = applyEventsPage(state, olderPage, { expandLimit: true, floorReached: true });
+  assert.equal(state.events.length, DEFAULT_TIMELINE_LIMIT + 20);
+  assert.equal(state.events.at(-1).seq, 31);
+  assert.equal(state.timelineFloorReached, true);
 });
 
 test("reconnect backoff and formatters handle null metrics safely", () => {

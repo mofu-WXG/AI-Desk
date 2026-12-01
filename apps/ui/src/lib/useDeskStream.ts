@@ -23,132 +23,196 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
 
   const reconnectTimerRef = useRef<number | undefined>(undefined);
   const wsRef = useRef<WebSocket | null>(null);
-  const resyncInFlightRef = useRef(false);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const generationRef = useRef(0);
   const attemptRef = useRef(0);
-  const disposedRef = useRef(false);
 
-  const loadSnapshotAndConnect = useCallback(async (isReconnect: boolean) => {
-    if (disposedRef.current || resyncInFlightRef.current) return;
-    resyncInFlightRef.current = true;
-    const ac = new AbortController();
-
-    try {
-      const snapshot = await fetchDesk(ac.signal);
-      if (disposedRef.current) return;
-
-      setState((prev) => applyDeskSnapshot(prev, snapshot, Date.now()));
-
-      if (loadInitialTimeline) {
-        try {
-          const floorAfter = Math.max(0, snapshot.seq - 50);
-          const page = await fetchEvents(floorAfter, 50, ac.signal);
-          if (!disposedRef.current && !page.resyncRequired) {
-            setState((prev) => applyEventsPage(prev, page.events));
-          }
-        } catch {
-          // Non-fatal: timeline can be retried from /console.
-        }
-      }
-
-      if (disposedRef.current) return;
-      wsRef.current?.close();
-      const ws = new WebSocket(buildStreamUrl(snapshot.seq));
-      wsRef.current = ws;
-
-      ws.addEventListener("open", () => {
-        if (disposedRef.current || wsRef.current !== ws) return;
-        attemptRef.current = 0;
-        setState((prev) => applyConnectionState(prev, "live", null));
-      });
-
-      ws.addEventListener("message", (evt) => {
-        if (disposedRef.current || wsRef.current !== ws || typeof evt.data !== "string") return;
-        const msg = parseStreamMessage(evt.data);
-        if (!msg) return;
-        setState((prev) => applyStreamMessage(prev, msg, Date.now()));
-        if (msg.kind === "resync") {
-          void refreshSnapshot();
-        }
-      });
-
-      const handleDisconnect = (reason: string) => {
-        if (disposedRef.current || wsRef.current !== ws) return;
-        wsRef.current = null;
-        setState((prev) => applyConnectionState(prev, "disconnected", reason));
-        const delay = nextReconnectDelayMs(attemptRef.current);
-        attemptRef.current += 1;
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = window.setTimeout(() => {
-          void loadSnapshotAndConnect(true);
-        }, delay);
-      };
-
-      ws.addEventListener("error", () => {
-        ws.close();
-      });
-
-      ws.addEventListener("close", () => {
-        handleDisconnect("实时流连接已中断，正在重连");
-      });
-    } catch {
-      if (disposedRef.current) return;
-      setState((prev) =>
-        applyConnectionState(
-          prev,
-          "disconnected",
-          isReconnect ? "服务暂不可达，等待退避重连" : "无法连接本机 AI Desk 服务",
-        ),
-      );
+  const scheduleReconnect = useCallback(
+    (generation: number, allowSeqReset: boolean) => {
       const delay = nextReconnectDelayMs(attemptRef.current);
       attemptRef.current += 1;
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = window.setTimeout(() => {
-        void loadSnapshotAndConnect(true);
+        if (generation !== generationRef.current) return;
+        void startSession(true, allowSeqReset);
       }, delay);
-    } finally {
-      resyncInFlightRef.current = false;
-    }
-  }, [loadInitialTimeline]);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
-  const refreshSnapshot = useCallback(async () => {
-    if (disposedRef.current) return;
+  const loadTimelineRange = useCallback(
+    async (
+      requestedAfter: number,
+      limit: number,
+      upperExclusiveSeq: number | null,
+      expandLimit: boolean,
+      signal?: AbortSignal,
+    ) => {
+      const firstPage = await fetchEvents(requestedAfter, limit, signal);
+      if (!firstPage.resyncRequired) {
+        const filtered =
+          upperExclusiveSeq === null
+            ? firstPage.events
+            : firstPage.events.filter((e) => e.seq < upperExclusiveSeq);
+        const floorReached = requestedAfter === 0 || filtered.length === 0;
+        setState((prev) => applyEventsPage(prev, filtered, { expandLimit, floorReached }));
+        return { eventsAdded: filtered.length, floorReached };
+      }
+
+      // Requested cursor fell below retention floor: retry from server-provided floor `nextAfter`.
+      const floor = firstPage.nextAfter;
+      if (upperExclusiveSeq !== null && floor >= upperExclusiveSeq) {
+        setState((prev) => applyEventsPage(prev, [], { expandLimit, floorReached: true }));
+        return { eventsAdded: 0, floorReached: true };
+      }
+      const floorPage = await fetchEvents(floor, limit, signal);
+      const filtered =
+        upperExclusiveSeq === null
+          ? floorPage.events
+          : floorPage.events.filter((e) => e.seq < upperExclusiveSeq);
+      setState((prev) => applyEventsPage(prev, filtered, { expandLimit, floorReached: true }));
+      return { eventsAdded: filtered.length, floorReached: true };
+    },
+    [],
+  );
+
+  const startSession = useCallback(
+    async (isReconnect: boolean, allowSeqReset = false) => {
+      generationRef.current += 1;
+      const generation = generationRef.current;
+
+      window.clearTimeout(reconnectTimerRef.current);
+      fetchAbortRef.current?.abort();
+      const ac = new AbortController();
+      fetchAbortRef.current = ac;
+
+      const prevWs = wsRef.current;
+      wsRef.current = null;
+      prevWs?.close();
+
+      try {
+        const snapshot = await fetchDesk(ac.signal);
+        if (generation !== generationRef.current) return;
+
+        setState((prev) => applyDeskSnapshot(prev, snapshot, Date.now(), { allowSeqReset }));
+
+        if (loadInitialTimeline) {
+          try {
+            const initialAfter = Math.max(0, snapshot.seq - 50);
+            await loadTimelineRange(initialAfter, 50, null, false, ac.signal);
+          } catch {
+            // Non-fatal: timeline can be retried manually from /console.
+          }
+          if (generation !== generationRef.current) return;
+        }
+
+        const effectiveSeq = Math.max(
+          allowSeqReset ? 0 : (stateRef.current.snapshot?.seq ?? 0),
+          snapshot.seq,
+        );
+        const ws = new WebSocket(buildStreamUrl(effectiveSeq));
+        wsRef.current = ws;
+
+        ws.addEventListener("open", () => {
+          if (generation !== generationRef.current || wsRef.current !== ws) return;
+          attemptRef.current = 0;
+          setState((prev) => applyConnectionState(prev, "live", null, Date.now()));
+        });
+
+        ws.addEventListener("message", (evt) => {
+          if (generation !== generationRef.current || wsRef.current !== ws || typeof evt.data !== "string") {
+            return;
+          }
+          const msg = parseStreamMessage(evt.data);
+          if (!msg) return;
+          if (msg.kind === "resync") {
+            // Stop applying messages on the old socket and perform a clean generational resync.
+            setState((prev) => applyStreamMessage(prev, msg, Date.now()));
+            const resetAllowed = msg.reason === "cursor_ahead_of_store";
+            void startSession(true, resetAllowed);
+            return;
+          }
+          setState((prev) => applyStreamMessage(prev, msg, Date.now()));
+        });
+
+        ws.addEventListener("error", () => {
+          ws.close();
+        });
+
+        ws.addEventListener("close", () => {
+          if (generation !== generationRef.current || wsRef.current !== ws) return;
+          wsRef.current = null;
+          setState((prev) =>
+            applyConnectionState(prev, "disconnected", "实时流连接已中断，正在重连", Date.now()),
+          );
+          scheduleReconnect(generation, false);
+        });
+      } catch {
+        if (generation !== generationRef.current) return;
+        setState((prev) =>
+          applyConnectionState(
+            prev,
+            "disconnected",
+            isReconnect ? "服务暂不可达，等待退避重连" : "无法连接本机 AI Desk 服务",
+            Date.now(),
+          ),
+        );
+        scheduleReconnect(generation, allowSeqReset);
+      }
+    },
+    [loadInitialTimeline, loadTimelineRange, scheduleReconnect],
+  );
+
+  /**
+   * Manual / post-ack snapshot refresh.
+   * Never marks an open live WebSocket as disconnected on transient HTTP failure,
+   * and never lets an older HTTP snapshot roll back newer WS events.
+   */
+  const refreshSnapshot = useCallback(async (): Promise<boolean> => {
+    const generation = generationRef.current;
     try {
       const snapshot = await fetchDesk();
-      if (disposedRef.current) return;
+      if (generation !== generationRef.current) return false;
       setState((prev) => applyDeskSnapshot(prev, snapshot, Date.now()));
+      return true;
     } catch {
-      if (disposedRef.current) return;
-      setState((prev) => applyConnectionState(prev, "disconnected", "刷新快照失败，保留上次观测"));
+      return false;
     }
   }, []);
 
-  const loadOlderEvents = useCallback(async (afterSeq: number, limit = 50) => {
-    const page = await fetchEvents(afterSeq, limit);
-    if (page.resyncRequired) {
-      await refreshSnapshot();
-      return page;
+  const loadOlderEvents = useCallback(async () => {
+    const current = stateRef.current;
+    const oldestSeq =
+      current.events.length > 0
+        ? Math.min(...current.events.map((e) => e.seq))
+        : (current.snapshot?.seq ?? 0);
+    if (oldestSeq <= 1) {
+      setState((prev) => applyEventsPage(prev, [], { expandLimit: true, floorReached: true }));
+      return { eventsAdded: 0, floorReached: true };
     }
-    setState((prev) => applyEventsPage(prev, page.events));
-    return page;
-  }, [refreshSnapshot]);
+    const requestedAfter = Math.max(0, oldestSeq - 51);
+    return loadTimelineRange(requestedAfter, 50, oldestSeq, true);
+  }, [loadTimelineRange]);
 
   useEffect(() => {
-    disposedRef.current = false;
-    void loadSnapshotAndConnect(false);
+    void startSession(false, false);
 
     const tick = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1_000);
 
     return () => {
-      disposedRef.current = true;
+      generationRef.current += 1;
       window.clearInterval(tick);
       window.clearTimeout(reconnectTimerRef.current);
+      fetchAbortRef.current?.abort();
+      fetchAbortRef.current = null;
       const active = wsRef.current;
       wsRef.current = null;
       active?.close();
     };
-  }, [loadSnapshotAndConnect]);
+  }, [startSession]);
 
   return {
     state,
