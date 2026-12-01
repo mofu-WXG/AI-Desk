@@ -1,0 +1,29 @@
+import { startServer } from "./server.js";
+
+try {
+  const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
+  if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
+    throw new RangeError("invalid_port");
+  }
+  const app = await startServer({
+    port,
+    storePath: process.env.AI_DESK_STORE,
+    watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
+    adminToken: process.env.AI_DESK_ADMIN_TOKEN,
+  });
+  const address = app.server.address();
+  if (address && typeof address !== "string") {
+    process.stdout.write(`AI Desk 已在 http://127.0.0.1:${address.port} 监听\n`);
+  }
+  const shutdown = () => {
+    app.close().catch(() => {
+      process.stderr.write("AI Desk 关闭失败\n");
+      process.exitCode = 1;
+    });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+} catch {
+  process.stderr.write("AI Desk 启动失败\n");
+  process.exitCode = 1;
+}

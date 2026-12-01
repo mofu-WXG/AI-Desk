@@ -1,0 +1,447 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { readlinkSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
+import { defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
+import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
+import { opaqueId, runKey, schemaVersion, source } from "@ai-desk/shared";
+import type { ComponentStatusDetail, DeskRunCard, EventsPageResponse, RunState, StoredEvent } from "@ai-desk/shared";
+import Database from "better-sqlite3";
+import { isDigest, isTimestamp, safeObservation } from "./safe-data.js";
+
+type Changes = Extract<WatchUpdate, { kind: "changes" }>;
+
+const taskTypes = ["task.started", "task.updated", "task.completed", "task.failed"];
+const resyncSummaries: Record<ResyncReason, string> = {
+  database_replaced: "来源已重新同步（数据库替换）",
+  history_pruned: "来源已重新同步（历史已清理）",
+  sequence_regressed: "来源已重新同步（序列回退）",
+  anchor_missing: "来源已重新同步（游标锚点缺失）",
+  anchor_changed: "来源已重新同步（游标锚点变更）",
+};
+const unfinished = "('pending', 'sending', 'failed_retryable', 'uncertain')";
+const schema = `
+  CREATE TABLE IF NOT EXISTS runs (
+    source TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    state TEXT NOT NULL, source_time TEXT NOT NULL, last_observed_at TEXT NOT NULL,
+    summary TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY (source, project_id, run_id, attempt)
+  );
+
+  CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE, run_key TEXT,
+    type TEXT NOT NULL, source TEXT NOT NULL, project_id TEXT, run_id TEXT, attempt INTEGER,
+    state TEXT, source_time TEXT, observed_at TEXT NOT NULL, summary TEXT NOT NULL,
+    delayed INTEGER NOT NULL DEFAULT 0, schema_version INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS events_observed_at ON events (observed_at);
+  CREATE INDEX IF NOT EXISTS events_run_key ON events (run_key, observed_at);
+
+  CREATE TABLE IF NOT EXISTS source_offsets (
+    source TEXT PRIMARY KEY, cursor_json TEXT NOT NULL, last_snapshot_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL, pruned_through INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS outbox (
+    event_key TEXT NOT NULL REFERENCES events (event_key) ON DELETE CASCADE, channel TEXT NOT NULL,
+    source TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    terminal_state TEXT NOT NULL CHECK (terminal_state IN ('completed', 'failed')),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'failed_retryable', 'failed_permanent', 'uncertain')),
+    attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, provider_ack_at TEXT, error_class TEXT,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (event_key, channel),
+    UNIQUE (source, project_id, run_id, attempt, terminal_state, channel),
+    UNIQUE (source, project_id, run_id, attempt, channel)
+  );
+  CREATE INDEX IF NOT EXISTS outbox_state ON outbox (state, next_try_at);
+`;
+
+const eventColumns = `seq, event_key AS eventKey, run_key AS runKey, type, source, project_id AS projectId,
+  run_id AS runId, attempt, state, source_time AS sourceTime, observed_at AS observedAt,
+  summary, delayed, schema_version AS schemaVersion`;
+const runColumns = `source, project_id AS projectId, run_id AS runId, attempt, state,
+  source_time AS sourceTime, last_observed_at AS observedAt, summary, acknowledged`;
+
+type EventRow = Omit<StoredEvent, "delayed"> & { delayed: number };
+type RunRow = Omit<DeskRunCard, "acknowledged"> & { acknowledged: number };
+type EventInput = Omit<StoredEvent, "seq">;
+type OffsetRow = { cursorJson: string; lastObservedAt: string; prunedThrough: number };
+
+interface StoreOptions {
+  sourceDatabasePath?: string;
+  projectAliases?: ReadonlyMap<string, string>;
+  now?: () => number;
+}
+
+function canonicalPath(path: string, hops = 0): string {
+  if (hops > 32) throw new TypeError("invalid_store_path");
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  let link: string | undefined;
+  try {
+    link = readlinkSync(path);
+  } catch (error) {
+    if (!["ENOENT", "EINVAL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
+  const parent = dirname(path);
+  if (link) return canonicalPath(resolve(parent, link), hops + 1);
+  return resolve(canonicalPath(parent, hops + 1), basename(path));
+}
+
+function fileIdentity(path: string, mayBeInaccessible = false) {
+  let canonical = resolve(path);
+  try {
+    canonical = canonicalPath(canonical);
+    const { dev, ino } = statSync(canonical, { bigint: true });
+    return { path: canonical, inode: `${dev}:${ino}` };
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== "ENOENT" && !(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) throw error;
+    return { path: canonical, inode: null };
+  }
+}
+
+function assertPrivateDatabase(path: string, sourcePath?: string): void {
+  if (path === ":memory:") return;
+  const suffixes = ["", "-wal", "-shm", "-journal"];
+  const protectedFiles = [...new Set([defaultDatabasePath, sourcePath ?? defaultDatabasePath])]
+    .flatMap((file) => suffixes.map((suffix) => fileIdentity(file + suffix, true)));
+  for (const suffix of suffixes) {
+    const target = fileIdentity(path + suffix);
+    if (protectedFiles.some((file) => target.path === file.path || (target.inode && target.inode === file.inode))) {
+      throw new TypeError("store_overlaps_source");
+    }
+  }
+}
+
+function isTerminal(state: RunState): boolean {
+  return state === "completed" || state === "failed" || state === "interrupted";
+}
+
+function storedEvent({ delayed, ...event }: EventRow): StoredEvent {
+  return delayed ? { ...event, delayed: true } : event;
+}
+
+function decodeCursor(value: string): WatchCursor {
+  const cursor: unknown = JSON.parse(value);
+  if (!isWatchCursor(cursor)) throw new TypeError("invalid_stored_cursor");
+  return cursor;
+}
+
+export class DeskStore {
+  readonly events = new EventEmitter<{ event: [StoredEvent] }>().setMaxListeners(0);
+  readonly #db: Database.Database;
+  readonly #now: () => number;
+  readonly #aliases = new Map<string, string>();
+  #health: ComponentStatusDetail = { status: "unknown", lastOkAt: null };
+  #writeFailed = false;
+
+  constructor(path: string, options: StoreOptions = {}) {
+    assertPrivateDatabase(path, options.sourceDatabasePath);
+    this.#now = options.now ?? Date.now;
+    for (const [projectId, alias] of options.projectAliases ?? []) {
+      this.#aliases.set(isDigest(projectId) ? projectId : opaqueId("project", projectId), alias);
+    }
+    this.#db = new Database(path, { timeout: 250 });
+    try {
+      const journalMode = this.#db.pragma("journal_mode = WAL", { simple: true });
+      if (journalMode !== (path === ":memory:" ? "memory" : "wal")) throw new Error("wal_unavailable");
+      this.#db.pragma("synchronous = FULL");
+      this.#db.pragma("foreign_keys = ON");
+      this.#db.exec(schema);
+      this.#markHealthy();
+    } catch (error) {
+      this.#db.close();
+      throw error;
+    }
+  }
+
+  get health(): ComponentStatusDetail {
+    return this.#health;
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+
+  readCheckpoint(): { cursor: WatchCursor; lastObservedAt: string } | null {
+    return this.#access(() => {
+      const offset = this.#offset();
+      return offset ? { cursor: decodeCursor(offset.cursorJson), lastObservedAt: offset.lastObservedAt } : null;
+    });
+  }
+
+  writeSnapshot(snapshot: CompleteSnapshot, resync?: ResyncReason): void {
+    const saved = this.#write(() => {
+      const audit = resync ? this.#eventInsert()({
+        schemaVersion,
+        eventKey: opaqueId("event", randomUUID()),
+        runKey: null,
+        type: "source.health",
+        source,
+        projectId: null,
+        runId: null,
+        attempt: null,
+        state: null,
+        sourceTime: null,
+        observedAt: snapshot.observedAt,
+        summary: resyncSummaries[resync],
+      }) : undefined;
+
+      const previous = this.#db.prepare<[], RunRow>(`
+        SELECT ${runColumns} FROM runs WHERE state IN ('completed', 'failed', 'interrupted')
+      `).all();
+      const priorRuns = new Map(previous.map((run) => [runKey(run), run]));
+      this.#db.prepare("DELETE FROM runs WHERE source = ?").run(source);
+      const insert = this.#db.prepare(`
+        INSERT INTO runs VALUES (@source, @projectId, @runId, @attempt, @state, @sourceTime,
+          @observedAt, @summary, @acknowledged, @updatedAt)
+      `);
+      for (const row of snapshot.runs) {
+        const run = safeObservation(row, this.#aliases.get(row.projectId));
+        const prior = priorRuns.get(runKey(run));
+        let projected = run;
+        if (prior?.state === run.state) projected = { ...run, sourceTime: prior.sourceTime };
+        else if (prior && (!isTerminal(run.state) || run.sourceTime <= prior.sourceTime)) projected = prior;
+        const acknowledged = prior?.state === "failed" && projected.state === "failed" ? prior.acknowledged : 0;
+        insert.run({ ...projected, acknowledged, updatedAt: snapshot.observedAt });
+      }
+      this.#saveOffset(snapshot.cursor, snapshot.observedAt, snapshot.observedAt);
+      return audit;
+    });
+    if (saved) this.events.emit("event", saved);
+  }
+
+  commitBatch(batch: Changes, delayedBefore?: string): void {
+    const saved = this.#write(() => {
+      const events: StoredEvent[] = [];
+      const insertEvent = this.#eventInsert();
+      const updateRun = this.#db.prepare(`
+        INSERT INTO runs VALUES (@source, @projectId, @runId, @attempt, @state, @sourceTime,
+          @observedAt, @summary, 0, @updatedAt)
+        ON CONFLICT (source, project_id, run_id, attempt) DO UPDATE SET
+          state = excluded.state,
+          source_time = excluded.source_time,
+          last_observed_at = MAX(runs.last_observed_at, excluded.last_observed_at),
+          summary = excluded.summary,
+          acknowledged = CASE WHEN runs.state = excluded.state THEN runs.acknowledged ELSE 0 END,
+          updated_at = excluded.updated_at
+      `);
+      const enqueue = this.#db.prepare(`
+        INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state,
+          state, next_try_at, payload_json)
+        VALUES (@eventKey, 'feishu', @source, @projectId, @runId, @attempt, @state,
+          'pending', @updatedAt, @payloadJson)
+        ON CONFLICT DO NOTHING
+      `);
+      const existingRun = this.#db.prepare<
+        [string, string, string, number], Pick<DeskRunCard, "state" | "sourceTime">
+      >(`
+        SELECT state, source_time AS sourceTime FROM runs
+        WHERE source = ? AND project_id = ? AND run_id = ? AND attempt = ?
+      `);
+      const updatedAt = new Date(this.#now()).toISOString();
+
+      for (const task of batch.events) {
+        const run = safeObservation(task, this.#aliases.get(task.projectId));
+        if (task.schemaVersion !== schemaVersion || !isDigest(task.eventKey) || !taskTypes.includes(task.type)) {
+          throw new TypeError("invalid_task_event");
+        }
+        const previous = existingRun.get(source, run.projectId, run.runId, run.attempt);
+        if (previous?.state === run.state) {
+          run.sourceTime = previous.sourceTime;
+        } else if (previous && isTerminal(previous.state) && (!isTerminal(run.state) || run.sourceTime <= previous.sourceTime)) {
+          // The source cursor still advances, but a rejected transition cannot reach a replay client.
+          continue;
+        } else if (previous?.state === "running" && run.state === "pending") {
+          continue;
+        }
+        const notifiable = task.shouldNotify && (
+          (task.type === "task.completed" && run.state === "completed") ||
+          (task.type === "task.failed" && run.state === "failed")
+        );
+        const delayed = Boolean(notifiable && delayedBefore && run.sourceTime < delayedBefore);
+        const event = insertEvent({
+          ...run, eventKey: task.eventKey, runKey: runKey(run), type: task.type, schemaVersion, delayed,
+        });
+        if (!event) continue;
+
+        updateRun.run({ ...run, updatedAt });
+        if (notifiable && previous?.state !== "completed" && previous?.state !== "failed") {
+          const payloadJson = JSON.stringify({ runId: run.runId, summary: run.summary, ...(delayed ? { delayed } : {}) });
+          enqueue.run({ ...run, eventKey: event.eventKey, updatedAt, payloadJson });
+        }
+        events.push(event);
+      }
+      this.#saveOffset(batch.cursor, batch.observedAt);
+      return events;
+    });
+    for (const event of saved) this.events.emit("event", event);
+  }
+
+  readDesk() {
+    return this.#access(this.#db.transaction(() => ({
+      seq: this.#highSequence(),
+      runs: this.#db.prepare<[], RunRow>(`
+        SELECT ${runColumns} FROM runs ORDER BY source_time DESC, updated_at DESC, project_id, run_id, attempt DESC
+      `).all().map((row): DeskRunCard => ({ ...row, acknowledged: Boolean(row.acknowledged) })),
+      latestEvent: this.#latestEvent(),
+      outbox: this.#outboxCounts(),
+    })));
+  }
+
+  readHealth() {
+    return this.#access(() => this.#outboxCounts());
+  }
+
+  readEvents(after: number, limit: number, through?: number): EventsPageResponse {
+    return this.#access(this.#db.transaction((): EventsPageResponse => {
+      const highSequence = this.#highSequence();
+      const floor = this.#offset(false)?.prunedThrough ?? 0;
+      if (after < floor || after > highSequence) {
+        return { schemaVersion, events: [], nextAfter: highSequence, hasMore: false, resyncRequired: true };
+      }
+      const rows = this.#db.prepare<[number, number, number], EventRow>(`
+        SELECT ${eventColumns} FROM events WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?
+      `).all(after, through ?? highSequence, limit + 1);
+      const hasMore = rows.length > limit;
+      if (hasMore) rows.pop();
+      return {
+        schemaVersion, events: rows.map(storedEvent), nextAfter: rows.at(-1)?.seq ?? after,
+        hasMore, resyncRequired: false,
+      };
+    }));
+  }
+
+  highSequence(): number {
+    return this.#access(() => this.#highSequence());
+  }
+
+  acknowledge(key: string): boolean {
+    const [, projectId, runId, attempt] = key.split(":");
+    return this.#access(() => this.#db.prepare(`
+      UPDATE runs SET acknowledged = 1
+      WHERE source = ? AND project_id = ? AND run_id = ? AND attempt = ? AND state = 'failed'
+    `).run(source, projectId, runId, Number(attempt)).changes > 0);
+  }
+
+  pruneRetention(now: number | Date, retentionDays = 30): { eventsDeleted: number; attemptsDeleted: number } {
+    if (!Number.isFinite(retentionDays) || retentionDays <= 0) throw new RangeError("invalid_retention");
+    const cutoff = new Date(Number(now) - retentionDays * 86_400_000).toISOString();
+    return this.#write(() => {
+      const offset = this.#offset();
+      if (!offset) return { eventsDeleted: 0, attemptsDeleted: 0 };
+
+      const deleted = this.#db.prepare<[string, string], { seq: number }>(`
+        DELETE FROM events WHERE observed_at < ? AND NOT EXISTS (
+          SELECT 1 FROM outbox WHERE outbox.event_key = events.event_key
+            AND (state IN ${unfinished} OR provider_ack_at >= ?)
+        ) RETURNING seq
+      `);
+      // Protected events can sit below deleted rows. Track the highest gap, even if the oldest row survives.
+      let eventsDeleted = 0;
+      let prunedThrough = offset.prunedThrough;
+      for (const row of deleted.iterate(cutoff, cutoff)) {
+        eventsDeleted++;
+        prunedThrough = Math.max(prunedThrough, row.seq);
+      }
+
+      const cursor = decodeCursor(offset.cursorJson);
+      const attempts = { ...cursor.attempts };
+      const recentRun = this.#db.prepare(`
+        SELECT 1 FROM runs WHERE source = ? AND project_id = ? AND run_id = ?
+          AND attempt = ? AND last_observed_at >= ?
+      `);
+      const retainedEvent = this.#db.prepare("SELECT 1 FROM events WHERE run_key = ? LIMIT 1");
+      let attemptsDeleted = 0;
+      for (const [key, checkpoint] of Object.entries(attempts)) {
+        const times = Object.values(checkpoint.terminalTimes);
+        if (!times.length || times.some((time) => time >= cutoff)) continue;
+        const [, projectId, runId, attempt] = key.split(":");
+        if (recentRun.get(source, projectId, runId, Number(attempt), cutoff) || retainedEvent.get(key)) continue;
+        delete attempts[key];
+        attemptsDeleted++;
+      }
+      if (attemptsDeleted || prunedThrough !== offset.prunedThrough) {
+        this.#db.prepare("UPDATE source_offsets SET cursor_json = ?, pruned_through = ? WHERE source = ?")
+          .run(attemptsDeleted ? JSON.stringify({ ...cursor, attempts }) : offset.cursorJson, prunedThrough, source);
+      }
+      return { eventsDeleted, attemptsDeleted };
+    });
+  }
+
+  #offset(includeCursor: false): Pick<OffsetRow, "prunedThrough"> | undefined;
+  #offset(includeCursor?: true): OffsetRow | undefined;
+  #offset(includeCursor = true) {
+    const columns = includeCursor ? "cursor_json AS cursorJson, updated_at AS lastObservedAt," : "";
+    return this.#db.prepare<[string], OffsetRow>(
+      `SELECT ${columns} pruned_through AS prunedThrough FROM source_offsets WHERE source = ?`,
+    ).get(source);
+  }
+
+  #saveOffset(cursor: WatchCursor, observedAt: string, snapshotAt?: string): void {
+    if (!isWatchCursor(cursor) || !isTimestamp(observedAt)) throw new TypeError("invalid_source_checkpoint");
+    this.#db.prepare(`
+      INSERT INTO source_offsets (source, cursor_json, last_snapshot_at, updated_at)
+      VALUES (@source, @cursorJson, COALESCE(@snapshotAt, @observedAt), @observedAt)
+      ON CONFLICT (source) DO UPDATE SET cursor_json = excluded.cursor_json, updated_at = excluded.updated_at,
+        last_snapshot_at = COALESCE(@snapshotAt, source_offsets.last_snapshot_at)
+    `).run({ source, cursorJson: JSON.stringify(cursor), snapshotAt: snapshotAt ?? null, observedAt });
+  }
+
+  #eventInsert(): (event: EventInput) => StoredEvent | undefined {
+    const insert = this.#db.prepare<unknown[], EventRow>(`
+      INSERT INTO events (event_key, run_key, type, source, project_id, run_id, attempt,
+        state, source_time, observed_at, summary, delayed, schema_version)
+      SELECT @eventKey, @runKey, @type, @source, @projectId, @runId, @attempt, @state,
+        @sourceTime, @observedAt, @summary, @delayed, @schemaVersion
+      WHERE NOT EXISTS (SELECT 1 FROM events WHERE event_key = @eventKey)
+      RETURNING ${eventColumns}
+    `);
+    return (event) => {
+      const row = insert.get({ ...event, delayed: Number(Boolean(event.delayed)) });
+      return row && storedEvent(row);
+    };
+  }
+
+  #latestEvent(): StoredEvent | null {
+    const row = this.#db.prepare<[], EventRow>(`SELECT ${eventColumns} FROM events ORDER BY seq DESC LIMIT 1`).get();
+    return row ? storedEvent(row) : null;
+  }
+
+  #highSequence(): number {
+    return this.#db.prepare<[], { seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'events'").get()?.seq ?? 0;
+  }
+
+  #outboxCounts() {
+    const counts = this.#db.prepare<[], { pendingCount: number; uncertainCount: number }>(`
+      SELECT COUNT(CASE WHEN state IN ('pending', 'sending', 'failed_retryable') THEN 1 END) AS pendingCount,
+        COUNT(CASE WHEN state = 'uncertain' THEN 1 END) AS uncertainCount FROM outbox
+    `).get();
+    return counts ?? { pendingCount: 0, uncertainCount: 0 };
+  }
+
+  #markHealthy(): void {
+    this.#health = { status: "healthy", lastOkAt: new Date(this.#now()).toISOString() };
+  }
+
+  #access<T>(operation: () => T, write = false): T {
+    try {
+      const result = operation();
+      if (write) this.#writeFailed = false;
+      if (!this.#writeFailed) this.#markHealthy();
+      return result;
+    } catch (error) {
+      if (write) this.#writeFailed = true;
+      this.#health = { status: "degraded", lastOkAt: this.#health.lastOkAt, reason: "storage_unavailable" };
+      throw error;
+    }
+  }
+
+  #write<T>(operation: () => T): T {
+    return this.#access(() => this.#db.transaction(operation).immediate(), true);
+  }
+}
