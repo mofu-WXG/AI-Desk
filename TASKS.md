@@ -1,7 +1,7 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
 > 当前阶段：**W1～W4 · V0.5 研发感知副屏**
-> 阶段状态：**W2 已全部完成并验证通过（83/83 绿 + 真机只读冒烟通过），待确认启动 W3**
+> 阶段状态：**W3 并行开发进行中（`/desk` 1280×720 副屏 + `/console` 桌面诊断面板 + 静态托管）**
 > 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)。
 
 ---
@@ -13,7 +13,7 @@
 | W0 | 方案导入、T3 Code 多模型与 Worktree 配置、`AGENTS.md` / `SPEC.md` / `TASKS.md` 与 GitHub 建仓同步 | 已完成 | 主控（Gemini 4 Neon）+ 项目负责人 |
 | W1 | 真源勘验与锁定（T3 Code 0.1.13）、最小只读探针与 Grok 审查、两条真实轨迹实测、副屏实测与飞书通道锁定 | 已达标（仅剩外接麦克风插上补测，不阻塞后续） | Codex 6.2 + Grok 4.7 + 主控 + 项目负责人 |
 | W2 | Fastify 单进程、SQLite 4 表事务与游标持久化、归一化状态机、`outbox` 骨架、主机指标与健康检查 | 已完成 | Codex 6.2 + DeepSeek Flash + Grok 4.7 + 主控 |
-| W3（下一阶段） | `/desk`（实机 `1280×720` 副屏、三态像素形象、远距大字号、断线/过期态）与 `/console`（时间线/健康/诊断）联调与视觉验收 | 待确认启动 | Gemini 4 Neon + Grok 4.7 审查 |
+| W3（当前） | `/desk`（实机 `1280×720` 副屏、三态像素形象、远距大字号、断线/过期态）与 `/console`（时间线/健康/诊断）联调与视觉验收 | 进行中 | Gemini 4 Neon + Codex 6.2 + Grok 4.7 审查 |
 | W4 | 接入唯一手机推送通道、`outbox` 重试/幂等、launchd 自启部署、T0～T4 实机时延验收与签收 | 待启动 | Codex 6.2 + Grok 4.7 + 项目负责人（真机） |
 
 ---
@@ -54,7 +54,18 @@
 
 ---
 
-## 5. W1-01 本机研发真源勘验结论（2026-12-01 · Codex 6.2 只读）
+## 5. W3 任务拆解（并行开发：UI + 静态托管）
+
+| 编号 | 任务 | 负责模型 / 所有权 | 交付物 / 完成判据 | 状态 |
+| --- | --- | --- | --- | --- |
+| W3-01 | 搭建 `apps/ui`（React + Vite + Tailwind CSS + TS），实现 `/desk`（实机 `1280×720` 副屏、三态像素形象、WS 增量/断线冻结与退避重连、主机指标与趋势线）与 `/console`（时间线分页、分项健康、告警已读、测试通知确认入口）及状态单测 | Antigravity · Gemini 4 Neon（分支 `feat/ui-desk-console` · `apps/ui/**`） | `typecheck` / `build` / UI 状态与 WS 还原单测全绿 | 进行中 |
+| W3-02 | 为 `apps/server` 增加安全静态 UI 托管（托管 `apps/ui/dist`，`/` 跳转 `/desk`，`/desk` 与 `/console` SPA 回退，严防路径穿越，`/api/*` 保持 JSON 错误）与单测 | Codex 6.2（worktree · `apps/server/**`） | 静态资源、SPA 回退、路径穿越拦截与现有 15 项服务测试全绿 | 进行中 |
+| W3-03 | 独立只读审查 W3 变更（前端 WS 去重/断线保护/脱敏 + 服务端静态托管安全边界） | Grok 4.7（只读） | 无未关闭 P0/P1，`APPROVE` | 待启动 |
+| W3-04 | 集成 `apps/ui` 与 `apps/server`，更新 T3 Code `Dev` 快捷脚本，端到端冒烟并合入 `main` | 主控（Gemini 4 Neon） | 全仓 `typecheck` / `build` / `test` 全绿，真实服务可访问 `/desk` 与 `/console` | 待启动 |
+
+---
+
+## 6. W1-01 本机研发真源勘验结论（2026-12-01 · Codex 6.2 只读）
 
 - **唯一推荐进入 W1-02**：**T3 Code (Beta) 0.1.13**（主库 `~/.t3/userdata/statev2.sqlite` + WAL/SHM，严格 `mode=ro` + `query_only` 沙盒只读验证通过，12 次查询中位耗时约 `2.5 ms`、最大约 `3.9 ms`）。
 - **候选对比与拒选理由**（三者均已安装且以 UID `501` 运行）：
