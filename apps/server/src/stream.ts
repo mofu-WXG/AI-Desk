@@ -1,0 +1,124 @@
+import { setImmediate as yieldToLoop } from "node:timers/promises";
+import type { WebSocket } from "@fastify/websocket";
+import type { StoredEvent, StreamServerMessage } from "@ai-desk/shared";
+import type { DeskStore } from "./store.js";
+
+const pageSize = 100;
+const maxBufferedEvents = 5_000;
+const maxBufferedBytes = 1_048_576;
+
+type StatusMessage = Extract<StreamServerMessage, { kind: "health" }>;
+type MetricsMessage = Extract<StreamServerMessage, { kind: "metrics" }>;
+
+interface StreamOptions {
+  heartbeatMs: number;
+  now: () => number;
+  health: () => StatusMessage;
+  metrics: () => { revision: number; message: MetricsMessage };
+}
+
+export async function streamEvents(socket: WebSocket, store: DeskStore, after: number, options: StreamOptions) {
+  let lastSequence = after;
+  let metricsRevision = -1;
+  let replaying = true;
+  const buffered: StoredEvent[] = [];
+  let heartbeat: NodeJS.Timeout | undefined;
+
+  function stop() {
+    store.events.off("event", receive);
+    clearInterval(heartbeat);
+  }
+
+  function send(message: StreamServerMessage): boolean {
+    if (socket.readyState !== socket.OPEN) return false;
+    if (socket.bufferedAmount >= maxBufferedBytes) {
+      stop();
+      socket.terminate();
+      return false;
+    }
+    try {
+      socket.send(JSON.stringify(message));
+      return true;
+    } catch {
+      stop();
+      socket.terminate();
+      return false;
+    }
+  }
+
+  function deliver(event: StoredEvent): boolean {
+    if (event.seq <= lastSequence) return true;
+    if (!send({ kind: "event", event })) return false;
+    lastSequence = event.seq;
+    return true;
+  }
+
+  function receive(event: StoredEvent) {
+    if (!replaying) {
+      deliver(event);
+      return;
+    }
+    if (buffered.length >= maxBufferedEvents) {
+      stop();
+      socket.terminate();
+      return;
+    }
+    buffered.push(event);
+  }
+
+  function publishStatus(): void {
+    const { revision, message } = options.metrics();
+    if (revision !== metricsRevision && send(message)) metricsRevision = revision;
+    send(options.health());
+  }
+
+  socket.on("error", () => {
+    stop();
+    socket.terminate();
+  });
+  socket.once("close", stop);
+  store.events.on("event", receive);
+
+  try {
+    const replayHead = store.highSequence();
+    do {
+      const page = store.readEvents(lastSequence, pageSize, replayHead);
+      if (page.resyncRequired) {
+        const reason = lastSequence > replayHead ? "cursor_ahead_of_store" : "cursor_outside_retention";
+        if (!send({ kind: "resync", reason, seq: page.nextAfter })) return;
+        lastSequence = page.nextAfter;
+        if (reason === "cursor_ahead_of_store" || !page.hasMore) break;
+        continue;
+      }
+      for (const event of page.events) {
+        if (!deliver(event)) return;
+      }
+      if (!page.hasMore) break;
+      await yieldToLoop();
+    } while (socket.readyState === socket.OPEN);
+
+    if (socket.readyState !== socket.OPEN) return;
+    buffered.sort((a, b) => a.seq - b.seq);
+    for (const event of buffered) {
+      if (!deliver(event)) return;
+    }
+    buffered.length = 0;
+    replaying = false;
+
+    publishStatus();
+    if (socket.readyState !== socket.OPEN) return;
+    heartbeat = setInterval(() => {
+      try {
+        publishStatus();
+        send({ kind: "heartbeat", seq: store.highSequence(), sentAt: new Date(options.now()).toISOString() });
+      } catch {
+        stop();
+        socket.close(1011, "stream_unavailable");
+      }
+    }, options.heartbeatMs);
+    heartbeat.unref();
+  } catch {
+    stop();
+    socket.close(1011, "stream_unavailable");
+  }
+}
