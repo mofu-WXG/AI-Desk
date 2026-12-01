@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+:root {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "IBM Plex Mono", "SFMono-Regular", ui-monospace, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  font-family: var(--font-sans);
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Desk 5-inch instrument screen theme (1280x720 16:9 native WOKYIS M5 + 800x480 fluid) */
+.desk-screen {
+  container-type: inline-size;
+  background: #171f1c;
+  color: #f1f5ed;
+  --status: #c7ee99;
+  --status-soft: #263229;
+}
+
+.desk-screen[data-face="idle"] {
+  --status: #acd8dc;
+  --status-soft: #243437;
+}
+
+.desk-screen[data-face="alert"] {
+  --status: #ffc18a;
+  --status-soft: #3b2e24;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,486 @@
+import type { DeskRunCard } from "@ai-desk/shared";
+import {
+  Activity,
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  Cpu,
+  Database,
+  KeyRound,
+  Monitor,
+  Radio,
+  RefreshCw,
+  Send,
+  Server,
+} from "lucide-react";
+import { useState } from "react";
+import { acknowledgeRun, sendTestNotification } from "../lib/api";
+import {
+  eventTypeLabel,
+  formatGiB,
+  formatPercent,
+  formatRunKey,
+  formatTimeWithSeconds,
+  freshnessStatusLabel,
+  healthStatusLabel,
+  runStateLabel,
+} from "../lib/format";
+import { useDeskStream } from "../lib/useDeskStream";
+
+interface ConsolePageProps {
+  onNavigate: (path: string) => void;
+}
+
+const SESSION_TOKEN_KEY = "ai_desk_admin_session_token";
+
+function readStoredToken(): string {
+  try {
+    return window.sessionStorage.getItem(SESSION_TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function ConsolePage({ onNavigate }: ConsolePageProps) {
+  const { state, refreshSnapshot, loadOlderEvents } = useDeskStream({
+    loadInitialTimeline: true,
+  });
+  const [adminToken, setAdminToken] = useState<string>(readStoredToken);
+  const [tokenSavedNotice, setTokenSavedNotice] = useState<string | null>(null);
+  const [confirmTestNotify, setConfirmTestNotify] = useState(false);
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyFeedback, setNotifyFeedback] = useState<{
+    ok: boolean;
+    text: string;
+    diagnosticId?: string;
+  } | null>(null);
+  const [ackFeedback, setAckFeedback] = useState<string | null>(null);
+  const [loadingEvents, setLoadingEvents] = useState(false);
+
+  const snapshot = state.snapshot;
+  const health = snapshot?.health;
+  const metrics = snapshot?.metrics;
+  const freshness = snapshot?.freshness;
+
+  function handleSaveToken(value: string) {
+    setAdminToken(value);
+    try {
+      if (value) window.sessionStorage.setItem(SESSION_TOKEN_KEY, value);
+      else window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      setTokenSavedNotice(value ? "会话令牌已仅存入当前标签页内存（sessionStorage）" : "已清除会话令牌");
+    } catch {
+      setTokenSavedNotice("已保存在当前页面内存");
+    }
+  }
+
+  async function handleAck(run: DeskRunCard) {
+    setAckFeedback(null);
+    const result = await acknowledgeRun(formatRunKey(run), adminToken.trim());
+    if (result.ok) {
+      setAckFeedback(`已将 #${run.runId.slice(0, 12)} 标记为已读`);
+      await refreshSnapshot();
+    } else {
+      setAckFeedback(result.message);
+    }
+  }
+
+  async function handleSendTestNotify() {
+    if (!confirmTestNotify || notifyBusy) return;
+    setNotifyBusy(true);
+    setNotifyFeedback(null);
+    try {
+      const result = await sendTestNotification(adminToken.trim());
+      if (result.ok) {
+        setNotifyFeedback({
+          ok: true,
+          text: `${result.message}（状态：${result.status}）`,
+          diagnosticId: result.diagnosticId,
+        });
+      } else {
+        const retryText =
+          result.retryAfterSec !== undefined ? `（请 ${result.retryAfterSec} 秒后再试）` : "";
+        setNotifyFeedback({
+          ok: false,
+          text: `${result.message}${retryText}`,
+          diagnosticId: result.diagnosticId,
+        });
+      }
+    } finally {
+      setNotifyBusy(false);
+    }
+  }
+
+  async function handleLoadEarlier() {
+    if (loadingEvents) return;
+    setLoadingEvents(true);
+    try {
+      const oldestSeq =
+        state.events.length > 0
+          ? Math.min(...state.events.map((e) => e.seq))
+          : (snapshot?.seq ?? 0);
+      const nextAfter = Math.max(0, oldestSeq - 51);
+      await loadOlderEvents(nextAfter, 50);
+    } finally {
+      setLoadingEvents(false);
+    }
+  }
+
+  const connectionBadge =
+    state.connectionStatus === "live"
+      ? { label: "实时流已连接", cls: "bg-[#eaf1e6] text-[#28482f] border-[#c6d1c3]" }
+      : state.connectionStatus === "connecting"
+        ? { label: "正在连接...", cls: "bg-[#f3f3ea] text-[#556157] border-[#d6dbd3]" }
+        : { label: "已断开（重连中）", cls: "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]" };
+
+  const statusPill = (status: string | undefined) => {
+    const ok = status === "healthy";
+    return (
+      <span
+        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+          ok
+            ? "bg-[#eaf1e6] text-[#29492f] border-[#c6d1c3]"
+            : "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]"
+        }`}
+      >
+        <span className={`h-1.5 w-1.5 rounded-full ${ok ? "bg-[#4f8652]" : "bg-[#d47539]"}`} />
+        {status ? healthStatusLabel(status as Parameters<typeof healthStatusLabel>[0]) : "未知"}
+      </span>
+    );
+  };
+
+  return (
+    <div className="min-h-dvh bg-[#f5f5ef] text-[#202928]">
+      {/* Top Header */}
+      <header className="border-b border-[#d6dbd3] bg-[#fafbf6] sticky top-0 z-10">
+        <div className="max-w-6xl mx-auto px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#23332d] text-[#d5f2b7]">
+              <Activity className="h-4.5 w-4.5" />
+            </span>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="font-bold tracking-tight text-lg">AI Desk</span>
+                <span className="text-xs font-mono-tabular text-[#5b6864] border border-[#d6dbd3] rounded px-1.5 py-0.5">
+                  V0.5 · 桌面控制台
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${connectionBadge.cls}`}>
+              <Radio className="h-3.5 w-3.5" />
+              {connectionBadge.label}
+            </span>
+            <button
+              type="button"
+              onClick={() => void refreshSnapshot()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-1.5 text-xs font-medium hover:bg-[#eef0e8] transition-colors cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新快照
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate("/desk")}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#26382f] text-[#ecf8e4] px-3.5 py-1.5 text-xs font-medium hover:bg-[#1e2d25] transition-colors cursor-pointer"
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              打开副屏 /desk
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-5 py-6 space-y-5">
+        {/* Component Health Grid */}
+        <section aria-label="系统分项健康" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-4 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold">
+                <Server className="h-4 w-4 text-[#4a6154]" />
+                核心服务
+              </span>
+              {statusPill(health?.server.status)}
+            </div>
+            <p className="text-xs font-mono-tabular text-[#5b6864]">
+              上次正常：{formatTimeWithSeconds(health?.server.lastOkAt)}
+            </p>
+            <p className="text-xs text-[#5b6864]">回环监听 127.0.0.1 · seq #{snapshot?.seq ?? 0}</p>
+          </div>
+
+          <div className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-4 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold">
+                <Database className="h-4 w-4 text-[#4a6154]" />
+                SQLite 存储
+              </span>
+              {statusPill(health?.storage.status)}
+            </div>
+            <p className="text-xs font-mono-tabular text-[#5b6864]">
+              上次正常：{formatTimeWithSeconds(health?.storage.lastOkAt)}
+            </p>
+            <p className="text-xs text-[#5b6864]">
+              {health?.storage.reason ? `原因：${health.storage.reason}` : "四表 WAL 同事务一致"}
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-4 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold">
+                <Activity className="h-4 w-4 text-[#4a6154]" />
+                T3 Code 采集
+              </span>
+              {statusPill(health?.watcher.status)}
+            </div>
+            <p className="text-xs font-mono-tabular text-[#5b6864]">
+              上次观测：{formatTimeWithSeconds(freshness?.lastObservedAt)}
+            </p>
+            <p className="text-xs text-[#5b6864]">
+              新鲜度：{freshness ? freshnessStatusLabel(freshness.status) : "未知"} · 活动任务 {snapshot?.activeCount ?? 0}
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-4 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold">
+                <Bell className="h-4 w-4 text-[#4a6154]" />
+                飞书通知通道
+              </span>
+              {statusPill(health?.notifier.status)}
+            </div>
+            <p className="text-xs font-mono-tabular text-[#5b6864]">
+              待发：{health?.notifier.pendingCount ?? 0} · 待核对：{health?.notifier.uncertainCount ?? 0}
+            </p>
+            <p className="text-xs text-[#5b6864]">
+              {health?.notifier.reason === "delivery_not_configured"
+                ? "W4 接入真机飞书凭据"
+                : health?.notifier.reason ?? "Webhook + 签名校验"}
+            </p>
+          </div>
+        </section>
+
+        {/* Host Metrics Strip */}
+        <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <Cpu className="h-4.5 w-4.5 text-[#385243]" />
+            <span className="font-semibold text-sm">{metrics?.hostLabel ?? "Mac mini M4"}</span>
+            <span className="text-xs text-[#5b6864]">本机实时指标</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-6 text-sm font-mono-tabular">
+            <div>
+              <span className="text-[#5b6864] mr-2">CPU</span>
+              <strong>{formatPercent(metrics?.cpu.percent ?? null)}</strong>
+            </div>
+            <div>
+              <span className="text-[#5b6864] mr-2">内存</span>
+              <strong>
+                {formatGiB(metrics?.memory.usedBytes ?? null, 1)} / {formatGiB(metrics?.memory.totalBytes ?? null, 0)} GB
+              </strong>
+              <span className="text-xs text-[#5b6864] ml-1.5">
+                ({formatPercent(metrics?.memory.usedPercent ?? null)})
+              </span>
+            </div>
+            <div>
+              <span className="text-[#5b6864] mr-2">{metrics?.disk.volume ?? "数据卷"}</span>
+              <strong>
+                {formatGiB(metrics?.disk.usedBytes ?? null, 0)} / {formatGiB(metrics?.disk.totalBytes ?? null, 0)} GB
+              </strong>
+              <span className="text-xs text-[#5b6864] ml-1.5">
+                ({formatPercent(metrics?.disk.usedPercent ?? null)})
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* Main Two-Column Grid: Runs & Diagnostics */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          {/* Runs & Alerts */}
+          <section className="lg:col-span-2 rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-base">最近任务与告警（脱敏投影）</h2>
+              <span className="text-xs font-mono-tabular text-[#5b6864]">
+                共 {snapshot?.runs.length ?? 0} 条记录
+              </span>
+            </div>
+
+            {ackFeedback && (
+              <p className="text-xs rounded-lg border border-[#d6dbd3] bg-[#f5f5ef] px-3 py-2 text-[#324a3a]">
+                {ackFeedback}
+              </p>
+            )}
+
+            <div className="divide-y divide-[#e4e7df] max-h-[360px] overflow-auto">
+              {(snapshot?.runs ?? []).slice(0, 20).map((run) => {
+                const key = formatRunKey(run);
+                const isUnackedFailed = run.state === "failed" && !run.acknowledged;
+                return (
+                  <div key={key} className="py-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ${
+                            run.state === "failed"
+                              ? "bg-[#fff0e4] text-[#8a3f19]"
+                              : run.state === "running"
+                                ? "bg-[#eaf1e6] text-[#28482f]"
+                                : "bg-[#edf1f1] text-[#355255]"
+                          }`}
+                        >
+                          {run.state === "failed" ? (
+                            <AlertTriangle className="h-3 w-3" />
+                          ) : run.state === "completed" ? (
+                            <CheckCircle2 className="h-3 w-3" />
+                          ) : (
+                            <Activity className="h-3 w-3" />
+                          )}
+                          {runStateLabel(run.state)}
+                        </span>
+                        <span className="text-xs font-mono-tabular text-[#5b6864]">
+                          attempt #{run.attempt} · {formatTimeWithSeconds(run.sourceTime)}
+                        </span>
+                        {run.acknowledged && (
+                          <span className="text-[11px] text-[#5b6864] border border-[#d6dbd3] rounded px-1.5 py-0.5">
+                            已读
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-sm font-medium mt-1 truncate">{run.summary}</p>
+                    </div>
+
+                    {isUnackedFailed && (
+                      <button
+                        type="button"
+                        onClick={() => void handleAck(run)}
+                        className="shrink-0 rounded-lg border border-[#d5b597] bg-[#fff5ec] px-2.5 py-1 text-xs font-medium text-[#7c3b16] hover:bg-[#fde8d5] transition-colors cursor-pointer"
+                      >
+                        标为已读
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              {(!snapshot || snapshot.runs.length === 0) && (
+                <p className="py-6 text-center text-sm text-[#5b6864]">暂无任务观测记录</p>
+              )}
+            </div>
+          </section>
+
+          {/* Local Admin Session & Notify Diagnostics */}
+          <aside className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-5">
+            <div className="space-y-2.5">
+              <h2 className="font-bold text-base inline-flex items-center gap-1.5">
+                <KeyRound className="h-4 w-4 text-[#4a6154]" />
+                本地管理会话
+              </h2>
+              <p className="text-xs text-[#5b6864] leading-relaxed">
+                触发测试通知或标记告警已读需要同源校验与本机启动时配置的 <code>AI_DESK_ADMIN_TOKEN</code>。令牌仅保存在当前浏览器标签页内存。
+              </p>
+              <input
+                type="password"
+                value={adminToken}
+                onChange={(e) => handleSaveToken(e.target.value)}
+                placeholder="输入本机管理员会话令牌"
+                autoComplete="off"
+                className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#26382f]/30"
+              />
+              {tokenSavedNotice && (
+                <p className="text-[11px] text-[#5b6864]">{tokenSavedNotice}</p>
+              )}
+            </div>
+
+            <div className="border-t border-[#e4e7df] pt-4 space-y-3">
+              <h3 className="font-bold text-sm inline-flex items-center gap-1.5">
+                <Send className="h-4 w-4 text-[#4a6154]" />
+                通知通道诊断（飞书）
+              </h3>
+              <label className="flex items-start gap-2 text-xs text-[#3b4741] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmTestNotify}
+                  onChange={(e) => setConfirmTestNotify(e.target.checked)}
+                  className="mt-0.5 rounded border-[#b8c1b6]"
+                />
+                <span>确认发起带“测试”标记的通道诊断（受 10 秒限流，不计入任务验收）</span>
+              </label>
+
+              <button
+                type="button"
+                disabled={!confirmTestNotify || notifyBusy}
+                onClick={() => void handleSendTestNotify()}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#26382f] text-white px-3.5 py-2 text-xs font-medium hover:bg-[#1e2d25] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {notifyBusy ? "发送中..." : "发送测试通知"}
+              </button>
+
+              {notifyFeedback && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-xs space-y-1 ${
+                    notifyFeedback.ok
+                      ? "bg-[#eaf1e6] border-[#c6d1c3] text-[#28482f]"
+                      : "bg-[#fff0e4] border-[#e8bf98] text-[#8a3f19]"
+                  }`}
+                >
+                  <p className="font-medium">{notifyFeedback.text}</p>
+                  {notifyFeedback.diagnosticId && (
+                    <p className="font-mono-tabular text-[11px] opacity-80 break-all">
+                      诊断号：{notifyFeedback.diagnosticId}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </aside>
+        </div>
+
+        {/* Event Timeline */}
+        <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-bold text-base">事件时间线（按 seq 倒序）</h2>
+            <button
+              type="button"
+              disabled={loadingEvents}
+              onClick={() => void handleLoadEarlier()}
+              className="text-xs font-medium text-[#365242] underline underline-offset-4 hover:text-[#1e3126] disabled:opacity-50 cursor-pointer"
+            >
+              {loadingEvents ? "加载中..." : "拉取更早事件"}
+            </button>
+          </div>
+
+          <div className="divide-y divide-[#e4e7df] max-h-[300px] overflow-auto">
+            {state.events.map((event) => (
+              <div
+                key={event.seq}
+                className="py-2.5 grid grid-cols-[56px_74px_1fr_auto] gap-3 items-baseline text-xs"
+              >
+                <span className="font-mono-tabular text-[#5b6864]">#{event.seq}</span>
+                <time className="font-mono-tabular text-[#5b6864]">
+                  {formatTimeWithSeconds(event.observedAt)}
+                </time>
+                <div className="min-w-0 flex items-center gap-2">
+                  <span className="truncate text-[#202928]">{event.summary}</span>
+                  {event.delayed && (
+                    <span className="shrink-0 rounded bg-[#fff0e4] text-[#8a3f19] px-1.5 py-0.5 text-[10px]">
+                      延迟通知
+                    </span>
+                  )}
+                </div>
+                <span className="font-mono-tabular text-[11px] text-[#536b5b]">
+                  {eventTypeLabel(event.type)}
+                </span>
+              </div>
+            ))}
+
+            {state.events.length === 0 && (
+              <p className="py-6 text-center text-xs text-[#5b6864]">
+                当前窗口暂无增量事件（首次启动基线只补齐任务投影）
+              </p>
+            )}
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
