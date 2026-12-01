@@ -1,0 +1,42 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+coverage/
+.vite/
+*.tsbuildinfo
+
+# Local runtime data & SQLite databases (never commit live DBs)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+pnpm-debug.log*
+tmp/
+.tmp/
+
+# Unredacted raw evidence & large local recordings
+docs/evidence/raw/
+*.mov
+*.mp4
+*.mkv
