@@ -21,11 +21,18 @@
 
 ## 2. 采集器最小契约（`apps/server/adapters/agent-watcher`）
 
-唯一启用的研发真源适配器须实现以下最小接口（W1 实测后补充厂商字段映射）：
+唯一启用的研发真源适配器须实现以下最小接口（**W1-01 候选推荐：`T3 Code (Beta) 0.1.13` 只读 `~/.t3/userdata/statev2.sqlite`，待 W1-02 实测两条真实轨迹后最终锁定**）：
 
-- `probe()`: 返回来源产品标识、版本、读取方式（事件订阅 / 结构化日志 / 只读 CLI）、已验证能力列表与健康状态。
-- `snapshot()`: 返回当前已知运行集合、基线游标与观察时间 `observedAt`；若无法证明当前活动集合完整，必须显式返回未知/不完整标记，不得伪造待机或完成。
-- `watch(cursor)`（或单飞轮询备选）: 从已提交游标增量产出归一化事件、来源标识与新游标；上一轮未结束时不并发重入。
+- `probe()`: 使用 SQLite `mode=ro` + `query_only` 短读事务校验主库与 WAL/SHM 可读性、表与 `application_event_version=2`、事件与 `thread-projections` 水位（**严禁对实时变动库使用 `immutable=1`**）；返回来源产品标识、版本、读取方式、已验证能力与健康状态。
+- `snapshot()`: 在同一读事务内获取事件高水位、`thread-projections` 水位及运行/尝试/项目投影，建立初始基线（历史终态仅补齐视图）；若无法证明当前活动集合完整，必须显式返回未知/不完整标记，不得伪造待机或完成。
+- `watch(cursor)`（监听 + 定时兜底，单飞不重入）: 监听主库/WAL/父目录变化触发单飞读取，按 `orchestration_events.sequence > cursor` 升序分页，并以定时查询兜底漏报与文件替换；游标记录数据库世代、来源 `sequence` 与事件锚点，用于检测裁剪越界与换库重置。
+
+### 2.1 首选真源字段映射草案（T3 Code 0.1.13 · 待 W1-02 实测锁定）
+- `source`：固定 `agent-primary`（`probe()` 报告 `T3 Code (Beta) 0.1.13`）。
+- `projectId` / `runId` / `attempt`：`project_id`（通过 `thread_id` 关联，展示映射本地项目别名）、运行事件 `payload.id`、`payload.activeAttemptId` 关联尝试投影取得 `attemptOrdinal`；字段缺失时保持未知待对账。
+- `type`：首次可信 `running` → `task.started`；运行级 `completed` → `task.completed`；运行级 `failed` → `task.failed`（允许直接失败）；`interrupted` → `task.updated`（退出活动数，不推送）。
+- `sourceTime` / `observedAt`：`startedAt` / 首次运行终态 `completedAt`（UTC ISO 8601 毫秒）作为候选 `T0`，`observedAt` 记录采集器首次读到该事件的 UTC 时间。
+- `summary`：默认使用“项目别名 + 短运行号 + 固定安全状态短句”；未证实脱敏的 `thread.title` 不外发，仅经白名单校验且归因于运行终态的 `failure.class`/`failure.code` 可用于细化短原因。
 
 ---
 
@@ -35,9 +42,10 @@
 - **待机（`idle`）**：来源健康且完整快照无活动任务；副屏显示最后观测时间；不发通知。
 - **运行中（`running`）**：可信开始记录或当前快照明确运行；显示项目、任务与基于可信开始时间的运行时长；默认不发手机通知。
 - **完成（`completed`）**：同一 `attempt` 收到明确成功终态；副屏使用待机色系短暂突出展示，**生成 1 条完成通知**。
-- **失败（`failed`）**：同一 `attempt` 收到明确失败终态；副屏使用告警色系展示短原因（活动任务数仍单独显示），**生成 1 条失败通知**。
+- **失败（`failed`）**：同一 `attempt` 收到明确失败终态（**允许未先进入 `running` 即直接进入 `failed`**）；副屏使用告警色系展示短原因（活动任务数仍单独显示），**生成 1 条失败通知**。
+- **中断（`interrupted`）**：运行被人工中止或显式中断；退出活动任务计数并在副屏显示中断状态，**不触发完成或失败手机推送**（通过 `task.updated` 传递状态语义）。
 - **来源异常 / 未知（`stale` / `unknown` / `offline`）**：源失联、权限被撤销、格式不可解析或副屏连接超时时，**保留上次观测与任务并冻结任务计时**，显式标记过期/未知/离线，**严禁推断任务为完成或失败**。
-- **乱序与重放保护**：已达终态（`completed` / `failed`）的 `(source, projectId, runId, attempt)` 不得被晚到的 `running` 覆盖，也不得重复建立业务通知；同一运行的新尝试须使用经证实的新 `attempt`。
+- **乱序与重放保护**：已达终态（`completed` / `failed`）的 `(source, projectId, runId, attempt)` 不得被晚到的 `running` 覆盖；即使源平台对同一尝试产生带新 `event_id` 的后续终态更新，也不得重复建立业务通知（按 `(source, projectId, runId, attempt, terminalState)` 幂等限次）；同一运行的新尝试须使用经证实的新 `attempt`。
 
 ### 3.2 副屏展示优先级
 `来源失联 / 未知` > `新失败告警` > `活动任务` > `最近完成 / 待机`（同级多任务按最后可信状态变化时间倒序）。
