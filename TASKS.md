@@ -1,7 +1,7 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
 > 当前阶段：**W1～W4 · V0.5 研发感知副屏**
-> 阶段状态：**W2 并行开发进行中（后端核心 + 主机指标模块并行）**
+> 阶段状态：**W2 已全部完成并验证通过（83/83 绿 + 真机只读冒烟通过），待确认启动 W3**
 > 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)。
 
 ---
@@ -11,9 +11,9 @@
 | 周次 | 重点目标 | 状态 | 负责人 / 主力角色 |
 | --- | --- | --- | --- |
 | W0 | 方案导入、T3 Code 多模型与 Worktree 配置、`AGENTS.md` / `SPEC.md` / `TASKS.md` 与 GitHub 建仓同步 | 已完成 | 主控（Gemini 4 Neon）+ 项目负责人 |
-| W1 | 真源勘验与锁定（T3 Code 0.1.13）、最小只读探针与 Grok 审查、两条真实轨迹实测、副屏实测与飞书通道锁定 | 已达标（仅剩外接麦克风插上补测，不阻塞 W2） | Codex 6.2 + Grok 4.7 + 主控 + 项目负责人 |
-| W2（当前） | Fastify 单进程、SQLite 4 表事务与游标持久化、归一化状态机、`outbox` 骨架、主机指标与健康检查 | 进行中 | Codex 6.2 + DeepSeek Flash + Grok 4.7 审查 |
-| W3 | `/desk`（800×480 副屏、三态像素形象、断线/过期态）与 `/console`（历史/健康/诊断）联调与视觉验收 | 待启动 | Gemini 4 Neon + Grok 4.7 审查 |
+| W1 | 真源勘验与锁定（T3 Code 0.1.13）、最小只读探针与 Grok 审查、两条真实轨迹实测、副屏实测与飞书通道锁定 | 已达标（仅剩外接麦克风插上补测，不阻塞后续） | Codex 6.2 + Grok 4.7 + 主控 + 项目负责人 |
+| W2 | Fastify 单进程、SQLite 4 表事务与游标持久化、归一化状态机、`outbox` 骨架、主机指标与健康检查 | 已完成 | Codex 6.2 + DeepSeek Flash + Grok 4.7 + 主控 |
+| W3（下一阶段） | `/desk`（实机 `1280×720` 副屏、三态像素形象、远距大字号、断线/过期态）与 `/console`（时间线/健康/诊断）联调与视觉验收 | 待确认启动 | Gemini 4 Neon + Grok 4.7 审查 |
 | W4 | 接入唯一手机推送通道、`outbox` 重试/幂等、launchd 自启部署、T0～T4 实机时延验收与签收 | 待启动 | Codex 6.2 + Grok 4.7 + 项目负责人（真机） |
 
 ---
@@ -47,10 +47,10 @@
 | 编号 | 任务 | 负责模型 / 所有权 | 交付物 / 完成判据 | 状态 |
 | --- | --- | --- | --- | --- |
 | W2-01 | 锁定 W2 共享契约（`@ai-desk/shared` 响应/WS/健康/指标类型与 workspace globs） | 主控（Gemini 4 Neon） | `packages/shared` 与根配置类型检查通过并推送 `main` | 已完成 |
-| W2-02 | 实现 `apps/server` 单进程核心服务（Fastify 回环 `127.0.0.1` + SQLite 4 表同事务写入与 `EventEmitter` 广播 + `agent-watcher` 接入 + 5 个 API/WS 端点 + 30 天保留窗口淘汰） | Codex 6.2（worktree · `apps/server/**`） | 事务一致性、去重、重启续读、WS 无漏无重、同源/限流与脱敏测试全绿 | 进行中 |
-| W2-03 | 实现 `packages/host-metrics` macOS 主机指标采集模块（CPU 2s 差值、内存 `total - available` + 总量、APFS `/System/Volumes/Data` 30s 磁盘采样及不可读降级 `null`） | OpenCode DeepSeek V4.1 Flash（worktree · `packages/host-metrics/**`） | 纯函数解析测试 + 定时采样/降级单测全绿，实现 `HostMetricsProvider` 契约 | 进行中 |
-| W2-04 | 独立只读审查 W2 全部变更（事务/并发/脱敏/回环安全/5s 时延） | Grok 4.7（只读） | 无未关闭 P0/P1，`APPROVE` | 待启动 |
-| W2-05 | 集成 `apps/server` 与 `packages/host-metrics`，端到端冒烟（含真实 `statev2.sqlite` 只读联调）并合入 `main` | 主控 + Codex 6.2 | 全仓 `typecheck` / `build` / `test` 全绿并同步 GitHub | 待启动 |
+| W2-02 | 实现 `apps/server` 单进程核心服务（Fastify 回环 `127.0.0.1` + SQLite 4 表同事务写入与 `EventEmitter` 广播 + `agent-watcher` 接入 + 5 个 API/WS 端点 + 30 天保留窗口淘汰） | Codex 6.2（worktree · `apps/server/**`） | 15 项服务/事务/WS/安全测试全绿，通过 Grok 4.7 审查与复审 `APPROVE`（`1c50fa7`） | 已完成 |
+| W2-03 | 实现 `packages/host-metrics` macOS 主机指标采集模块（CPU 2s 差值、内存 `total - available` + 总量、APFS `/System/Volumes/Data` 30s 磁盘采样及不可读降级 `null`） | OpenCode DeepSeek V4.1 Flash（worktree · `packages/host-metrics/**`） | 41 项单测与真机冒烟全绿，通过 Grok 4.7 审查与复审 `APPROVE`（`cecb930`） | 已完成 |
+| W2-04 | 独立只读审查 W2 全部变更（事务/并发/脱敏/回环安全/5s 时延） | Grok 4.7 + Grok 4.7 Fast（只读） | 两路均无未关闭 P0/P1，双 `APPROVE` 签收 | 已完成 |
+| W2-05 | 集成 `apps/server` 与 `packages/host-metrics`，端到端冒烟（含真实 `statev2.sqlite` 只读联调）并合入 `main` | 主控（Gemini 4 Neon） | 全仓 `typecheck` / `build` / **83/83 测试全绿**；真机联调 `GET /api/v1/desk` 与 `/api/v1/health` 均 200、`overall: healthy`、实时读到本机运行任务与 M4 主机指标、脱敏检查通过 | 已完成 |
 
 ---
 
@@ -86,11 +86,9 @@
 ## 6. 决策记录、阻塞项与模型升级日志
 
 ### 当前阻塞 / 待确认
-- **W1 核心门槛已全部达成，待负责人确认启动 W2 并行开发**：
-  - 真源：`T3 Code (Beta) 0.1.13` 已锁定，只读探针已合入 `main`（`ac44113`，27/27 绿，Grok 4.7 `APPROVE`），实时 WAL 延迟实测 `3～4 ms`；
-  - 副屏：WOKYIS M5 实测 `1280 × 720 @ 60Hz`（16:9）；
-  - 推送：飞书群自定义机器人 Webhook + HMAC-SHA256 签名校验已锁定；
-  - 遗留非阻塞项：外接麦克风接入补测与一次全屏/休眠唤醒实拍（补齐 `H01`），可与 W2 并行进行。
+- **W2 已全部收口，待负责人确认启动 W3 前端界面开发（`/desk` 与 `/console`）**：
+  - 后端单进程（Fastify + SQLite 4 表事务 + `T3CodeWatcher` + `@ai-desk/host-metrics`）已集成至 `main`，全仓 **83/83 测试全绿**，真机只读冒烟通过；
+  - 遗留非阻塞项：外接麦克风接入补测与一次 WOKYIS M5 全屏/休眠唤醒实拍（可于 W3 联调副屏页面时一并完成 `H01`）。
 
 ### 模型升级日志（按 `AGENTS.md` 4.2 登记）
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |

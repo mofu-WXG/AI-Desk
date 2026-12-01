@@ -1,3 +1,4 @@
+import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { startServer } from "./server.js";
 
 try {
@@ -9,6 +10,7 @@ try {
     port,
     storePath: process.env.AI_DESK_STORE,
     watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
+    metricsProvider: createMacHostMetricsProvider(),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN,
   });
   const address = app.server.address();
