@@ -48,7 +48,9 @@ export function parseMacVmStatPages(output: string): MacVmStatPages | null {
 
 /**
  * Converts parsed `vm_stat` pages into a memory metric using
- * `available = free + inactive + speculative + purgeable`.
+ * `available = free + inactive + speculative + purgeable` (note: on XNU,
+ * `speculative` is already accounted for inside `free_count`, a ~0.3% overlap
+ * on 16 GiB macOS hosts, kept here to match the V0.5 estimation contract).
  *
  * Returns `null` when there is no usable data (bad `totalBytes`, no available
  * counters at all, or a bad page size).

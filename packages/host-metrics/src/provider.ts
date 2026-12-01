@@ -51,12 +51,47 @@ function nullMemoryMetric(reason: string): HostMemoryMetric {
   return { usedBytes: null, totalBytes: null, usedPercent: null, sampledAt: null, reason };
 }
 
+const DEFAULT_IO_TIMEOUT_MS = 2_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, onTimeout?: () => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        onTimeout?.();
+      } catch {
+        // Ignore cleanup failures during forced timeout.
+      }
+      reject(new Error("sample_timeout"));
+    }, timeoutMs);
+    timer.unref();
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 function defaultReadVmStat(): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
+  let child: ReturnType<typeof execFile> | undefined;
+  const execPromise = new Promise<string>((resolve, reject) => {
+    child = execFile(
       "/usr/bin/vm_stat",
       [],
-      { encoding: "utf8", timeout: 2_000, maxBuffer: 1024 * 1024 },
+      { encoding: "utf8", timeout: DEFAULT_IO_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 },
       (error, stdout) => {
         if (error) {
           reject(error);
@@ -66,10 +101,13 @@ function defaultReadVmStat(): Promise<string> {
       },
     );
   });
+  return withTimeout(execPromise, DEFAULT_IO_TIMEOUT_MS, () => {
+    child?.kill("SIGKILL");
+  });
 }
 
 async function defaultReadStatfs(volume: string): Promise<StatfsLike> {
-  const stats = await fsPromises.statfs(volume);
+  const stats = await withTimeout(fsPromises.statfs(volume), DEFAULT_IO_TIMEOUT_MS);
   return { blocks: stats.blocks, bsize: stats.bsize, bavail: stats.bavail };
 }
 
@@ -194,6 +232,7 @@ class MacHostMetricsProvider implements HostMetricsProvider {
       let cpu: HostCpuMetric;
       try {
         const source = await this.readCpus();
+        if (!this.running || generation !== this.generation) return;
         const next = snapshotCpuTicks(source);
         const previous = this.previousCpuTicks;
         this.previousCpuTicks = next;
@@ -208,16 +247,19 @@ class MacHostMetricsProvider implements HostMetricsProvider {
               : { percent, sampledAt };
         }
       } catch {
+        if (!this.running || generation !== this.generation) return;
         cpu = { percent: null, sampledAt: null, reason: hostMetricReasons.sampleFailed };
       }
 
       let memory: HostMemoryMetric;
       try {
         const output = await this.readVmStat();
+        if (!this.running || generation !== this.generation) return;
         memory =
           parseMacVmStat(output, readOsTotalMemory(), sampledAt) ??
           nullMemoryMetric(hostMetricReasons.parseFailed);
       } catch {
+        if (!this.running || generation !== this.generation) return;
         memory = nullMemoryMetric(hostMetricReasons.sampleFailed);
       }
 
@@ -235,8 +277,10 @@ class MacHostMetricsProvider implements HostMetricsProvider {
       let disk: HostDiskMetric;
       try {
         const stats = await this.readStatfs(this.diskVolume);
+        if (!this.running || generation !== this.generation) return;
         disk = computeDiskMetric(this.diskVolume, stats, this.isoNow());
       } catch {
+        if (!this.running || generation !== this.generation) return;
         disk = unavailableDiskMetric(this.diskVolume);
       }
 

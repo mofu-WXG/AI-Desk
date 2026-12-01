@@ -12,10 +12,21 @@ export interface StatfsLike {
   bavail: number | bigint;
 }
 
-function toFiniteBytes(value: number | bigint): number | null {
-  const numeric = typeof value === "bigint" ? Number(value) : value;
-  if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0) return null;
-  return numeric;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function multiplySafeBytes(count: number | bigint, blockSize: number | bigint): number | null {
+  if (typeof count === "bigint" || typeof blockSize === "bigint") {
+    const a = typeof count === "bigint" ? count : Number.isSafeInteger(count) ? BigInt(count) : null;
+    const b = typeof blockSize === "bigint" ? blockSize : Number.isSafeInteger(blockSize) ? BigInt(blockSize) : null;
+    if (a === null || b === null || a < 0n || b < 0n) return null;
+    const product = a * b;
+    if (product > MAX_SAFE_BIGINT) return null;
+    return Number(product);
+  }
+  if (!Number.isFinite(count) || !Number.isFinite(blockSize) || count < 0 || blockSize < 0) return null;
+  const product = count * blockSize;
+  if (!Number.isFinite(product) || product > Number.MAX_SAFE_INTEGER) return null;
+  return product;
 }
 
 export function unavailableDiskMetric(
@@ -37,8 +48,8 @@ export function unavailableDiskMetric(
  *
  * `total = blocks * bsize`, `available = bavail * bsize`,
  * `used = max(0, total - available)`. Any unreachable volume, non-finite
- * counter or empty volume yields the safe `volume_unavailable` shape with
- * `null` values (rendered as `—` by the UI).
+ * counter, safe-integer overflow or empty volume yields the safe
+ * `volume_unavailable` shape with `null` values (rendered as `—` by the UI).
  */
 export function computeDiskMetric(
   volume: string,
@@ -48,15 +59,11 @@ export function computeDiskMetric(
   if (!statfsResult) return unavailableDiskMetric(volume);
   if (typeof volume !== "string" || volume.length === 0) return unavailableDiskMetric(volume);
 
-  const blocks = toFiniteBytes(statfsResult.blocks);
-  const bsize = toFiniteBytes(statfsResult.bsize);
-  const bavail = toFiniteBytes(statfsResult.bavail);
-  if (blocks === null || bsize === null || bavail === null) return unavailableDiskMetric(volume);
-
-  const totalBytes = blocks * bsize;
-  const availableBytes = bavail * bsize;
-  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return unavailableDiskMetric(volume);
-  if (!Number.isFinite(availableBytes)) return unavailableDiskMetric(volume);
+  const totalBytes = multiplySafeBytes(statfsResult.blocks, statfsResult.bsize);
+  const availableBytes = multiplySafeBytes(statfsResult.bavail, statfsResult.bsize);
+  if (totalBytes === null || availableBytes === null || totalBytes <= 0) {
+    return unavailableDiskMetric(volume);
+  }
 
   const usedBytes = Math.min(totalBytes, Math.max(0, totalBytes - availableBytes));
   const usedPercent = clampPercent((usedBytes / totalBytes) * 100);

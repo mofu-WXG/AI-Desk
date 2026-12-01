@@ -75,6 +75,23 @@ test("degrades to volume_unavailable for a missing result or empty volume", () =
   assertUnavailable(computeDiskMetric("", { blocks: 10, bsize: 512, bavail: 5 }, sampledAt));
 });
 
+test("degrades to volume_unavailable for bigint products exceeding MAX_SAFE_INTEGER", () => {
+  assertUnavailable(
+    computeDiskMetric(
+      "/System/Volumes/Data",
+      { blocks: BigInt(Number.MAX_SAFE_INTEGER), bsize: 4096n, bavail: 1n },
+      sampledAt,
+    ),
+  );
+  assertUnavailable(
+    computeDiskMetric(
+      "/System/Volumes/Data",
+      { blocks: -1n, bsize: 4096n, bavail: 0n },
+      sampledAt,
+    ),
+  );
+});
+
 test("unavailableDiskMetric uses a fixed safe reason code", () => {
   const metric = unavailableDiskMetric("/System/Volumes/Data");
   assertUnavailable(metric);

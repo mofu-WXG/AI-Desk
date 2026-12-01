@@ -315,6 +315,55 @@ test("an in-flight sample is discarded when stop() runs", async () => {
   assert.equal(snapshot.cpu.reason, hostMetricReasons.warmingUp);
 });
 
+test("in-flight CPU read from a stopped generation does not poison the next start() baseline", async () => {
+  let callIndex = 0;
+  let resolveFirst;
+  let resolveSecond;
+  const cpuMemoryUpdates = [];
+
+  const provider = createMacHostMetricsProvider({
+    cpuMemoryIntervalMs: 5000,
+    diskIntervalMs: 5000,
+    readCpus: () => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveSecond = resolve;
+      });
+    },
+    readVmStat: () => VM_STAT_SAMPLE,
+    readStatfs: () => new Promise(() => {}),
+  });
+
+  provider.onUpdate((snapshot) => {
+    cpuMemoryUpdates.push(snapshot.cpu);
+  });
+
+  provider.start();
+  await waitFor(() => typeof resolveFirst === "function", { label: "first generation CPU read" });
+  provider.stop();
+
+  provider.start();
+  await waitFor(() => typeof resolveSecond === "function", { label: "second generation CPU read" });
+
+  // Resolve the stale generation first with huge tick counters; it must not set previousCpuTicks.
+  resolveFirst(cpuTicks(1000, 1000));
+  await sleep(20);
+  assert.equal(cpuMemoryUpdates.length, 0);
+
+  // Now resolve the active generation's first read; it must still report warming_up.
+  resolveSecond(cpuTicks(10, 90));
+  await waitFor(() => cpuMemoryUpdates.length >= 1, { label: "second generation first update" });
+  provider.stop();
+
+  assert.equal(cpuMemoryUpdates[0].percent, null);
+  assert.equal(cpuMemoryUpdates[0].reason, hostMetricReasons.warmingUp);
+});
+
 test("onUpdate returns an unsubscribe function and isolates faulty listeners", async () => {
   let goodCalls = 0;
   let badCalls = 0;
