@@ -7,13 +7,13 @@
 
 ## 1. 一期目标与硬性验收边界
 
-- **目标主机**：Mac mini M4（macOS），单进程核心服务（Node.js + Fastify + `better-sqlite3` + `EventEmitter`）。
-- **展示终端**：WOKYIS M5 5 英寸副屏（参考逻辑画布 `800 × 480`，真实分辨率/缩放由 W1 实机勘验回写）。
+- **目标主机**：Mac mini M4（`Mac16,10`，16 GB RAM，macOS 26.2），单进程核心服务（Node.js + Fastify + `better-sqlite3` + `EventEmitter`）。
+- **展示终端**：WOKYIS M5 5 英寸副屏（W1 实测原生分辨率 **`1280 × 720 @ 60Hz`（16:9）**，`Mirror: Off`；原设计参考画布为 `800 × 480`，W3 副屏 UI 以实机 `1280 × 720` 与 5 英寸远距可读性为主验收基准）。
 - **核心能力（仅限 V0.5 范围）**：
   1. 单一已核验研发真源的只读观测（W1 从 T3 Code / Codex / Orca 中择一）；
-  2. Mac mini 本地主机指标采样（CPU / 内存 / 磁盘）；
+  2. Mac mini 本地主机指标采样（CPU / 内存 / 磁盘；实机 APFS 数据卷 228 GiB，需统一 `/System/Volumes/Data` 占用口径）；
   3. SQLite 事务落库 + 进程内实时事件推送至 `/desk`（无触控副屏）与 `/console`（桌面历史/健康/诊断）；
-  4. SQLite `outbox` 异步投递至单一已授权手机推送通道（Bark / 飞书 / Telegram 三选一）。
+  4. SQLite `outbox` 异步投递至唯一已授权手机推送通道：**飞书群自定义机器人 Webhook + HMAC-SHA256 签名校验**（Webhook URL 与签名密钥仅存 macOS Keychain；该通道无服务端业务幂等去重键，`uncertain` 态严禁自动重发）。
 - **唯一硬性验收判据**：真实研发任务进入终态（`T0`）至副屏渲染（`T2`）与手机锁屏可见（`T4`），满足 **`T4 - T0 ≤ 5.0 秒`**，且项目、运行号、终态准确、无重复、可恢复。
 - **不在一期范围内**：多平台并行接入、手机审批/回写操作、Home Assistant、摄像头、Windows 电源、语音与 Obsidian 备忘。
 
