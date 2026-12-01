@@ -10,7 +10,7 @@
 
 | 周次 | 重点目标 | 状态 | 负责人 / 主力角色 |
 | --- | --- | --- | --- |
-| W0（当前） | 方案导入、T3 Code 多模型与 Worktree 配置、`AGENTS.md` / `SPEC.md` / `TASKS.md` 与 GitHub 建仓同步 | 进行中（待推送与确认） | 主控（Gemini 4 Neon）+ 项目负责人 |
+| W0（当前） | 方案导入、T3 Code 多模型与 Worktree 配置、`AGENTS.md` / `SPEC.md` / `TASKS.md` 与 GitHub 建仓同步 | 已完成（待确认启动 W1） | 主控（Gemini 4 Neon）+ 项目负责人 |
 | W1 | 真源勘验（T3 Code / Codex / Orca 三选一）、最小只读探针、WOKYIS M5 与外接麦克风验机、选定单一手机通道 | 待确认启动 | Codex 6.2 + 项目负责人（实机） |
 | W2 | 工程骨架、Fastify 单进程、SQLite 4 表事务与游标续读、归一化状态机、主机指标与健康检查 | 待启动 | Codex 6.2 + DeepSeek Flash + Grok 4.7 审查 |
 | W3 | `/desk`（800×480 副屏、三态像素形象、断线/过期态）与 `/console`（历史/健康/诊断）联调与视觉验收 | 待启动 | Gemini 4 Neon + Grok 4.7 审查 |
@@ -24,8 +24,8 @@
 - [x] 核对本机 T3 Code 多模型能力（Neon / Codex 6.2 / Grok 4.7 / OpenCode DeepSeek）
 - [x] 完成 T3 Code 项目级（`AI-DESK`）与环境级配置（默认主控、worktree 模式、performance 档位、Conventional Commits、Saved Scripts）
 - [x] 建立 `AGENTS.md`（含 3 次失败自动升级机制）、`SPEC.md`、`TASKS.md` 与 `.gitignore`
-- [ ] 完成 `gh auth login` 浏览器授权并推送首批提交到 `https://github.com/mofu-WXG/AI-Desk.git`
-- [ ] 开启 `AI-DESK` 项目 `autoPull`
+- [x] 完成 `gh auth login` 浏览器授权并推送首批提交到 `https://github.com/mofu-WXG/AI-Desk.git`
+- [x] 开启 `AI-DESK` 项目 `autoPull`
 - [ ] 项目负责人确认启动 W1 正式开发
 
 ---
@@ -59,7 +59,7 @@
 ## 5. 决策记录、阻塞项与模型升级日志
 
 ### 当前阻塞 / 待确认
-- **B-01（GitHub 授权）**：`gh` 安装完成后需你在本机完成一次浏览器授权（用 Google 账号登录 GitHub 确认），方可推送 `main`。
+- **待确认启动 W1**：W0 全部筹备项与 GitHub 首批同步已完成，等待项目负责人确认后正式启动 `W1-01`～`W1-05`。
 
 ### 模型升级日志（按 `AGENTS.md` 4.2 登记）
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |
