@@ -649,12 +649,19 @@ exit 5
   assert.notEqual(res2.status, 0, "print 异常失败必须返回非零");
   assert.ok(existsSync(plistPath), "print 异常失败不得删除 plist");
 
-  // print 成功但 bootout 返回 113 时，安装与卸载（含 --all）都必须立即中止且保持全部原 plist 完整
+  // print 成功但 bootout 返回 113 时，安装与卸载（含 --all）都必须立即中止且不触碰后续 shell
   const shellPlistPath = path.join(launchAgentsDir, "com.ai-desk.shell.plist");
+  const launchctlLog = path.join(base, "launchctl.log");
   writeFileSync(shellPlistPath, "<plist-shell/>");
   writeFileSync(
     bootoutFailStub,
     `#!/bin/sh
+echo "$*" >> ${JSON.stringify(launchctlLog)}
+case "$2" in
+  *com.ai-desk.shell)
+    exit 0
+    ;;
+esac
 if [ "$1" = "print" ]; then echo "state = running"; exit 0; fi
 if [ "$1" = "bootout" ]; then echo "Could not find service" >&2; exit 113; fi
 exit 1
@@ -664,6 +671,7 @@ exit 1
   assert.notEqual(res3.status, 0, "print 成功后 bootout 返回 113 必须返回非零");
   assert.equal(readFileSync(plistPath, "utf8"), "<plist/>", "不得删除或修改原 server plist");
   assert.equal(readFileSync(shellPlistPath, "utf8"), "<plist-shell/>", "首个失败后应立即中止，不得触碰后续 shell plist");
+  assert.doesNotMatch(readFileSync(launchctlLog, "utf8"), /com\.ai-desk\.shell/, "首个失败后不得继续查询或卸载 shell");
 
   const { repo } = makeHealthyFixture();
   const fakeHome = tempDir("install-bootout-113");
@@ -684,11 +692,12 @@ test("回归 P0-2：--dry-run --out-dir 禁止直接、通过符号链接、未�
   writeFileSync(existing, "ORIGINAL_PLIST");
   const linkDir = path.join(fakeHome, "la-symlink");
   symlinkSync(realLa, linkDir);
-  // 故意用字符串拼接保留字面 not-created-yet/.. 传给脚本本身
+  // 故意用字符串拼接保留字面 not-created-yet/.. 传给脚本本身，并同时覆盖 LF 与 CR
   const traversalDir = `${fakeHome}/not-created-yet/../Library/LaunchAgents`;
-  const newlineDir = `${fakeHome}/safe-out\nignored`;
+  const lfDir = `${fakeHome}/safe-out\nignored`;
+  const crDir = `${fakeHome}/safe-out\rignored`;
 
-  for (const outDir of [realLa, linkDir, traversalDir, newlineDir]) {
+  for (const outDir of [realLa, linkDir, traversalDir, lfDir, crDir]) {
     const res = run(
       INSTALL,
       ["--dry-run", "--out-dir", outDir, "--data-dir", path.join(fakeHome, "data")],
