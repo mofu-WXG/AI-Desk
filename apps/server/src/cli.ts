@@ -2,6 +2,8 @@ import { fileURLToPath } from "node:url";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { startServer } from "./server.js";
 
+const defaultUiDist = fileURLToPath(new URL("../../ui/dist", import.meta.url));
+
 try {
   const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
   if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
@@ -13,7 +15,7 @@ try {
     watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
     metricsProvider: createMacHostMetricsProvider(),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN,
-    uiDistDir: process.env.AI_DESK_UI_DIST ?? fileURLToPath(new URL("../../ui/dist", import.meta.url)),
+    uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();
   if (address && typeof address !== "string") {

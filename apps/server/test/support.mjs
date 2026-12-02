@@ -27,6 +27,7 @@ export function setup(test) {
     async start(options = {}) {
       const app = await startServer({
         storePath, port: 0, watcherOptions: { databasePath: sourcePath, pollMs: 10 },
+        feishuCredentialProvider: { async read() { return null; } },
         timing: { heartbeatMs: 25 }, ...options,
       });
       resources.push(() => app.close());
