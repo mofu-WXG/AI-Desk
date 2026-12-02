@@ -16,7 +16,9 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var panelModeTask: Task<Void, Never>?
 
     var panelMode: DeskPanelMode { selectedPanelMode ?? .automatic }
-    var canSwitchPanel: Bool { navigation == nil && !webView.isHidden }
+    var canSwitchPanel: Bool {
+        navigation == nil && !webView.isHidden && configuration.origin.allowsNavigation(to: webView.url)
+    }
 
     init(configuration: ShellConfiguration) {
         self.configuration = configuration
@@ -70,6 +72,12 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func switchToNextPanel() {
+        panelModeTask?.cancel()
+        if let current = selectedPanelMode, case .locked = current {
+            selectedPanelMode = current.afterSteppingNext()
+            applyPanelMode()
+            return
+        }
         guard canSwitchPanel else { return }
         webView.evaluateJavaScript(DeskPanelCommand.next.javaScript, completionHandler: nil)
     }
@@ -81,7 +89,7 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
         panelModeTask = Task { [weak self] in
             // The page can register its bridge after WebKit finishes navigation.
             for _ in 0..<30 {
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.canSwitchPanel else { return }
                 guard let applied = try? await self.webView.evaluateJavaScript(script) as? Bool,
                       !applied else { return }
                 try? await Task.sleep(for: .milliseconds(100))

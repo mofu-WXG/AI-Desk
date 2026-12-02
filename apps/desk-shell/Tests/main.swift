@@ -101,17 +101,23 @@ expect(DeskRightPanel.allCases.map(\.rawValue) == ["host_metrics", "model_usage"
 expect(DeskRightPanel(rawValue: "smart_home") == nil, "rejects unlisted panel IDs")
 expect(DeskRightPanel(rawValue: "host_metrics\"); control.next(); //") == nil, "rejects script fragments as panel IDs")
 
-let panelScripts: [(DeskPanelCommand, String)] = [
-    (.setMode(.automatic), "control.setAutoRotate(true);"),
-    (.setMode(.locked(.hostMetrics)), "control.setPanel(\"host_metrics\"); control.setAutoRotate(false);"),
-    (.setMode(.locked(.modelUsage)), "control.setPanel(\"model_usage\"); control.setAutoRotate(false);"),
-    (.next, "control.next();"),
+expect(DeskRightPanel.hostMetrics.next == .modelUsage, "steps from host metrics to model usage")
+expect(DeskRightPanel.modelUsage.next == .hostMetrics, "wraps from model usage back to host metrics")
+expect(DeskPanelMode.automatic.afterSteppingNext() == .automatic, "automatic mode remains automatic on next")
+expect(DeskPanelMode.locked(.hostMetrics).afterSteppingNext() == .locked(.modelUsage), "locked mode updates locked panel on next")
+expect(DeskPanelMode.locked(.modelUsage).afterSteppingNext() == .locked(.hostMetrics), "locked mode wraps on next")
+
+let panelScripts: [(DeskPanelCommand, String, String)] = [
+    (.setMode(.automatic), "typeof control.setAutoRotate === \"function\"", "control.setAutoRotate(true);"),
+    (.setMode(.locked(.hostMetrics)), "typeof control.setPanel === \"function\" && typeof control.setAutoRotate === \"function\"", "control.setPanel(\"host_metrics\"); control.setAutoRotate(false);"),
+    (.setMode(.locked(.modelUsage)), "typeof control.setPanel === \"function\" && typeof control.setAutoRotate === \"function\"", "control.setPanel(\"model_usage\"); control.setAutoRotate(false);"),
+    (.next, "typeof control.next === \"function\"", "control.next();"),
 ]
-for (command, action) in panelScripts {
+for (command, guardExpr, action) in panelScripts {
     expect(command.javaScript == """
     (() => {
         const control = window.__aiDeskPanelControl;
-        if (!control) return false;
+        if (!control || !(\(guardExpr))) return false;
         \(action)
         return true;
     })()
