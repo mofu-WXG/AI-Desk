@@ -188,11 +188,12 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             </div>
           </section>
 
-          {/* Switchable Right Panel Deck (Host Metrics / Model Usage & Quotas / Reserved V1.0 Smart Home) */}
+          {/* Switchable Right Panel Deck (Host Metrics / Model Usage & Quotas / Smart Home) */}
           <RightPanelDeck
             metrics={metrics}
             cpuHistory={state.cpuHistory}
             modelUsage={snapshot?.modelUsage}
+            home={snapshot?.home}
             nowMs={nowMs}
           />
         </main>

@@ -1,13 +1,16 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
     "rootDir": ".",
     "outDir": "dist-test",
     "declaration": false,
     "sourceMap": false
   },
   "include": [
+    "src/lib/api.ts",
     "src/lib/format.ts",
+    "src/lib/smart-home.ts",
     "src/lib/client-state.ts",
     "src/lib/model-brand.ts",
     "src/lib/panel-deck.ts"
