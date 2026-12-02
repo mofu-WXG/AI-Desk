@@ -1,0 +1,145 @@
+import Foundation
+
+struct LoopbackOrigin: Equatable {
+    let host: String
+    let port: Int
+
+    private init?(components: URLComponents, requireExplicitPort: Bool) {
+        guard components.scheme?.lowercased() == "http",
+              let host = components.percentEncodedHost?.lowercased(),
+              host == "127.0.0.1" || host == "localhost",
+              components.user == nil, components.password == nil,
+              !requireExplicitPort || components.port != nil else {
+            return nil
+        }
+        let port = components.port ?? 80
+        guard (1...65_535).contains(port) else { return nil }
+        self.host = host
+        self.port = port
+    }
+
+    static func target(from value: String) -> (url: URL, origin: Self)? {
+        guard let components = URLComponents(string: value, encodingInvalidCharacters: false),
+              let origin = Self(components: components, requireExplicitPort: true),
+              let url = components.url else { return nil }
+        return (url, origin)
+    }
+
+    func allowsNavigation(to url: URL?) -> Bool {
+        guard let url, let components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            return false
+        }
+        return Self(components: components, requireExplicitPort: false) == self
+    }
+}
+
+struct ShellConfiguration {
+    static let defaultURL = "http://127.0.0.1:4170/desk"
+    static let defaultDisplayName = "Wokyis"
+
+    let targetURL: URL
+    let origin: LoopbackOrigin
+    let displayName: String
+    let kiosk: Bool
+    let checkOnly: Bool
+
+    var consoleURL: URL {
+        URL(string: "/console", relativeTo: targetURL)!.absoluteURL
+    }
+
+    enum Error: Swift.Error, CustomStringConvertible {
+        case invalidOption
+        case missingValue(String)
+        case invalidURL
+        case invalidDisplay
+
+        var description: String {
+            switch self {
+            case .invalidOption:
+                "不支持的参数。可用参数为 --url、--display、--kiosk、--fullscreen、--check-config。"
+            case .missingValue(let option):
+                "\(option) 需要一个值。"
+            case .invalidURL:
+                "URL 必须使用 http://127.0.0.1:<port>/ 或 http://localhost:<port>/。"
+            case .invalidDisplay:
+                "目标屏幕名称不能为空。"
+            }
+        }
+    }
+
+    init(arguments: [String], environment: [String: String]) throws {
+        var urlValue = environment["AI_DESK_URL"] ?? Self.defaultURL
+        var displayName = environment["AI_DESK_DISPLAY_NAME"] ?? Self.defaultDisplayName
+        var kiosk = false
+        var checkOnly = false
+        var arguments = arguments.makeIterator()
+
+        while let option = arguments.next() {
+            switch option {
+            case "--url", "--display":
+                guard let value = arguments.next(), !value.hasPrefix("--") else {
+                    throw Error.missingValue(option)
+                }
+                if option == "--url" {
+                    urlValue = value
+                } else {
+                    displayName = value
+                }
+            case "--kiosk", "--fullscreen":
+                kiosk = true
+            case "--check-config":
+                checkOnly = true
+            default:
+                throw Error.invalidOption
+            }
+        }
+
+        guard let target = LoopbackOrigin.target(from: urlValue) else { throw Error.invalidURL }
+        displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !displayName.isEmpty else { throw Error.invalidDisplay }
+
+        self.targetURL = target.url
+        self.origin = target.origin
+        self.displayName = displayName
+        self.kiosk = kiosk
+        self.checkOnly = checkOnly
+    }
+}
+
+struct DeskDisplay {
+    let id: UInt32
+    let name: String
+    let isPrimary: Bool
+}
+
+enum DeskPlacement {
+    static func select(from displays: [DeskDisplay], matching name: String, preferredID: UInt32? = nil) -> DeskDisplay? {
+        if let preferredID, let preferred = displays.first(where: { $0.id == preferredID }) {
+            return preferred
+        }
+        let matches = displays.filter { $0.name.localizedCaseInsensitiveContains(name) }
+        return matches.first { !$0.isPrimary }
+            ?? matches.first
+            ?? displays.first { !$0.isPrimary }
+            ?? displays.first
+    }
+
+    static func defaultsToFullScreen(on display: DeskDisplay, screenCount: Int, kiosk: Bool) -> Bool {
+        kiosk || (screenCount > 1 && !display.isPrimary)
+    }
+}
+
+struct ReconnectBackoff {
+    private static let maximumDelay = 30
+    private var delay = 2
+
+    mutating func nextDelay() -> Int {
+        let currentDelay = delay
+        delay = min(delay * 2, Self.maximumDelay)
+        return currentDelay
+    }
+
+    mutating func reset() {
+        self = Self()
+    }
+}

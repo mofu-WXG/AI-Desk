@@ -1,0 +1,321 @@
+import AppKit
+import IOKit.pwr_mgt
+
+private final class DeskWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+}
+
+private struct ConnectedDisplay {
+    let screen: NSScreen
+    let description: DeskDisplay
+
+    static var all: [Self] {
+        // AppKit lists the primary display first.
+        NSScreen.screens.enumerated().compactMap { index, screen in
+            let screenNumber = NSDeviceDescriptionKey("NSScreenNumber")
+            guard let id = screen.deviceDescription[screenNumber] as? NSNumber else { return nil }
+            return Self(
+                screen: screen,
+                description: DeskDisplay(id: id.uint32Value, name: screen.localizedName, isPrimary: index == 0)
+            )
+        }
+    }
+
+    var menuTitle: String {
+        let pixels = screen.convertRectToBacking(screen.frame).size
+        return "\(description.name) (\(Int(pixels.width.rounded()))×\(Int(pixels.height.rounded())))"
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+    private static let windowStyle: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable]
+
+    private enum WindowPreference {
+        case automatic
+        case windowed
+        case fullScreen(on: UInt32)
+    }
+
+    private let configuration: ShellConfiguration
+    private let page: DeskPage
+    private let window: DeskWindow
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let statusMenu = NSMenu()
+    private let displayMenu = NSMenu()
+    private let visibilityItem = NSMenuItem()
+    private let fullScreenItem = NSMenuItem()
+    private let preventSleepItem = NSMenuItem()
+    private var keyMonitor: Any?
+
+    private var preferredDisplayID: UInt32?
+    private var selectedDisplayID: UInt32?
+    private var windowPreference = WindowPreference.automatic
+    private var isFullScreen = false
+    private var wantsWindowVisible = true
+    private var sleepAssertion: IOPMAssertionID?
+
+    init(configuration: ShellConfiguration) {
+        self.configuration = configuration
+        page = DeskPage(configuration: configuration)
+        window = DeskWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
+            styleMask: Self.windowStyle,
+            backing: .buffered,
+            defer: true
+        )
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        window.title = "AI Desk 副屏"
+        window.backgroundColor = DeskPage.background
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = page.view
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        window.standardWindowButton(.zoomButton)?.isHidden = true
+
+        installMenu()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if event.keyCode == 53, modifiers.isEmpty, self.isFullScreen {
+                self.windowPreference = .windowed
+                self.placeWindow()
+                return nil
+            }
+            if modifiers == .command {
+                switch event.charactersIgnoringModifiers?.lowercased() {
+                case "r":
+                    self.reloadPage()
+                    return nil
+                case "q":
+                    self.quit()
+                    return nil
+                default:
+                    break
+                }
+            }
+            return event
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(woke),
+            name: NSWorkspace.didWakeNotification, object: nil
+        )
+        placeWindow()
+        page.reload()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let sleepAssertion {
+            IOPMAssertionRelease(sleepAssertion)
+        }
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        wantsWindowVisible = false
+        window.orderOut(nil)
+        return false
+    }
+
+    private func placeWindow() {
+        let displays = ConnectedDisplay.all
+        guard let selected = DeskPlacement.select(
+            from: displays.map(\.description),
+            matching: configuration.displayName,
+            preferredID: preferredDisplayID
+        ), let display = displays.first(where: { $0.description.id == selected.id }) else {
+            selectedDisplayID = nil
+            window.orderOut(nil)
+            return
+        }
+
+        let fullScreen: Bool
+        switch windowPreference {
+        case .windowed:
+            fullScreen = false
+        case .fullScreen(let id) where id == selected.id:
+            fullScreen = true
+        default:
+            fullScreen = DeskPlacement.defaultsToFullScreen(
+                on: selected, screenCount: displays.count, kiosk: configuration.kiosk
+            )
+        }
+
+        let movedToNewDisplay = selectedDisplayID != selected.id
+        let modeChanged = isFullScreen != fullScreen
+        selectedDisplayID = selected.id
+        isFullScreen = fullScreen
+
+        if fullScreen {
+            window.styleMask = .borderless
+            window.level = .floating
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.setFrame(display.screen.frame, display: true)
+        } else {
+            window.styleMask = Self.windowStyle
+            window.standardWindowButton(.zoomButton)?.isHidden = true
+            window.level = .normal
+            window.collectionBehavior = [.fullScreenNone]
+            let available = display.screen.visibleFrame
+            if movedToNewDisplay || modeChanged || !available.contains(window.frame) {
+                window.setFrame(windowedFrame(in: available), display: true)
+            }
+        }
+        if wantsWindowVisible, !window.isMiniaturized, !window.isVisible {
+            window.orderFrontRegardless()
+        }
+    }
+
+    private func windowedFrame(in available: NSRect) -> NSRect {
+        let aspectRatio = 16.0 / 9.0
+        let titleBarHeight = window.frameRect(forContentRect: .zero).height
+        let width = min(1280, available.width, max(1, available.height - titleBarHeight) * aspectRatio)
+        let height = width / aspectRatio + titleBarHeight
+        return NSRect(x: available.midX - width / 2, y: available.midY - height / 2, width: width, height: height)
+    }
+
+    private func installMenu() {
+        statusItem.button?.image = NSImage(systemSymbolName: "display", accessibilityDescription: "AI Desk 副屏")
+        statusItem.button?.toolTip = "AI Desk 副屏"
+        statusMenu.delegate = self
+        displayMenu.delegate = self
+        statusMenu.autoenablesItems = false
+        displayMenu.autoenablesItems = false
+
+        configure(visibilityItem, title: "显示 / 隐藏副屏", action: #selector(toggleVisibility))
+        configure(fullScreenItem, title: "切换无边框全屏", action: #selector(toggleFullScreen))
+        configure(preventSleepItem, title: "防止显示器休眠", action: #selector(togglePreventSleep))
+        let displayItem = NSMenuItem(title: "切换目标屏幕", action: nil, keyEquivalent: "")
+        displayItem.submenu = displayMenu
+
+        statusMenu.addItem(visibilityItem)
+        statusMenu.addItem(fullScreenItem)
+        statusMenu.addItem(displayItem)
+        statusMenu.addItem(.separator())
+        statusMenu.addItem(menuItem("重新加载 (/desk)", action: #selector(reloadPage), key: "r"))
+        statusMenu.addItem(menuItem("在浏览器打开控制台 (/console)", action: #selector(openConsole)))
+        statusMenu.addItem(preventSleepItem)
+        statusMenu.addItem(.separator())
+        statusMenu.addItem(menuItem("退出 AI Desk 副屏", action: #selector(quit), key: "q"))
+        statusItem.menu = statusMenu
+    }
+
+    private func configure(_ item: NSMenuItem, title: String, action: Selector) {
+        item.title = title
+        item.action = action
+        item.target = self
+    }
+
+    private func menuItem(_ title: String, action: Selector, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        visibilityItem.state = window.isVisible && !window.isMiniaturized ? .on : .off
+        fullScreenItem.state = isFullScreen ? .on : .off
+        fullScreenItem.isEnabled = selectedDisplayID != nil
+        preventSleepItem.state = sleepAssertion == nil ? .off : .on
+        refreshDisplayMenu()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === displayMenu {
+            refreshDisplayMenu()
+        }
+    }
+
+    private func refreshDisplayMenu() {
+        displayMenu.removeAllItems()
+        for display in ConnectedDisplay.all {
+            let item = menuItem(display.menuTitle, action: #selector(selectDisplay(_:)))
+            item.representedObject = NSNumber(value: display.description.id)
+            item.state = display.description.id == selectedDisplayID ? .on : .off
+            displayMenu.addItem(item)
+        }
+    }
+
+    @objc private func screensChanged() {
+        placeWindow()
+    }
+
+    @objc private func woke() {
+        placeWindow()
+        page.resumeAfterWake()
+    }
+
+    @objc private func toggleVisibility() {
+        if window.isVisible, !window.isMiniaturized {
+            wantsWindowVisible = false
+            window.orderOut(nil)
+        } else {
+            wantsWindowVisible = true
+            placeWindow()
+            if selectedDisplayID != nil {
+                if window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
+                NSApp.activate()
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    @objc private func toggleFullScreen() {
+        guard let selectedDisplayID else { return }
+        windowPreference = isFullScreen ? .windowed : .fullScreen(on: selectedDisplayID)
+        placeWindow()
+    }
+
+    @objc private func selectDisplay(_ item: NSMenuItem) {
+        preferredDisplayID = (item.representedObject as? NSNumber)?.uint32Value
+        if case .fullScreen = windowPreference, let preferredDisplayID {
+            windowPreference = .fullScreen(on: preferredDisplayID)
+        }
+        placeWindow()
+    }
+
+    @objc private func reloadPage() {
+        page.reload()
+    }
+
+    @objc private func openConsole() {
+        NSWorkspace.shared.open(configuration.consoleURL)
+    }
+
+    @objc private func togglePreventSleep() {
+        if let sleepAssertion {
+            if IOPMAssertionRelease(sleepAssertion) == kIOReturnSuccess {
+                self.sleepAssertion = nil
+            }
+        } else {
+            var assertion: IOPMAssertionID = 0
+            let result = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "AI Desk 副屏" as CFString,
+                &assertion
+            )
+            if result == kIOReturnSuccess {
+                sleepAssertion = assertion
+            }
+        }
+    }
+
+    @objc private func quit() {
+        NSApp.terminate(nil)
+    }
+}
