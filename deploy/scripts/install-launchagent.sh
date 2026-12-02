@@ -20,7 +20,9 @@ PORT="4170"
 DATA_DIR="${HOME}/.ai-desk"
 LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
 OUT_DIR=""
+OUT_DIR_SET=0
 SHELL_BIN=""
+SHELL_BIN_SET=0
 ALLOW_MISSING_SHELL=0
 
 usage() {
@@ -52,6 +54,7 @@ info() {
 
 abs_path() {
   local p="$1"
+  [[ -n "$p" ]] || die "路径参数不能为空"
   if [[ "$p" == "~" ]]; then
     p="$HOME"
   elif [[ "$p" == "~/"* ]]; then
@@ -60,6 +63,46 @@ abs_path() {
     p="$PWD/$p"
   fi
   printf '%s' "$p"
+}
+
+# 将绝对路径（即便末段尚未创建）解析为物理规范路径，用于拦截指向真实 LaunchAgents 的符号链接。
+canonical_path() {
+  local target="$1"
+  local current="$target"
+  local suffix=""
+  while [[ ! -e "$current" && ! -L "$current" && "$current" != "/" ]]; do
+    local base="${current##*/}"
+    local parent="${current%/*}"
+    [[ -z "$parent" ]] && parent="/"
+    if [[ -n "$base" ]]; then
+      suffix="/$base$suffix"
+    fi
+    current="$parent"
+  done
+  if [[ -d "$current" ]]; then
+    current="$(cd -P -- "$current" && pwd -P)"
+  elif [[ -e "$current" || -L "$current" ]]; then
+    local dir_part base_part
+    dir_part="$(dirname -- "$current")"
+    base_part="$(basename -- "$current")"
+    if [[ -d "$dir_part" ]]; then
+      dir_part="$(cd -P -- "$dir_part" && pwd -P)"
+    fi
+    if [[ "$dir_part" == "/" ]]; then
+      current="/$base_part"
+    else
+      current="$dir_part/$base_part"
+    fi
+  fi
+  local combined="${current%/}${suffix}"
+  [[ -z "$combined" ]] && combined="/"
+  printf '%s' "$combined"
+}
+
+is_same_or_subpath() {
+  local candidate="$1"
+  local base="$2"
+  [[ "$candidate" == "$base" || "$candidate" == "$base/"* ]]
 }
 
 xml_escape() {
@@ -72,22 +115,40 @@ xml_escape() {
   printf '%s' "$s"
 }
 
-# render_template <template> KEY=value...  （值须已做 XML 转义）
+# render_template <template> KEY=value...  （单遍扫描替换，绝不二次解释已插入的路径）
 render_template() {
   local template="$1"
   shift
-  local content
-  content="$(<"$template")"
+  local env_args=()
   local pair key value
   for pair in "$@"; do
     key="${pair%%=*}"
     value="${pair#*=}"
-    content="${content//__${key}__/$value}"
+    env_args+=("TPL_VAL_${key}=${value}")
   done
-  if printf '%s' "$content" | grep -Eq '__[A-Z][A-Z_]*__'; then
+  local rendered status=0
+  rendered="$(env "${env_args[@]}" awk '
+    {
+      line = $0
+      out = ""
+      while (match(line, /__[A-Z][A-Z_]*__/)) {
+        out = out substr(line, 1, RSTART - 1)
+        key = "TPL_VAL_" substr(line, RSTART + 2, RLENGTH - 4)
+        if (!(key in ENVIRON)) {
+          exit 3
+        }
+        out = out ENVIRON[key]
+        line = substr(line, RSTART + RLENGTH)
+      }
+      print out line
+    }
+  ' "$template")" || status=$?
+  if [[ "$status" -eq 3 ]]; then
     die "模板 $template 存在未替换的占位符"
+  elif [[ "$status" -ne 0 ]]; then
+    die "渲染模板 $template 失败（退出码 $status）"
   fi
-  printf '%s\n' "$content"
+  printf '%s\n' "$rendered"
 }
 
 # emit_plist <dest|""> <content> <label>
@@ -125,36 +186,44 @@ while [[ $# -gt 0 ]]; do
       PORT="${1#--port=}"
       ;;
     --data-dir)
-      [[ $# -ge 2 ]] || die "--data-dir 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--data-dir 需要非空取值"
       DATA_DIR="$2"
       shift
       ;;
     --data-dir=*)
       DATA_DIR="${1#--data-dir=}"
+      [[ -n "$DATA_DIR" ]] || die "--data-dir 需要非空取值"
       ;;
     --launch-agents-dir)
-      [[ $# -ge 2 ]] || die "--launch-agents-dir 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--launch-agents-dir 需要非空取值"
       LAUNCH_AGENTS_DIR="$2"
       shift
       ;;
     --launch-agents-dir=*)
       LAUNCH_AGENTS_DIR="${1#--launch-agents-dir=}"
+      [[ -n "$LAUNCH_AGENTS_DIR" ]] || die "--launch-agents-dir 需要非空取值"
       ;;
     --out-dir)
-      [[ $# -ge 2 ]] || die "--out-dir 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--out-dir 需要非空取值"
       OUT_DIR="$2"
+      OUT_DIR_SET=1
       shift
       ;;
     --out-dir=*)
       OUT_DIR="${1#--out-dir=}"
+      [[ -n "$OUT_DIR" ]] || die "--out-dir 需要非空取值"
+      OUT_DIR_SET=1
       ;;
     --shell-bin)
-      [[ $# -ge 2 ]] || die "--shell-bin 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--shell-bin 需要非空取值"
       SHELL_BIN="$2"
+      SHELL_BIN_SET=1
       shift
       ;;
     --shell-bin=*)
       SHELL_BIN="${1#--shell-bin=}"
+      [[ -n "$SHELL_BIN" ]] || die "--shell-bin 需要非空取值"
+      SHELL_BIN_SET=1
       ;;
     -h|--help)
       usage
@@ -187,14 +256,22 @@ PORT="$PORT_NUM"
 
 DATA_DIR="$(abs_path "$DATA_DIR")"
 LAUNCH_AGENTS_DIR="$(abs_path "$LAUNCH_AGENTS_DIR")"
-[[ -n "$OUT_DIR" ]] && OUT_DIR="$(abs_path "$OUT_DIR")"
-if [[ -z "$SHELL_BIN" ]]; then
+if [[ "$OUT_DIR_SET" -eq 1 ]]; then
+  OUT_DIR="$(abs_path "$OUT_DIR")"
+fi
+if [[ "$SHELL_BIN_SET" -eq 0 ]]; then
   SHELL_BIN="$REPO_ROOT/apps/desk-shell/dist/AI Desk.app/Contents/MacOS/AI Desk"
 fi
 SHELL_BIN="$(abs_path "$SHELL_BIN")"
 [[ "$DATA_DIR" != "/" ]] || die "数据目录不能是根目录"
 
-if [[ "$DRY_RUN" -eq 1 && -n "$OUT_DIR" ]]; then
+if [[ "$DRY_RUN" -eq 1 && "$OUT_DIR_SET" -eq 1 ]]; then
+  CANON_OUT="$(canonical_path "$OUT_DIR")"
+  CANON_TARGET_LA="$(canonical_path "$LAUNCH_AGENTS_DIR")"
+  CANON_HOME_LA="$(canonical_path "$HOME/Library/LaunchAgents")"
+  if is_same_or_subpath "$CANON_OUT" "$CANON_TARGET_LA" || is_same_or_subpath "$CANON_OUT" "$CANON_HOME_LA"; then
+    die "--dry-run --out-dir 不能指向 LaunchAgents 目录或其子目录"
+  fi
   mkdir -p "$OUT_DIR"
 fi
 
@@ -238,23 +315,42 @@ if [[ "$WITH_SHELL" -eq 1 ]]; then
     "HOME=$ES_HOME")"
 fi
 
+launchd_service_missing() {
+  local code="$1"
+  local msg="$2"
+  [[ "$code" -eq 113 ]] || printf '%s' "$msg" | grep -Eqi 'Could not find service|No such process'
+}
+
 install_agent() {
   local label="$1"
   local content="$2"
   local dest="$LAUNCH_AGENTS_DIR/$label.plist"
   local domain="gui/$(id -u)"
+  local print_out="" print_code=0 bootout_out="" bootout_code=0
+
+  print_out="$(launchctl print "$domain/$label" 2>&1)" || print_code=$?
+  if [[ "$print_code" -eq 0 ]]; then
+    bootout_out="$(launchctl bootout "$domain/$label" 2>&1)" || bootout_code=$?
+    if [[ "$bootout_code" -ne 0 ]] && ! launchd_service_missing "$bootout_code" "$bootout_out"; then
+      die "launchctl bootout $label 失败（退出码 $bootout_code），已中止更新以避免破坏运行中作业"
+    fi
+  elif ! launchd_service_missing "$print_code" "$print_out"; then
+    die "launchctl print $label 查询失败（退出码 $print_code），已中止安装"
+  fi
 
   emit_plist "$dest" "$content" "$label"
   info "已写入 $dest"
-  launchctl bootout "$domain/$label" >/dev/null 2>&1 || true
   if ! launchctl bootstrap "$domain" "$dest"; then
     die "launchctl bootstrap $label 失败（请检查 plist 与程序路径）"
+  fi
+  if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
+    die "launchctl bootstrap 后无法确认 ${label} 已注册（${domain}）"
   fi
   info "已加载 ${label}（${domain}）"
 }
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  if [[ -n "$OUT_DIR" ]]; then
+  if [[ "$OUT_DIR_SET" -eq 1 ]]; then
     emit_plist "$OUT_DIR/$LABEL_SERVER.plist" "$SERVER_CONTENT" "$LABEL_SERVER"
     printf '%s\n' "$OUT_DIR/$LABEL_SERVER.plist"
     if [[ "$WITH_SHELL" -eq 1 ]]; then
@@ -272,7 +368,10 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 if [[ ! -f "$REPO_ROOT/apps/server/dist/cli.js" ]]; then
-  info "警告: 未找到 $REPO_ROOT/apps/server/dist/cli.js，请先运行 pnpm build"
+  die "缺少服务端构建产物 $REPO_ROOT/apps/server/dist/cli.js（请先运行 pnpm -r build）"
+fi
+if [[ ! -f "$REPO_ROOT/apps/ui/dist/index.html" ]]; then
+  die "缺少前端构建产物 $REPO_ROOT/apps/ui/dist/index.html（请先运行 pnpm -r build）"
 fi
 
 if [[ "$WITH_SHELL" -eq 1 && ! -x "$SHELL_BIN" ]]; then
@@ -281,6 +380,13 @@ if [[ "$WITH_SHELL" -eq 1 && ! -x "$SHELL_BIN" ]]; then
   else
     die "副屏壳不可执行: ${SHELL_BIN}（先构建 apps/desk-shell，或加 --allow-missing-shell）"
   fi
+fi
+
+CANON_DATA="$(canonical_path "$DATA_DIR")"
+CANON_PWD="$(canonical_path "$PWD")"
+CANON_REPO="$(canonical_path "$REPO_ROOT")"
+if [[ "$CANON_DATA" == "$CANON_PWD" || "$CANON_DATA" == "$CANON_REPO" || "$CANON_DATA" == "$(canonical_path "$HOME")" ]]; then
+  die "数据目录不能直接指向 HOME、当前工作目录或仓库根目录"
 fi
 
 umask 077

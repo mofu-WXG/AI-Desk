@@ -41,6 +41,7 @@ info() {
 
 abs_path() {
   local p="$1"
+  [[ -n "$p" ]] || die "路径参数不能为空"
   if [[ "$p" == "~" ]]; then
     p="$HOME"
   elif [[ "$p" == "~/"* ]]; then
@@ -51,18 +52,25 @@ abs_path() {
   printf '%s' "$p"
 }
 
+launchd_service_missing() {
+  local code="$1"
+  local msg="$2"
+  [[ "$code" -eq 113 ]] || printf '%s' "$msg" | grep -Eqi 'Could not find service|No such process'
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --with-shell) WITH_SHELL=1 ;;
     --all) ALL=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --launch-agents-dir)
-      [[ $# -ge 2 ]] || die "--launch-agents-dir 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--launch-agents-dir 需要非空取值"
       LAUNCH_AGENTS_DIR="$2"
       shift
       ;;
     --launch-agents-dir=*)
       LAUNCH_AGENTS_DIR="${1#--launch-agents-dir=}"
+      [[ -n "$LAUNCH_AGENTS_DIR" ]] || die "--launch-agents-dir 需要非空取值"
       ;;
     -h|--help)
       usage
@@ -90,19 +98,32 @@ fi
 
 DOMAIN="gui/$(id -u)"
 
+FAILED=0
+
 uninstall_agent() {
   local label="$1"
   local plist="$LAUNCH_AGENTS_DIR/$label.plist"
+  local print_out="" print_code=0 bootout_out="" bootout_code=0
 
-  if launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
+  print_out="$(launchctl print "$DOMAIN/$label" 2>&1)" || print_code=$?
+  if [[ "$print_code" -eq 0 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       info "将执行: launchctl bootout $DOMAIN/$label"
     else
-      launchctl bootout "$DOMAIN/$label" >/dev/null 2>&1 || true
+      bootout_out="$(launchctl bootout "$DOMAIN/$label" 2>&1)" || bootout_code=$?
+      if [[ "$bootout_code" -ne 0 ]] && ! launchd_service_missing "$bootout_code" "$bootout_out"; then
+        info "错误: launchctl bootout $label 失败（退出码 $bootout_code），保留 $plist 以便排查"
+        FAILED=1
+        return
+      fi
       info "已 bootout $label"
     fi
-  else
+  elif launchd_service_missing "$print_code" "$print_out"; then
     info "未加载: ${label}（无需 bootout）"
+  else
+    info "错误: launchctl print $label 查询失败（退出码 $print_code），无法确认卸载状态，保留 $plist"
+    FAILED=1
+    return
   fi
 
   if [[ -f "$plist" ]]; then
@@ -124,4 +145,7 @@ done
 info "用户数据与 Keychain 凭据均未改动（数据库、日志、推送密钥保持原样）"
 if [[ "$DRY_RUN" -eq 1 ]]; then
   info "dry-run 完成：未修改 ${LAUNCH_AGENTS_DIR}，也未调用 launchctl bootout"
+fi
+if [[ "$FAILED" -ne 0 ]]; then
+  exit 1
 fi

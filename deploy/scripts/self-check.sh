@@ -55,6 +55,7 @@ fail() {
 
 abs_path() {
   local p="$1"
+  [[ -n "$p" ]] || die "路径参数不能为空"
   if [[ "$p" == "~" ]]; then
     p="$HOME"
   elif [[ "$p" == "~/"* ]]; then
@@ -80,28 +81,31 @@ while [[ $# -gt 0 ]]; do
       PORT="${1#--port=}"
       ;;
     --data-dir)
-      [[ $# -ge 2 ]] || die "--data-dir 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--data-dir 需要非空取值"
       DATA_DIR="$2"
       shift
       ;;
     --data-dir=*)
       DATA_DIR="${1#--data-dir=}"
+      [[ -n "$DATA_DIR" ]] || die "--data-dir 需要非空取值"
       ;;
     --source-db)
-      [[ $# -ge 2 ]] || die "--source-db 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--source-db 需要非空取值"
       SOURCE_DB="$2"
       shift
       ;;
     --source-db=*)
       SOURCE_DB="${1#--source-db=}"
+      [[ -n "$SOURCE_DB" ]] || die "--source-db 需要非空取值"
       ;;
     --repo-root)
-      [[ $# -ge 2 ]] || die "--repo-root 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--repo-root 需要非空取值"
       REPO_ROOT="$2"
       shift
       ;;
     --repo-root=*)
       REPO_ROOT="${1#--repo-root=}"
+      [[ -n "$REPO_ROOT" ]] || die "--repo-root 需要非空取值"
       ;;
     --skip-http) SKIP_HTTP=1 ;;
     -h|--help)
@@ -203,26 +207,76 @@ if [[ "$SKIP_HTTP" -eq 0 ]]; then
     fail "未找到 curl，无法检查健康接口"
   else
     base="http://127.0.0.1:$PORT"
-    body="$(curl -fsS --max-time 3 "$base/api/v1/health" 2>/dev/null || true)"
-    if [[ -z "$body" ]]; then
-      fail "健康接口无响应：$base/api/v1/health（服务未启动或端口不符）"
+    curl_code=0
+    body="$(curl -fsS --noproxy '*' --max-time 3 "$base/api/v1/health" 2>/dev/null)" || curl_code=$?
+    if [[ "$curl_code" -ne 0 || -z "$body" ]]; then
+      fail "健康接口无响应：$base/api/v1/health（退出码 ${curl_code}，服务未启动或端口不符）"
     else
-      if printf '%s' "$body" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);if(!j||typeof j.status!=="string"||typeof j.components!=="object"||j.components===null)process.exit(1);for(const k of ["server","storage","watcher"]){if(!j.components[k]||typeof j.components[k].status!=="string")process.exit(1)}})' 2>/dev/null; then
-        pass "健康接口返回预期 JSON（status + components.server/storage/watcher）"
+      validate_code=0
+      printf '%s' "$body" | node -e '
+        let s = "";
+        const statuses = new Set(["healthy", "stale", "offline", "degraded", "unknown"]);
+        const safeReason = /^[a-z0-9_.-]{1,64}$/;
+        const isoLike = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
+        const checkKeys = (obj, allowed) => {
+          if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+          return Object.keys(obj).every((k) => allowed.has(k));
+        };
+        const checkComponent = (comp, extraKeys = []) => {
+          const allowed = new Set(["status", "lastOkAt", "reason", ...extraKeys]);
+          if (!checkKeys(comp, allowed)) return 2;
+          if (typeof comp.status !== "string" || !statuses.has(comp.status)) return 1;
+          if ("lastOkAt" in comp && comp.lastOkAt !== null && (typeof comp.lastOkAt !== "string" || !isoLike.test(comp.lastOkAt))) return 2;
+          if ("reason" in comp && comp.reason !== undefined && (typeof comp.reason !== "string" || !safeReason.test(comp.reason))) return 2;
+          return 0;
+        };
+        process.stdin.on("data", (d) => (s += d)).on("end", () => {
+          let j;
+          try { j = JSON.parse(s); } catch { process.exit(1); }
+          if (!checkKeys(j, new Set(["schemaVersion", "status", "checkedAt", "components"]))) process.exit(2);
+          if (j.schemaVersion !== 1 || typeof j.status !== "string" || !statuses.has(j.status)) process.exit(1);
+          if ("checkedAt" in j && (typeof j.checkedAt !== "string" || !isoLike.test(j.checkedAt))) process.exit(2);
+          const c = j.components;
+          if (!checkKeys(c, new Set(["overall", "server", "storage", "watcher", "notifier"]))) process.exit(2);
+          if ("overall" in c && (typeof c.overall !== "string" || !statuses.has(c.overall))) process.exit(1);
+          for (const k of ["server", "storage", "watcher"]) {
+            const rc = checkComponent(c[k]);
+            if (rc !== 0) process.exit(rc);
+          }
+          if ("notifier" in c) {
+            const rc = checkComponent(c.notifier, ["channel", "pendingCount", "uncertainCount"]);
+            if (rc !== 0) process.exit(rc);
+            if (c.notifier.channel !== "feishu") process.exit(1);
+            for (const numKey of ["pendingCount", "uncertainCount"]) {
+              if (numKey in c.notifier && (!Number.isSafeInteger(c.notifier[numKey]) || c.notifier[numKey] < 0)) process.exit(1);
+            }
+          }
+          process.exit(0);
+        });
+      ' 2>/dev/null || validate_code=$?
+
+      if [[ "$validate_code" -eq 0 ]]; then
+        pass "健康接口返回预期 JSON（schema、枚举与脱敏字段白名单通过）"
+        if printf '%s' "$body" | grep -Eqi 'webhook|signing|secret|token|bearer |"/Users/|/Users/[^"]*'; then
+          fail "健康接口响应疑似包含敏感字段（脱敏红线）"
+        else
+          pass "健康接口响应未发现敏感字段"
+        fi
+      elif [[ "$validate_code" -eq 2 ]]; then
+        fail "健康接口响应疑似包含敏感字段或非白名单属性（脱敏红线）"
       else
         fail "健康接口返回非预期 JSON"
       fi
-      if printf '%s' "$body" | grep -Eqi 'webhook|signing|secret|token|bearer |"/Users/|/Users/[^"]*'; then
-        fail "健康接口响应疑似包含敏感字段（脱敏红线）"
-      else
-        pass "健康接口响应未发现敏感字段"
-      fi
     fi
 
-    if command -v lsof >/dev/null 2>&1; then
-      listen_addrs="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $9 }' || true)"
-      if [[ -z "$listen_addrs" ]]; then
-        warn "未发现监听中的套接字（跳过回环地址校验）"
+    if ! command -v lsof >/dev/null 2>&1; then
+      fail "未找到 lsof，无法验证监听地址仅限回环"
+    else
+      lsof_code=0
+      lsof_out="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null)" || lsof_code=$?
+      listen_addrs="$(printf '%s\n' "$lsof_out" | awk 'NR > 1 { print $9 }')"
+      if [[ "$lsof_code" -ne 0 || -z "$listen_addrs" ]]; then
+        fail "无法确认本机端口 ${PORT} 存在回环监听套接字（lsof 退出码 ${lsof_code}）"
       else
         non_loopback="$(printf '%s\n' "$listen_addrs" | grep -Ev '^(127\.0\.0\.1|\[::1\]):[0-9]+$' || true)"
         if [[ -z "$non_loopback" ]]; then
@@ -231,8 +285,6 @@ if [[ "$SKIP_HTTP" -eq 0 ]]; then
           fail "监听地址包含非回环入口（应仅监听 127.0.0.1）"
         fi
       fi
-    else
-      warn "未找到 lsof，跳过监听地址校验"
     fi
   fi
 fi

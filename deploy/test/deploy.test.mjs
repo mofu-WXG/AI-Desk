@@ -14,6 +14,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,6 +29,7 @@ const LAUNCHD_DIR = path.join(DEPLOY_DIR, "launchd");
 
 const INSTALL = path.join(SCRIPTS_DIR, "install-launchagent.sh");
 const UNINSTALL = path.join(SCRIPTS_DIR, "uninstall-launchagent.sh");
+const STATUS = path.join(SCRIPTS_DIR, "status-launchagent.sh");
 const SELF_CHECK = path.join(SCRIPTS_DIR, "self-check.sh");
 const SERVER_TEMPLATE = path.join(LAUNCHD_DIR, "com.ai-desk.server.plist.template");
 const SHELL_TEMPLATE = path.join(LAUNCHD_DIR, "com.ai-desk.shell.plist.template");
@@ -44,8 +46,11 @@ test.after(() => {
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
 });
 
-function run(script, args = []) {
-  return spawnSync("bash", [script, ...args], { encoding: "utf8" });
+function run(script, args = [], extraEnv = {}) {
+  return spawnSync("bash", [script, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, ...extraEnv },
+  });
 }
 
 function lint(file) {
@@ -605,4 +610,172 @@ test("脚本具备可执行权限", () => {
     const mode = statSync(path.join(SCRIPTS_DIR, name)).mode;
     assert.ok(mode & 0o111, `${name} 应可执行`);
   }
+});
+
+test("回归 P0-1：launchctl bootout 或 print 失败时卸载报错且不删除 plist", () => {
+  const base = tempDir("uninstall-fail");
+  const fakeBin = path.join(base, "bin");
+  const launchAgentsDir = path.join(base, "LaunchAgents");
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(launchAgentsDir, { recursive: true });
+  const plistPath = path.join(launchAgentsDir, "com.ai-desk.server.plist");
+  writeFileSync(plistPath, "<plist/>");
+
+  const bootoutFailStub = path.join(fakeBin, "launchctl");
+  writeFileSync(
+    bootoutFailStub,
+    `#!/bin/sh
+if [ "$1" = "print" ]; then echo "state = running"; exit 0; fi
+if [ "$1" = "bootout" ]; then echo "Operation not permitted" >&2; exit 1; fi
+exit 1
+`,
+  );
+  chmodSync(bootoutFailStub, 0o755);
+
+  const env = { PATH: `${fakeBin}:${process.env.PATH}` };
+  const res1 = run(UNINSTALL, ["--launch-agents-dir", launchAgentsDir], env);
+  assert.notEqual(res1.status, 0, "bootout 失败必须返回非零");
+  assert.ok(existsSync(plistPath), "bootout 失败不得删除 plist");
+
+  writeFileSync(
+    bootoutFailStub,
+    `#!/bin/sh
+echo "launchd transport error" >&2
+exit 5
+`,
+  );
+  const res2 = run(UNINSTALL, ["--launch-agents-dir", launchAgentsDir], env);
+  assert.notEqual(res2.status, 0, "print 异常失败必须返回非零");
+  assert.ok(existsSync(plistPath), "print 异常失败不得删除 plist");
+});
+
+test("回归 P0-2：--dry-run --out-dir 禁止直接或通过符号链接指向 LaunchAgents 目录", () => {
+  const fakeHome = tempDir("dryrun-home");
+  const realLa = path.join(fakeHome, "Library", "LaunchAgents");
+  mkdirSync(realLa, { recursive: true });
+  const existing = path.join(realLa, "com.ai-desk.server.plist");
+  writeFileSync(existing, "ORIGINAL_PLIST");
+  const linkDir = path.join(fakeHome, "la-symlink");
+  symlinkSync(realLa, linkDir);
+
+  for (const outDir of [realLa, linkDir]) {
+    const res = run(
+      INSTALL,
+      ["--dry-run", "--out-dir", outDir, "--data-dir", path.join(fakeHome, "data")],
+      { HOME: fakeHome },
+    );
+    assert.notEqual(res.status, 0, `out-dir=${outDir} 应被拒绝`);
+    assert.equal(readFileSync(existing, "utf8"), "ORIGINAL_PLIST", "不得覆盖真实 plist");
+  }
+});
+
+test("回归 P1-1：数据目录含字面量 __HOME__ 与 __PROJECT__ 不被二次替换", () => {
+  const base = tempDir("tpl-literal");
+  const outDir = path.join(base, "out");
+  const weirdData = path.join(base, "__HOME__", "__PROJECT__");
+  const res = run(INSTALL, ["--dry-run", "--out-dir", outDir, "--data-dir", weirdData]);
+  assert.equal(res.status, 0, res.stderr);
+  const plistPath = path.join(outDir, "com.ai-desk.server.plist");
+  lint(plistPath);
+  const plist = plistJson(plistPath);
+  assert.equal(plist.EnvironmentVariables.AI_DESK_STORE, path.join(weirdData, "desk.sqlite"));
+});
+
+test("回归 P1-2 & P1-3：缺失构建产物或空目录参数在修改作业前拒绝", () => {
+  const base = tempDir("install-guard");
+  const emptyRepo = path.join(base, "empty-repo");
+  const fakeHome = path.join(base, "home");
+  mkdirSync(emptyRepo, { recursive: true });
+  mkdirSync(fakeHome, { recursive: true });
+
+  const missingBuild = run(
+    INSTALL,
+    ["--data-dir", path.join(fakeHome, ".ai-desk"), "--launch-agents-dir", path.join(fakeHome, "LA")],
+    { HOME: fakeHome, AI_DESK_REPO_ROOT: emptyRepo },
+  );
+  assert.notEqual(missingBuild.status, 0, "缺少 dist 产物应拒绝安装");
+  assert.equal(existsSync(path.join(fakeHome, "LA")), false, "拒绝安装后不得写入 LaunchAgents");
+
+  for (const args of [
+    ["--dry-run", "--data-dir", ""],
+    ["--dry-run", "--out-dir", ""],
+    ["--dry-run", "--launch-agents-dir", ""],
+  ]) {
+    const res = run(INSTALL, args);
+    assert.notEqual(res.status, 0, `空参数 ${args.join(" ")} 应被拒绝`);
+  }
+});
+
+test("回归 P1-4 & P1-5：HTTP 自检忽略代理、拒绝非白名单属性且缺少回环监听证据时失败", async () => {
+  const { repo, dataDir, sourceDb } = makeHealthyFixture();
+  const extraField = {
+    schemaVersion: 1,
+    status: "healthy",
+    checkedAt: "2026-12-02T00:00:00.000Z",
+    components: {
+      overall: "healthy",
+      server: { status: "healthy", lastOkAt: "2026-12-02T00:00:00.000Z", sourcePath: "/private/var/secret" },
+      storage: { status: "healthy", lastOkAt: "2026-12-02T00:00:00.000Z" },
+      watcher: { status: "healthy", lastOkAt: "2026-12-02T00:00:00.000Z" },
+      notifier: { channel: "feishu", status: "unknown", lastOkAt: null, pendingCount: 0, uncertainCount: 0 },
+    },
+  };
+  const stub1 = await startStubServer(JSON.stringify(extraField));
+  try {
+    const res = run(
+      SELF_CHECK,
+      ["--repo-root", repo, "--data-dir", dataDir, "--source-db", sourceDb, "--port", stub1.port],
+      { HTTP_PROXY: "http://127.0.0.1:1", http_proxy: "http://127.0.0.1:1" },
+    );
+    const out = res.stdout + res.stderr;
+    assert.equal(res.status, 1, out);
+    assert.match(out, /FAIL {2}健康接口响应疑似包含敏感字段或非白名单属性/);
+    assert.doesNotMatch(out, /\/private\/var\/secret/);
+  } finally {
+    stub1.stop();
+  }
+
+  const healthy = {
+    schemaVersion: 1,
+    status: "healthy",
+    checkedAt: "2026-12-02T00:00:00.000Z",
+    components: {
+      overall: "healthy",
+      server: { status: "healthy", lastOkAt: "2026-12-02T00:00:00.000Z" },
+      storage: { status: "healthy", lastOkAt: "2026-12-02T00:00:00.000Z" },
+      watcher: { status: "healthy", lastOkAt: "2026-12-02T00:00:00.000Z" },
+      notifier: { channel: "feishu", status: "unknown", lastOkAt: null, pendingCount: 0, uncertainCount: 0 },
+    },
+  };
+  const fakeBin = path.join(tempDir("lsof-fail"), "bin");
+  mkdirSync(fakeBin, { recursive: true });
+  const fakeLsof = path.join(fakeBin, "lsof");
+  writeFileSync(fakeLsof, "#!/bin/sh\nexit 1\n");
+  chmodSync(fakeLsof, 0o755);
+
+  const stub2 = await startStubServer(JSON.stringify(healthy));
+  try {
+    const res = run(
+      SELF_CHECK,
+      ["--repo-root", repo, "--data-dir", dataDir, "--source-db", sourceDb, "--port", stub2.port],
+      { PATH: `${fakeBin}:${process.env.PATH}`, HTTP_PROXY: "http://127.0.0.1:1" },
+    );
+    const out = res.stdout + res.stderr;
+    assert.equal(res.status, 1, out);
+    assert.match(out, /FAIL {2}无法确认本机端口/);
+  } finally {
+    stub2.stop();
+  }
+});
+
+test("回归 P2：status-launchagent.sh 区分未加载与 launchctl 查询失败", () => {
+  const base = tempDir("status-err");
+  const fakeBin = path.join(base, "bin");
+  mkdirSync(fakeBin, { recursive: true });
+  const stub = path.join(fakeBin, "launchctl");
+  writeFileSync(stub, "#!/bin/sh\necho 'permission denied' >&2\nexit 5\n");
+  chmodSync(stub, 0o755);
+  const res = run(STATUS, ["--launch-agents-dir", base], { PATH: `${fakeBin}:${process.env.PATH}` });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /未知（launchctl 查询失败/);
 });

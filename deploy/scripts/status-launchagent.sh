@@ -27,6 +27,7 @@ die() {
 
 abs_path() {
   local p="$1"
+  [[ -n "$p" ]] || die "路径参数不能为空"
   if [[ "$p" == "~" ]]; then
     p="$HOME"
   elif [[ "$p" == "~/"* ]]; then
@@ -37,15 +38,22 @@ abs_path() {
   printf '%s' "$p"
 }
 
+launchd_service_missing() {
+  local code="$1"
+  local msg="$2"
+  [[ "$code" -eq 113 ]] || printf '%s' "$msg" | grep -Eqi 'Could not find service|No such process'
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --launch-agents-dir)
-      [[ $# -ge 2 ]] || die "--launch-agents-dir 需要取值"
+      [[ $# -ge 2 && -n "$2" ]] || die "--launch-agents-dir 需要非空取值"
       LAUNCH_AGENTS_DIR="$2"
       shift
       ;;
     --launch-agents-dir=*)
       LAUNCH_AGENTS_DIR="${1#--launch-agents-dir=}"
+      [[ -n "$LAUNCH_AGENTS_DIR" ]] || die "--launch-agents-dir 需要非空取值"
       ;;
     -h|--help)
       usage
@@ -81,7 +89,9 @@ for label in "${LABELS[@]}"; do
     plist_state="未安装"
   fi
 
-  if output="$(launchctl print "$DOMAIN/$label" 2>/dev/null)"; then
+  print_code=0
+  output="$(launchctl print "$DOMAIN/$label" 2>&1)" || print_code=$?
+  if [[ "$print_code" -eq 0 ]]; then
     state="$(field "$output" "state")"
     pid="$(field "$output" "pid")"
     runs="$(field "$output" "runs")"
@@ -91,8 +101,10 @@ for label in "${LABELS[@]}"; do
     [[ -n "$pid" ]] && summary="$summary · pid=${pid}"
     [[ -n "$runs" ]] && summary="$summary · runs=${runs}"
     [[ -n "$last_exit" ]] && summary="$summary · last_exit=${last_exit}"
-  else
+  elif launchd_service_missing "$print_code" "$output"; then
     summary="未加载（launchd 中无此作业）"
+  else
+    summary="未知（launchctl 查询失败，退出码 ${print_code}）"
   fi
 
   printf '%s: plist=%s · %s\n' "$label" "$plist_state" "$summary"
