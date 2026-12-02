@@ -131,7 +131,30 @@
 
 ## 7. 本地安全与脱敏红线
 
-1. 一期服务默认仅监听 `127.0.0.1`，不向局域网或公网暴露写入口。
-2. 推送通道凭据/令牌仅存 macOS Keychain；SQLite、仓库、浏览器响应与日志中均不得出现明文密钥或 Webhook URL。
+1. 服务默认仅监听 `127.0.0.1`，不向局域网或公网暴露写入口。
+2. 推送与家居凭据/令牌（飞书 Webhook/签名密钥、Home Assistant Base URL 与 Long-Lived Access Token）仅存 macOS Keychain；SQLite、仓库、浏览器响应与日志中均不得出现明文密钥、Token 或凭据 URL。
 3. 返回给 `/desk`、`/console` 与手机推送的项目展示信息允许直接显示清洗后的项目名称（`projectName`）与任务标题（`taskTitle`），但仍严禁泄露 `workspace_root` 等原始文件路径、用户提示词正文、源码片段、访问凭据与原始命令输出。
-4. 浏览器写接口（如 `POST /api/v1/notify/test`、告警标为已读）必须校验同源 `Origin` 与本地会话。
+4. 浏览器写接口（如 `POST /api/v1/notify/test`、告警标为已读、`POST /api/v1/home/action`）必须校验同源 `Origin`、本地管理会话（Bearer Token）与服务端限流。
+
+---
+
+## 8. V1.0 Phase A（W5～W6 · Home Assistant 家居与 L0～L4 权限中枢契约）
+
+### 8.1 权限分级与不可绕过红线（服务端强制执行）
+| 级别 | 范围 | 服务端强制规则 |
+| --- | --- | --- |
+| `L0` | 只读查询 | 读取白名单设备状态、能力矩阵、HA 健康与审计记录 |
+| `L1` | 预授权普通灯光（`light`） | 仅放行白名单内灯光 `turn_on` / `turn_off` / `set_brightness(0..100)` |
+| `L2` | 空调（`climate`）与窗帘（`cover`） | 仅放行白名单内实体；空调校验模式在实体 `supportedHvacModes` 内、温度在 `[max(16, minTemp), min(30, maxTemp)]` 安全区间内；窗帘 `set_position(0..100)` 校验 `supportsPosition`；实体 `unavailable`/`unknown` 一律拦截 |
+| `L3` | Windows 受控正常关机（Phase B） | 逐次人工确认并拦截活动任务/本地会话/过期状态 |
+| `L4` | 门锁、安防、燃气阀、高风险电热设备 | **硬禁止**：任何 `lock.*`、`alarm_control_panel.*`、`valve.*` 或名称/设备类命中门锁/燃气/电热红线的实体即使被误配进白名单也必须由服务端拒绝（`403 forbidden_l4_device`） |
+
+### 8.2 Home Assistant 适配与三阶段回读审计（`apps/server/adapters/ha-client`）
+- 凭据仅存 macOS Keychain（service `com.ai-desk.ha`，accounts `base-url` 与 `access-token`）；`base-url` 仅允许本机回环或局域网私网地址（`127.0.0.1` / `localhost` / `10.x` / `172.16-31.x` / `192.168.x` / `*.local`），禁止公网 SSRF 与重定向跟随（`redirect: "error"`）。
+- 设备白名单由本机配置文件（默认 `~/.ai-desk/home-entities.json`）显式声明 `entityId`、`alias`、`room`、`category`（`light` / `climate` / `cover`）与 `readback`（`confirmed` / `unconfirmed_ir`）。
+- 动作执行三阶段记录：`requestedAt`（用户请求）→ `haAcceptedAt`（HA 服务受理）→ `confirmedAt`（回读确认）；单向红外或无回读设备返回 `outcome: "accepted_unconfirmed"`（文案「已发送，设备状态未确认」），不得伪装为已确认。
+- 接口扩展：
+  - `GET /api/v1/home`：返回脱敏后的 `SmartHomeSnapshot`（不含 HA URL / Token / 本地路径）；
+  - `POST /api/v1/home/action`：执行经 L0～L4 策略与能力校验的 `L1`/`L2` 动作，写入脱敏 `home.action` 审计事件并通过 WS 广播；
+  - `GET /api/v1/desk` 新增可选 `home?: SmartHomeSnapshot`；`WS /api/v1/stream` 新增 `{ kind: "home", home }`；
+  - `/desk` 右侧多面板注册表启用第 3 面板 `smart_home`（「智能家居」），`AI Desk.app` 菜单栏同步支持锁定/切换。

@@ -127,6 +127,12 @@ export function eventTypeLabel(type: EventType): string {
       return "来源健康";
     case "notify.delivery":
       return "推送记录";
+    case "home.state":
+      return "家居状态";
+    case "home.action":
+      return "家居控制";
+    case "home.health":
+      return "家居健康";
   }
 }
 

@@ -6,10 +6,14 @@ export const source = "agent-primary";
 export type TerminalState = "completed" | "failed" | "interrupted";
 export type RunState = "pending" | "running" | TerminalState;
 export type TaskEventType = "task.started" | "task.updated" | "task.completed" | "task.failed";
-export type EventType = TaskEventType | "source.health" | "notify.delivery";
+export type EventType = TaskEventType | "source.health" | "notify.delivery" | "home.state" | "home.action" | "home.health";
 export type ModelBrand = "gemini" | "claude" | "codex" | "grok" | "deepseek" | "unknown";
 export type ModelQuotaStatus = "ok" | "stale" | "unavailable";
 export type DeskRightPanelId = "host_metrics" | "model_usage" | "smart_home";
+export type PermissionLevel = "L0" | "L1" | "L2" | "L3" | "L4";
+export type HomeDeviceCategory = "light" | "climate" | "cover";
+export type HomeReadbackMode = "confirmed" | "unconfirmed_ir";
+export type HomeActionOutcome = "confirmed" | "accepted_unconfirmed" | "rejected" | "failed";
 
 export interface RunIdentity {
   source: typeof source;
@@ -139,6 +143,80 @@ export interface ModelUsageProvider {
   onUpdate(listener: (snapshot: ModelUsageSnapshot) => void): () => void;
 }
 
+export interface HomeDeviceCapabilities {
+  supportsBrightness?: boolean;
+  minTemp?: number;
+  maxTemp?: number;
+  supportedHvacModes?: string[];
+  supportsPosition?: boolean;
+}
+
+export interface SmartHomeDevice {
+  entityId: string;
+  alias: string;
+  room: string;
+  category: HomeDeviceCategory;
+  permissionLevel: "L1" | "L2";
+  readback: HomeReadbackMode;
+  available: boolean;
+  state: string;
+  brightnessPercent?: number | null;
+  currentTemperature?: number | null;
+  targetTemperature?: number | null;
+  hvacMode?: string | null;
+  positionPercent?: number | null;
+  capabilities: HomeDeviceCapabilities;
+  lastUpdatedAt: string | null;
+  unconfirmed?: boolean;
+}
+
+export interface SmartHomeSnapshot {
+  status: "healthy" | "degraded" | "offline" | "unconfigured";
+  sampledAt: string | null;
+  lastOkAt: string | null;
+  configuredCount: number;
+  onlineCount: number;
+  devices: SmartHomeDevice[];
+  reason?: string;
+}
+
+export type HomeActionCommand =
+  | { action: "turn_on" }
+  | { action: "turn_off" }
+  | { action: "set_brightness"; brightnessPercent: number }
+  | { action: "set_hvac_mode"; hvacMode: string }
+  | { action: "set_temperature"; temperature: number }
+  | { action: "open" }
+  | { action: "close" }
+  | { action: "stop" }
+  | { action: "set_position"; positionPercent: number };
+
+export type HomeActionRequest = {
+  entityId: string;
+} & HomeActionCommand;
+
+export interface HomeActionResponse {
+  ok: boolean;
+  actionId: string;
+  entityId: string;
+  permissionLevel: PermissionLevel;
+  outcome: HomeActionOutcome;
+  requestedAt: string;
+  haAcceptedAt: string | null;
+  confirmedAt: string | null;
+  message: string;
+  device?: SmartHomeDevice;
+  reason?: string;
+}
+
+export interface SmartHomeProvider {
+  start(): void;
+  stop(): void;
+  getSnapshot(): SmartHomeSnapshot;
+  onUpdate(listener: (snapshot: SmartHomeSnapshot) => void): () => void;
+  executeAction(request: HomeActionRequest): Promise<HomeActionResponse>;
+}
+
 export interface ComponentStatusDetail {
   status: ComponentHealth;
   lastOkAt: string | null;
@@ -157,6 +235,7 @@ export interface DeskHealthSummary {
   storage: ComponentStatusDetail;
   watcher: ComponentStatusDetail;
   notifier: NotifierHealthDetail;
+  home?: ComponentStatusDetail;
 }
 
 export interface DeskFreshness {
@@ -202,6 +281,7 @@ export interface DeskSnapshotResponse {
   latestEvent: StoredEvent | null;
   metrics: HostMetricsSnapshot;
   modelUsage?: ModelUsageSnapshot;
+  home?: SmartHomeSnapshot;
   health: DeskHealthSummary;
   freshness: DeskFreshness;
 }
@@ -232,6 +312,7 @@ export type StreamServerMessage =
   | { kind: "event"; event: StoredEvent }
   | { kind: "metrics"; metrics: HostMetricsSnapshot }
   | { kind: "model_usage"; modelUsage: ModelUsageSnapshot }
+  | { kind: "home"; home: SmartHomeSnapshot }
   | { kind: "health"; health: DeskHealthSummary; freshness: DeskFreshness; checkedAt: string }
   | { kind: "resync"; reason: string; seq: number }
   | { kind: "heartbeat"; seq: number; sentAt: string };

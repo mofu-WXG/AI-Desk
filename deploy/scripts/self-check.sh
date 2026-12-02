@@ -237,10 +237,14 @@ if [[ "$SKIP_HTTP" -eq 0 ]]; then
           if (j.schemaVersion !== 1 || typeof j.status !== "string" || !statuses.has(j.status)) process.exit(1);
           if ("checkedAt" in j && (typeof j.checkedAt !== "string" || !isoLike.test(j.checkedAt))) process.exit(2);
           const c = j.components;
-          if (!checkKeys(c, new Set(["overall", "server", "storage", "watcher", "notifier"]))) process.exit(2);
+          if (!checkKeys(c, new Set(["overall", "server", "storage", "watcher", "notifier", "home"]))) process.exit(2);
           if ("overall" in c && (typeof c.overall !== "string" || !statuses.has(c.overall))) process.exit(1);
           for (const k of ["server", "storage", "watcher"]) {
             const rc = checkComponent(c[k]);
+            if (rc !== 0) process.exit(rc);
+          }
+          if ("home" in c) {
+            const rc = checkComponent(c.home);
             if (rc !== 0) process.exit(rc);
           }
           if ("notifier" in c) {
