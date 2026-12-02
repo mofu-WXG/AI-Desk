@@ -240,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         addPanelModeItem("自动轮播（默认）", mode: .automatic)
         addPanelModeItem("锁定：主机资源", mode: .locked(.hostMetrics))
         addPanelModeItem("锁定：模型用量与期限", mode: .locked(.modelUsage))
+        addPanelModeItem("锁定：智能家居", mode: .locked(.smartHome))
         panelMenu.addItem(.separator())
         panelMenu.addItem(menuItem("切换下一个面板", action: #selector(switchToNextPanel)))
         refreshPanelMenu()
@@ -364,6 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func switchToNextPanel() {
         page.switchToNextPanel()
+        refreshPanelMenu()
     }
 
     @objc private func openConsole() {

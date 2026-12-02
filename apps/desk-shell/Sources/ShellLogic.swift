@@ -3,6 +3,7 @@ import Foundation
 enum DeskRightPanel: String, CaseIterable {
     case hostMetrics = "host_metrics"
     case modelUsage = "model_usage"
+    case smartHome = "smart_home"
 
     var next: Self {
         let all = Self.allCases

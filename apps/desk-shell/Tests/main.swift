@@ -97,20 +97,24 @@ let launchServices = try ShellConfiguration(
 )
 expect(launchServices.kiosk && launchServices.targetURL.absoluteString == ShellConfiguration.defaultURL, "ignores macOS LaunchServices flags")
 
-expect(DeskRightPanel.allCases.map(\.rawValue) == ["host_metrics", "model_usage"], "allows only the two V0.6 panels")
-expect(DeskRightPanel(rawValue: "smart_home") == nil, "rejects unlisted panel IDs")
+expect(DeskRightPanel.allCases.map(\.rawValue) == ["host_metrics", "model_usage", "smart_home"], "allows only the three registered panels in order")
+expect(DeskRightPanel(rawValue: "smart_home") == .smartHome, "parses the smart home panel ID")
+expect(DeskRightPanel(rawValue: "unknown_panel") == nil, "rejects unlisted panel IDs")
 expect(DeskRightPanel(rawValue: "host_metrics\"); control.next(); //") == nil, "rejects script fragments as panel IDs")
 
 expect(DeskRightPanel.hostMetrics.next == .modelUsage, "steps from host metrics to model usage")
-expect(DeskRightPanel.modelUsage.next == .hostMetrics, "wraps from model usage back to host metrics")
+expect(DeskRightPanel.modelUsage.next == .smartHome, "steps from model usage to smart home")
+expect(DeskRightPanel.smartHome.next == .hostMetrics, "wraps from smart home back to host metrics")
 expect(DeskPanelMode.automatic.afterSteppingNext() == .automatic, "automatic mode remains automatic on next")
 expect(DeskPanelMode.locked(.hostMetrics).afterSteppingNext() == .locked(.modelUsage), "locked mode updates locked panel on next")
-expect(DeskPanelMode.locked(.modelUsage).afterSteppingNext() == .locked(.hostMetrics), "locked mode wraps on next")
+expect(DeskPanelMode.locked(.modelUsage).afterSteppingNext() == .locked(.smartHome), "steps from locked model usage to locked smart home")
+expect(DeskPanelMode.locked(.smartHome).afterSteppingNext() == .locked(.hostMetrics), "wraps from locked smart home to locked host metrics")
 
 let panelScripts: [(DeskPanelCommand, String, String)] = [
     (.setMode(.automatic), "typeof control.setAutoRotate === \"function\"", "control.setAutoRotate(true);"),
     (.setMode(.locked(.hostMetrics)), "typeof control.setPanel === \"function\" && typeof control.setAutoRotate === \"function\"", "control.setPanel(\"host_metrics\"); control.setAutoRotate(false);"),
     (.setMode(.locked(.modelUsage)), "typeof control.setPanel === \"function\" && typeof control.setAutoRotate === \"function\"", "control.setPanel(\"model_usage\"); control.setAutoRotate(false);"),
+    (.setMode(.locked(.smartHome)), "typeof control.setPanel === \"function\" && typeof control.setAutoRotate === \"function\"", "control.setPanel(\"smart_home\"); control.setAutoRotate(false);"),
     (.next, "typeof control.next === \"function\"", "control.next();"),
 ]
 for (command, guardExpr, action) in panelScripts {
