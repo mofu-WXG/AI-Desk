@@ -1,0 +1,608 @@
+#!/usr/bin/env node
+// W4-03 部署回归测试：launchd 模板渲染、安全转义、参数校验、卸载 dry-run 与自检脚本。
+//
+// 所有写操作都限制在 mkdtempSync 创建的临时目录内，绝不触碰用户真实的
+// ~/Library/LaunchAgents 或正在运行的后台服务。
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEPLOY_DIR = path.resolve(TEST_DIR, "..");
+const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
+const SCRIPTS_DIR = path.join(DEPLOY_DIR, "scripts");
+const LAUNCHD_DIR = path.join(DEPLOY_DIR, "launchd");
+
+const INSTALL = path.join(SCRIPTS_DIR, "install-launchagent.sh");
+const UNINSTALL = path.join(SCRIPTS_DIR, "uninstall-launchagent.sh");
+const SELF_CHECK = path.join(SCRIPTS_DIR, "self-check.sh");
+const SERVER_TEMPLATE = path.join(LAUNCHD_DIR, "com.ai-desk.server.plist.template");
+const SHELL_TEMPLATE = path.join(LAUNCHD_DIR, "com.ai-desk.shell.plist.template");
+
+const tempDirs = [];
+
+function tempDir(prefix) {
+  const dir = mkdtempSync(path.join(tmpdir(), `ai-desk-${prefix}-`));
+  tempDirs.push(dir);
+  return dir;
+}
+
+test.after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function run(script, args = []) {
+  return spawnSync("bash", [script, ...args], { encoding: "utf8" });
+}
+
+function lint(file) {
+  const result = spawnSync("plutil", ["-lint", file], { encoding: "utf8" });
+  assert.equal(
+    result.status,
+    0,
+    `plutil -lint 失败: ${file}\n${result.stdout}${result.stderr}`,
+  );
+}
+
+function plistJson(file) {
+  const result = spawnSync("plutil", ["-convert", "json", "-o", "-", file], {
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, `plutil 转换失败: ${file}\n${result.stderr}`);
+  return JSON.parse(result.stdout);
+}
+
+function chmod700(dir) {
+  chmodSync(dir, 0o700);
+}
+
+test("install-launchagent.sh --dry-run 生成合法 server plist 且不落盘真实目录", () => {
+  const outDir = tempDir("server-out");
+  const dataDir = path.join(tempDir("server-data"), "data");
+  const launchAgentsDir = path.join(tempDir("server-la"), "LaunchAgents");
+
+  const result = run(INSTALL, [
+    "--dry-run",
+    "--out-dir",
+    outDir,
+    "--data-dir",
+    dataDir,
+    "--launch-agents-dir",
+    launchAgentsDir,
+    "--port",
+    "4187",
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /com\.ai-desk\.server\.plist/);
+
+  const plistPath = path.join(outDir, "com.ai-desk.server.plist");
+  assert.ok(existsSync(plistPath), "未生成 server plist");
+  lint(plistPath);
+
+  const plist = plistJson(plistPath);
+  assert.equal(plist.Label, "com.ai-desk.server");
+  assert.equal(plist.WorkingDirectory, REPO_ROOT);
+  assert.equal(plist.RunAtLoad, true);
+  assert.deepEqual(plist.KeepAlive, { SuccessfulExit: false });
+  assert.equal(plist.ThrottleInterval, 5);
+  assert.equal(plist.ProcessType, "Interactive");
+  assert.ok(Array.isArray(plist.ProgramArguments));
+  assert.equal(plist.ProgramArguments.length, 2);
+  assert.ok(path.isAbsolute(plist.ProgramArguments[0]), "node 路径应为绝对路径");
+  assert.equal(
+    plist.ProgramArguments[1],
+    path.join(REPO_ROOT, "apps", "server", "dist", "cli.js"),
+  );
+  assert.equal(plist.EnvironmentVariables.AI_DESK_PORT, "4187");
+  assert.equal(
+    plist.EnvironmentVariables.AI_DESK_STORE,
+    path.join(dataDir, "desk.sqlite"),
+  );
+  assert.equal(
+    plist.EnvironmentVariables.AI_DESK_UI_DIST,
+    path.join(REPO_ROOT, "apps", "ui", "dist"),
+  );
+  assert.equal(plist.EnvironmentVariables.HOME, process.env.HOME);
+  assert.equal(plist.EnvironmentVariables.PATH, process.env.PATH);
+  assert.equal(
+    plist.StandardOutPath,
+    path.join(dataDir, "logs", "server.stdout.log"),
+  );
+  assert.equal(
+    plist.StandardErrorPath,
+    path.join(dataDir, "logs", "server.stderr.log"),
+  );
+
+  // 安全边界：不得出现任何管理令牌/Webhook 字段
+  const raw = readFileSync(plistPath, "utf8");
+  assert.doesNotMatch(raw, /AI_DESK_ADMIN_TOKEN/);
+  assert.doesNotMatch(raw, /webhook|signing[-_]?secret/i);
+
+  // dry-run 不得创建数据目录，也不得写入 LaunchAgents 目录
+  assert.equal(existsSync(dataDir), false, "dry-run 不应创建数据目录");
+  assert.equal(existsSync(launchAgentsDir), false, "dry-run 不应创建 LaunchAgents 目录");
+});
+
+test("install-launchagent.sh --dry-run --with-shell 生成含空格路径与 Aqua 会话的 shell plist", () => {
+  const outDir = tempDir("shell-out");
+  const dataDir = path.join(tempDir("shell-data"), "data");
+
+  const result = run(INSTALL, [
+    "--dry-run",
+    "--with-shell",
+    "--out-dir",
+    outDir,
+    "--data-dir",
+    dataDir,
+    "--port",
+    "4199",
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+
+  const serverPath = path.join(outDir, "com.ai-desk.server.plist");
+  const shellPath = path.join(outDir, "com.ai-desk.shell.plist");
+  assert.ok(existsSync(serverPath));
+  assert.ok(existsSync(shellPath));
+  lint(serverPath);
+  lint(shellPath);
+
+  const shell = plistJson(shellPath);
+  assert.equal(shell.Label, "com.ai-desk.shell");
+  assert.equal(shell.RunAtLoad, true);
+  assert.deepEqual(shell.KeepAlive, { SuccessfulExit: false });
+  assert.equal(shell.ThrottleInterval, 5);
+  assert.equal(shell.LimitLoadToSessionType, "Aqua");
+  assert.deepEqual(shell.ProgramArguments, [
+    path.join(
+      REPO_ROOT,
+      "apps",
+      "desk-shell",
+      "dist",
+      "AI Desk.app",
+      "Contents",
+      "MacOS",
+      "AI Desk",
+    ),
+  ]);
+  assert.match(shell.ProgramArguments[0], /AI Desk\.app\/Contents\/MacOS\/AI Desk$/);
+  assert.equal(shell.EnvironmentVariables.AI_DESK_URL, "http://127.0.0.1:4199/desk");
+  assert.equal(shell.EnvironmentVariables.HOME, process.env.HOME);
+  assert.equal(
+    shell.StandardOutPath,
+    path.join(dataDir, "logs", "shell.stdout.log"),
+  );
+  assert.equal(
+    shell.StandardErrorPath,
+    path.join(dataDir, "logs", "shell.stderr.log"),
+  );
+  assert.doesNotMatch(readFileSync(shellPath, "utf8"), /AI_DESK_ADMIN_TOKEN/);
+});
+
+test("XML 特殊字符（& < > \" '）路径仍生成合法 plist", () => {
+  const base = tempDir("xml");
+  const outDir = path.join(base, "out");
+  const weird = path.join(base, `A&B <Desk> "q" 'q'`);
+  mkdirSync(weird, { recursive: true });
+
+  const result = run(INSTALL, [
+    "--dry-run",
+    "--with-shell",
+    "--out-dir",
+    outDir,
+    "--data-dir",
+    weird,
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+
+  for (const name of ["com.ai-desk.server.plist", "com.ai-desk.shell.plist"]) {
+    const file = path.join(outDir, name);
+    assert.ok(existsSync(file), `未生成 ${name}`);
+    lint(file);
+  }
+
+  const server = plistJson(path.join(outDir, "com.ai-desk.server.plist"));
+  assert.equal(
+    server.EnvironmentVariables.AI_DESK_STORE,
+    path.join(weird, "desk.sqlite"),
+  );
+  assert.equal(server.StandardOutPath, path.join(weird, "logs", "server.stdout.log"));
+
+  const raw = readFileSync(path.join(outDir, "com.ai-desk.server.plist"), "utf8");
+  assert.match(raw, /&amp;/, "& 应被转义为 &amp;");
+  assert.match(raw, /&lt;/, "< 应被转义为 &lt;");
+  assert.match(raw, /&gt;/, "> 应被转义为 &gt;");
+  assert.match(raw, /&quot;/, '" 应被转义为 &quot;');
+  assert.match(raw, /&apos;/, "' 应被转义为 &apos;");
+});
+
+for (const badPort of ["0", "99999", "abc", "", "4170x", "65536"]) {
+  test(`非法端口 ${JSON.stringify(badPort)} 返回非 0 退出码且不生成 plist`, () => {
+    const outDir = tempDir("bad-port");
+    const result = run(INSTALL, [
+      "--dry-run",
+      "--out-dir",
+      outDir,
+      "--data-dir",
+      path.join(outDir, "data"),
+      "--port",
+      badPort,
+    ]);
+    assert.notEqual(result.status, 0, "非法端口应失败");
+    assert.equal(existsSync(path.join(outDir, "com.ai-desk.server.plist")), false);
+  });
+}
+
+test("边界端口 1 与 65535 被接受", () => {
+  for (const port of ["1", "65535"]) {
+    const outDir = tempDir("ok-port");
+    const result = run(INSTALL, [
+      "--dry-run",
+      "--out-dir",
+      outDir,
+      "--data-dir",
+      path.join(outDir, "data"),
+      "--port",
+      port,
+    ]);
+    assert.equal(result.status, 0, `${port}: ${result.stderr}`);
+    const plist = plistJson(path.join(outDir, "com.ai-desk.server.plist"));
+    assert.equal(plist.EnvironmentVariables.AI_DESK_PORT, port);
+  }
+});
+
+test("uninstall-launchagent.sh --dry-run 不删除 plist 与用户数据目录", () => {
+  const base = tempDir("uninstall");
+  const launchAgentsDir = path.join(base, "LaunchAgents");
+  const dataDir = path.join(base, "data");
+  mkdirSync(launchAgentsDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  chmod700(dataDir);
+  writeFileSync(path.join(dataDir, "desk.sqlite"), "placeholder");
+  writeFileSync(path.join(launchAgentsDir, "com.ai-desk.server.plist"), "<plist/>");
+  writeFileSync(path.join(launchAgentsDir, "com.ai-desk.shell.plist"), "<plist/>");
+
+  const result = run(UNINSTALL, [
+    "--dry-run",
+    "--with-shell",
+    "--launch-agents-dir",
+    launchAgentsDir,
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout + result.stderr, /com\.ai-desk\.server/);
+  assert.match(result.stdout + result.stderr, /com\.ai-desk\.shell/);
+
+  assert.ok(
+    existsSync(path.join(launchAgentsDir, "com.ai-desk.server.plist")),
+    "dry-run 不应删除 server plist",
+  );
+  assert.ok(
+    existsSync(path.join(launchAgentsDir, "com.ai-desk.shell.plist")),
+    "dry-run 不应删除 shell plist",
+  );
+  assert.ok(existsSync(path.join(dataDir, "desk.sqlite")), "不应删除用户数据");
+});
+
+test("uninstall-launchagent.sh 默认只处理 server，--all 覆盖两个标签", () => {
+  const base = tempDir("uninstall-all");
+  const launchAgentsDir = path.join(base, "LaunchAgents");
+  mkdirSync(launchAgentsDir, { recursive: true });
+
+  const onlyServer = run(UNINSTALL, [
+    "--dry-run",
+    "--launch-agents-dir",
+    launchAgentsDir,
+  ]);
+  assert.equal(onlyServer.status, 0, onlyServer.stderr);
+  assert.match(onlyServer.stdout + onlyServer.stderr, /com\.ai-desk\.server/);
+  assert.doesNotMatch(onlyServer.stdout + onlyServer.stderr, /com\.ai-desk\.shell/);
+
+  const all = run(UNINSTALL, [
+    "--dry-run",
+    "--all",
+    "--launch-agents-dir",
+    launchAgentsDir,
+  ]);
+  assert.equal(all.status, 0, all.stderr);
+  assert.match(all.stdout + all.stderr, /com\.ai-desk\.shell/);
+});
+
+// 构造一个满足自检条件的临时仓库与运行目录。
+function makeHealthyFixture() {
+  const repo = tempDir("repo");
+  const dataDir = path.join(tempDir("data"), "data");
+  mkdirSync(path.join(repo, "apps", "server", "dist"), { recursive: true });
+  mkdirSync(path.join(repo, "apps", "ui", "dist"), { recursive: true });
+  writeFileSync(path.join(repo, "apps", "server", "dist", "cli.js"), "// stub\n");
+  writeFileSync(path.join(repo, "apps", "ui", "dist", "index.html"), "<!doctype html>\n");
+  mkdirSync(path.join(dataDir, "logs"), { recursive: true });
+  chmod700(dataDir);
+  chmod700(path.join(dataDir, "logs"));
+  const sourceDb = path.join(tempDir("source"), "statev2.sqlite");
+  writeFileSync(sourceDb, "placeholder");
+  return { repo, dataDir, sourceDb };
+}
+
+test("self-check.sh --skip-http 在健康夹具上给出 PASS 且不泄露密钥/URL", () => {
+  const { repo, dataDir, sourceDb } = makeHealthyFixture();
+  const result = run(SELF_CHECK, [
+    "--skip-http",
+    "--repo-root",
+    repo,
+    "--data-dir",
+    dataDir,
+    "--source-db",
+    sourceDb,
+  ]);
+
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 0, output);
+  assert.match(output, /PASS {2}数据目录存在且可写/);
+  assert.match(output, /PASS {2}数据目录权限为 700/);
+  assert.match(output, /PASS {2}源库可读/);
+  assert.match(output, /PASS {2}服务端构建产物存在/);
+  assert.match(output, /PASS {2}前端构建产物存在/);
+  assert.match(output, /汇总: PASS \d+ · WARN \d+ · FAIL 0/);
+
+  // 脱敏：不得输出 URL、令牌或凭据值
+  assert.doesNotMatch(output, /https?:\/\//i);
+  assert.doesNotMatch(output, /AI_DESK_ADMIN_TOKEN/);
+  assert.doesNotMatch(output, /[Bb]earer /);
+  assert.ok(!output.includes("fixture-webhook-value"));
+});
+
+test("self-check.sh --skip-http 对缺失源库与缺失构建产物给出 FAIL 与非 0 退出码", () => {
+  const repo = tempDir("repo-broken");
+  const dataDir = path.join(tempDir("data-broken"), "data");
+  mkdirSync(dataDir, { recursive: true });
+  chmod700(dataDir);
+  const missingDb = path.join(tempDir("source-missing"), "nope.sqlite");
+
+  const result = run(SELF_CHECK, [
+    "--skip-http",
+    "--repo-root",
+    repo,
+    "--data-dir",
+    dataDir,
+    "--source-db",
+    missingDb,
+  ]);
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 1, output);
+  assert.match(output, /FAIL {2}源库不存在/);
+  assert.match(output, /FAIL {2}缺少服务端构建产物/);
+  assert.match(output, /FAIL {2}缺少前端构建产物/);
+  assert.match(output, /FAIL [3-9]/);
+  assert.doesNotMatch(output, /https?:\/\//i);
+});
+
+test("self-check.sh --skip-http 对宽松权限的数据目录给出 WARN（不升级为 FAIL）", () => {
+  const { repo, sourceDb } = makeHealthyFixture();
+  const dataDir = path.join(tempDir("data-loose"), "data");
+  mkdirSync(path.join(dataDir, "logs"), { recursive: true });
+  chmodSync(dataDir, 0o755);
+  chmodSync(path.join(dataDir, "logs"), 0o755);
+
+  const result = run(SELF_CHECK, [
+    "--skip-http",
+    "--repo-root",
+    repo,
+    "--data-dir",
+    dataDir,
+    "--source-db",
+    sourceDb,
+  ]);
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 0, output);
+  assert.match(output, /WARN {2}数据目录权限为 755，建议 chmod 700/);
+  assert.match(output, /FAIL 0/);
+});
+
+// 用独立进程启动仅监听 127.0.0.1 的 stub 服务，避免 spawnSync 阻塞事件循环。
+async function startStubServer(rawBody) {
+  const source = [
+    'const http = require("node:http");',
+    `const body = ${JSON.stringify(rawBody)};`,
+    'const server = http.createServer((req, res) => {',
+    '  res.setHeader("content-type", "application/json");',
+    "  res.end(body);",
+    "});",
+    'server.listen(0, "127.0.0.1", () => process.stdout.write(String(server.address().port)));',
+  ].join("\n");
+  const child = spawn(process.execPath, ["-e", source], {
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const port = await new Promise((resolve, reject) => {
+    let out = "";
+    const timer = setTimeout(() => reject(new Error("stub 服务启动超时")), 5000);
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+      if (/^\d+$/.test(out)) {
+        clearTimeout(timer);
+        resolve(out);
+      }
+    });
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+  return { port, stop: () => child.kill("SIGKILL") };
+}
+
+test("self-check.sh HTTP 模式校验健康 JSON 与回环监听", async () => {
+  const { repo, dataDir, sourceDb } = makeHealthyFixture();
+  const healthy = {
+    schemaVersion: 1,
+    status: "healthy",
+    checkedAt: "2026-12-02T00:00:00.000Z",
+    components: {
+      overall: "healthy",
+      server: { status: "healthy" },
+      storage: { status: "healthy" },
+      watcher: { status: "healthy" },
+      notifier: { channel: "feishu", status: "unknown" },
+    },
+  };
+  const stub = await startStubServer(JSON.stringify(healthy));
+  try {
+    const result = run(SELF_CHECK, [
+      "--repo-root",
+      repo,
+      "--data-dir",
+      dataDir,
+      "--source-db",
+      sourceDb,
+      "--port",
+      stub.port,
+    ]);
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 0, output);
+    assert.match(output, /PASS {2}健康接口返回预期 JSON/);
+    assert.match(output, /PASS {2}健康接口响应未发现敏感字段/);
+    assert.match(output, /PASS {2}监听地址仅回环/);
+  } finally {
+    stub.stop();
+  }
+});
+
+test("self-check.sh HTTP 模式对含凭据字段的响应判 FAIL 且不回显正文", async () => {
+  const { repo, dataDir, sourceDb } = makeHealthyFixture();
+  const leaky = {
+    schemaVersion: 1,
+    status: "healthy",
+    components: {
+      server: { status: "healthy" },
+      storage: { status: "healthy" },
+      watcher: { status: "healthy" },
+      notifier: {
+        channel: "feishu",
+        webhook: "fixture-webhook-value",
+      },
+    },
+  };
+  const stub = await startStubServer(JSON.stringify(leaky));
+  try {
+    const result = run(SELF_CHECK, [
+      "--repo-root",
+      repo,
+      "--data-dir",
+      dataDir,
+      "--source-db",
+      sourceDb,
+      "--port",
+      stub.port,
+    ]);
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 1, output);
+    assert.match(output, /FAIL {2}健康接口响应疑似包含敏感字段/);
+    assert.doesNotMatch(output, /fixture-webhook-value/);
+  } finally {
+    stub.stop();
+  }
+});
+
+test("self-check.sh HTTP 模式对非 JSON 响应判 FAIL", async () => {
+  const { repo, dataDir, sourceDb } = makeHealthyFixture();
+  const stub = await startStubServer("<html><body>not json</body></html>");
+  try {
+    const result = run(SELF_CHECK, [
+      "--repo-root",
+      repo,
+      "--data-dir",
+      dataDir,
+      "--source-db",
+      sourceDb,
+      "--port",
+      stub.port,
+    ]);
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 1, output);
+    assert.match(output, /FAIL {2}健康接口返回非预期 JSON/);
+  } finally {
+    stub.stop();
+  }
+});
+
+test("self-check.sh 对非法端口返回参数错误退出码", () => {
+  const result = run(SELF_CHECK, ["--skip-http", "--port", "0"]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /非法端口/);
+});
+
+test("模板与脚本静态检查：无管理令牌明文、find-generic-password 不带 -w", () => {
+  for (const template of [SERVER_TEMPLATE, SHELL_TEMPLATE]) {
+    const raw = readFileSync(template, "utf8");
+    assert.doesNotMatch(raw, /AI_DESK_ADMIN_TOKEN/, `${template} 不得包含管理令牌`);
+    assert.doesNotMatch(raw, /webhook|signing[-_]?secret/i, `${template} 不得包含推送凭据`);
+    assert.match(raw, /__NODE_BIN__|__SHELL_BIN__/);
+  }
+
+  const serverTemplate = readFileSync(SERVER_TEMPLATE, "utf8");
+  assert.match(serverTemplate, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/);
+  assert.match(serverTemplate, /<key>ProcessType<\/key>\s*<string>Interactive<\/string>/);
+  assert.match(serverTemplate, /<key>ThrottleInterval<\/key>\s*<integer>5<\/integer>/);
+
+  const shellTemplate = readFileSync(SHELL_TEMPLATE, "utf8");
+  assert.match(shellTemplate, /<key>LimitLoadToSessionType<\/key>\s*<string>Aqua<\/string>/);
+
+  const scripts = [
+    "install-launchagent.sh",
+    "uninstall-launchagent.sh",
+    "status-launchagent.sh",
+    "self-check.sh",
+  ].map((name) => path.join(SCRIPTS_DIR, name));
+
+  for (const script of scripts) {
+    const raw = readFileSync(script, "utf8");
+    assert.match(raw, /^#!\/usr\/bin\/env bash/m, `${script} 需使用 env bash`);
+    assert.match(raw, /^set -euo pipefail$/m, `${script} 需启用严格模式`);
+    assert.doesNotMatch(raw, /AI_DESK_ADMIN_TOKEN\s*[=:]/, `${script} 不得包含管理令牌赋值`);
+    for (const line of raw.split("\n")) {
+      if (!line.includes("find-generic-password")) continue;
+      assert.doesNotMatch(line, /(^|\s)-w(\s|$)/, `find-generic-password 禁止 -w: ${line}`);
+      assert.match(line, /-s com\.ai-desk\.feishu/, `必须显式指定 service: ${line}`);
+      assert.match(line, />\/dev\/null/, `必须丢弃凭据输出: ${line}`);
+    }
+  }
+});
+
+test("测试脚本自身不在未覆盖的 HOME 路径上写入（静态护栏）", () => {
+  for (const script of [INSTALL, UNINSTALL, "status-launchagent.sh"].map((p) =>
+    p.startsWith("/") ? p : path.join(SCRIPTS_DIR, p),
+  )) {
+    const raw = readFileSync(script, "utf8");
+    assert.doesNotMatch(
+      raw,
+      /rm\s+-rf?\s+"\$HOME/,
+      `${path.basename(script)} 不得对 HOME 做递归删除`,
+    );
+  }
+  const uninstallRaw = readFileSync(UNINSTALL, "utf8");
+  assert.doesNotMatch(uninstallRaw, /rm -rf "\$DATA_DIR"/);
+  assert.doesNotMatch(uninstallRaw, /rm .*desk\.sqlite/);
+});
+
+test("脚本具备可执行权限", () => {
+  for (const name of [
+    "install-launchagent.sh",
+    "uninstall-launchagent.sh",
+    "status-launchagent.sh",
+    "self-check.sh",
+  ]) {
+    const mode = statSync(path.join(SCRIPTS_DIR, name)).mode;
+    assert.ok(mode & 0o111, `${name} 应可执行`);
+  }
+});
