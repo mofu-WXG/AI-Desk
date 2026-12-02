@@ -114,11 +114,18 @@
 - **V0.6 研发副屏增强包（已完成并上线 · 2026-12-02）**：
   - **[NEW-01] 任务模型图标透出**：`agent-watcher` / `store` / `/desk` / `/console` 贯通运行级 `modelProvider` 与 `modelId`（品牌按 `modelId` 优先，支持 `antigravity / claude-opus-5-5 -> Claude`），前端展示品牌 SVG 图标，飞书纯文本附带轻量 Emoji（`✨` / `🟠` / `🧠` / `⚡` / `🐋`）；
   - **[NEW-02a/b] 右侧可扩展多面板框架 + 模型用量与配额面板**：`/desk` 右侧支持 15s 自动轮播、锁定暂停、`←`/`→`/`L` 快捷键及 `AI Desk.app` 顶部菜单栏「右侧面板」控制；独立 Worker 线程 60s 低频只读采集 Codex 5h/7d 配额窗口与 `usage-scan-cache-v17.json` 本地用量，无官方余量源显式标「余量不可读」；预留 V1.0 `smart_home` 面板槽位。
-- **后续迭代 Backlog（待立项排期）**：
-  1. **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口；
-  2. **V1.0 · 家居与电源中枢（W5～W8）**：
-     - 独立 Home Assistant、灯/空调/窗帘能力回读、本地摄像头预览、Windows WOL 与受控正常关机；
-     - **[NEW-02c] 面板 3「智能家居设备状态面板」**：直接挂入 V0.6 建好的 `/desk` 右侧可切换面板框架，免去副屏重构。
+- **V1.0 Phase A · Home Assistant 家居与 L0～L4 权限中枢（W5～W6 · 软件已完成并上线 · 2026-12-03）**：
+  - `V1.0-W5-01`（主控端，`41b6c83`）：锁定 [SPEC.md](SPEC.md) §7～§8 与 [packages/shared/src/index.ts](packages/shared/src/index.ts) 家居与 L0～L4 权限契约。
+  - `V1.0-W5-02`（Codex 6.2，`a2811e9`）：新增 `@ai-desk/ha-client`（L4 门锁/安防/燃气/阀门/电热硬拦截、私网/回环 URL + DNS 重绑定防护 + `redirect: "error"`、macOS Keychain `com.ai-desk.ha` `security -i` 写入、三阶段回读审计 `requestedAt`/`haAcceptedAt`/`confirmedAt` 与单向红外诚实 `accepted_unconfirmed`）及服务端 `GET /api/v1/home`、`POST /api/v1/home/action`、`WS home` 推送与 `home.action` SQLite 事务审计广播；经 **Grok 4.7** 独立审查无 P0，修复 P1（L4 英文词边界防误伤 `clock`/`theater`/`woven` + 中文去分隔符拦截）。
+  - `V1.0-W6-01`（Gemini 4 Neon，`acb5434`）：正式启用 `/desk` 右侧第 3 面板 `smart_home`（「智能家居」）并新增 `/console`「智能家居中枢（L0～L2 受控面板）」；经 **Grok 4.7** 独立审查无 P0，修复 P1（空调 `[max(16,minTemp), min(30,maxTemp)]` 倒置禁用与 0.1℃ 向内取整）及 P2（畸形 2xx 不默认 `confirmed`、全局在途锁）。
+  - `V1.0-W6-02`（Codex 6.2，`7f8c6d8`）：`AI Desk.app` 菜单栏「右侧面板」新增「锁定：智能家居」与 3 面板循环步进；经 **Grok 4.7** 独立审查无 P0，修复 P1（保持所有面板模式可预选一致）。
+  - **硬件实机验收状态**：软件全量验证通过（`231/231` 项自动化测试 + 实机热重载 `self-check` 11/11 PASS，未接入 HA 时诚实展示「未配置」）；**真实 Home Assistant 与实体硬件联动验收（`H02`）待本机家居硬件部署后独立补测，不以模拟数据计入硬件验收**。接入指引见 [apps/server/adapters/ha-client/README.md](apps/server/adapters/ha-client/README.md)。
+- **后续迭代 Backlog（进行中 / 待排期）**：
+  1. **V1.0 Phase B · 本地摄像头预览与 Windows 电源管理（W7～W8 · 下一步）**：
+     - 本地 RTSP/ONVIF/go2rtc 摄像头代理预览与本机抓拍（仅 `/console` 鉴权访问，严禁外发图像）；
+     - Windows WOL 唤醒 + 受控正常关机代理（`L3` 逐次人工确认 + 活动任务/本地会话/新鲜度联锁）；
+     - 故障/隐私/恢复全量测试集 + Grok 4.7 独立审查。
+  2. **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口；
   3. **独立专项 · 飞书自建应用长连接（WebSocket）双向对话**：
      - 支持在飞书群/私聊直接回复任务通知续推对应 T3 Code 线程或下发查询指令（无需公网 IP，强制发送者 `open_id` 白名单与高风险二次确认）。
   4. **V1.2 · 语音与个人备忘（W9～W12）**：
