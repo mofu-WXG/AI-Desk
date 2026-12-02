@@ -4,8 +4,10 @@ import { readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
-import { opaqueId, runKey, schemaVersion, source } from "@ai-desk/shared";
-import type { ComponentStatusDetail, DeskRunCard, EventsPageResponse, RunState, StoredEvent } from "@ai-desk/shared";
+import { failureReasons, opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
+import type {
+  ComponentStatusDetail, DeskRunCard, EventsPageResponse, RunIdentity, RunState, StoredEvent,
+} from "@ai-desk/shared";
 import Database from "better-sqlite3";
 import { isDigest, isTimestamp, safeObservation } from "./safe-data.js";
 
@@ -36,6 +38,7 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS events_observed_at ON events (observed_at);
   CREATE INDEX IF NOT EXISTS events_run_key ON events (run_key, observed_at);
+  CREATE INDEX IF NOT EXISTS events_delivery_summary ON events (summary, seq) WHERE type = 'notify.delivery';
 
   CREATE TABLE IF NOT EXISTS source_offsets (
     source TEXT PRIMARY KEY, cursor_json TEXT NOT NULL, last_snapshot_at TEXT NOT NULL,
@@ -65,6 +68,41 @@ type EventRow = Omit<StoredEvent, "delayed"> & { delayed: number };
 type RunRow = Omit<DeskRunCard, "acknowledged"> & { acknowledged: number };
 type EventInput = Omit<StoredEvent, "seq">;
 type OffsetRow = { cursorJson: string; lastObservedAt: string; prunedThrough: number };
+
+export interface ClaimedOutbox extends RunIdentity {
+  eventKey: string;
+  channel: "feishu";
+  terminalState: "completed" | "failed";
+  attempts: number;
+  payloadJson: string;
+}
+
+export type OutboxCompletion =
+  | { state: "accepted"; at: string }
+  | { state: "failed_retryable"; at: string; nextTryAt: string; errorClass: "retryable" }
+  | { state: "failed_permanent"; at: string; errorClass: "auth_failed" | "retry_exhausted" | "invalid_request" }
+  | { state: "uncertain"; at: string; errorClass: "delivery_uncertain" | "process_interrupted" };
+
+const outboxColumns = `event_key AS eventKey, channel, source, project_id AS projectId, run_id AS runId,
+  attempt, terminal_state AS terminalState, attempts, payload_json AS payloadJson`;
+const deliverySummaries = {
+  accepted: "飞书已受理通知",
+  retryable: "飞书通知等待重试",
+  retry_exhausted: "飞书通知重试次数已用尽",
+  invalid_request: "飞书通知请求无效",
+  auth_failed: "飞书通道配置校验失败，已暂停",
+  delivery_uncertain: "飞书通知受理结果未知",
+  process_interrupted: "服务中断，飞书通知受理结果未知",
+};
+const testAccepted = "飞书已受理测试通知";
+
+export interface NotifierStoreStatus {
+  pendingCount: number;
+  uncertainCount: number;
+  providerAckAt: string | null;
+  testAcceptedAt: string | null;
+  authPaused: boolean;
+}
 
 interface StoreOptions {
   sourceDatabasePath?: string;
@@ -132,6 +170,7 @@ function decodeCursor(value: string): WatchCursor {
 
 export class DeskStore {
   readonly events = new EventEmitter<{ event: [StoredEvent] }>().setMaxListeners(0);
+  readonly outbox = new EventEmitter<{ pending: [] }>();
   readonly #db: Database.Database;
   readonly #now: () => number;
   readonly #aliases = new Map<string, string>();
@@ -217,6 +256,7 @@ export class DeskStore {
   commitBatch(batch: Changes, delayedBefore?: string): void {
     const saved = this.#write(() => {
       const events: StoredEvent[] = [];
+      let queued = false;
       const insertEvent = this.#eventInsert();
       const updateRun = this.#db.prepare(`
         INSERT INTO runs VALUES (@source, @projectId, @runId, @attempt, @state, @sourceTime,
@@ -271,14 +311,77 @@ export class DeskStore {
         updateRun.run({ ...run, updatedAt });
         if (notifiable) {
           const payloadJson = JSON.stringify({ runId: run.runId, summary: run.summary, ...(delayed ? { delayed } : {}) });
-          enqueue.run({ ...run, eventKey: event.eventKey, updatedAt, payloadJson });
+          if (enqueue.run({ ...run, eventKey: event.eventKey, updatedAt, payloadJson }).changes) queued = true;
         }
         events.push(event);
       }
       this.#saveOffset(batch.cursor, batch.observedAt);
-      return events;
+      return { events, queued };
     });
-    for (const event of saved) this.events.emit("event", event);
+    for (const event of saved.events) this.events.emit("event", event);
+    if (saved.queued) this.outbox.emit("pending");
+  }
+
+  recoverSendingOutbox(): void {
+    const events = this.#write(() => {
+      const rows = this.#db.prepare<[], ClaimedOutbox>(`
+        SELECT ${outboxColumns} FROM outbox WHERE channel = 'feishu' AND state = 'sending' ORDER BY rowid
+      `).all();
+      const at = new Date(this.#now()).toISOString();
+      return rows.map((row) => this.#completeOutbox(row, { state: "uncertain", errorClass: "process_interrupted", at }));
+    });
+    for (const event of events) {
+      if (event) this.events.emit("event", event);
+    }
+  }
+
+  claimNextOutbox(nowIso: string): ClaimedOutbox | undefined {
+    return this.#write(() => this.#db.prepare<[string], ClaimedOutbox>(`
+      UPDATE outbox SET state = 'sending', attempts = attempts + 1, next_try_at = NULL, error_class = NULL
+      WHERE rowid = (
+        SELECT rowid FROM outbox WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
+          AND (next_try_at IS NULL OR next_try_at <= ?)
+        ORDER BY rowid LIMIT 1
+      )
+      RETURNING ${outboxColumns}
+    `).get(nowIso));
+  }
+
+  nextOutboxAt(): string | null {
+    return this.#access(() => this.#db.prepare<[], { at: string | null }>(`
+      SELECT MIN(COALESCE(next_try_at, '')) AS at FROM outbox
+      WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
+    `).get()?.at ?? null);
+  }
+
+  completeOutboxDelivery(row: ClaimedOutbox, completion: OutboxCompletion): void {
+    const event = this.#write(() => this.#completeOutbox(row, completion));
+    if (event) this.events.emit("event", event);
+  }
+
+  outboxMessage(row: ClaimedOutbox): string | undefined {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(row.payloadJson);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== "object" || !("runId" in payload) || payload.runId !== row.runId
+      || !isDigest(row.projectId) || !isDigest(row.runId) || !("summary" in payload)) return;
+
+    const alias = this.#aliases.get(row.projectId);
+    const state = row.terminalState;
+    const failure = state === "failed"
+      ? Object.keys(failureReasons).find((reason) => payload.summary === safeSummary(row, state, alias, { class: reason }))
+      : undefined;
+    const summary = safeSummary(row, state, alias, failure && { class: failure });
+    const delayed = "delayed" in payload && payload.delayed === true ? "[延迟通知] " : "";
+    return `AI Desk · [${state === "completed" ? "完成" : "失败"}] ${delayed}${summary}`;
+  }
+
+  recordNotifierDiagnostic(result: "accepted" | "auth_failed", at: string): void {
+    const event = this.#write(() => this.#deliveryEvent(at, result === "accepted" ? testAccepted : deliverySummaries.auth_failed));
+    if (event) this.events.emit("event", event);
   }
 
   readDesk() {
@@ -337,8 +440,9 @@ export class DeskStore {
       const offset = this.#offset();
       if (!offset) return { eventsDeleted: 0, attemptsDeleted: 0 };
 
-      const deleted = this.#db.prepare<[string, string], { seq: number }>(`
-        DELETE FROM events WHERE observed_at < ? AND NOT EXISTS (
+      const latestAuthChange = this.#latestAuthChange()?.seq ?? 0;
+      const deleted = this.#db.prepare<[string, number, string], { seq: number }>(`
+        DELETE FROM events WHERE observed_at < ? AND seq != ? AND NOT EXISTS (
           SELECT 1 FROM outbox WHERE outbox.event_key = events.event_key
             AND (state IN ${unfinished} OR provider_ack_at >= ?)
         ) RETURNING seq
@@ -346,7 +450,7 @@ export class DeskStore {
       // Protected events can sit below deleted rows. Track the highest gap, even if the oldest row survives.
       let eventsDeleted = 0;
       let prunedThrough = offset.prunedThrough;
-      for (const row of deleted.iterate(cutoff, cutoff)) {
+      for (const row of deleted.iterate(cutoff, latestAuthChange, cutoff)) {
         eventsDeleted++;
         prunedThrough = Math.max(prunedThrough, row.seq);
       }
@@ -409,6 +513,38 @@ export class DeskStore {
     };
   }
 
+  #completeOutbox(row: ClaimedOutbox, completion: OutboxCompletion): StoredEvent | undefined {
+    const accepted = completion.state === "accepted";
+    const changed = this.#db.prepare(`
+      UPDATE outbox SET state = @state, provider_ack_at = @providerAckAt, next_try_at = @nextTryAt,
+        error_class = @errorClass
+      WHERE event_key = @eventKey AND channel = @channel AND state = 'sending' AND attempts = @attempts
+    `).run({
+      eventKey: row.eventKey, channel: row.channel, attempts: row.attempts,
+      state: completion.state, providerAckAt: accepted ? completion.at : null,
+      nextTryAt: completion.state === "failed_retryable" ? completion.nextTryAt : null,
+      errorClass: accepted ? null : completion.errorClass,
+    }).changes;
+    if (changed) {
+      return this.#deliveryEvent(completion.at, deliverySummaries[accepted ? "accepted" : completion.errorClass], row);
+    }
+  }
+
+  #deliveryEvent(at: string, summary: string, row?: ClaimedOutbox): StoredEvent | undefined {
+    return this.#eventInsert()({
+      schemaVersion, eventKey: opaqueId("event", randomUUID()), type: "notify.delivery", source,
+      runKey: row ? runKey(row) : null, projectId: row?.projectId ?? null, runId: row?.runId ?? null,
+      attempt: row?.attempt ?? null, state: row?.terminalState ?? null, sourceTime: null, observedAt: at, summary,
+    });
+  }
+
+  #latestAuthChange() {
+    return this.#db.prepare<[string, string], { seq: number; summary: string }>(`
+      SELECT seq, summary FROM events WHERE type = 'notify.delivery' AND summary IN (?, ?)
+      ORDER BY seq DESC LIMIT 1
+    `).get(deliverySummaries.auth_failed, testAccepted);
+  }
+
   #latestEvent(): StoredEvent | null {
     const row = this.#db.prepare<[], EventRow>(`SELECT ${eventColumns} FROM events ORDER BY seq DESC LIMIT 1`).get();
     return row ? storedEvent(row) : null;
@@ -418,12 +554,21 @@ export class DeskStore {
     return this.#db.prepare<[], { seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'events'").get()?.seq ?? 0;
   }
 
-  #outboxCounts() {
-    const counts = this.#db.prepare<[], { pendingCount: number; uncertainCount: number }>(`
+  #outboxCounts(): NotifierStoreStatus {
+    const counts = this.#db.prepare<[], Pick<NotifierStoreStatus, "pendingCount" | "uncertainCount" | "providerAckAt">>(`
       SELECT COUNT(CASE WHEN state IN ('pending', 'sending', 'failed_retryable') THEN 1 END) AS pendingCount,
-        COUNT(CASE WHEN state = 'uncertain' THEN 1 END) AS uncertainCount FROM outbox
-    `).get();
-    return counts ?? { pendingCount: 0, uncertainCount: 0 };
+        COUNT(CASE WHEN state = 'uncertain' THEN 1 END) AS uncertainCount,
+        MAX(CASE WHEN state = 'accepted' THEN provider_ack_at END) AS providerAckAt
+      FROM outbox WHERE channel = 'feishu'
+    `).get()!;
+    const test = this.#db.prepare<[string], { at: string }>(`
+      SELECT observed_at AS at FROM events WHERE type = 'notify.delivery' AND summary = ?
+      ORDER BY seq DESC LIMIT 1
+    `).get(testAccepted);
+    return {
+      ...counts, testAcceptedAt: test?.at ?? null,
+      authPaused: this.#latestAuthChange()?.summary === deliverySummaries.auth_failed,
+    };
   }
 
   #markHealthy(): void {

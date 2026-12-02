@@ -15,6 +15,10 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { SourceCollector } from "./collector.js";
 import { defaultTiming, deskFreshness, deskState, worstHealth } from "./desk-state.js";
 import type { DeskTiming } from "./desk-state.js";
+import type { FeishuFetch } from "./feishu.js";
+import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
+import type { FeishuCredentialProvider } from "./keychain.js";
+import { FeishuNotifier } from "./notifier.js";
 import { emptyMetrics, runKeyPattern, safeMetrics } from "./safe-data.js";
 import { streamEvents } from "./stream.js";
 import { DeskStore } from "./store.js";
@@ -35,6 +39,10 @@ export interface ServerOptions {
   timing?: Partial<DeskTiming>;
   now?: () => number;
   port?: number;
+  feishuCredentialProvider?: FeishuCredentialProvider;
+  feishuFetch?: FeishuFetch;
+  feishuAllowLoopback?: boolean;
+  feishuTimeoutMs?: number;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -65,11 +73,8 @@ function timingOptions(options?: Partial<DeskTiming>): DeskTiming {
 
 const tokenDigest = (token: string) => createHash("sha256").update(token).digest();
 
-function diagnosticReply(reply: FastifyReply, code: number, message: string): FastifyReply {
-  const ok = code === 200;
-  const response: NotifyTestResponse = {
-    ok, diagnosticId: randomUUID(), status: ok ? "dry_run" : "rejected", message,
-  };
+function rejectedDiagnostic(reply: FastifyReply, code: number, message: string): FastifyReply {
+  const response: NotifyTestResponse = { ok: false, diagnosticId: randomUUID(), status: "rejected", message };
   return reply.code(code).send(response);
 }
 
@@ -85,12 +90,15 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     now,
   });
   const collector = new SourceCollector(store, watcher, timing.heartbeatMs, now);
+  const notifier = new FeishuNotifier(store, {
+    credentialProvider: options.feishuCredentialProvider ?? createMacKeychainFeishuCredentialProvider(),
+    fetch: options.feishuFetch, allowLoopback: options.feishuAllowLoopback, timeoutMs: options.feishuTimeoutMs, now,
+  });
   const adminDigest = options.adminToken ? tokenDigest(options.adminToken) : undefined;
   let lastNotifyAt = -Infinity;
   let metrics = emptyMetrics;
   let metricsRevision = 0;
   let detachMetrics: (() => void) | undefined;
-  let outboxCounts = { pendingCount: 0, uncertainCount: 0 };
   let lastKnownSeq = 0;
   const app = Fastify({
     bodyLimit: 4_096,
@@ -100,8 +108,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     },
   });
 
-  function getHealth(checkedAt: number) {
+  function getHealth(checkedAt: number, outbox?: ReturnType<DeskStore["readHealth"]> | null) {
     const freshness = deskFreshness(checkedAt, collector.lastObservedAt, collector.sourceKnown, timing);
+    const notifierHealth = notifier.health(outbox);
     const health: DeskHealthSummary = {
       overall: "unknown",
       server: { status: "healthy", lastOkAt: new Date(checkedAt).toISOString() },
@@ -111,21 +120,17 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         lastOkAt: collector.lastObservedAt,
         ...(freshness.status === "unknown" ? { reason: "source_unverified" } : {}),
       },
-      notifier: {
-        channel: "feishu", status: "unknown", lastOkAt: null, reason: "delivery_not_configured", ...outboxCounts,
-      },
+      notifier: notifierHealth,
     };
-    health.overall = worstHealth(health.server.status, health.storage.status, health.watcher.status);
+    health.overall = worstHealth(
+      health.server.status, health.storage.status, health.watcher.status,
+      notifierHealth.status === "unknown" ? "healthy" : notifierHealth.status,
+    );
     return { health, freshness };
   }
 
   function statusMessage(): Extract<StreamServerMessage, { kind: "health" }> {
     const checkedAt = now();
-    try {
-      outboxCounts = store.readHealth();
-    } catch {
-      // The last available counts remain visible with the storage health error.
-    }
     return { kind: "health", ...getHealth(checkedAt), checkedAt: new Date(checkedAt).toISOString() };
   }
 
@@ -157,13 +162,17 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
     }
     collector.start();
+    await notifier.start();
   });
 
   app.addHook("onClose", async () => {
     try {
-      await collector.stop();
+      const stopped = await Promise.allSettled([collector.stop(), notifier.stop()]);
       detachMetrics?.();
       options.metricsProvider?.stop();
+      for (const result of stopped) {
+        if (result.status === "rejected") throw result.reason;
+      }
     } finally {
       store.close();
     }
@@ -199,14 +208,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       try {
         const { seq, runs, latestEvent, outbox } = store.readDesk();
         lastKnownSeq = seq;
-        outboxCounts = outbox;
-        const { health, freshness } = getHealth(checkedAt);
+        const { health, freshness } = getHealth(checkedAt, outbox);
         return {
           schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, health, freshness,
           ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
         };
       } catch {
-        const { health, freshness } = getHealth(checkedAt);
+        const { health, freshness } = getHealth(checkedAt, null);
         return {
           schemaVersion,
           seq: lastKnownSeq,
@@ -259,18 +267,21 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     routes.post<{ Body: { confirmed?: boolean } }>("/api/v1/notify/test", {
       onRequest: async (request, reply) => {
         const denied = writeAccess(request);
-        if (denied) return diagnosticReply(reply, denied, denied === 403 ? "请求来源不符" : "需要本地管理会话");
+        if (denied) return rejectedDiagnostic(reply, denied, denied === 403 ? "请求来源不符" : "需要本地管理会话");
       },
-    }, (request, reply) => {
-      if (request.body?.confirmed !== true) return diagnosticReply(reply, 400, "请先确认测试通知");
+    }, async (request, reply) => {
+      if (request.body?.confirmed !== true) return rejectedDiagnostic(reply, 400, "请先确认测试通知");
       const checkedAt = now();
       const retryIn = lastNotifyAt + notifyIntervalMs - checkedAt;
       if (retryIn > 0) {
         reply.header("Retry-After", String(Math.ceil(retryIn / 1_000)));
-        return diagnosticReply(reply, 429, "测试通知过于频繁");
+        return rejectedDiagnostic(reply, 429, "测试通知过于频繁");
       }
       lastNotifyAt = checkedAt;
-      return diagnosticReply(reply, 200, "测试已完成（仅模拟）");
+      const diagnosticId = randomUUID();
+      const result = await notifier.test(diagnosticId);
+      const response: NotifyTestResponse = { diagnosticId, ...result };
+      return reply.code(result.ok ? 200 : 502).send(response);
     });
 
     routes.post<{ Body: { runKey?: string } }>("/api/v1/runs/ack", {
