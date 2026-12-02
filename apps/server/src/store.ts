@@ -279,6 +279,8 @@ export class DeskStore {
             ...deskRunCard(prior),
             ...(run.projectName && !prior.projectName ? { projectName: run.projectName } : {}),
             ...(run.taskTitle && !prior.taskTitle ? { taskTitle: run.taskTitle } : {}),
+            ...(run.modelProvider && !prior.modelProvider ? { modelProvider: run.modelProvider } : {}),
+            ...(run.modelId && !prior.modelId ? { modelId: run.modelId } : {}),
           };
         }
         const acknowledged = prior?.state === "failed" && projected.state === "failed" ? prior.acknowledged : 0;

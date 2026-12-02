@@ -54,7 +54,10 @@ test("Codex windows use local quota, clamp percentages and report reset and fres
     ],
   };
   writeJson(dirs.cachesDir, "codex.json", { instanceId: "codex", displayName: markerPath, usageLimits });
-  writeJson(dirs.cachesDir, "opencode.json", { usageLimits: { unavailable: true, windows: [] } });
+  writeJson(dirs.cachesDir, "opencode.json", {
+    usageLimits: { unavailable: { reason: "unsupported" }, checkedAt: usageLimits.checkedAt, windows: usageLimits.windows },
+  });
+  writeJson(dirs.cachesDir, "unrelated.json", { foo: "bar" });
   writeJson(dirs.cachesDir, "codex_old.json", {
     driver: "codex", usageLimits: { ...usageLimits, checkedAt: iso(now - 31 * minute) },
   });
@@ -82,7 +85,7 @@ test("Codex windows use local quota, clamp percentages and report reset and fres
       status: "unavailable", windows: [], observedAt: null, reason: "quota_unavailable",
     });
   }
-  for (const id of ["symlink", "mismatch", "big"]) ok(!first.quotas.some((quota) => quota.providerInstanceId === id));
+  for (const id of ["symlink", "mismatch", "big", "unrelated"]) ok(!first.quotas.some((quota) => quota.providerInstanceId === id));
   ok(!JSON.stringify(first).includes(markerPath));
 
   current = now + 2 * minute;
@@ -153,7 +156,7 @@ test("v17 usage honors Shanghai day boundaries, tail deduplication, session coun
   const [codex, unpriced, grok] = snapshot.usage;
   deepEqual(codex, {
     provider: "codex", modelId: "gpt-6.2-sol", brand: "codex",
-    todayTokens: 119, weekTokens: 139, todaySessions: 1, weekSessions: 2,
+    todayTokens: 118, weekTokens: 138, todaySessions: 1, weekSessions: 2,
     weekCostUsd: 1.04, costKind: "estimated",
   });
   equal(unpriced.weekCostUsd, null);

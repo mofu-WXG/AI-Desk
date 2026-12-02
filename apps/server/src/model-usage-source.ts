@@ -128,13 +128,17 @@ async function readQuotas(directory: string, nowMs: number) {
   const enabled = new Set<string>();
   const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
   entries.sort((a, b) => a.name.localeCompare(b.name));
+  let scanned = 0;
   for (const file of entries) {
+    if (scanned >= 64) break;
     if (!file.isFile() || !file.name.endsWith(".json")) continue;
     const instance = cleanPublicModelToken(file.name.slice(0, -5));
     if (!instance) continue;
+    scanned++;
     const result = await readJson(join(directory, file.name), MiB);
     if (!result) continue;
     const { document } = result;
+    if (document.instanceId === undefined && document.driver === undefined && document.usageLimits === undefined) continue;
     if (document.instanceId !== undefined && document.instanceId !== instance) continue;
     const driver = providerFamily(cleanPublicModelToken(document.driver) ?? instance);
     if (document.enabled === false || document.installed === false) {
@@ -145,7 +149,7 @@ async function readQuotas(directory: string, nowMs: number) {
     configured.add(driver);
     const limits = object(document.usageLimits);
     const windowsById = new Map<string, ModelQuotaWindow>();
-    if (Array.isArray(limits?.windows) && limits.unavailable !== true) {
+    if (Array.isArray(limits?.windows) && !limits.unavailable) {
       for (const raw of limits.windows) {
         const window = quotaWindow(raw, nowMs);
         if (window) windowsById.set(window.id, window);
@@ -191,7 +195,9 @@ function decodeRow(raw: unknown[], provider: string, models: unknown[], sessions
 }
 
 function estimateCost(row: UsageRow, rates: JsonObject): number | undefined {
-  const rate = object(rates[row.rateModel ?? row.modelId]) ?? object(rates[row.modelId]);
+  const rateKey = row.rateModel ?? row.modelId;
+  const rate = (Object.hasOwn(rates, rateKey) ? object(rates[rateKey]) : undefined)
+    ?? (Object.hasOwn(rates, row.modelId) ? object(rates[row.modelId]) : undefined);
   const input = positiveOrZero(rate?.input_cost_per_token);
   const output = positiveOrZero(rate?.output_cost_per_token);
   if (input === undefined || output === undefined) return;
@@ -219,7 +225,8 @@ function aggregate(rows: Iterable<UsageRow>, rates: JsonObject, today: number): 
       totals.set(key, total);
     }
     const { entry, todaySessions, weekSessions } = total;
-    const tokens = row.input + row.cached + row.written + row.output + row.reasoning;
+    // T3 v17 includes reasoning inside output tokens; avoid double-counting.
+    const tokens = row.input + row.cached + row.written + Math.max(row.output, row.reasoning);
     entry.weekTokens += tokens;
     if (row.session) weekSessions.add(row.session);
     if (row.stamp >= today) {
@@ -251,7 +258,7 @@ function usageCoverage(scan: JsonObject, configured: Set<string>, start: number,
   for (const [key, source] of Object.entries(sources)) {
     const driver = cleanPublicModelToken(key.split("\0", 1)[0]);
     const directory = object(source)?.dir;
-    const since = positiveOrZero(coveredSince[key]);
+    const since = Object.hasOwn(coveredSince, key) ? positiveOrZero(coveredSince[key]) : undefined;
     if (!driver || typeof directory !== "string" || !directory || since === undefined || since > start) return "partial";
     covered.add(providerFamily(driver));
   }

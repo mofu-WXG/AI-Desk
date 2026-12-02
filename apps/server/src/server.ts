@@ -194,10 +194,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   app.addHook("onClose", async () => {
     try {
       const stopped = await Promise.allSettled([collector.stop(), notifier.stop()]);
-      detachMetrics?.();
-      options.metricsProvider?.stop();
-      detachModelUsage?.();
-      usageProvider?.stop();
+      try {
+        detachMetrics?.();
+        options.metricsProvider?.stop();
+      } finally {
+        detachModelUsage?.();
+        usageProvider?.stop();
+      }
       for (const result of stopped) {
         if (result.status === "rejected") throw result.reason;
       }
