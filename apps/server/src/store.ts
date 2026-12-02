@@ -429,8 +429,8 @@ export class DeskStore {
       ? Object.keys(failureReasons).find((reason) => payload.summary === safeSummary(row, state, alias, { class: reason }, display))
       : undefined;
     const summary = safeSummary(row, state, alias, failure && { class: failure }, display);
-    const delayed = "delayed" in payload && payload.delayed === true ? "[延迟通知] " : "";
-    return `AI Desk · [${state === "completed" ? "完成" : "失败"}] ${delayed}${summary}`;
+    const delayed = "delayed" in payload && payload.delayed === true ? "【延迟通知】" : "";
+    return `AI Desk · 【${state === "completed" ? "完成" : "失败"}】${delayed}${summary}`;
   }
 
   recordNotifierDiagnostic(result: "accepted" | "auth_failed", at: string): void {

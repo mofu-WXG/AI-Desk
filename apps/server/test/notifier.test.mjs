@@ -186,7 +186,7 @@ test("outbox commits T3 and publishes a sanitized delivery audit to the websocke
   equal(row.attempts, 1);
   equal(row.provider_ack_at, dateAt(acknowledgedAt));
   assertSanitized(requestText);
-  equal(requestText, "AI Desk · [失败] AI-DESK · 副屏状态与飞书推送联调 · 任务失败（超时）");
+  equal(requestText, "AI Desk · 【失败】AI-DESK · 副屏状态与飞书推送联调 · 任务失败（超时）");
   const expected = {
     channel: "feishu", pendingCount: 0, uncertainCount: 0, status: "healthy", lastOkAt: dateAt(acknowledgedAt),
   };
@@ -224,7 +224,7 @@ test("retry respects Retry-After, preserves the delayed label and stops at the a
   equal(exhausted.error_class, "retry_exhausted");
   equal(calls.length, 2);
   ok(calls[1].time >= Date.parse(retry.next_try_at));
-  match(calls[1].text, /^AI Desk · \[完成\] \[延迟通知\] /);
+  match(calls[1].text, /^AI Desk · 【完成】【延迟通知】/);
 });
 
 test("auth failure pauses new jobs across restart and a successful protected test resumes delivery", async (t) => {
@@ -268,7 +268,7 @@ test("auth failure pauses new jobs across restart and a successful protected tes
   equal(rejected.statusCode, 502);
   equal(rejected.json().status, "rejected");
   equal(messages.length, 2);
-  match(messages[1], /^AI Desk · \[测试\]/);
+  match(messages[1], /^AI Desk · 【测试】/);
   equal(outboxRows(db)[1].state, "pending");
   equal(outboxRows(db)[1].attempts, 0);
   equal((await safeGet(app, "/api/v1/health")).components.notifier.reason, "auth_failed");
@@ -280,7 +280,7 @@ test("auth failure pauses new jobs across restart and a successful protected tes
   equal(sent.statusCode, 200);
   equal(sent.json().status, "queued");
   ok(messages[2].includes(sent.json().diagnosticId.slice(0, 8)));
-  match(messages[2], /^AI Desk · \[测试\] 通道连通性校验/);
+  match(messages[2], /^AI Desk · 【测试】通道连通性校验/);
   await until(() => outboxRows(db), ([, row]) => row.state === "accepted");
   equal(messages.length, 4);
   equal((await safeGet(app, "/api/v1/health")).components.notifier.status, "healthy");

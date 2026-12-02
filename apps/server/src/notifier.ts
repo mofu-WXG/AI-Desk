@@ -252,7 +252,7 @@ export class FeishuNotifier {
       if (!this.#credentials) {
         return { ok: true, status: "dry_run", message: "未配置飞书凭据，已执行模拟校验" };
       }
-      const text = `AI Desk · [测试] 通道连通性校验（不计入研发任务） · 诊断号 ${diagnosticId.slice(0, 8)}`;
+      const text = `AI Desk · 【测试】通道连通性校验（不计入研发任务） · 诊断号 ${diagnosticId.slice(0, 8)}`;
       const result = await this.#deliver(this.#credentials, text);
       if (result.kind === "accepted") {
         this.store.recordNotifierDiagnostic("accepted", result.acknowledgedAt);
