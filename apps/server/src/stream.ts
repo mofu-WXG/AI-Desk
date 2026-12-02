@@ -10,6 +10,7 @@ const maxBufferedBytes = 1_048_576;
 type StatusMessage = Extract<StreamServerMessage, { kind: "health" }>;
 type MetricsMessage = Extract<StreamServerMessage, { kind: "metrics" }>;
 type ModelUsageMessage = Extract<StreamServerMessage, { kind: "model_usage" }>;
+type HomeMessage = Extract<StreamServerMessage, { kind: "home" }>;
 
 interface StreamOptions {
   heartbeatMs: number;
@@ -17,12 +18,14 @@ interface StreamOptions {
   health: () => StatusMessage;
   metrics: () => { revision: number; message: MetricsMessage };
   modelUsage?: () => { revision: number; message: ModelUsageMessage } | undefined;
+  home?: () => { revision: number; message: HomeMessage };
 }
 
 export async function streamEvents(socket: WebSocket, store: DeskStore, after: number, options: StreamOptions) {
   let lastSequence = after;
   let metricsRevision = -1;
   let modelUsageRevision = -1;
+  let homeRevision = -1;
   let replaying = true;
   const buffered: StoredEvent[] = [];
   let heartbeat: NodeJS.Timeout | undefined;
@@ -74,6 +77,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     if (revision !== metricsRevision && send(message)) metricsRevision = revision;
     const usage = options.modelUsage?.();
     if (usage && usage.revision !== modelUsageRevision && send(usage.message)) modelUsageRevision = usage.revision;
+    const home = options.home?.();
+    if (home && home.revision !== homeRevision && send(home.message)) homeRevision = home.revision;
     send(options.health());
   }
 

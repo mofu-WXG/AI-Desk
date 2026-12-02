@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { startServer } from "./server.js";
@@ -16,6 +17,7 @@ try {
     watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
     metricsProvider: createMacHostMetricsProvider(),
     modelUsageProvider: createT3ModelUsageProvider(),
+    homeProvider: createHomeAssistantProvider(),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN,
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });

@@ -1,0 +1,257 @@
+import { deepEqual, equal, match, ok } from "node:assert/strict";
+import test from "node:test";
+import { createHomeAssistantProvider, emptyHomeSnapshot } from "@ai-desk/ha-client";
+import WebSocket from "ws";
+import { entity, mockHa, state, token as haToken } from "../adapters/ha-client/test/mock-ha.mjs";
+import { dateAt, json, setup, until } from "./support.mjs";
+
+const token = "synthetic-home-admin";
+const homePath = "/api/v1/home";
+const eventsPath = "/api/v1/events";
+const healthPath = "/api/v1/health";
+const requested = { entityId: "light.desk", action: "turn_on" };
+const headers = { origin: "http://localhost", authorization: `Bearer ${token}` };
+const response = (app, payload, requestHeaders = headers) => app.inject({
+  method: "POST", url: `${homePath}/action`, payload, headers: requestHeaders,
+});
+const componentStatuses = ["healthy", "stale", "offline", "degraded", "unknown"];
+
+function watch(t, app) {
+  const socket = new WebSocket(`ws://127.0.0.1:${app.server.address().port}/api/v1/stream?after=0`);
+  t.onClose(() => socket.terminate());
+  const messages = [];
+  socket.on("message", (data) => messages.push(JSON.parse(data)));
+  return messages;
+}
+
+async function withHa(t, options = {}) {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, options);
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  let now = Date.now();
+  const app = await fixture.start({ adminToken: token, homeProvider, now: () => now });
+  await until(() => json(app, homePath), ({ status }) => status === "healthy");
+  return { fixture, ha, app, advance: (ms = 1_000) => { now += ms; } };
+}
+
+test("unconfigured home keeps core health healthy and blocks L4 even with no provider", async (t) => {
+  const fixture = setup(t);
+  const app = await fixture.start({ adminToken: token });
+  deepEqual(await json(app, homePath), emptyHomeSnapshot);
+  deepEqual((await json(app, "/api/v1/desk")).home, emptyHomeSnapshot);
+  const health = await until(() => json(app, healthPath), ({ status }) => status === "healthy");
+  equal(health.components.overall, "healthy");
+  deepEqual(health.components.home, { status: "unknown", lastOkAt: null, reason: "home_not_configured" });
+  const l4 = await response(app, { entityId: "lock.front", action: "unlock" });
+  equal(l4.statusCode, 403);
+  equal(l4.json().reason, "forbidden_l4_device");
+  equal(l4.json().permissionLevel, "L4");
+  const unavailable = await response(app, requested);
+  equal(unavailable.statusCode, 409);
+  equal(unavailable.json().reason, "home_unavailable");
+  const { events } = await json(app, eventsPath);
+  deepEqual(events.map(({ type, source }) => [type, source]), [
+    ["home.action", "home-assistant"], ["home.action", "home-assistant"],
+  ]);
+});
+
+test("home health uses self-check keys and reports independent outages; WS sends only latest home snapshots", async (t) => {
+  const fixture = setup(t);
+  const at = dateAt(Date.now());
+  const leakedPath = "/Users/private/.ha/home-entities.json";
+  const leakedUrl = "http://192.168.1.5:8123/";
+  const fakeDevice = {
+    ...entity("light.desk", leakedUrl, "light"),
+    room: leakedPath,
+    available: true, state: "on", brightnessPercent: 60, permissionLevel: "L1", lastUpdatedAt: at,
+    capabilities: { supportsBrightness: true, accessToken: haToken },
+    friendly_name: leakedPath, accessToken: haToken,
+  };
+  const sample = {
+    status: "healthy", devices: [fakeDevice], configuredCount: 1, onlineCount: 1, lastOkAt: at, sampledAt: at,
+    credentials: haToken,
+  };
+  const lifecycle = [];
+  let emit;
+  const app = await fixture.start({
+    homeProvider: {
+      start() { lifecycle.push("start"); },
+      stop() { lifecycle.push("stop"); },
+      getSnapshot() { return sample; },
+      onUpdate(listener) { emit = listener; return () => lifecycle.push("detach"); },
+      executeAction() { throw new Error(leakedPath); },
+    },
+  });
+  const messages = watch(fixture, app);
+  const updates = () => messages.filter(({ kind }) => kind === "home");
+  await until(() => updates()[0]);
+  const home = await json(app, homePath);
+  equal(home.devices[0].alias, "家居设备");
+  equal(home.devices[0].room, "未命名房间");
+  deepEqual(home.devices[0].capabilities, { supportsBrightness: true });
+  deepEqual(home, (await json(app, "/api/v1/desk")).home);
+  deepEqual(home, updates()[0].home);
+
+  emit({ ...sample, sampledAt: dateAt(Date.parse(at) + 1), status: "degraded", reason: leakedUrl });
+  const latest = { ...sample, sampledAt: dateAt(Date.parse(at) + 2), status: "offline", reason: "ha_unreachable" };
+  emit(latest);
+  emit(latest);
+  const second = await until(() => updates()[1]);
+  equal(updates().length, 2);
+  equal(second.home.sampledAt, latest.sampledAt);
+  equal(second.home.devices[0].available, false);
+  equal(second.home.onlineCount, 0);
+  const health = await until(() => json(app, healthPath), ({ status }) => status === "healthy");
+  equal(health.components.overall, "healthy");
+  deepEqual(health.components.home, { status: "offline", lastOkAt: at, reason: "ha_unreachable" });
+
+  emit({ ...sample, status: "degraded", reason: "ha_auth_failed" });
+  const degraded = await json(app, healthPath);
+  equal(degraded.components.home.status, "degraded");
+  equal(degraded.components.overall, "healthy");
+  for (const result of [health, degraded]) {
+    deepEqual(Object.keys(result).sort(), ["checkedAt", "components", "schemaVersion", "status"]);
+    deepEqual(Object.keys(result.components).sort(), ["home", "notifier", "overall", "server", "storage", "watcher"]);
+    ok(componentStatuses.includes(result.status));
+    ok(componentStatuses.includes(result.components.home.status));
+    match(result.components.home.lastOkAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    match(result.components.home.reason, /^[a-z0-9_.-]{1,64}$/);
+  }
+  equal((await json(app, "/api/v1/desk")).seq, 0);
+  deepEqual((await json(app, eventsPath)).events, []);
+  for (const secret of [leakedPath, leakedUrl, haToken, "accessToken", "friendly_name", "credentials"]) {
+    ok(!JSON.stringify([home, messages, health, degraded]).includes(secret));
+  }
+  await app.close();
+  deepEqual(lifecycle, ["start", "detach", "stop"]);
+});
+
+test("home action requires same origin and admin token, validates schemas and limits independently of notify", async (t) => {
+  const { app, advance, ha } = await withHa(t);
+  for (const origin of [undefined, "http://127.0.0.1", "https://localhost", "http://outside.example"]) {
+    const reply = await response(app, requested, { ...(origin && { origin }), authorization: headers.authorization });
+    equal(reply.statusCode, 403);
+    equal(reply.json().reason, "origin_rejected");
+  }
+  for (const authorization of [undefined, "Bearer wrong"]) {
+    const reply = await response(app, requested, { origin: headers.origin, ...(authorization && { authorization }) });
+    equal(reply.statusCode, 401);
+    equal(reply.json().reason, "session_required");
+  }
+  for (const body of [
+    { ...requested, entity_id: "lock.front" },
+    { ...requested, action: "unsupported" },
+    { ...requested, action: "set_brightness", brightnessPercent: "70" },
+    { ...requested, entityId: "../etc/passwd" },
+  ]) {
+    const reply = await response(app, body);
+    equal(reply.statusCode, 400);
+    equal(reply.json().reason, "invalid_home_action");
+    equal(reply.json().outcome, "rejected");
+  }
+  const invalidJson = await response(app, "{ invalid", { ...headers, "content-type": "application/json" });
+  equal(invalidJson.statusCode, 400);
+  equal(invalidJson.json().reason, "invalid_home_action");
+  deepEqual(ha.posts(), []);
+  advance();
+  for (let n = 0; n < 6; n++) equal((await response(app, requested)).statusCode, 200);
+  const limited = await response(app, requested);
+  equal(limited.statusCode, 429);
+  equal(limited.json().reason, "rate_limited");
+  equal(limited.headers["retry-after"], "1");
+  equal(ha.posts().length, 6);
+  const notify = await app.inject({ method: "POST", url: "/api/v1/notify/test", payload: { confirmed: true }, headers });
+  equal(notify.statusCode, 200);
+  advance();
+  equal((await response(app, requested)).statusCode, 200);
+  equal(ha.posts().length, 7);
+});
+
+test("L1, L2, L4, unavailable and HA failures are audited once, persisted before WS and sanitized", async (t) => {
+  const privatePath = "/Users/private/.ha/state.db";
+  let failService = false;
+  const { app, fixture, ha, advance } = await withHa(t, {
+    entries: [
+      { ...entity("light.desk", "主灯", "light"), room: haToken },
+      entity("cover.office", "窗帘", "cover", "unconfirmed_ir"),
+      entity("light.relay", "燃气", "light"),
+      entity("light.sleep", "卧室灯", "light"),
+    ],
+    states: [
+      state("light.desk", "off", { supported_color_modes: ["brightness"], friendly_name: privatePath }),
+      state("cover.office", "closed", { supported_features: 4, current_position: 0 }),
+      state("light.sleep", "off", { supported_color_modes: ["onoff"] }),
+    ],
+    handle({ method, response }) {
+      if (method !== "POST" || !failService) return;
+      response.writeHead(500, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: [privatePath, haToken] }));
+      return true;
+    },
+  });
+  const messages = watch(fixture, app);
+  await until(() => messages.find(({ kind }) => kind === "home"));
+  const db = fixture.reader();
+  const responses = [];
+  const execute = async (payload, status, outcome, reason) => {
+    const reply = await response(app, payload);
+    equal(reply.statusCode, status);
+    const result = reply.json();
+    equal(result.outcome, outcome);
+    equal(result.reason, reason);
+    match(result.actionId, /^[a-f0-9-]{36}$/);
+    responses.push(result);
+    return result;
+  };
+  const l1 = await execute({ entityId: "light.desk", action: "set_brightness", brightnessPercent: 50 }, 200, "confirmed");
+  equal(l1.permissionLevel, "L1");
+  equal(l1.device.brightnessPercent, 50);
+  ok(l1.requestedAt && l1.haAcceptedAt && l1.confirmedAt);
+  const l2 = await execute({ entityId: "cover.office", action: "set_position", positionPercent: 42 }, 200, "accepted_unconfirmed");
+  equal(l2.permissionLevel, "L2");
+  equal(l2.confirmedAt, null);
+  equal(l2.device.unconfirmed, true);
+  equal((await execute({ ...requested, entityId: "light.relay" }, 403, "rejected", "forbidden_l4_device")).permissionLevel, "L4");
+  await execute({ ...requested, entityId: "light.missing" }, 404, "rejected", "entity_not_allowed");
+  await execute({ entityId: "light.sleep", action: "set_brightness", brightnessPercent: 50 }, 400, "rejected", "capability_unsupported");
+  ha.devices.get("light.sleep").state = "unavailable";
+  await execute({ ...requested, entityId: "light.sleep" }, 409, "rejected", "device_unavailable");
+  advance();
+  failService = true;
+  await execute(requested, 502, "failed", "ha_request_failed");
+
+  const events = await until(
+    () => messages.filter(({ kind }) => kind === "event").map(({ event }) => event),
+    (items) => items.length === responses.length,
+  );
+  deepEqual(events, (await json(app, eventsPath)).events);
+  equal(new Set(events.map(({ eventKey }) => eventKey)).size, 7);
+  for (const [index, event] of events.entries()) {
+    const row = db.prepare("SELECT seq, type, source, summary FROM events WHERE event_key = ?").get(event.eventKey);
+    deepEqual(row, { seq: index + 1, type: "home.action", source: "home-assistant", summary: event.summary });
+  }
+  equal(ha.posts().length, 3);
+  equal(db.prepare("SELECT count(*) AS count FROM outbox").get().count, 0);
+  for (const forbidden of [privatePath, ha.baseUrl, haToken, token, "friendly_name", "light.relay"]) {
+    const exposed = JSON.stringify([messages, events, responses.map(({ entityId, ...result }) => result)]);
+    ok(!exposed.includes(forbidden));
+  }
+});
+
+test("a failed audit transaction does not emit an event or hide HA acceptance", async (t) => {
+  const { app, fixture, ha } = await withHa(t);
+  const messages = watch(fixture, app);
+  await until(() => messages.find(({ kind }) => kind === "home"));
+  fixture.reader().exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON events WHEN NEW.type = 'home.action'
+    BEGIN SELECT RAISE(ABORT, 'synthetic_disk_failure'); END;`);
+  const reply = await response(app, requested);
+  equal(reply.statusCode, 503);
+  equal(reply.json().reason, "audit_unavailable");
+  equal(reply.json().outcome, "confirmed");
+  equal(ha.posts().length, 1);
+  deepEqual((await json(app, eventsPath)).events, []);
+  equal(messages.some(({ kind }) => kind === "event"), false);
+  equal((await json(app, healthPath)).components.storage.status, "degraded");
+});
