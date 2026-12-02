@@ -7,6 +7,9 @@ export type TerminalState = "completed" | "failed" | "interrupted";
 export type RunState = "pending" | "running" | TerminalState;
 export type TaskEventType = "task.started" | "task.updated" | "task.completed" | "task.failed";
 export type EventType = TaskEventType | "source.health" | "notify.delivery";
+export type ModelBrand = "gemini" | "claude" | "codex" | "grok" | "deepseek" | "unknown";
+export type ModelQuotaStatus = "ok" | "stale" | "unavailable";
+export type DeskRightPanelId = "host_metrics" | "model_usage" | "smart_home";
 
 export interface RunIdentity {
   source: typeof source;
@@ -22,6 +25,8 @@ export interface RunObservation extends RunIdentity {
   summary: string;
   projectName?: string;
   taskTitle?: string;
+  modelProvider?: string;
+  modelId?: string;
 }
 
 // The consumer allocates the local seq in its transaction. sourceSequence belongs to T3 Code.
@@ -85,6 +90,55 @@ export interface HostMetricsProvider {
   onUpdate(listener: (snapshot: HostMetricsSnapshot) => void): () => void;
 }
 
+export interface ModelQuotaWindow {
+  id: string;
+  label: string;
+  usedPercent: number;
+  remainingPercent: number;
+  windowMinutes: number;
+  resetAt: string | null;
+  expired: boolean;
+}
+
+export interface ProviderQuotaSummary {
+  providerInstanceId: string;
+  displayName: string;
+  brand: ModelBrand;
+  status: ModelQuotaStatus;
+  observedAt: string | null;
+  windows: ModelQuotaWindow[];
+  reason?: string;
+}
+
+export interface ModelUsageEntry {
+  provider: string;
+  modelId: string;
+  brand: ModelBrand;
+  todayTokens: number;
+  weekTokens: number;
+  todaySessions: number;
+  weekSessions: number;
+  weekCostUsd: number | null;
+  costKind: "reported" | "estimated" | "unknown";
+}
+
+export interface ModelUsageSnapshot {
+  sampledAt: string | null;
+  timezone: string;
+  coverage: "complete" | "partial" | "unavailable";
+  cacheObservedAt: string | null;
+  quotas: ProviderQuotaSummary[];
+  usage: ModelUsageEntry[];
+  reason?: string;
+}
+
+export interface ModelUsageProvider {
+  start(): void;
+  stop(): void;
+  getSnapshot(): ModelUsageSnapshot;
+  onUpdate(listener: (snapshot: ModelUsageSnapshot) => void): () => void;
+}
+
 export interface ComponentStatusDetail {
   status: ComponentHealth;
   lastOkAt: string | null;
@@ -132,6 +186,8 @@ export interface StoredEvent {
   observedAt: string;
   summary: string;
   taskTitle?: string | null;
+  modelProvider?: string | null;
+  modelId?: string | null;
   delayed?: boolean;
 }
 
@@ -145,6 +201,7 @@ export interface DeskSnapshotResponse {
   runs: DeskRunCard[];
   latestEvent: StoredEvent | null;
   metrics: HostMetricsSnapshot;
+  modelUsage?: ModelUsageSnapshot;
   health: DeskHealthSummary;
   freshness: DeskFreshness;
 }
@@ -174,6 +231,7 @@ export interface NotifyTestResponse {
 export type StreamServerMessage =
   | { kind: "event"; event: StoredEvent }
   | { kind: "metrics"; metrics: HostMetricsSnapshot }
+  | { kind: "model_usage"; modelUsage: ModelUsageSnapshot }
   | { kind: "health"; health: DeskHealthSummary; freshness: DeskFreshness; checkedAt: string }
   | { kind: "resync"; reason: string; seq: number }
   | { kind: "heartbeat"; seq: number; sentAt: string };
@@ -218,6 +276,43 @@ export function runKey(run: RunIdentity): string {
 export interface RunDisplayInfo {
   projectName?: string;
   taskTitle?: string;
+}
+
+const modelBrandEmojis: Record<ModelBrand, string> = {
+  gemini: "✨",
+  claude: "🟠",
+  codex: "🧠",
+  grok: "⚡",
+  deepseek: "🐋",
+  unknown: "🤖",
+};
+
+export function resolveModelBrand(modelId?: string | null, modelProvider?: string | null): ModelBrand {
+  const id = typeof modelId === "string" ? modelId.trim().toLowerCase() : "";
+  if (id) {
+    if (/claude|opus|sonnet|haiku/.test(id)) return "claude";
+    if (/gemini/.test(id)) return "gemini";
+    if (/gpt|codex|(?:^|[-_/])o[134](?:$|[-_/.])/.test(id)) return "codex";
+    if (/grok/.test(id)) return "grok";
+    if (/deepseek/.test(id)) return "deepseek";
+  }
+  const provider = typeof modelProvider === "string" ? modelProvider.trim().toLowerCase() : "";
+  if (provider === "codex") return "codex";
+  if (provider === "grok") return "grok";
+  if (provider === "claudeagent" || provider === "claude") return "claude";
+  if (provider === "antigravity") return "gemini";
+  return "unknown";
+}
+
+export function modelBrandEmoji(modelId?: string | null, modelProvider?: string | null): string {
+  return modelBrandEmojis[resolveModelBrand(modelId, modelProvider)];
+}
+
+export function cleanModelToken(value: unknown, maxLength = 64): string | undefined {
+  if (typeof value !== "string") return;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength || !/^[A-Za-z0-9._:/-]+$/.test(trimmed)) return;
+  return trimmed;
 }
 
 export function cleanDisplayText(value: unknown, maxLength: number): string | undefined {

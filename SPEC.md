@@ -31,6 +31,10 @@
 - `source`：固定 `agent-primary`（`probe()` 报告 `T3 Code (Beta) 0.1.13`）。
 - `projectId` / `runId` / `attempt`：`project_id`（通过 `thread_id` 关联，存储主键与防重仍统一使用 SHA-256 不透明 ID）、运行事件 `payload.id`、`payload.activeAttemptId` 关联尝试投影取得 `attemptOrdinal`；字段缺失或投影落后时保持未知待对账。
 - `projectName` / `taskTitle`（**变更点 1 · 家庭工作室直显**）：直接读取 `projection_projects.title`（项目名称）与 `orchestration_v2_projection_threads.title`（任务/线程标题），经控制字符清洗与显示长度截断后展示在 `/desk`、`/console` 与飞书通知中；支持通过本地项目别名覆盖 `projectName`。
+- `modelProvider` / `modelId`（**V0.6 · 任务模型图标**）：直接读取运行级 `payload_json.providerInstanceId` 与 `payload_json.modelSelection.model`（严禁静默回退到线程当前 `default_provider`，因实测 35/130 条运行与线程当前默认模型不同）；品牌图标按 `modelId` 优先映射（支持 `antigravity / claude-opus-5-5` 映射为 Claude），`/desk` 与 `/console` 展示品牌 SVG 图标，飞书纯文本通知附带轻量 Emoji（`✨` Gemini / `🧠` Codex / `🟠` Claude / `⚡` Grok / `🐋` DeepSeek / `🤖` 未知）。
+- **右侧可切换多面板与模型用量/配额（V0.6）**：
+  - `/desk` 右侧卡片升级为插件化面板槽（默认启用「主机资源」与「模型用量与期限」，预留 V1.0「智能家居」槽位），支持自动轮播（默认 15s）、锁定当前面板、键盘 `←`/`→` 切换与原生 `AI Desk.app` 菜单栏切换；
+  - 独立低频只读采样器（默认 60s 周期，严禁阻塞 `agent-watcher`）：从 `~/.t3/caches/<instanceId>.json` 只读解析 Codex 配额窗口（`usedPercent` / `remainingPercent` / `windowMinutes` / `resetAt`，过期显式标 `stale`），从 `~/.t3/userdata/usage-scan-cache-v17.json` 与 `usage-model-rates.json` 聚合本地今日/近 7 天已观测 Token 与费用（`Asia/Shanghai`）；对无本地官方余量源的厂商（Grok / Antigravity / OpenCode-DeepSeek）严格标注「余量/期限不可读」，严禁伪造余量。
 - `type`：首次可信 `running` → `task.started`；运行级 `completed` → `task.completed`；运行级 `failed` → `task.failed`（允许直接失败）；`interrupted` → `task.updated`（退出活动数，不推送）；单步 `tool_call`/`command_execution` 失败不触发运行级失败。
 - `sourceTime` / `observedAt`：`startedAt` / 首次运行终态 `completedAt`（UTC ISO 8601 毫秒）作为候选 `T0`，`observedAt` 记录采集器首次读到该事件的 UTC 时间；同一尝试的后续重复终态事件保留首次 `sourceTime` 并抑制二次通知。
 - `summary`：优先使用“项目名称（`projectName` 或本地别名，缺失时回退 12 位短 ID）+ 任务标题（`taskTitle`，缺失时回退 12 位短运行号）+ 固定状态短句”；`workspace_root` 原始文件路径、提示词正文、源码与原始命令输出仍严禁进入查询或响应；仅经白名单校验的 `failure.class`/`failure.code` 可细化短原因（当前 0.1.13 失败载荷无 `failure` 对象，默认输出“任务失败”）。
