@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusMenu = NSMenu()
     private let displayMenu = NSMenu()
+    private let panelMenu = NSMenu()
     private let visibilityItem = NSMenuItem()
     private let fullScreenItem = NSMenuItem()
     private let preventSleepItem = NSMenuItem()
@@ -224,18 +225,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         statusItem.button?.toolTip = "AI Desk 副屏"
         statusMenu.delegate = self
         displayMenu.delegate = self
+        panelMenu.delegate = self
         statusMenu.autoenablesItems = false
         displayMenu.autoenablesItems = false
+        panelMenu.autoenablesItems = false
 
         configure(visibilityItem, title: "显示 / 隐藏副屏", action: #selector(toggleVisibility))
         configure(fullScreenItem, title: "切换无边框全屏", action: #selector(toggleFullScreen))
         configure(preventSleepItem, title: "防止显示器休眠", action: #selector(togglePreventSleep))
         let displayItem = NSMenuItem(title: "切换目标屏幕", action: nil, keyEquivalent: "")
         displayItem.submenu = displayMenu
+        let panelItem = NSMenuItem(title: "右侧面板", action: nil, keyEquivalent: "")
+        panelItem.submenu = panelMenu
+        addPanelModeItem("自动轮播（默认）", mode: .automatic)
+        addPanelModeItem("锁定：主机资源", mode: .locked(.hostMetrics))
+        addPanelModeItem("锁定：模型用量与期限", mode: .locked(.modelUsage))
+        panelMenu.addItem(.separator())
+        panelMenu.addItem(menuItem("切换下一个面板", action: #selector(switchToNextPanel)))
+        refreshPanelMenu()
 
         statusMenu.addItem(visibilityItem)
         statusMenu.addItem(fullScreenItem)
         statusMenu.addItem(displayItem)
+        statusMenu.addItem(panelItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(menuItem("重新加载 (/desk)", action: #selector(reloadPage), key: "r"))
         statusMenu.addItem(menuItem("在浏览器打开控制台 (/console)", action: #selector(openConsole)))
@@ -269,6 +281,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === displayMenu {
             refreshDisplayMenu()
+        } else if menu === panelMenu {
+            refreshPanelMenu()
+        }
+    }
+
+    private func addPanelModeItem(_ title: String, mode: DeskPanelMode) {
+        let item = menuItem(title, action: #selector(selectPanelMode(_:)))
+        item.representedObject = mode
+        panelMenu.addItem(item)
+    }
+
+    private func refreshPanelMenu() {
+        for item in panelMenu.items {
+            if let mode = item.representedObject as? DeskPanelMode {
+                item.state = mode == page.panelMode ? .on : .off
+            } else if item.action == #selector(switchToNextPanel) {
+                item.isEnabled = page.canSwitchPanel
+            }
         }
     }
 
@@ -324,6 +354,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func reloadPage() {
         page.reload()
+    }
+
+    @objc private func selectPanelMode(_ item: NSMenuItem) {
+        guard let mode = item.representedObject as? DeskPanelMode else { return }
+        page.setPanelMode(mode)
+        refreshPanelMenu()
+    }
+
+    @objc private func switchToNextPanel() {
+        page.switchToNextPanel()
     }
 
     @objc private func openConsole() {

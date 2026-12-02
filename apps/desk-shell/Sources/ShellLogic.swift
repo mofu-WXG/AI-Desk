@@ -1,5 +1,59 @@
 import Foundation
 
+enum DeskRightPanel: String, CaseIterable {
+    case hostMetrics = "host_metrics"
+    case modelUsage = "model_usage"
+
+    var next: Self {
+        let all = Self.allCases
+        guard let index = all.firstIndex(of: self) else { return .hostMetrics }
+        return all[(index + 1) % all.count]
+    }
+}
+
+enum DeskPanelMode: Equatable {
+    case automatic
+    case locked(DeskRightPanel)
+
+    func afterSteppingNext() -> Self {
+        switch self {
+        case .automatic:
+            .automatic
+        case .locked(let panel):
+            .locked(panel.next)
+        }
+    }
+}
+
+enum DeskPanelCommand {
+    case setMode(DeskPanelMode)
+    case next
+
+    var javaScript: String {
+        let guardExpr: String
+        let action: String
+        switch self {
+        case .setMode(.automatic):
+            guardExpr = "typeof control.setAutoRotate === \"function\""
+            action = "control.setAutoRotate(true);"
+        case .setMode(.locked(let panel)):
+            guardExpr = "typeof control.setPanel === \"function\" && typeof control.setAutoRotate === \"function\""
+            action = "control.setPanel(\"\(panel.rawValue)\"); control.setAutoRotate(false);"
+        case .next:
+            guardExpr = "typeof control.next === \"function\""
+            action = "control.next();"
+        }
+        return """
+        (() => {
+            const control = window.__aiDeskPanelControl;
+            if (!control || !(\(guardExpr))) return false;
+            \(action)
+            return true;
+        })()
+        """
+    }
+}
+
 struct LoopbackOrigin: Equatable {
     let host: String
     let port: Int
