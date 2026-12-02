@@ -295,7 +295,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           {/* Runs & Alerts */}
           <section className="lg:col-span-2 rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="font-bold text-base">最近任务与告警（脱敏投影）</h2>
+              <h2 className="font-bold text-base">最近任务与告警</h2>
               <span className="text-xs font-mono-tabular text-[#5b6864]">
                 共 {snapshot?.runs.length ?? 0} 条记录
               </span>

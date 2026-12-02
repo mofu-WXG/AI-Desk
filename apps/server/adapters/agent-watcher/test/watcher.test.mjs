@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { isWatchCursor, T3CodeWatcher } from "../dist/index.js";
 import {
   T0, T1, T2, secretPath, secretPrompt, secretToken, projectId,
+  fixtureProjectTitle, fixtureThreadTitle,
   makeSource, makeDatabase, addEvent, addRun, setProjection, setPrunedThrough,
 } from "./fixture.mjs";
 
@@ -106,7 +107,7 @@ test("running, failed command step, completion, direct failure and interruption 
   ]);
   assert.equal(events[0].runId, events[1].runId);
   assert.equal(events[1].schemaVersion, 1);
-  assert.ok(events.every((event) => event.summary.startsWith("契约项目 · #")));
+  assert.ok(events.every((event) => event.summary.startsWith(`契约项目 · ${fixtureThreadTitle} · `)));
   assert.equal(baseline(watcher).activeCount, 0);
   assertRedacted(pages, [fixture.path, "run-a", "run-b", "run-c"]);
 });
@@ -253,7 +254,7 @@ test("an unresolved association and malformed terminal event block a whole page 
   const updates = subscribe(t, watcher, initial.cursor);
   assert.equal((await next(updates, "health")).reason, "projection_incomplete");
 
-  fixture.db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, secretPrompt, secretPath);
+  fixture.db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, fixtureProjectTitle, secretPath);
   const row = fixture.db.prepare("SELECT payload_json FROM orchestration_events WHERE sequence=?").get(second);
   fixture.db.prepare("UPDATE orchestration_events SET payload_json=? WHERE sequence=?").run(secretToken, second);
   assert.equal((await next(updates, "health")).reason, "invalid_run_event");
@@ -359,7 +360,7 @@ test("resync waits for a complete replacement projection before advancing its ch
   const pending = await next(updates, "resyncRequired");
   assert.equal(pending.reason, "history_pruned");
   assert.deepEqual(pending.snapshot, { complete: false, health: "unknown", reason: "projection_incomplete" });
-  fixture.db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, secretPrompt, secretPath);
+  fixture.db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, fixtureProjectTitle, secretPath);
 
   const resolved = await next(updates, "resyncRequired");
   assert.equal(resolved.snapshot.complete, true);
@@ -503,7 +504,7 @@ test("resync preserves terminal deduplication through superseded and keeps snaps
   });
 });
 
-test("only fixed labels and safe aliases leave the watcher", async (t) => {
+test("only cleaned project/thread titles, fixed labels and safe aliases leave the watcher", async (t) => {
   const fixture = makeSource(t);
   const watcher = createWatcher(fixture, { projectAliases: new Map([[projectId, secretPath]]) });
   const initial = baseline(watcher);
@@ -518,13 +519,15 @@ test("only fixed labels and safe aliases leave the watcher", async (t) => {
   });
   const page = await next(subscribe(t, watcher, initial.cursor), "changes");
   assert.equal(page.events.length, 3);
-  assert.match(page.events[0].summary, /^项目 [0-9a-f]{12} · #[0-9a-f]{12} · 任务失败（超时）$/);
+  assert.equal(page.events[0].projectName, fixtureProjectTitle);
+  assert.equal(page.events[0].taskTitle, fixtureThreadTitle);
+  assert.equal(page.events[0].summary, `${fixtureProjectTitle} · ${fixtureThreadTitle} · 任务失败（超时）`);
   for (const event of page.events.slice(1)) assert.match(event.summary, /任务失败$/);
   assertRedacted({ page, snapshot: baseline(watcher) }, [projectId, fixture.path]);
   const aliasWatcher = createWatcher(fixture, {
-    projectAliases: new Map([[page.events[0].projectId, "已脱敏项目"]]),
+    projectAliases: new Map([[page.events[0].projectId, "家庭工作台"]]),
   });
-  assert.ok(baseline(aliasWatcher).runs.every((run) => run.summary.startsWith("已脱敏项目 · #")));
+  assert.ok(baseline(aliasWatcher).runs.every((run) => run.summary.startsWith(`家庭工作台 · ${fixtureThreadTitle} · `)));
 });
 
 test("CLI supports probe, snapshot and watch with a saved JSON cursor", async (t) => {

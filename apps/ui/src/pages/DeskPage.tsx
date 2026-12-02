@@ -65,9 +65,11 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
       ? "当前任务"
       : "最近任务";
 
-  const taskSummary = focusRun?.summary ?? "当前无活动任务 · 等待下一个研发任务";
+  const taskSummary = focusRun
+    ? (focusRun.taskTitle ?? focusRun.summary)
+    : "当前无活动任务 · 等待下一个研发任务";
   const projectChip = focusRun
-    ? `T3 Code / 项目 ${focusRun.projectId.slice(0, 12)}`
+    ? `T3 Code / ${focusRun.projectName ?? `项目 ${focusRun.projectId.slice(0, 12)}`}`
     : "T3 Code / 实时观测";
 
   const bandText =

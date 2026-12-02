@@ -24,6 +24,8 @@ export interface RunRow {
   payload_json: string;
   thread_project_id: string | null;
   project_id: string | null;
+  project_title: string | null;
+  thread_title: string | null;
 }
 
 export interface AttemptRow {
@@ -44,7 +46,10 @@ interface SourceStatements {
   page: Database.Statement<[number, number], SourceEventRow>;
   runs: Database.Statement<[], RunRow>;
   attempts: Database.Statement<[], AttemptRow>;
-  resolveAttempt: Database.Statement<[string, string, string], { attempt_ordinal: number; project_id: string }>;
+  resolveAttempt: Database.Statement<
+    [string, string, string],
+    { attempt_ordinal: number; project_id: string; project_title: string | null; thread_title: string | null }
+  >;
 }
 
 export interface SourceRead {
@@ -135,7 +140,8 @@ function prepareSource(db: Database.Database): SourceStatements {
       WHERE e.sequence > ? ORDER BY e.sequence LIMIT ?`),
     runs: db.prepare(`
       SELECT r.run_id, r.thread_id, r.status, r.completed_at, r.payload_json,
-        t.project_id AS thread_project_id, p.project_id
+        t.project_id AS thread_project_id, p.project_id,
+        p.title AS project_title, t.title AS thread_title
       FROM orchestration_v2_projection_runs r
       LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
       LEFT JOIN projection_projects p ON p.project_id = t.project_id
@@ -144,7 +150,7 @@ function prepareSource(db: Database.Database): SourceStatements {
       SELECT a.attempt_id, a.thread_id, a.run_id, a.attempt_ordinal, a.status, a.payload_json
       FROM orchestration_v2_projection_run_attempts a ORDER BY a.run_id, a.attempt_ordinal`),
     resolveAttempt: db.prepare(`
-      SELECT a.attempt_ordinal, p.project_id
+      SELECT a.attempt_ordinal, p.project_id, p.title AS project_title, t.title AS thread_title
       FROM orchestration_v2_projection_runs r
       JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id AND a.thread_id = r.thread_id
       JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id

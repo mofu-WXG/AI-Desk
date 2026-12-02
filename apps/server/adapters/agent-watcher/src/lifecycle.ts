@@ -1,5 +1,7 @@
-import { opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
-import type { RunIdentity, RunObservation, RunState, TaskEvent, TaskEventType, TerminalState } from "@ai-desk/shared";
+import { cleanDisplayText, opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
+import type {
+  RunDisplayInfo, RunIdentity, RunObservation, RunState, TaskEvent, TaskEventType, TerminalState,
+} from "@ai-desk/shared";
 import type { AttemptCheckpoint, CompleteSnapshot, WatchCursor } from "./contracts.js";
 import { anchorFor, isSequence, isSourceId, isSourceTime, ReadProblem } from "./source-db.js";
 import type { SourceRead } from "./source-db.js";
@@ -47,9 +49,26 @@ function identity(projectId: string, runId: string, attempt: number): RunIdentit
 }
 
 function observe(
-  run: RunIdentity, state: RunState, sourceTime: string, observedAt: string, alias?: string, failure?: unknown,
+  run: RunIdentity,
+  state: RunState,
+  sourceTime: string,
+  observedAt: string,
+  alias?: string,
+  failure?: unknown,
+  display?: RunDisplayInfo,
 ): RunObservation {
-  return { ...run, state, sourceTime, observedAt, summary: safeSummary(run, state, alias, failure) };
+  const projectName = cleanDisplayText(display?.projectName, 48);
+  const taskTitle = cleanDisplayText(display?.taskTitle, 72);
+  const summary = safeSummary(run, state, alias, failure, { projectName, taskTitle });
+  return {
+    ...run,
+    state,
+    sourceTime,
+    observedAt,
+    summary,
+    ...(projectName ? { projectName } : {}),
+    ...(taskTitle ? { taskTitle } : {}),
+  };
 }
 
 function timeFor(payload: JsonObject, state: RunState, pendingTime: unknown, problem: ReadProblem): string {
@@ -63,6 +82,8 @@ function readRunProjections(read: SourceRead, problem: ReadProblem) {
     state: RunState;
     time: string;
     projectId: string;
+    projectName?: string;
+    taskTitle?: string;
     threadId: string;
     activeAttemptId: string;
     failure: unknown;
@@ -83,6 +104,8 @@ function readRunProjections(read: SourceRead, problem: ReadProblem) {
       state,
       time: timeFor(payload, state, payload.requestedAt, problem),
       projectId: row.project_id,
+      projectName: cleanDisplayText(row.project_title, 48),
+      taskTitle: cleanDisplayText(row.thread_title, 72),
       threadId: row.thread_id,
       activeAttemptId: payload.activeAttemptId,
       failure: payload.failure,
@@ -145,11 +168,12 @@ export function buildBaseline(
 
     const sourceTime = active ? run.time : timeFor(payload, state, undefined, problem);
     const alias = aliases.get(run.projectId) ?? aliases.get(key.projectId);
+    const display: RunDisplayInfo = { projectName: run.projectName, taskTitle: run.taskTitle };
     const hasPreviousTerminal = Boolean(previous && Object.keys(previous.terminalTimes).length > 0);
     if (isTerminal(state)) {
       const terminalTimes = mergeTerminalTimes(previous?.terminalTimes, state, sourceTime);
       attempts[checkpointKey] = { state, terminalTimes };
-      runs.push(observe(key, state, terminalTimes[state] ?? sourceTime, read.observedAt, alias, active ? run.failure : payload.failure));
+      runs.push(observe(key, state, terminalTimes[state] ?? sourceTime, read.observedAt, alias, active ? run.failure : payload.failure, display));
     } else if (previous?.state === "superseded") {
       attempts[checkpointKey] = { state: "superseded", terminalTimes: { ...previous.terminalTimes } };
     } else if (hasPreviousTerminal && previous && isTerminal(previous.state)) {
@@ -158,10 +182,10 @@ export function buildBaseline(
         state: previous.state,
         terminalTimes: { ...previous.terminalTimes },
       };
-      runs.push(observe(key, previous.state, savedTime, read.observedAt, alias));
+      runs.push(observe(key, previous.state, savedTime, read.observedAt, alias, undefined, display));
     } else {
       attempts[checkpointKey] = { state, terminalTimes: {} };
-      runs.push(observe(key, state, sourceTime, read.observedAt, alias, active ? run.failure : payload.failure));
+      runs.push(observe(key, state, sourceTime, read.observedAt, alias, active ? run.failure : payload.failure, display));
     }
   }
 
@@ -270,8 +294,12 @@ export function readPage(
 
     attempts[key] = change.checkpoint;
     const alias = aliases.get(resolved.project_id) ?? aliases.get(run.projectId);
+    const display: RunDisplayInfo = {
+      projectName: cleanDisplayText(resolved.project_title, 48),
+      taskTitle: cleanDisplayText(resolved.thread_title, 72),
+    };
     events.push({
-      ...observe(run, state, change.time, read.observedAt, alias, payload.failure),
+      ...observe(run, state, change.time, read.observedAt, alias, payload.failure, display),
       schemaVersion,
       type: eventTypes[state],
       eventKey: eventAnchor.eventId,

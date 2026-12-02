@@ -186,7 +186,7 @@ test("outbox commits T3 and publishes a sanitized delivery audit to the websocke
   equal(row.attempts, 1);
   equal(row.provider_ack_at, dateAt(acknowledgedAt));
   assertSanitized(requestText);
-  match(requestText, /^AI Desk · \[失败\] 项目 [a-f0-9]+ · #[a-f0-9]+ · 任务失败（超时）$/);
+  equal(requestText, "AI Desk · [失败] AI-DESK · 副屏状态与飞书推送联调 · 任务失败（超时）");
   const expected = {
     channel: "feishu", pendingCount: 0, uncertainCount: 0, status: "healthy", lastOkAt: dateAt(acknowledgedAt),
   };

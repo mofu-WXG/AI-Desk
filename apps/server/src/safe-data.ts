@@ -1,4 +1,4 @@
-import { failureReasons, safeSummary, source } from "@ai-desk/shared";
+import { cleanDisplayText, failureReasons, safeSummary, source } from "@ai-desk/shared";
 import type { HostMetricsSnapshot, RunObservation, RunState } from "@ai-desk/shared";
 
 const digest = /^[0-9a-f]{64}$/;
@@ -23,12 +23,25 @@ export function safeObservation(run: RunObservation, alias?: string): RunObserva
     throw new TypeError("invalid_run_observation");
   }
 
-  // Reconstruct from the configured alias and the shared vocabulary. Free text never enters the store.
+  const projectName = cleanDisplayText(run.projectName, 48);
+  const taskTitle = cleanDisplayText(run.taskTitle, 72);
+  const display = { projectName, taskTitle };
   const failureClass = state === "failed"
-    ? Object.keys(failureReasons).find((reason) => run.summary === safeSummary(run, state, alias, { class: reason }))
+    ? Object.keys(failureReasons).find((reason) => run.summary === safeSummary(run, state, alias, { class: reason }, display))
     : undefined;
-  const summary = safeSummary(run, state, alias, failureClass && { class: failureClass });
-  return { source, projectId, runId, attempt, state, sourceTime, observedAt, summary };
+  const summary = safeSummary(run, state, alias, failureClass && { class: failureClass }, display);
+  return {
+    source,
+    projectId,
+    runId,
+    attempt,
+    state,
+    sourceTime,
+    observedAt,
+    summary,
+    ...(projectName ? { projectName } : {}),
+    ...(taskTitle ? { taskTitle } : {}),
+  };
 }
 
 export const emptyMetrics: HostMetricsSnapshot = {

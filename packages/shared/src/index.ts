@@ -20,6 +20,8 @@ export interface RunObservation extends RunIdentity {
   sourceTime: string;
   observedAt: string;
   summary: string;
+  projectName?: string;
+  taskTitle?: string;
 }
 
 // The consumer allocates the local seq in its transaction. sourceSequence belongs to T3 Code.
@@ -122,12 +124,14 @@ export interface StoredEvent {
   type: EventType;
   source: string;
   projectId: string | null;
+  projectName?: string | null;
   runId: string | null;
   attempt: number | null;
   state: RunState | null;
   sourceTime: string | null;
   observedAt: string;
   summary: string;
+  taskTitle?: string | null;
   delayed?: boolean;
 }
 
@@ -211,16 +215,34 @@ export function runKey(run: RunIdentity): string {
   return `${run.source}:${run.projectId}:${run.runId}:${run.attempt}`;
 }
 
+export interface RunDisplayInfo {
+  projectName?: string;
+  taskTitle?: string;
+}
+
+export function cleanDisplayText(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return;
+  const chars = [...cleaned];
+  if (chars.length <= maxLength) return cleaned;
+  return `${chars.slice(0, Math.max(1, maxLength - 1)).join("").trimEnd()}…`;
+}
+
 export function safeSummary(
   run: RunIdentity,
   state: RunState,
   configuredAlias?: string,
   failure?: unknown,
+  display?: RunDisplayInfo,
 ): string {
   const project = configuredAlias && /^[\p{L}\p{N}][\p{L}\p{N} _-]{0,31}$/u.test(configuredAlias)
     ? configuredAlias
-    : `项目 ${run.projectId.slice(0, 12)}`;
+    : cleanDisplayText(display?.projectName, 48) ?? `项目 ${run.projectId.slice(0, 12)}`;
+  const taskTitle = cleanDisplayText(display?.taskTitle, 72);
   const reason = state === "failed" ? safeFailureLabel(failure) : undefined;
   const status = reason ? `${stateLabels[state]}（${reason}）` : stateLabels[state];
-  return `${project} · #${run.runId.slice(0, 12)} · ${status}`;
+  return taskTitle
+    ? `${project} · ${taskTitle} · ${status}`
+    : `${project} · #${run.runId.slice(0, 12)} · ${status}`;
 }

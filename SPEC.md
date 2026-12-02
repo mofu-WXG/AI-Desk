@@ -29,10 +29,11 @@
 
 ### 2.1 已锁定真源字段映射（T3 Code 0.1.13 · W1-02 实测通过）
 - `source`：固定 `agent-primary`（`probe()` 报告 `T3 Code (Beta) 0.1.13`）。
-- `projectId` / `runId` / `attempt`：`project_id`（通过 `thread_id` 关联，外部统一使用 SHA-256 不透明 ID 并支持本地项目别名映射）、运行事件 `payload.id`、`payload.activeAttemptId` 关联尝试投影取得 `attemptOrdinal`；字段缺失或投影落后时保持未知待对账。
+- `projectId` / `runId` / `attempt`：`project_id`（通过 `thread_id` 关联，存储主键与防重仍统一使用 SHA-256 不透明 ID）、运行事件 `payload.id`、`payload.activeAttemptId` 关联尝试投影取得 `attemptOrdinal`；字段缺失或投影落后时保持未知待对账。
+- `projectName` / `taskTitle`（**变更点 1 · 家庭工作室直显**）：直接读取 `projection_projects.title`（项目名称）与 `orchestration_v2_projection_threads.title`（任务/线程标题），经控制字符清洗与显示长度截断后展示在 `/desk`、`/console` 与飞书通知中；支持通过本地项目别名覆盖 `projectName`。
 - `type`：首次可信 `running` → `task.started`；运行级 `completed` → `task.completed`；运行级 `failed` → `task.failed`（允许直接失败）；`interrupted` → `task.updated`（退出活动数，不推送）；单步 `tool_call`/`command_execution` 失败不触发运行级失败。
 - `sourceTime` / `observedAt`：`startedAt` / 首次运行终态 `completedAt`（UTC ISO 8601 毫秒）作为候选 `T0`，`observedAt` 记录采集器首次读到该事件的 UTC 时间；同一尝试的后续重复终态事件保留首次 `sourceTime` 并抑制二次通知。
-- `summary`：默认使用“项目别名（或 12 位脱敏短 ID）+ 12 位短运行号 + 固定安全状态短句”；`thread.title`、原始路径、提示词与命令输出严禁进入查询或响应；仅经白名单校验的 `failure.class`/`failure.code` 可细化短原因（当前 0.1.13 失败载荷无 `failure` 对象，默认输出“任务失败”）。
+- `summary`：优先使用“项目名称（`projectName` 或本地别名，缺失时回退 12 位短 ID）+ 任务标题（`taskTitle`，缺失时回退 12 位短运行号）+ 固定状态短句”；`workspace_root` 原始文件路径、提示词正文、源码与原始命令输出仍严禁进入查询或响应；仅经白名单校验的 `failure.class`/`failure.code` 可细化短原因（当前 0.1.13 失败载荷无 `failure` 对象，默认输出“任务失败”）。
 
 ---
 
@@ -128,5 +129,5 @@
 
 1. 一期服务默认仅监听 `127.0.0.1`，不向局域网或公网暴露写入口。
 2. 推送通道凭据/令牌仅存 macOS Keychain；SQLite、仓库、浏览器响应与日志中均不得出现明文密钥或 Webhook URL。
-3. 所有返回给 `/desk`、`/console` 与手机推送的摘要必须经过脱敏：仅保留项目别名、状态、运行号与安全短原因，过滤原始文件路径、用户提示词、源码片段、凭据与原始命令输出。
+3. 返回给 `/desk`、`/console` 与手机推送的项目展示信息允许直接显示清洗后的项目名称（`projectName`）与任务标题（`taskTitle`），但仍严禁泄露 `workspace_root` 等原始文件路径、用户提示词正文、源码片段、访问凭据与原始命令输出。
 4. 浏览器写接口（如 `POST /api/v1/notify/test`、告警标为已读）必须校验同源 `Origin` 与本地会话。

@@ -50,7 +50,13 @@ test("real watcher establishes a silent baseline, resumes persisted cursor and m
 
   const db = f.reader();
   const row = db.prepare("SELECT payload_json, state FROM outbox").get();
-  deepEqual(JSON.parse(row.payload_json), { runId: event.runId, summary: event.summary, delayed: true });
+  deepEqual(JSON.parse(row.payload_json), {
+    runId: event.runId,
+    summary: event.summary,
+    projectName: "AI-DESK",
+    taskTitle: "副屏状态与飞书推送联调",
+    delayed: true,
+  });
   equal(row.state, "pending");
   equal(JSON.parse(db.prepare("SELECT cursor_json FROM source_offsets").get().cursor_json).sequence, 3);
 });

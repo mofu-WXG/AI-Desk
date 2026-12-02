@@ -9,6 +9,8 @@ export const T2 = "2026-12-01T03:12:06.300Z";
 export const secretPath = "/synthetic/private/workspace";
 export const secretPrompt = "synthetic-do-not-publish-prompt";
 export const secretToken = "synthetic-test-token-00001";
+export const fixtureProjectTitle = "AI-DESK";
+export const fixtureThreadTitle = "副屏状态与飞书推送联调";
 export const projectId = "test-project-id";
 export const threadId = "test-thread-id";
 
@@ -38,9 +40,9 @@ export function makeDatabase(path) {
     );
     INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections', 2, 0);
   `);
-  db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, secretToken, secretPath);
+  db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, fixtureProjectTitle, secretPath);
   db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?)")
-    .run(threadId, projectId, `${secretPath} ${secretPrompt} ${secretToken}`);
+    .run(threadId, projectId, fixtureThreadTitle);
   return db;
 }
 
