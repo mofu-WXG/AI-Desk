@@ -647,9 +647,32 @@ exit 5
   const res2 = run(UNINSTALL, ["--launch-agents-dir", launchAgentsDir], env);
   assert.notEqual(res2.status, 0, "print 异常失败必须返回非零");
   assert.ok(existsSync(plistPath), "print 异常失败不得删除 plist");
+
+  // print 成功但 bootout 返回 113 时，安装与卸载都必须中止且保持原 plist 完整
+  writeFileSync(
+    bootoutFailStub,
+    `#!/bin/sh
+if [ "$1" = "print" ]; then echo "state = running"; exit 0; fi
+if [ "$1" = "bootout" ]; then echo "Could not find service" >&2; exit 113; fi
+exit 1
+`,
+  );
+  const res3 = run(UNINSTALL, ["--launch-agents-dir", launchAgentsDir], env);
+  assert.notEqual(res3.status, 0, "print 成功后 bootout 返回 113 必须返回非零");
+  assert.equal(readFileSync(plistPath, "utf8"), "<plist/>", "不得删除或修改原 plist");
+
+  const { repo } = makeHealthyFixture();
+  const fakeHome = tempDir("install-bootout-113");
+  const res4 = run(
+    INSTALL,
+    ["--data-dir", path.join(fakeHome, "data"), "--launch-agents-dir", launchAgentsDir],
+    { HOME: fakeHome, AI_DESK_REPO_ROOT: repo, PATH: `${fakeBin}:${process.env.PATH}` },
+  );
+  assert.notEqual(res4.status, 0, "安装时 print 成功后 bootout 返回 113 必须中止");
+  assert.equal(readFileSync(plistPath, "utf8"), "<plist/>", "安装中止后原 plist 内容必须完整");
 });
 
-test("回归 P0-2：--dry-run --out-dir 禁止直接或通过符号链接指向 LaunchAgents 目录", () => {
+test("回归 P0-2：--dry-run --out-dir 禁止直接、通过符号链接或未创建父目录分量指向 LaunchAgents 目录", () => {
   const fakeHome = tempDir("dryrun-home");
   const realLa = path.join(fakeHome, "Library", "LaunchAgents");
   mkdirSync(realLa, { recursive: true });
@@ -657,8 +680,9 @@ test("回归 P0-2：--dry-run --out-dir 禁止直接或通过符号链接指向 
   writeFileSync(existing, "ORIGINAL_PLIST");
   const linkDir = path.join(fakeHome, "la-symlink");
   symlinkSync(realLa, linkDir);
+  const traversalDir = path.join(fakeHome, "not-created-yet", "..", "Library", "LaunchAgents");
 
-  for (const outDir of [realLa, linkDir]) {
+  for (const outDir of [realLa, linkDir, traversalDir]) {
     const res = run(
       INSTALL,
       ["--dry-run", "--out-dir", outDir, "--data-dir", path.join(fakeHome, "data")],
@@ -704,6 +728,14 @@ test("回归 P1-2 & P1-3：缺失构建产物或空目录参数在修改作业�
     const res = run(INSTALL, args);
     assert.notEqual(res.status, 0, `空参数 ${args.join(" ")} 应被拒绝`);
   }
+
+  // dry-run 与非 dry-run 均应拒绝经未创建父目录分量回指 HOME 的 data-dir，且保持原目录权限不变
+  chmodSync(fakeHome, 0o755);
+  const modeBefore = statSync(fakeHome).mode & 0o777;
+  const sneakDataDir = path.join(fakeHome, "nonexistent", "..");
+  const dryRes = run(INSTALL, ["--dry-run", "--data-dir", sneakDataDir], { HOME: fakeHome });
+  assert.notEqual(dryRes.status, 0, "dry-run 必须拒绝指向 HOME 的 data-dir");
+  assert.equal(statSync(fakeHome).mode & 0o777, modeBefore, "拒绝后原目录权限不得改变");
 });
 
 test("回归 P1-4 & P1-5：HTTP 自检忽略代理、拒绝非白名单属性且缺少回环监听证据时失败", async () => {

@@ -65,38 +65,42 @@ abs_path() {
   printf '%s' "$p"
 }
 
-# 将绝对路径（即便末段尚未创建）解析为物理规范路径，用于拦截指向真实 LaunchAgents 的符号链接。
+# 逐段规范化路径（安全处理空格/特殊字符、消除 . 与 ..、解析符号链接），用于保护目录校验。
 canonical_path() {
-  local target="$1"
-  local current="$target"
-  local suffix=""
-  while [[ ! -e "$current" && ! -L "$current" && "$current" != "/" ]]; do
-    local base="${current##*/}"
-    local parent="${current%/*}"
-    [[ -z "$parent" ]] && parent="/"
-    if [[ -n "$base" ]]; then
-      suffix="/$base$suffix"
-    fi
-    current="$parent"
-  done
-  if [[ -d "$current" ]]; then
-    current="$(cd -P -- "$current" && pwd -P)"
-  elif [[ -e "$current" || -L "$current" ]]; then
-    local dir_part base_part
-    dir_part="$(dirname -- "$current")"
-    base_part="$(basename -- "$current")"
-    if [[ -d "$dir_part" ]]; then
-      dir_part="$(cd -P -- "$dir_part" && pwd -P)"
-    fi
-    if [[ "$dir_part" == "/" ]]; then
-      current="/$base_part"
-    else
-      current="$dir_part/$base_part"
-    fi
+  local raw="$1"
+  local -a parts=()
+  local old_ifs="$IFS"
+  IFS='/'
+  read -r -a parts <<< "$raw"
+  IFS="$old_ifs"
+
+  local cur="/"
+  if [[ ${#parts[@]} -gt 0 ]]; then
+    local seg next
+    for seg in "${parts[@]}"; do
+      if [[ -z "$seg" || "$seg" == "." ]]; then
+        continue
+      elif [[ "$seg" == ".." ]]; then
+        if [[ -d "$cur" ]]; then
+          cur="$(cd -P -- "$cur" && pwd -P)"
+        fi
+        cur="${cur%/*}"
+        [[ -z "$cur" ]] && cur="/"
+      else
+        if [[ "$cur" == "/" ]]; then
+          next="/$seg"
+        else
+          next="$cur/$seg"
+        fi
+        if [[ -d "$next" ]]; then
+          cur="$(cd -P -- "$next" && pwd -P)"
+        else
+          cur="$next"
+        fi
+      fi
+    done
   fi
-  local combined="${current%/}${suffix}"
-  [[ -z "$combined" ]] && combined="/"
-  printf '%s' "$combined"
+  printf '%s' "$cur"
 }
 
 is_same_or_subpath() {
@@ -263,7 +267,15 @@ if [[ "$SHELL_BIN_SET" -eq 0 ]]; then
   SHELL_BIN="$REPO_ROOT/apps/desk-shell/dist/AI Desk.app/Contents/MacOS/AI Desk"
 fi
 SHELL_BIN="$(abs_path "$SHELL_BIN")"
-[[ "$DATA_DIR" != "/" ]] || die "数据目录不能是根目录"
+
+CANON_DATA="$(canonical_path "$DATA_DIR")"
+CANON_PWD="$(canonical_path "$PWD")"
+CANON_REPO="$(canonical_path "$REPO_ROOT")"
+CANON_HOME="$(canonical_path "$HOME")"
+if [[ "$CANON_DATA" == "/" || "$CANON_DATA" == "$CANON_PWD" || "$CANON_DATA" == "$CANON_REPO" || "$CANON_DATA" == "$CANON_HOME" ]]; then
+  die "数据目录不能指向根目录、HOME、当前工作目录或仓库根目录"
+fi
+DATA_DIR="$CANON_DATA"
 
 if [[ "$DRY_RUN" -eq 1 && "$OUT_DIR_SET" -eq 1 ]]; then
   CANON_OUT="$(canonical_path "$OUT_DIR")"
@@ -272,6 +284,7 @@ if [[ "$DRY_RUN" -eq 1 && "$OUT_DIR_SET" -eq 1 ]]; then
   if is_same_or_subpath "$CANON_OUT" "$CANON_TARGET_LA" || is_same_or_subpath "$CANON_OUT" "$CANON_HOME_LA"; then
     die "--dry-run --out-dir 不能指向 LaunchAgents 目录或其子目录"
   fi
+  OUT_DIR="$CANON_OUT"
   mkdir -p "$OUT_DIR"
 fi
 
@@ -331,7 +344,7 @@ install_agent() {
   print_out="$(launchctl print "$domain/$label" 2>&1)" || print_code=$?
   if [[ "$print_code" -eq 0 ]]; then
     bootout_out="$(launchctl bootout "$domain/$label" 2>&1)" || bootout_code=$?
-    if [[ "$bootout_code" -ne 0 ]] && ! launchd_service_missing "$bootout_code" "$bootout_out"; then
+    if [[ "$bootout_code" -ne 0 ]]; then
       die "launchctl bootout $label 失败（退出码 $bootout_code），已中止更新以避免破坏运行中作业"
     fi
   elif ! launchd_service_missing "$print_code" "$print_out"; then
@@ -380,13 +393,6 @@ if [[ "$WITH_SHELL" -eq 1 && ! -x "$SHELL_BIN" ]]; then
   else
     die "副屏壳不可执行: ${SHELL_BIN}（先构建 apps/desk-shell，或加 --allow-missing-shell）"
   fi
-fi
-
-CANON_DATA="$(canonical_path "$DATA_DIR")"
-CANON_PWD="$(canonical_path "$PWD")"
-CANON_REPO="$(canonical_path "$REPO_ROOT")"
-if [[ "$CANON_DATA" == "$CANON_PWD" || "$CANON_DATA" == "$CANON_REPO" || "$CANON_DATA" == "$(canonical_path "$HOME")" ]]; then
-  die "数据目录不能直接指向 HOME、当前工作目录或仓库根目录"
 fi
 
 umask 077
