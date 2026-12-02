@@ -2,7 +2,13 @@ import type {
   DeskSnapshotResponse,
   EventsPageResponse,
   HealthResponse,
+  HomeActionOutcome,
+  HomeActionRequest,
+  HomeActionResponse,
   NotifyTestResponse,
+  PermissionLevel,
+  SmartHomeDevice,
+  SmartHomeSnapshot,
   StreamServerMessage,
 } from "@ai-desk/shared";
 
@@ -102,6 +108,217 @@ export async function sendTestNotification(
   };
 }
 
+const VALID_HOME_STATUSES = new Set(["healthy", "degraded", "offline", "unconfigured"]);
+const VALID_HOME_CATEGORIES = new Set(["light", "climate", "cover"]);
+const VALID_HOME_READBACKS = new Set(["confirmed", "unconfirmed_ir"]);
+const VALID_HOME_OUTCOMES = new Set<HomeActionOutcome>([
+  "confirmed",
+  "accepted_unconfirmed",
+  "rejected",
+  "failed",
+]);
+const VALID_PERMISSION_LEVELS = new Set<PermissionLevel>(["L0", "L1", "L2", "L3", "L4"]);
+
+function isStringOrNull(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isOptionalNullableFiniteNumber(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+function isOptionalNullableString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
+}
+
+function isSmartHomeDevice(value: unknown): value is SmartHomeDevice {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.entityId !== "string" ||
+    typeof obj.alias !== "string" ||
+    typeof obj.room !== "string" ||
+    typeof obj.state !== "string" ||
+    typeof obj.available !== "boolean"
+  ) {
+    return false;
+  }
+  if (typeof obj.category !== "string" || !VALID_HOME_CATEGORIES.has(obj.category)) return false;
+  if (obj.permissionLevel !== "L1" && obj.permissionLevel !== "L2") return false;
+  if (typeof obj.readback !== "string" || !VALID_HOME_READBACKS.has(obj.readback)) return false;
+  if (
+    typeof obj.capabilities !== "object" ||
+    obj.capabilities === null ||
+    Array.isArray(obj.capabilities)
+  ) {
+    return false;
+  }
+  if (!isStringOrNull(obj.lastUpdatedAt)) return false;
+  if (
+    !isOptionalNullableFiniteNumber(obj.brightnessPercent) ||
+    !isOptionalNullableFiniteNumber(obj.currentTemperature) ||
+    !isOptionalNullableFiniteNumber(obj.targetTemperature) ||
+    !isOptionalNullableFiniteNumber(obj.positionPercent) ||
+    !isOptionalNullableString(obj.hvacMode) ||
+    (obj.unconfirmed !== undefined && typeof obj.unconfirmed !== "boolean")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isSmartHomeSnapshot(value: unknown): value is SmartHomeSnapshot {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.status !== "string" || !VALID_HOME_STATUSES.has(obj.status)) return false;
+  if (!isStringOrNull(obj.sampledAt) || !isStringOrNull(obj.lastOkAt)) return false;
+  if (
+    typeof obj.configuredCount !== "number" ||
+    !Number.isFinite(obj.configuredCount) ||
+    obj.configuredCount < 0
+  ) {
+    return false;
+  }
+  if (
+    typeof obj.onlineCount !== "number" ||
+    !Number.isFinite(obj.onlineCount) ||
+    obj.onlineCount < 0
+  ) {
+    return false;
+  }
+  if (!Array.isArray(obj.devices) || !obj.devices.every(isSmartHomeDevice)) return false;
+  if (obj.reason !== undefined && typeof obj.reason !== "string") return false;
+  return true;
+}
+
+function inferRequestPermissionLevel(request: HomeActionRequest): PermissionLevel {
+  switch (request.action) {
+    case "turn_on":
+    case "turn_off":
+    case "set_brightness":
+      return "L1";
+    case "set_hvac_mode":
+    case "set_temperature":
+    case "open":
+    case "close":
+    case "stop":
+    case "set_position":
+      return "L2";
+  }
+}
+
+function fallbackHomeActionMessage(status: number, retryAfterSec?: number): string {
+  if (status === 401) return "需要输入正确的本地管理员会话令牌";
+  if (status === 403) return "控制请求被拒绝（权限拦截或同源校验未通过）";
+  if (status === 400) return "控制参数校验失败，请检查目标范围或支持模式";
+  if (status === 404) return "未找到对应的白名单设备";
+  if (status === 409) return "设备当前不可用或状态冲突，无法执行控制";
+  if (status === 429) {
+    return retryAfterSec !== undefined
+      ? `控制请求过于频繁，请 ${retryAfterSec} 秒后再试`
+      : "控制请求过于频繁，请稍后再试";
+  }
+  return "家居控制执行失败，请稍后重试";
+}
+
+export async function executeHomeAction(
+  request: HomeActionRequest,
+  adminToken: string,
+): Promise<HomeActionResponse> {
+  const requestedAtFallback = new Date().toISOString();
+  let res: Response;
+  try {
+    res = await fetch("/api/v1/home/action", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(request),
+    });
+  } catch {
+    return {
+      ok: false,
+      actionId: "",
+      entityId: request.entityId,
+      permissionLevel: inferRequestPermissionLevel(request),
+      outcome: "failed",
+      requestedAt: requestedAtFallback,
+      haAcceptedAt: null,
+      confirmedAt: null,
+      message: "无法连接本机 AI Desk 服务，请检查服务状态",
+      reason: "network_error",
+    };
+  }
+
+  const retryHeader = res.headers.get("retry-after");
+  const parsedRetry = retryHeader ? Number(retryHeader) : undefined;
+  const retryAfterSec =
+    parsedRetry !== undefined && Number.isFinite(parsedRetry) ? parsedRetry : undefined;
+
+  let body: Record<string, unknown> = {};
+  try {
+    const json: unknown = await res.json();
+    if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+      body = json as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to status-derived HomeActionResponse fields below.
+  }
+
+  const permissionLevel =
+    typeof body.permissionLevel === "string" &&
+    VALID_PERMISSION_LEVELS.has(body.permissionLevel as PermissionLevel)
+      ? (body.permissionLevel as PermissionLevel)
+      : inferRequestPermissionLevel(request);
+
+  const outcome: HomeActionOutcome =
+    typeof body.outcome === "string" && VALID_HOME_OUTCOMES.has(body.outcome as HomeActionOutcome)
+      ? (body.outcome as HomeActionOutcome)
+      : res.ok
+        ? "confirmed"
+        : res.status >= 400 && res.status < 500
+          ? "rejected"
+          : "failed";
+
+  const ok =
+    typeof body.ok === "boolean"
+      ? body.ok
+      : res.ok && (outcome === "confirmed" || outcome === "accepted_unconfirmed");
+
+  const reason =
+    typeof body.reason === "string" && body.reason.trim()
+      ? body.reason
+      : typeof body.error === "string" && body.error.trim()
+        ? body.error
+        : res.ok
+          ? undefined
+          : `http_${res.status}`;
+
+  const message =
+    typeof body.message === "string" && body.message.trim()
+      ? body.message
+      : fallbackHomeActionMessage(res.status, retryAfterSec);
+
+  return {
+    ok,
+    actionId: typeof body.actionId === "string" ? body.actionId : "",
+    entityId: typeof body.entityId === "string" ? body.entityId : request.entityId,
+    permissionLevel,
+    outcome,
+    requestedAt: typeof body.requestedAt === "string" ? body.requestedAt : requestedAtFallback,
+    haAcceptedAt: typeof body.haAcceptedAt === "string" ? body.haAcceptedAt : null,
+    confirmedAt: typeof body.confirmedAt === "string" ? body.confirmedAt : null,
+    message,
+    ...(isSmartHomeDevice(body.device) ? { device: body.device } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+  };
+}
+
 export function buildStreamUrl(after: number): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}/api/v1/stream?after=${Math.max(0, Math.floor(after))}`;
@@ -116,6 +333,7 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "event" ||
       kind === "metrics" ||
       kind === "model_usage" ||
+      kind === "home" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
@@ -125,6 +343,12 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
         (!("modelUsage" in parsed) ||
           typeof (parsed as { modelUsage: unknown }).modelUsage !== "object" ||
           (parsed as { modelUsage: unknown }).modelUsage === null)
+      ) {
+        return null;
+      }
+      if (
+        kind === "home" &&
+        (!("home" in parsed) || !isSmartHomeSnapshot((parsed as { home: unknown }).home))
       ) {
         return null;
       }

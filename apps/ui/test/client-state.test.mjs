@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
+import {
+  executeHomeAction,
+  isSmartHomeSnapshot,
+  parseStreamMessage,
+} from "../dist-test/src/lib/api.js";
 import {
   DEFAULT_TIMELINE_LIMIT,
   MAX_CPU_HISTORY,
@@ -13,6 +20,7 @@ import {
   nextReconnectDelayMs,
 } from "../dist-test/src/lib/client-state.js";
 import {
+  eventTypeLabel,
   formatCompactTokens,
   formatCountdown,
   formatDuration,
@@ -33,6 +41,9 @@ import {
   RIGHT_PANELS,
   createInitialPanelDeckState,
   getEnabledPanelIds,
+  isValidPanelId,
+  nextPanelId,
+  prevPanelId,
   selectPanel,
   setAutoRotate,
   stepPanel,
@@ -40,6 +51,18 @@ import {
   toPanelControlState,
   togglePanelLock,
 } from "../dist-test/src/lib/panel-deck.js";
+import {
+  CLIMATE_HARD_MAX_TEMP,
+  CLIMATE_HARD_MIN_TEMP,
+  clampClimateTemperature,
+  clampPercent,
+  formatHomeDeviceReading,
+  getClimateTempBounds,
+  homeActionOutcomeLabel,
+  homeStatusLabel,
+  isDeviceUnconfirmed,
+  sortHomeDevicesForDesk,
+} from "../dist-test/src/lib/smart-home.js";
 
 const T0 = "2026-12-01T10:00:00.000Z";
 const T1 = "2026-12-01T10:00:10.000Z";
@@ -591,54 +614,422 @@ test("applyStreamMessage handles model_usage without altering seq or disconnect 
   assert.equal(state.snapshot.runs[0].taskTitle, "模型图标任务");
 });
 
-test("right-panel deck cycles enabled panels, respects lock, and ignores unknown or reserved panel ids", () => {
+test("right-panel deck cycles all 3 enabled panels (host_metrics -> model_usage -> smart_home), respects lock, and ignores unknown panel ids", () => {
   const enabled = getEnabledPanelIds(RIGHT_PANELS);
-  assert.deepEqual(enabled, ["host_metrics", "model_usage"]);
-  assert.equal(RIGHT_PANELS.some((p) => p.id === "smart_home" && !p.enabled), true);
+  assert.deepEqual(enabled, ["host_metrics", "model_usage", "smart_home"]);
+  assert.equal(RIGHT_PANELS.every((p) => p.enabled), true);
+
+  assert.equal(isValidPanelId("host_metrics", enabled), true);
+  assert.equal(isValidPanelId("model_usage", enabled), true);
+  assert.equal(isValidPanelId("smart_home", enabled), true);
+  assert.equal(isValidPanelId("nonexistent", enabled), false);
+
+  assert.equal(nextPanelId("host_metrics", enabled), "model_usage");
+  assert.equal(nextPanelId("model_usage", enabled), "smart_home");
+  assert.equal(nextPanelId("smart_home", enabled), "host_metrics");
+  assert.equal(prevPanelId("host_metrics", enabled), "smart_home");
+  assert.equal(prevPanelId("smart_home", enabled), "model_usage");
+  assert.equal(prevPanelId("model_usage", enabled), "host_metrics");
 
   let deck = createInitialPanelDeckState(enabled);
   assert.equal(deck.activePanelId, "host_metrics");
   assert.equal(deck.autoRotate, true);
   assert.equal(deck.locked, false);
 
-  // Next wraps around
+  // Next wraps around all 3 panels
   deck = stepPanel(deck, 1, enabled);
   assert.equal(deck.activePanelId, "model_usage");
+  deck = stepPanel(deck, 1, enabled);
+  assert.equal(deck.activePanelId, "smart_home");
   deck = stepPanel(deck, 1, enabled);
   assert.equal(deck.activePanelId, "host_metrics");
 
-  // Prev wraps backward
+  // Prev wraps backward across 3 panels
   deck = stepPanel(deck, -1, enabled);
-  assert.equal(deck.activePanelId, "model_usage");
+  assert.equal(deck.activePanelId, "smart_home");
 
   // Auto-rotate ticks when unlocked
   deck = tickAutoRotate(deck, enabled);
   assert.equal(deck.activePanelId, "host_metrics");
+  deck = tickAutoRotate(deck, enabled);
+  assert.equal(deck.activePanelId, "model_usage");
+  deck = tickAutoRotate(deck, enabled);
+  assert.equal(deck.activePanelId, "smart_home");
 
   // Locking prevents auto-rotate, while manual step still works
   deck = togglePanelLock(deck);
   assert.equal(deck.locked, true);
   assert.equal(deck.autoRotate, false);
-  assert.equal(tickAutoRotate(deck, enabled).activePanelId, "host_metrics");
+  assert.equal(tickAutoRotate(deck, enabled).activePanelId, "smart_home");
   deck = stepPanel(deck, 1, enabled);
-  assert.equal(deck.activePanelId, "model_usage");
+  assert.equal(deck.activePanelId, "host_metrics");
 
   // Re-enabling auto-rotate unlocks
   deck = setAutoRotate(deck, true);
   assert.equal(deck.locked, false);
   assert.equal(deck.autoRotate, true);
 
-  // Unknown or disabled panelId is ignored
+  // Unknown panelId is ignored
   const beforeInvalid = deck;
   assert.equal(selectPanel(deck, "nonexistent", enabled), beforeInvalid);
-  assert.equal(selectPanel(deck, "smart_home", enabled), beforeInvalid);
 
-  // Valid enabled panelId switches cleanly
-  deck = selectPanel(deck, "host_metrics", enabled);
-  assert.equal(deck.activePanelId, "host_metrics");
+  // Direct select to smart_home works cleanly
+  deck = selectPanel(deck, "smart_home", enabled);
+  assert.equal(deck.activePanelId, "smart_home");
 
   const controlState = toPanelControlState(deck, enabled);
-  assert.equal(controlState.activePanelId, "host_metrics");
-  assert.deepEqual(controlState.enabledPanels, ["host_metrics", "model_usage"]);
+  assert.equal(controlState.activePanelId, "smart_home");
+  assert.deepEqual(controlState.enabledPanels, ["host_metrics", "model_usage", "smart_home"]);
   assert.equal(controlState.rotateIntervalMs, DEFAULT_ROTATE_INTERVAL_MS);
+});
+
+function makeHomeSnapshot(overrides = {}) {
+  return {
+    status: "healthy",
+    sampledAt: T1,
+    lastOkAt: T1,
+    configuredCount: 3,
+    onlineCount: 3,
+    devices: [
+      {
+        entityId: "light.study_main",
+        alias: "主灯",
+        room: "书房",
+        category: "light",
+        permissionLevel: "L1",
+        readback: "confirmed",
+        available: true,
+        state: "on",
+        brightnessPercent: 75,
+        capabilities: { supportsBrightness: true },
+        lastUpdatedAt: T1,
+      },
+      {
+        entityId: "climate.study_ac",
+        alias: "空调",
+        room: "书房",
+        category: "climate",
+        permissionLevel: "L2",
+        readback: "unconfirmed_ir",
+        available: true,
+        state: "cool",
+        hvacMode: "cool",
+        currentTemperature: 25.5,
+        targetTemperature: 24,
+        capabilities: {
+          minTemp: 14,
+          maxTemp: 32,
+          supportedHvacModes: ["off", "cool", "heat", "dry"],
+        },
+        lastUpdatedAt: T1,
+        unconfirmed: true,
+      },
+      {
+        entityId: "cover.living_curtain",
+        alias: "窗帘",
+        room: "客厅",
+        category: "cover",
+        permissionLevel: "L2",
+        readback: "confirmed",
+        available: true,
+        state: "open",
+        positionPercent: 60,
+        capabilities: { supportsPosition: true },
+        lastUpdatedAt: T1,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test("parseStreamMessage strictly validates home messages and applyStreamMessage updates home without altering seq or disconnect freeze", () => {
+  const validHome = makeHomeSnapshot();
+  const parsed = parseStreamMessage(JSON.stringify({ kind: "home", home: validHome }));
+  assert.ok(parsed && parsed.kind === "home");
+  assert.equal(parsed.home.onlineCount, 3);
+  assert.equal(isSmartHomeSnapshot(validHome), true);
+
+  // Malformed home messages must be rejected
+  assert.equal(parseStreamMessage(JSON.stringify({ kind: "home" })), null);
+  assert.equal(parseStreamMessage(JSON.stringify({ kind: "home", home: null })), null);
+  assert.equal(
+    parseStreamMessage(JSON.stringify({ kind: "home", home: { ...validHome, status: "broken" } })),
+    null,
+  );
+  assert.equal(
+    parseStreamMessage(JSON.stringify({ kind: "home", home: { ...validHome, devices: "bad" } })),
+    null,
+  );
+  assert.equal(
+    parseStreamMessage(
+      JSON.stringify({
+        kind: "home",
+        home: {
+          ...validHome,
+          devices: [{ ...validHome.devices[0], permissionLevel: "L4" }],
+        },
+      }),
+    ),
+    null,
+  );
+
+  const runningRun = {
+    source: "agent-primary",
+    projectId: P1,
+    runId: R1,
+    attempt: 1,
+    state: "running",
+    sourceTime: T0,
+    observedAt: T1,
+    summary: "AI Desk · 家居测试 · 任务运行中",
+  };
+
+  let state = applyDeskSnapshot(
+    createInitialDeskClientState(),
+    makeSnapshot({
+      seq: 10,
+      runs: [runningRun],
+      focusRun: runningRun,
+      activeCount: 1,
+      visualState: "running",
+      home: validHome,
+    }),
+    Date.parse(T1),
+  );
+  assert.equal(state.snapshot.home?.onlineCount, 3);
+
+  state = applyConnectionState(state, "live", null, Date.parse(T1));
+  state = applyConnectionState(state, "disconnected", "ws_closed", Date.parse(T1) + 2_000);
+  const frozenBefore = state.frozenPresentation;
+  const lastSyncBefore = state.lastClientSyncAt;
+  const visualBefore = state.snapshot.visualState;
+
+  const updatedHome = makeHomeSnapshot({
+    status: "degraded",
+    sampledAt: T2,
+    onlineCount: 2,
+    reason: "partial_unavailable",
+  });
+  state = applyStreamMessage(state, { kind: "home", home: updatedHome }, Date.parse(T2));
+  assert.equal(state.snapshot.seq, 10);
+  assert.equal(state.snapshot.visualState, visualBefore);
+  assert.equal(state.lastClientSyncAt, lastSyncBefore);
+  assert.deepEqual(state.frozenPresentation, frozenBefore);
+  assert.equal(state.snapshot.home?.status, "degraded");
+  assert.equal(state.snapshot.home?.onlineCount, 2);
+
+  // Snapshot without home field preserves previous home for backwards compatibility
+  state = applyDeskSnapshot(state, makeSnapshot({ seq: 11 }), Date.parse(T2) + 1_000);
+  assert.equal(state.snapshot.seq, 11);
+  assert.equal(state.snapshot.home?.onlineCount, 2);
+
+  // Snapshot with explicit unconfigured home updates cleanly
+  const unconfiguredHome = makeHomeSnapshot({
+    status: "unconfigured",
+    sampledAt: null,
+    lastOkAt: null,
+    configuredCount: 0,
+    onlineCount: 0,
+    devices: [],
+  });
+  state = applyDeskSnapshot(state, makeSnapshot({ seq: 12, home: unconfiguredHome }), Date.parse(T2) + 2_000);
+  assert.equal(state.snapshot.home?.status, "unconfigured");
+  assert.deepEqual(state.snapshot.home?.devices, []);
+});
+
+test("executeHomeAction preserves sanitized HomeActionResponse on 2xx and non-2xx responses", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. 200 confirmed + auth header check
+    let capturedHeaders = null;
+    let capturedBody = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedHeaders = init?.headers;
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          actionId: "act-1",
+          entityId: "light.study_main",
+          permissionLevel: "L1",
+          outcome: "confirmed",
+          requestedAt: T0,
+          haAcceptedAt: T1,
+          confirmedAt: T2,
+          message: "主灯已开启并回读确认",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const okRes = await executeHomeAction({ entityId: "light.study_main", action: "turn_on" }, "secret-token");
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.outcome, "confirmed");
+    assert.equal(okRes.confirmedAt, T2);
+    assert.equal(capturedHeaders.Authorization, "Bearer secret-token");
+    assert.equal(capturedBody.action, "turn_on");
+
+    // 2. 403 forbidden L4 device preserves outcome/reason/message/permissionLevel
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          actionId: "act-l4",
+          entityId: "lock.front_door",
+          permissionLevel: "L4",
+          outcome: "rejected",
+          requestedAt: T0,
+          haAcceptedAt: null,
+          confirmedAt: null,
+          reason: "forbidden_l4_device",
+          message: "门锁属于 L4 高风险设备，服务端硬禁止控制",
+        }),
+        { status: 403, headers: { "Content-Type": "application/json" } },
+      );
+
+    const forbiddenRes = await executeHomeAction({ entityId: "lock.front_door", action: "open" }, "secret-token");
+    assert.equal(forbiddenRes.ok, false);
+    assert.equal(forbiddenRes.outcome, "rejected");
+    assert.equal(forbiddenRes.permissionLevel, "L4");
+    assert.equal(forbiddenRes.reason, "forbidden_l4_device");
+    assert.match(forbiddenRes.message, /L4/);
+
+    // 3. 409 unavailable entity preserves reason & message
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          actionId: "act-409",
+          entityId: "climate.study_ac",
+          permissionLevel: "L2",
+          outcome: "rejected",
+          requestedAt: T0,
+          haAcceptedAt: null,
+          confirmedAt: null,
+          reason: "entity_unavailable",
+          message: "设备当前不可用，已拒绝控制",
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      );
+    const conflictRes = await executeHomeAction(
+      { entityId: "climate.study_ac", action: "set_temperature", temperature: 24 },
+      "secret-token",
+    );
+    assert.equal(conflictRes.outcome, "rejected");
+    assert.equal(conflictRes.reason, "entity_unavailable");
+
+    // 4. 429 rate-limited plain response falls back cleanly with Retry-After
+    globalThis.fetch = async () =>
+      new Response("rate limited", { status: 429, headers: { "Retry-After": "12" } });
+    const throttled = await executeHomeAction({ entityId: "light.study_main", action: "turn_off" }, "secret-token");
+    assert.equal(throttled.ok, false);
+    assert.equal(throttled.outcome, "rejected");
+    assert.equal(throttled.reason, "http_429");
+    assert.match(throttled.message, /12/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("smart home climate bounds, device reading formatters, sorting, and labels enforce safety boundaries", () => {
+  // Climate bounds strictly clamped to [16, 30]
+  assert.deepEqual(getClimateTempBounds(undefined), {
+    min: CLIMATE_HARD_MIN_TEMP,
+    max: CLIMATE_HARD_MAX_TEMP,
+  });
+  assert.deepEqual(getClimateTempBounds({ minTemp: 10, maxTemp: 35 }), { min: 16, max: 30 });
+  assert.deepEqual(getClimateTempBounds({ minTemp: 18, maxTemp: 28 }), { min: 18, max: 28 });
+  assert.deepEqual(getClimateTempBounds({ minTemp: 25, maxTemp: 20 }), { min: 25, max: 25 });
+
+  assert.equal(clampClimateTemperature(12, { minTemp: 18, maxTemp: 28 }), 18);
+  assert.equal(clampClimateTemperature(33, { minTemp: 18, maxTemp: 28 }), 28);
+  assert.equal(clampClimateTemperature(24.5, { minTemp: 18, maxTemp: 28 }), 24.5);
+  assert.equal(clampClimateTemperature(Number.NaN, { minTemp: 18, maxTemp: 28 }), 24);
+  assert.equal(clampPercent(120), 100);
+  assert.equal(clampPercent(-5), 0);
+  assert.equal(clampPercent(Number.NaN), 0);
+
+  const home = makeHomeSnapshot();
+  const [light, climate, cover] = home.devices;
+
+  assert.deepEqual(formatHomeDeviceReading(light), {
+    primary: "开 · 75%",
+    active: true,
+    unavailable: false,
+  });
+  assert.deepEqual(formatHomeDeviceReading({ ...light, state: "off", brightnessPercent: null }), {
+    primary: "关",
+    active: false,
+    unavailable: false,
+  });
+  assert.equal(formatHomeDeviceReading(climate).primary, "制冷 · 25.5°→24°");
+  assert.equal(formatHomeDeviceReading(climate).active, true);
+  assert.equal(isDeviceUnconfirmed(climate), true);
+  assert.equal(isDeviceUnconfirmed(light), false);
+  assert.equal(formatHomeDeviceReading({ ...climate, hvacMode: "off", state: "off" }).primary, "关闭 · 室温 25.5°");
+  assert.equal(formatHomeDeviceReading(cover).primary, "已开 · 60%");
+  assert.deepEqual(formatHomeDeviceReading({ ...cover, available: false }), {
+    primary: "不可用",
+    active: false,
+    unavailable: true,
+  });
+
+  // Labels
+  assert.equal(homeStatusLabel("healthy"), "已连接");
+  assert.equal(homeStatusLabel("degraded"), "部分降级");
+  assert.equal(homeStatusLabel("offline"), "已离线");
+  assert.equal(homeStatusLabel("unconfigured"), "未配置");
+  assert.equal(homeActionOutcomeLabel("confirmed"), "已确认（回读一致）");
+  assert.equal(homeActionOutcomeLabel("accepted_unconfirmed"), "已发送，设备状态未确认");
+  assert.equal(eventTypeLabel("home.action"), "家居控制");
+  assert.equal(eventTypeLabel("home.state"), "家居状态");
+  assert.equal(eventTypeLabel("home.health"), "家居健康");
+
+  // Sorting orders by room, then status (active before inactive/unavailable)
+  const offStudyLight = { ...light, entityId: "light.study_desk", alias: "台灯", state: "off" };
+  const sorted = sortHomeDevicesForDesk([offStudyLight, cover, light]);
+  assert.equal(sorted[0].room, "客厅");
+  assert.equal(sorted[1].entityId, "light.study_main");
+  assert.equal(sorted[2].entityId, "light.study_desk");
+});
+
+test("apps/ui only uses type-only imports from @ai-desk/shared and build bundle excludes node:crypto", () => {
+  const uiRoot = resolve(import.meta.dirname, "..");
+  const srcDir = join(uiRoot, "src");
+
+  function collectFiles(dir) {
+    const out = [];
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) {
+        out.push(...collectFiles(full));
+      } else if (full.endsWith(".ts") || full.endsWith(".tsx")) {
+        out.push(full);
+      }
+    }
+    return out;
+  }
+
+  const runtimeSharedImport = /^\s*import\s+(?!type\b)[^;]*from\s+["']@ai-desk\/shared["']/m;
+  for (const file of collectFiles(srcDir)) {
+    const content = readFileSync(file, "utf8");
+    assert.equal(
+      runtimeSharedImport.test(content),
+      false,
+      `Runtime value import from @ai-desk/shared forbidden in ${file}`,
+    );
+  }
+
+  const assetsDir = join(uiRoot, "dist", "assets");
+  if (existsSync(assetsDir)) {
+    for (const entry of readdirSync(assetsDir)) {
+      if (!entry.endsWith(".js")) continue;
+      const jsContent = readFileSync(join(assetsDir, entry), "utf8");
+      assert.equal(
+        jsContent.includes("node:crypto"),
+        false,
+        `Built UI asset ${entry} must not contain node:crypto`,
+      );
+    }
+  }
 });

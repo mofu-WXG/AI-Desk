@@ -25,8 +25,7 @@ export const RIGHT_PANELS: readonly RightPanelDescriptor[] = [
     id: "smart_home",
     title: "智能家居",
     shortTitle: "家居",
-    enabled: false,
-    reservedFor: "V1.0",
+    enabled: true,
   },
 ] as const;
 
@@ -73,12 +72,39 @@ export function createInitialPanelDeckState(
   };
 }
 
+export function isValidPanelId(
+  panelId: string,
+  enabledPanels: readonly DeskRightPanelId[] = getEnabledPanelIds(),
+): panelId is DeskRightPanelId {
+  return enabledPanels.includes(panelId as DeskRightPanelId);
+}
+
+export function nextPanelId(
+  currentId: DeskRightPanelId,
+  enabledPanels: readonly DeskRightPanelId[] = getEnabledPanelIds(),
+): DeskRightPanelId {
+  if (enabledPanels.length === 0) return currentId;
+  const currentIdx = enabledPanels.indexOf(currentId);
+  const safeIdx = currentIdx >= 0 ? currentIdx : 0;
+  return enabledPanels[(safeIdx + 1) % enabledPanels.length] ?? currentId;
+}
+
+export function prevPanelId(
+  currentId: DeskRightPanelId,
+  enabledPanels: readonly DeskRightPanelId[] = getEnabledPanelIds(),
+): DeskRightPanelId {
+  if (enabledPanels.length === 0) return currentId;
+  const currentIdx = enabledPanels.indexOf(currentId);
+  const safeIdx = currentIdx >= 0 ? currentIdx : 0;
+  return enabledPanels[(safeIdx - 1 + enabledPanels.length) % enabledPanels.length] ?? currentId;
+}
+
 export function selectPanel(
   state: PanelDeckState,
   panelId: string,
   enabledPanels: readonly DeskRightPanelId[] = getEnabledPanelIds(),
 ): PanelDeckState {
-  if (!enabledPanels.includes(panelId as DeskRightPanelId)) {
+  if (!isValidPanelId(panelId, enabledPanels)) {
     return state;
   }
   if (state.activePanelId === panelId) {
@@ -86,7 +112,7 @@ export function selectPanel(
   }
   return {
     ...state,
-    activePanelId: panelId as DeskRightPanelId,
+    activePanelId: panelId,
   };
 }
 
@@ -98,11 +124,11 @@ export function stepPanel(
   if (enabledPanels.length <= 1) {
     return state;
   }
-  const currentIdx = enabledPanels.indexOf(state.activePanelId);
-  const safeIdx = currentIdx >= 0 ? currentIdx : 0;
-  const nextIdx = (safeIdx + delta + enabledPanels.length) % enabledPanels.length;
-  const nextId = enabledPanels[nextIdx];
-  if (!nextId) return state;
+  const nextId =
+    delta === 1
+      ? nextPanelId(state.activePanelId, enabledPanels)
+      : prevPanelId(state.activePanelId, enabledPanels);
+  if (nextId === state.activePanelId) return state;
   return {
     ...state,
     activePanelId: nextId,

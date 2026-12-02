@@ -149,10 +149,15 @@ export function applyDeskSnapshot(
 
   // When storage read degrades temporarily, server returns runs: [] with storage: degraded.
   // Keep the last known runs/focus so the desk never flashes empty/idle during a storage hiccup.
-  let effectiveSnapshot: DeskSnapshotResponse =
-    snapshot.modelUsage === undefined && state.snapshot?.modelUsage !== undefined
-      ? { ...snapshot, modelUsage: state.snapshot.modelUsage }
-      : snapshot;
+  let effectiveSnapshot: DeskSnapshotResponse = {
+    ...snapshot,
+    ...(snapshot.modelUsage === undefined && state.snapshot?.modelUsage !== undefined
+      ? { modelUsage: state.snapshot.modelUsage }
+      : {}),
+    ...(snapshot.home === undefined && state.snapshot?.home !== undefined
+      ? { home: state.snapshot.home }
+      : {}),
+  };
   if (
     state.snapshot &&
     snapshot.health.storage.status === "degraded" &&
@@ -319,6 +324,16 @@ export function applyStreamMessage(
       snapshot: {
         ...state.snapshot,
         modelUsage: message.modelUsage,
+      },
+    };
+  }
+
+  if (message.kind === "home") {
+    return {
+      ...state,
+      snapshot: {
+        ...state.snapshot,
+        home: message.home,
       },
     };
   }
