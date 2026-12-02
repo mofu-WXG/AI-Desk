@@ -6,5 +6,10 @@
     "declaration": false,
     "sourceMap": false
   },
-  "include": ["src/lib/format.ts", "src/lib/client-state.ts"]
+  "include": [
+    "src/lib/format.ts",
+    "src/lib/client-state.ts",
+    "src/lib/model-brand.ts",
+    "src/lib/panel-deck.ts"
+  ]
 }

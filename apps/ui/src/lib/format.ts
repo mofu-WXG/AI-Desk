@@ -3,6 +3,8 @@ import type {
   DeskFreshness,
   DeskVisualState,
   EventType,
+  ModelQuotaWindow,
+  ModelUsageSnapshot,
   RunIdentity,
   RunState,
 } from "@ai-desk/shared";
@@ -153,5 +155,92 @@ export function freshnessStatusLabel(status: DeskFreshness["status"]): string {
       return "已离线";
     case "unknown":
       return "未知";
+  }
+}
+
+export function formatCompactTokens(tokens: number | null | undefined): string {
+  if (tokens === null || tokens === undefined || !Number.isFinite(tokens) || tokens < 0) {
+    return "—";
+  }
+  if (tokens >= 1_000_000_000) {
+    const val = tokens / 1_000_000_000;
+    return `${val >= 100 ? Math.round(val) : val.toFixed(1).replace(/\.0$/, "")}B`;
+  }
+  if (tokens >= 1_000_000) {
+    const val = tokens / 1_000_000;
+    return `${val >= 100 ? Math.round(val) : val.toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (tokens >= 1_000) {
+    const val = tokens / 1_000;
+    return `${val >= 10 ? Math.round(val) : val.toFixed(1).replace(/\.0$/, "")}K`;
+  }
+  return String(Math.round(tokens));
+}
+
+export function isQuotaWindowExpired(
+  window: Pick<ModelQuotaWindow, "expired" | "resetAt">,
+  nowMs: number,
+): boolean {
+  if (window.expired) return true;
+  if (!window.resetAt) return false;
+  const resetMs = Date.parse(window.resetAt);
+  if (!Number.isFinite(resetMs)) return false;
+  return resetMs <= nowMs;
+}
+
+export function formatCountdown(
+  resetAt: string | null | undefined,
+  nowMs: number,
+  expired = false,
+): string {
+  if (expired) return "已过期";
+  if (!resetAt) return "重置未知";
+  const resetMs = Date.parse(resetAt);
+  if (!Number.isFinite(resetMs)) return "重置未知";
+  const diffMs = resetMs - nowMs;
+  if (diffMs <= 0) return "已过期";
+  if (diffMs < 60_000) return "<1m后重置";
+
+  const totalMins = Math.floor(diffMs / 60_000);
+  const days = Math.floor(totalMins / (24 * 60));
+  const hours = Math.floor((totalMins % (24 * 60)) / 60);
+  const mins = totalMins % 60;
+
+  if (days >= 1) {
+    return hours > 0 ? `${days}d${hours}h后重置` : `${days}d后重置`;
+  }
+  if (hours >= 1) {
+    return mins > 0 ? `${hours}h${mins}m后重置` : `${hours}h后重置`;
+  }
+  return `${mins}m后重置`;
+}
+
+export function formatQuotaWindowLabel(
+  window: Pick<ModelQuotaWindow, "label" | "windowMinutes">,
+): string {
+  const trimmed = window.label.trim();
+  if (/[\u4e00-\u9fff]/.test(trimmed)) return trimmed;
+  if (window.windowMinutes === 300) return "5小时窗口";
+  if (window.windowMinutes === 10_080) return "7天窗口";
+  if (window.windowMinutes === 1_440) return "24小时窗口";
+  return trimmed || `${window.windowMinutes}m 窗口`;
+}
+
+export function formatUsd(amount: number | null | undefined): string {
+  if (amount === null || amount === undefined || !Number.isFinite(amount) || amount < 0) {
+    return "—";
+  }
+  if (amount > 0 && amount < 0.01) return "<$0.01";
+  return `$${amount.toFixed(2)}`;
+}
+
+export function modelUsageCoverageLabel(coverage: ModelUsageSnapshot["coverage"]): string {
+  switch (coverage) {
+    case "complete":
+      return "完整统计";
+    case "partial":
+      return "部分统计";
+    case "unavailable":
+      return "暂不可读";
   }
 }
