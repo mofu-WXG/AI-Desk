@@ -1,8 +1,8 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
-> 当前阶段：**W1～W4 · V0.5 研发感知副屏（已验收结项 ✅）**
-> 阶段状态：**V0.5 全部目标已交付并完成实机验收（全仓 183/183 绿、实机 `T3 - T0 = 388~613 ms`、`self-check` 11/11 PASS、原生 `AI Desk.app` 与 `launchd` 常驻运行中）**
-> 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)，实机验收报告见 [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md)。
+> 当前阶段：**V0.6 研发副屏增强包（已验收上线 ✅ · 下一步待定 V1.0 家居中枢或飞书双向对话）**
+> 阶段状态：**V0.5 + V0.6 全部目标已交付并上线运行（全仓 205/205 绿：Node 116 + Swift 原生壳 61 + launchd 部署 28）**
+> 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)，V0.5 实机验收报告见 [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md)。
 
 ---
 
@@ -111,12 +111,11 @@
 - **V0.5（W1～W4）已正式结项（2026-12-02）**：
   - 变更点 1（家庭工作室直显）：已将 `projection_projects.title` 与 `orchestration_v2_projection_threads.title` 清洗后直接展示在 `/desk`、`/console` 与飞书通知，同时保留 `workspace_root`/提示词/命令输出/Keychain 密钥隔离红线；
   - 实机发现并修复飞书 `[完成]` 表情短码渲染 `[undefined]` 问题，统一改为 `【完成】` / `【失败】` / `【延迟通知】` / `【测试】`。
-- **后续迭代 Backlog（已编入开发计划，暂未启动开发）**：
-  1. **V0.6 · 研发副屏增强包（建议紧接 V0.5 之后、V1.0 之前，约 1 周）**：
-     - **[NEW-01] 任务模型图标透出**：从 T3 Code `runs.payload_json` 只读提取 `providerInstanceId` / `modelSelection.model`，在 `/desk`、`/console` 展示模型品牌 SVG 图标，在飞书通知中附带对应模型图标标识（Unicode 图标或卡片徽章）；
-     - **[NEW-02a] `/desk` 右侧多面板切换框架**：将右侧固定主机指标卡重构为插件化面板槽（支持自动轮播、告警/事件抢占、无触控快捷键 `←`/`→`、`AI Desk.app` 菜单栏与 `/console` 切换/锁定），预留 V1.0 家居面板接入位；
-     - **[NEW-02b] 面板 2「T3 Code 常用模型用量与剩余期限」**：先做只读勘验（`~/.t3/userdata/usage-scan-cache-v17.json`、`usage-model-rates.json` 与各 Provider 配额/重置窗口实测），可信数据源展示已用/剩余期限，无余量源显式标注“余量不可读”，严禁伪造；
-     - **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口。
+- **V0.6 研发副屏增强包（已完成并上线 · 2026-12-02）**：
+  - **[NEW-01] 任务模型图标透出**：`agent-watcher` / `store` / `/desk` / `/console` 贯通运行级 `modelProvider` 与 `modelId`（品牌按 `modelId` 优先，支持 `antigravity / claude-opus-5-5 -> Claude`），前端展示品牌 SVG 图标，飞书纯文本附带轻量 Emoji（`✨` / `🟠` / `🧠` / `⚡` / `🐋`）；
+  - **[NEW-02a/b] 右侧可扩展多面板框架 + 模型用量与配额面板**：`/desk` 右侧支持 15s 自动轮播、锁定暂停、`←`/`→`/`L` 快捷键及 `AI Desk.app` 顶部菜单栏「右侧面板」控制；独立 Worker 线程 60s 低频只读采集 Codex 5h/7d 配额窗口与 `usage-scan-cache-v17.json` 本地用量，无官方余量源显式标「余量不可读」；预留 V1.0 `smart_home` 面板槽位。
+- **后续迭代 Backlog（待立项排期）**：
+  1. **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口；
   2. **V1.0 · 家居与电源中枢（W5～W8）**：
      - 独立 Home Assistant、灯/空调/窗帘能力回读、本地摄像头预览、Windows WOL 与受控正常关机；
      - **[NEW-02c] 面板 3「智能家居设备状态面板」**：直接挂入 V0.6 建好的 `/desk` 右侧可切换面板框架，免去副屏重构。
