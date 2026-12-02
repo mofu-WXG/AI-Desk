@@ -1,8 +1,8 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
-> 当前阶段：**W1～W4 · V0.5 研发感知副屏**
-> 阶段状态：**W4 开发与独立审查已全部合入 `main`（全仓 183/183 绿：Node 106 + Swift 原生壳 49 + launchd 部署 28），进入最后一步：Keychain 录入飞书凭据、实机体验 `AI Desk.app` 与 5 秒端到端真机验收**
-> 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)。
+> 当前阶段：**W1～W4 · V0.5 研发感知副屏（已验收结项 ✅）**
+> 阶段状态：**V0.5 全部目标已交付并完成实机验收（全仓 183/183 绿、实机 `T3 - T0 = 388~613 ms`、`self-check` 11/11 PASS、原生 `AI Desk.app` 与 `launchd` 常驻运行中）**
+> 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)，实机验收报告见 [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md)。
 
 ---
 
@@ -14,7 +14,7 @@
 | W1 | 真源勘验与锁定（T3 Code 0.1.13）、最小只读探针与 Grok 审查、两条真实轨迹实测、副屏实测与飞书通道锁定 | 已达标（仅剩外接麦克风插上补测，不阻塞后续） | Codex 6.2 + Grok 4.7 + 主控 + 项目负责人 |
 | W2 | Fastify 单进程、SQLite 4 表事务与游标持久化、归一化状态机、`outbox` 骨架、主机指标与健康检查 | 已完成 | Codex 6.2 + DeepSeek Flash + Grok 4.7 + 主控 |
 | W3 | `/desk`（实机 `1280×720` 副屏、三态像素形象、远距大字号、断线/过期态）与 `/console`（时间线/健康/诊断）及静态托管 | 已完成 | Gemini 4 Neon + Codex 6.2 + Grok 4.7 审查 |
-| W4（当前收官） | 飞书签名投递（Keychain + outbox 工作器 + `uncertain` 保护）、原生 macOS Swift `WKWebView` 副屏壳（`AI Desk.app`）、macOS `launchd` LaunchAgent 部署与自检、真机 5 秒端到端验收 | 开发与审查已完成，进入真机验收 | Codex 6.2 + DeepSeek Flash + Claude Opus 5.5 / Codex Astra 审查 + 主控 + 项目负责人（真机） |
+| W4（已结项） | 飞书签名投递（Keychain + outbox 工作器 + `uncertain` 保护）、原生 macOS Swift `WKWebView` 副屏壳（`AI Desk.app`）、macOS `launchd` LaunchAgent 部署与自检、变更点 1（直显项目名与任务标题）、真机 5 秒端到端验收 | 已完成并验收 | Codex 6.2 + DeepSeek Flash + Claude Opus 5.5 / Codex Astra 审查 + 主控 + 项目负责人（真机） |
 
 ---
 
@@ -72,7 +72,7 @@
 | W4-01 | `apps/server` 飞书自定义机器人 HMAC-SHA256 签名投递、macOS Keychain（`security -i` stdin 安全写入）与 SQLite `outbox` 异步投递工作器（重启残留 `sending → uncertain` 绝不重发、鉴权暂停、`/api/v1/notify/test` 真实联调） | Codex 6.2（worktree · `apps/server/**`） | 30/30 服务端测试全绿；通过 Claude Opus 5.5 独立只读审查 `APPROVE` 并补修 5xx `uncertain`/连接前重试/Keychain 降级，已合入 `main` | 已完成 |
 | W4-02 | `apps/desk-shell` 极简原生 macOS Swift `WKWebView` 副屏桌面壳（`AI Desk.app`：零第三方依赖、回环导航隔离、自动锁定 `Wokyis` 副屏与单屏防锁死安全阀、菜单栏控制、防休眠与断连自动恢复） | Codex 6.2（worktree · `apps/desk-shell/**`） | 49/49 Swift 逻辑校验 + 离屏 WebKit 验证 + ad-hoc 签名包构建全绿；通过 Claude Opus 5.5 独立只读审查 `APPROVE` 并补修 LaunchServices 参数与重复打开唤回，已合入 `main` | 已完成 |
 | W4-03 | `deploy/` macOS `launchd` LaunchAgent 模板（`com.ai-desk.server` & `com.ai-desk.shell`）、安装/卸载/状态/脱敏自检脚本与回归测试 | OpenCode DeepSeek V4.1 Flash（worktree · `deploy/**`） | 28/28 部署与安全回归测试全绿 + Bash 3.2 语法校验通过；经 Codex 6.2 Astra 多轮只读审查闭环全部 P0/P1/P2，已合入 `main` | 已完成 |
-| W4-04 | 集成验证（Node 106 + Swift 49 + Deploy 28 = 183 绿）、Keychain 录入飞书凭据、安装 `launchd` 与运行 `AI Desk.app`、执行 `N01`/`N02`/`S01`/`H01` 真机端到端验收并登记证据 | 主控 + 项目负责人（真机） | `T4 - T0 ≤ 5.0s` 真机锁屏实测通过，脱敏证据写入 `docs/evidence/` | 进行中 |
+| W4-04 | 集成验证（Node 106 + Swift 49 + Deploy 28 = 183 绿）、Keychain 录入飞书凭据、安装 `launchd` 与运行 `AI Desk.app`、变更点 1（项目/任务直显）与 `【完成】` 飞书表情冲突修复、执行实机验收并登记证据 | 主控 + 项目负责人（真机） | 6 条连续实时任务 `T3 - T0 = 388~613 ms`、`self-check` 11/11 PASS、脱敏证据见 [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md) | 已完成 |
 
 ---
 
@@ -95,22 +95,27 @@
 
 | 用例 | 名称 | 状态 | 实测 `T4 - T0` / 关键指标 | 证据位置 |
 | --- | --- | --- | --- | --- |
-| H01 | 硬件与阅读（M5 分辨率/休眠 + 麦克风） | 待测 | — | — |
-| R01 | 真源成功与失败识别 | 待测 | — | — |
-| R02 | 多任务与断源未知保护 | 待测 | — | — |
-| R03 | 去重、日志轮转与崩溃恢复 | 待测 | — | — |
-| N01 | 手机端到端时延（5 成功 + 5 失败，≤ 5.0s） | 待测 | — | — |
-| N02 | 通道故障、凭据失效与 `uncertain` 保护 | 待测 | — | — |
-| S01 | 回环监听、脱敏抽检与重启自拉起 | 待测 | — | — |
+| H01 | 硬件与阅读（M5 1280×720 全屏 + 麦克风） | 通过（麦克风延 V1.2） | 原生 `AI Desk.app` 1280×720 满屏通过（~87 MB RSS） | [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md) |
+| R01 | 真源成功与失败识别 | 通过 | 实时 6 条成功 + W1-02 失败轨迹 + 单步失败不误报 | [w1-02-real-traces.md](docs/evidence/w1-02-real-traces.md) / [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md) |
+| R02 | 多任务与断源未知保护 | 通过 | 优先级与断线/过期冻结计时通过审查与单测 | [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md) |
+| R03 | 去重、日志轮转与崩溃恢复 | 通过 | 实机双写去重 + 停机 `【延迟通知】` 续读（469 ms） | [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md) |
+| N01 | 手机端到端时延（≤ 5.0s） | 通过 | `T1 - T0 = 4~8 ms`，`T3 - T0 = 388~613 ms`，手机秒级可见 | [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md) |
+| N02 | 通道故障、凭据失效与 `uncertain` 保护 | 通过 | 实机通道切换 `uncertain` 零重发 + 鉴权暂停/测试恢复 | [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md) |
+| S01 | 回环监听、脱敏抽检与重启自拉起 | 通过 | `self-check` 11/11 PASS、`127.0.0.1:4170`、`launchd` 运行中 | [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md) |
 
 ---
 
-## 6. 决策记录、阻塞项与模型升级日志
+## 6. 决策记录、后续迭代 Backlog 与模型升级日志
 
-### 当前阻塞 / 待确认
-- **W4 开发与交叉独立审查已全部合入 `main`（全仓 183/183 绿），进入最终实机验收**：
-  - 因本机 Grok CLI 临时未登录，经项目负责人确认采用交叉强模型只读审查（Claude Opus 5.5 审 W4-01/W4-02，Codex 6.2 Astra 审 W4-03），全部 P0/P1 已闭环；
-  - 待通过私密卡片（`request_secret`）将飞书群自定义机器人 Webhook URL 与 HMAC-SHA256 签名密钥写入 macOS Keychain（不进入聊天记录/仓库/日志），随后安装 `launchd` 自启、实机启动 `AI Desk.app` 并执行 `N01` / `N02` / `S01` / `H01` 真机验收。
+### V0.5 结项决策与后续阶段 Backlog
+- **V0.5（W1～W4）已正式结项（2026-12-02）**：
+  - 变更点 1（家庭工作室直显）：已将 `projection_projects.title` 与 `orchestration_v2_projection_threads.title` 清洗后直接展示在 `/desk`、`/console` 与飞书通知，同时保留 `workspace_root`/提示词/命令输出/Keychain 密钥隔离红线；
+  - 实机发现并修复飞书 `[完成]` 表情短码渲染 `[undefined]` 问题，统一改为 `【完成】` / `【失败】` / `【延迟通知】` / `【测试】`。
+- **后续迭代 Backlog（待立项排期）**：
+  1. **飞书自建应用长连接（WebSocket）双向对话**：支持在飞书群/私聊直接回复任务通知续推对应 T3 Code 线程或下发查询指令（无需公网 IP，强制发送者 `open_id` 白名单与高风险二次确认）；
+  2. **控制台 `uncertain` 人工核对归档按钮**：在 `/console` 提供界面化的一键“已核对”出口；
+  3. **W5～W8 · V1.0 家居与电源中枢**：独立 Home Assistant、灯/空调/窗帘能力回读、本地摄像头预览、Windows WOL 与受控正常关机；
+  4. **W9～W12 · V1.2 语音与个人备忘**：外接麦克风补测 + 按键录音 + ASR + 确定性工具 + macOS TTS + Obsidian 指定目录写入。
 
 ### 模型升级日志（按 `AGENTS.md` 4.2 登记）
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |
