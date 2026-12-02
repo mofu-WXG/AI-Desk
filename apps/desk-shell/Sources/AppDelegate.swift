@@ -297,9 +297,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         for item in panelMenu.items {
             if let mode = item.representedObject as? DeskPanelMode {
                 item.state = mode == page.panelMode ? .on : .off
-                if mode == .locked(.smartHome) {
-                    item.isEnabled = page.canSwitchPanel
-                }
             } else if item.action == #selector(switchToNextPanel) {
                 item.isEnabled = page.canSwitchPanel
             }
