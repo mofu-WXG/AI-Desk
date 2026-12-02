@@ -276,33 +276,36 @@ export async function executeHomeAction(
       ? (body.permissionLevel as PermissionLevel)
       : inferRequestPermissionLevel(request);
 
-  const outcome: HomeActionOutcome =
-    typeof body.outcome === "string" && VALID_HOME_OUTCOMES.has(body.outcome as HomeActionOutcome)
-      ? (body.outcome as HomeActionOutcome)
-      : res.ok
-        ? "confirmed"
-        : res.status >= 400 && res.status < 500
-          ? "rejected"
-          : "failed";
+  const hasValidOutcome =
+    typeof body.outcome === "string" && VALID_HOME_OUTCOMES.has(body.outcome as HomeActionOutcome);
+  const outcome: HomeActionOutcome = hasValidOutcome
+    ? (body.outcome as HomeActionOutcome)
+    : res.ok
+      ? "failed"
+      : res.status >= 400 && res.status < 500
+        ? "rejected"
+        : "failed";
 
-  const ok =
-    typeof body.ok === "boolean"
+  const ok = hasValidOutcome
+    ? typeof body.ok === "boolean"
       ? body.ok
-      : res.ok && (outcome === "confirmed" || outcome === "accepted_unconfirmed");
+      : res.ok && (outcome === "confirmed" || outcome === "accepted_unconfirmed")
+    : false;
 
-  const reason =
-    typeof body.reason === "string" && body.reason.trim()
+  const rawReason =
+    typeof body.reason === "string" && /^[a-z0-9_.-]{1,64}$/.test(body.reason)
       ? body.reason
-      : typeof body.error === "string" && body.error.trim()
+      : typeof body.error === "string" && /^[a-z0-9_.-]{1,64}$/.test(body.error)
         ? body.error
-        : res.ok
-          ? undefined
-          : `http_${res.status}`;
+        : undefined;
+  const reason = rawReason ?? (res.ok ? (hasValidOutcome ? undefined : "invalid_response") : `http_${res.status}`);
 
   const message =
     typeof body.message === "string" && body.message.trim()
       ? body.message
-      : fallbackHomeActionMessage(res.status, retryAfterSec);
+      : res.ok && !hasValidOutcome
+        ? "服务端返回异常响应，未确认设备状态"
+        : fallbackHomeActionMessage(res.status, retryAfterSec);
 
   return {
     ok,

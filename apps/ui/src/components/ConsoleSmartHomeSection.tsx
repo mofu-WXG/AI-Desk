@@ -68,6 +68,7 @@ interface SmartHomeDeviceCardProps {
   device: SmartHomeDevice;
   hasAdminToken: boolean;
   busy: boolean;
+  anyBusy: boolean;
   lastResult?: HomeActionResponse;
   onExecute: (entityId: string, command: HomeActionCommand) => Promise<void>;
 }
@@ -76,13 +77,14 @@ function SmartHomeDeviceCard({
   device,
   hasAdminToken,
   busy,
+  anyBusy,
   lastResult,
   onExecute,
 }: SmartHomeDeviceCardProps) {
   const reading = formatHomeDeviceReading(device);
   const unavailable = isDeviceUnavailable(device);
   const unconfirmed = isDeviceUnconfirmed(device);
-  const controlsDisabled = unavailable || !hasAdminToken || busy;
+  const controlsDisabled = unavailable || !hasAdminToken || anyBusy;
 
   const tempBounds = getClimateTempBounds(device.capabilities);
   const [brightnessDraft, setBrightnessDraft] = useState<number>(() =>
@@ -90,7 +92,7 @@ function SmartHomeDeviceCard({
       ? clampPercent(device.brightnessPercent)
       : 80,
   );
-  const [tempDraft, setTempDraft] = useState<number>(() =>
+  const [tempDraft, setTempDraft] = useState<number | null>(() =>
     clampClimateTemperature(device.targetTemperature, device.capabilities),
   );
   const [positionDraft, setPositionDraft] = useState<number>(() =>
@@ -121,7 +123,9 @@ function SmartHomeDeviceCard({
       ? "请先在上方“本地管理会话”填写管理员令牌以启用控制"
       : busy
         ? "指令执行中，请等待回读结果..."
-        : null;
+        : anyBusy
+          ? "另一项家居指令执行中，请稍候..."
+          : null;
 
   const supportedModes = (device.capabilities.supportedHvacModes ?? []).filter(
     (mode) => typeof mode === "string" && mode.trim().length > 0,
@@ -304,52 +308,64 @@ function SmartHomeDeviceCard({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  aria-label="降低目标温度"
-                  disabled={controlsDisabled || tempDraft <= tempBounds.min}
-                  onClick={() =>
-                    setTempDraft((prev) => clampClimateTemperature(prev - 1, device.capabilities))
-                  }
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#cdd2c9] bg-[#fffefa] text-[#202928] hover:bg-[#eef0e8] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Minus className="h-3.5 w-3.5" />
-                </button>
-                <span className="font-mono-tabular text-sm font-semibold min-w-[52px] text-center">
-                  {tempDraft}°C
-                </span>
-                <button
-                  type="button"
-                  aria-label="升高目标温度"
-                  disabled={controlsDisabled || tempDraft >= tempBounds.max}
-                  onClick={() =>
-                    setTempDraft((prev) => clampClimateTemperature(prev + 1, device.capabilities))
-                  }
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#cdd2c9] bg-[#fffefa] text-[#202928] hover:bg-[#eef0e8] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                </button>
-                <span className="text-[11px] font-mono-tabular text-[#66756d] ml-1">
-                  安全区间 {tempBounds.min}–{tempBounds.max}°C
-                </span>
-              </div>
+            {tempBounds && tempDraft !== null ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="降低目标温度"
+                    disabled={controlsDisabled || tempDraft <= tempBounds.min}
+                    onClick={() =>
+                      setTempDraft((prev) =>
+                        clampClimateTemperature((prev ?? tempBounds.min) - 1, device.capabilities),
+                      )
+                    }
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#cdd2c9] bg-[#fffefa] text-[#202928] hover:bg-[#eef0e8] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="font-mono-tabular text-sm font-semibold min-w-[52px] text-center">
+                    {tempDraft}°C
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="升高目标温度"
+                    disabled={controlsDisabled || tempDraft >= tempBounds.max}
+                    onClick={() =>
+                      setTempDraft((prev) =>
+                        clampClimateTemperature((prev ?? tempBounds.max) + 1, device.capabilities),
+                      )
+                    }
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#cdd2c9] bg-[#fffefa] text-[#202928] hover:bg-[#eef0e8] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="text-[11px] font-mono-tabular text-[#66756d] ml-1">
+                    安全区间 {tempBounds.min}–{tempBounds.max}°C
+                  </span>
+                </div>
 
-              <button
-                type="button"
-                disabled={controlsDisabled}
-                onClick={() =>
-                  void onExecute(device.entityId, {
-                    action: "set_temperature",
-                    temperature: clampClimateTemperature(tempDraft, device.capabilities),
-                  })
-                }
-                className="shrink-0 rounded-lg border border-[#b9c7ba] bg-[#eef4eb] px-3 py-1 text-xs font-medium text-[#24412b] hover:bg-[#e1ecdc] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
-              >
-                应用温度
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={controlsDisabled}
+                  onClick={() => {
+                    const nextTemp = clampClimateTemperature(tempDraft, device.capabilities);
+                    if (nextTemp === null) return;
+                    void onExecute(device.entityId, {
+                      action: "set_temperature",
+                      temperature: nextTemp,
+                    });
+                  }}
+                  className="shrink-0 rounded-lg border border-[#b9c7ba] bg-[#eef4eb] px-3 py-1 text-xs font-medium text-[#24412b] hover:bg-[#e1ecdc] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  应用温度
+                </button>
+              </div>
+            ) : (
+              <div className="text-[11px] text-[#8a3f19]">
+                当前设备温度能力区间与安全范围（16–30°C）无交集，已禁用调温
+              </div>
+            )}
           </>
         )}
 
@@ -557,6 +573,7 @@ export function ConsoleSmartHomeSection({
               device={device}
               hasAdminToken={hasAdminToken}
               busy={busyEntityId === device.entityId}
+              anyBusy={busyEntityId !== null}
               lastResult={deviceFeedbacks[device.entityId]}
               onExecute={handleExecute}
             />

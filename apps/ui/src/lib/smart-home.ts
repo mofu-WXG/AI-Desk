@@ -28,7 +28,9 @@ export function clampPercent(value: number | null | undefined): number {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
-export function getClimateTempBounds(capabilities?: HomeDeviceCapabilities | null): ClimateTempBounds {
+export function getClimateTempBounds(
+  capabilities?: HomeDeviceCapabilities | null,
+): ClimateTempBounds | null {
   const rawMin =
     typeof capabilities?.minTemp === "number" && Number.isFinite(capabilities.minTemp)
       ? capabilities.minTemp
@@ -38,21 +40,27 @@ export function getClimateTempBounds(capabilities?: HomeDeviceCapabilities | nul
       ? capabilities.maxTemp
       : CLIMATE_HARD_MAX_TEMP;
 
-  const min = Math.max(CLIMATE_HARD_MIN_TEMP, Math.min(CLIMATE_HARD_MAX_TEMP, rawMin));
-  const max = Math.max(min, Math.min(CLIMATE_HARD_MAX_TEMP, rawMax));
+  const exactMin = Math.max(CLIMATE_HARD_MIN_TEMP, rawMin);
+  const exactMax = Math.min(CLIMATE_HARD_MAX_TEMP, rawMax);
+  if (exactMin > exactMax) return null;
+
+  // Round inward to 0.1°C steps so every selectable value stays strictly inside [exactMin, exactMax].
+  const min = Math.ceil(exactMin * 10 - 1e-9) / 10;
+  const max = Math.floor(exactMax * 10 + 1e-9) / 10;
+  if (min > max) return null;
   return { min, max };
 }
 
 export function clampClimateTemperature(
   value: number | null | undefined,
   capabilities?: HomeDeviceCapabilities | null,
-): number {
-  const { min, max } = getClimateTempBounds(capabilities);
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return Math.max(min, Math.min(max, CLIMATE_DEFAULT_TEMP));
-  }
-  const clamped = Math.max(min, Math.min(max, value));
-  return Math.round(clamped * 10) / 10;
+): number | null {
+  const bounds = getClimateTempBounds(capabilities);
+  if (!bounds) return null;
+  const candidate =
+    typeof value === "number" && Number.isFinite(value) ? value : CLIMATE_DEFAULT_TEMP;
+  const rounded = Math.round(candidate * 10) / 10;
+  return Math.max(bounds.min, Math.min(bounds.max, rounded));
 }
 
 export function formatTemperatureValue(value: number | null | undefined): string | null {

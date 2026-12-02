@@ -926,20 +926,40 @@ test("executeHomeAction preserves sanitized HomeActionResponse on 2xx and non-2x
     assert.equal(throttled.outcome, "rejected");
     assert.equal(throttled.reason, "http_429");
     assert.match(throttled.message, /12/);
+
+    // 5. Malformed 2xx JSON without valid outcome must never pretend to be confirmed
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: "raw error /secret/path" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    const malformed = await executeHomeAction({ entityId: "light.study_main", action: "turn_on" }, "secret-token");
+    assert.equal(malformed.ok, false);
+    assert.equal(malformed.outcome, "failed");
+    assert.equal(malformed.reason, "invalid_response");
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
 test("smart home climate bounds, device reading formatters, sorting, and labels enforce safety boundaries", () => {
-  // Climate bounds strictly clamped to [16, 30]
+  // Climate bounds strictly clamped to [16, 30] and rounded inward to 0.1°C
   assert.deepEqual(getClimateTempBounds(undefined), {
     min: CLIMATE_HARD_MIN_TEMP,
     max: CLIMATE_HARD_MAX_TEMP,
   });
   assert.deepEqual(getClimateTempBounds({ minTemp: 10, maxTemp: 35 }), { min: 16, max: 30 });
   assert.deepEqual(getClimateTempBounds({ minTemp: 18, maxTemp: 28 }), { min: 18, max: 28 });
-  assert.deepEqual(getClimateTempBounds({ minTemp: 25, maxTemp: 20 }), { min: 25, max: 25 });
+  // Inverted or out-of-range bounds disable temperature control instead of clamping to an invalid point
+  assert.equal(getClimateTempBounds({ minTemp: 25, maxTemp: 20 }), null);
+  assert.equal(getClimateTempBounds({ minTemp: 32, maxTemp: 35 }), null);
+  assert.equal(getClimateTempBounds({ minTemp: 10, maxTemp: 14 }), null);
+  assert.equal(clampClimateTemperature(24, { minTemp: 25, maxTemp: 20 }), null);
+  // Fahrenheit-derived decimals round inward so submitted values never fall outside [exactMin, exactMax]
+  const fahrenheitBounds = getClimateTempBounds({ minTemp: 16.111111, maxTemp: 28.888889 });
+  assert.deepEqual(fahrenheitBounds, { min: 16.2, max: 28.8 });
+  assert.equal(clampClimateTemperature(16.111111, { minTemp: 16.111111, maxTemp: 28.888889 }), 16.2);
+  assert.equal(clampClimateTemperature(28.888889, { minTemp: 16.111111, maxTemp: 28.888889 }), 28.8);
 
   assert.equal(clampClimateTemperature(12, { minTemp: 18, maxTemp: 28 }), 18);
   assert.equal(clampClimateTemperature(33, { minTemp: 18, maxTemp: 28 }), 28);
