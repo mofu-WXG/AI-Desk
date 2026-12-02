@@ -2,7 +2,14 @@ import AppKit
 import IOKit.pwr_mgt
 
 private final class DeskWindow: NSWindow {
+    var allowUnconstrainedFrame = false
+
     override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        allowUnconstrainedFrame ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
 }
 
 private struct ConnectedDisplay {
@@ -74,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.contentView = page.view
         window.delegate = self
         window.isReleasedWhenClosed = false
-        window.standardWindowButton(.zoomButton)?.isHidden = true
+        configureZoomButton()
 
         installMenu()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -87,6 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
             if modifiers == .command {
                 switch event.charactersIgnoringModifiers?.lowercased() {
+                case "f":
+                    self.toggleFullScreen()
+                    return nil
                 case "r":
                     self.reloadPage()
                     return nil
@@ -167,13 +177,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         isFullScreen = fullScreen
 
         if fullScreen {
+            window.allowUnconstrainedFrame = true
             window.styleMask = .borderless
-            window.level = .floating
+            window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 1)
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             window.setFrame(display.screen.frame, display: true)
         } else {
+            window.allowUnconstrainedFrame = false
             window.styleMask = Self.windowStyle
-            window.standardWindowButton(.zoomButton)?.isHidden = true
+            configureZoomButton()
             window.level = .normal
             window.collectionBehavior = [.fullScreenNone]
             let available = display.screen.visibleFrame
@@ -181,9 +193,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 window.setFrame(windowedFrame(in: available), display: true)
             }
         }
-        if wantsWindowVisible, !window.isMiniaturized, !window.isVisible {
-            window.orderFrontRegardless()
+        if wantsWindowVisible, !window.isMiniaturized {
+            if fullScreen && modeChanged {
+                NSApp.activate()
+                window.makeKeyAndOrderFront(nil)
+            } else if !window.isVisible {
+                window.orderFrontRegardless()
+            }
         }
+    }
+
+    private func configureZoomButton() {
+        guard let button = window.standardWindowButton(.zoomButton) else { return }
+        button.isHidden = false
+        button.isEnabled = true
+        button.target = self
+        button.action = #selector(toggleFullScreen)
     }
 
     private func windowedFrame(in available: NSRect) -> NSRect {
