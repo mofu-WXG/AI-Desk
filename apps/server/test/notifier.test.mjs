@@ -13,7 +13,7 @@ import { deliverFeishu, signFeishu } from "../dist/feishu.js";
 import { validFeishuCredentials } from "../dist/keychain.js";
 import { FeishuNotifier } from "../dist/notifier.js";
 import { DeskStore } from "../dist/store.js";
-import { batch, dateAt, runId, setup, task, until } from "./support.mjs";
+import { batch, dateAt, project, runId, setup, task, until } from "./support.mjs";
 
 const fixtureUrl = new URL("/in-memory-bot", "http://127.0.0.1:9099").href;
 const fixtureSecret = "fixture-key";
@@ -173,6 +173,7 @@ test("outbox commits T3 and publishes a sanitized delivery audit to the websocke
   const nativeId = `${secretPath}/${fixtureSecret}/${secretToken}`;
   addRun(f.sourceDb, nativeId, "failed", {
     time: dateAt(Date.now()), failure: { class: "timeout", code: "TIMEOUT", secretPrompt },
+    model: { providerInstanceId: "antigravity", modelSelection: { instanceId: "antigravity", model: "claude-opus-5-5" } },
   });
 
   await until(() => messages.some((message) => JSON.parse(message).event?.type === "notify.delivery"));
@@ -186,7 +187,7 @@ test("outbox commits T3 and publishes a sanitized delivery audit to the websocke
   equal(row.attempts, 1);
   equal(row.provider_ack_at, dateAt(acknowledgedAt));
   assertSanitized(requestText);
-  equal(requestText, "AI Desk · 【失败】AI-DESK · 副屏状态与飞书推送联调 · 任务失败（超时）");
+  equal(requestText, "AI Desk · 【失败】🟠 AI-DESK · 副屏状态与飞书推送联调 · 任务失败（超时）");
   const expected = {
     channel: "feishu", pendingCount: 0, uncertainCount: 0, status: "healthy", lastOkAt: dateAt(acknowledgedAt),
   };
@@ -224,7 +225,7 @@ test("retry respects Retry-After, preserves the delayed label and stops at the a
   equal(exhausted.error_class, "retry_exhausted");
   equal(calls.length, 2);
   ok(calls[1].time >= Date.parse(retry.next_try_at));
-  match(calls[1].text, /^AI Desk · 【完成】【延迟通知】/);
+  equal(calls[1].text, `AI Desk · 【完成】【延迟通知】🤖 项目 ${project.slice(0, 12)} · #${runId("delayed-run").slice(0, 12)} · 任务已完成`);
 });
 
 test("auth failure pauses new jobs across restart and a successful protected test resumes delivery", async (t) => {

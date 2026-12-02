@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
+import { createT3ModelUsageProvider } from "./model-usage.js";
 import { startServer } from "./server.js";
 
 const defaultUiDist = fileURLToPath(new URL("../../ui/dist", import.meta.url));
@@ -14,6 +15,7 @@ try {
     storePath: process.env.AI_DESK_STORE,
     watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
     metricsProvider: createMacHostMetricsProvider(),
+    modelUsageProvider: createT3ModelUsageProvider(),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN,
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });

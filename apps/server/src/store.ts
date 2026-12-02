@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
+import { cleanPublicModelToken, defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
-import { cleanDisplayText, failureReasons, opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
+import { cleanDisplayText, failureReasons, modelBrandEmoji, opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskRunCard, EventsPageResponse, RunIdentity, RunState, StoredEvent,
 } from "@ai-desk/shared";
@@ -27,7 +27,7 @@ const schema = `
     source TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
     state TEXT NOT NULL, source_time TEXT NOT NULL, last_observed_at TEXT NOT NULL,
     summary TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
-    project_name TEXT, task_title TEXT,
+    project_name TEXT, task_title TEXT, model_provider TEXT, model_id TEXT,
     PRIMARY KEY (source, project_id, run_id, attempt)
   );
 
@@ -36,7 +36,7 @@ const schema = `
     type TEXT NOT NULL, source TEXT NOT NULL, project_id TEXT, run_id TEXT, attempt INTEGER,
     state TEXT, source_time TEXT, observed_at TEXT NOT NULL, summary TEXT NOT NULL,
     delayed INTEGER NOT NULL DEFAULT 0, schema_version INTEGER NOT NULL,
-    project_name TEXT, task_title TEXT
+    project_name TEXT, task_title TEXT, model_provider TEXT, model_id TEXT
   );
   CREATE INDEX IF NOT EXISTS events_observed_at ON events (observed_at);
   CREATE INDEX IF NOT EXISTS events_run_key ON events (run_key, observed_at);
@@ -62,15 +62,19 @@ const schema = `
 
 const eventColumns = `seq, event_key AS eventKey, run_key AS runKey, type, source, project_id AS projectId,
   project_name AS projectName, run_id AS runId, attempt, state, source_time AS sourceTime,
-  observed_at AS observedAt, summary, task_title AS taskTitle, delayed, schema_version AS schemaVersion`;
+  observed_at AS observedAt, summary, task_title AS taskTitle, model_provider AS modelProvider,
+  model_id AS modelId, delayed, schema_version AS schemaVersion`;
 const runColumns = `source, project_id AS projectId, project_name AS projectName, run_id AS runId, attempt, state,
-  source_time AS sourceTime, last_observed_at AS observedAt, summary, task_title AS taskTitle, acknowledged`;
+  source_time AS sourceTime, last_observed_at AS observedAt, summary, task_title AS taskTitle,
+  model_provider AS modelProvider, model_id AS modelId, acknowledged`;
 
 type EventRow = Omit<StoredEvent, "delayed"> & { delayed: number };
-type RunRow = Omit<DeskRunCard, "acknowledged" | "projectName" | "taskTitle"> & {
+type RunRow = Omit<DeskRunCard, "acknowledged" | "projectName" | "taskTitle" | "modelProvider" | "modelId"> & {
   acknowledged: number;
   projectName: string | null;
   taskTitle: string | null;
+  modelProvider: string | null;
+  modelId: string | null;
 };
 type EventInput = Omit<StoredEvent, "seq">;
 type OffsetRow = { cursorJson: string; lastObservedAt: string; prunedThrough: number };
@@ -164,20 +168,24 @@ function isTerminal(state: RunState): boolean {
   return state === "completed" || state === "failed" || state === "interrupted";
 }
 
-function storedEvent({ delayed, projectName, taskTitle, ...event }: EventRow): StoredEvent {
+function storedEvent({ delayed, projectName, taskTitle, modelProvider, modelId, ...event }: EventRow): StoredEvent {
   return {
     ...event,
     ...(projectName ? { projectName } : {}),
     ...(taskTitle ? { taskTitle } : {}),
+    ...(modelProvider ? { modelProvider } : {}),
+    ...(modelId ? { modelId } : {}),
     ...(delayed ? { delayed: true } : {}),
   };
 }
 
-function deskRunCard({ acknowledged, projectName, taskTitle, ...run }: RunRow): DeskRunCard {
+function deskRunCard({ acknowledged, projectName, taskTitle, modelProvider, modelId, ...run }: RunRow): DeskRunCard {
   return {
     ...run,
     ...(projectName ? { projectName } : {}),
     ...(taskTitle ? { taskTitle } : {}),
+    ...(modelProvider ? { modelProvider } : {}),
+    ...(modelId ? { modelId } : {}),
     acknowledged: Boolean(acknowledged),
   };
 }
@@ -257,9 +265,9 @@ export class DeskStore {
       this.#db.prepare("DELETE FROM runs WHERE source = ?").run(source);
       const insert = this.#db.prepare(`
         INSERT INTO runs (source, project_id, run_id, attempt, state, source_time, last_observed_at,
-          summary, acknowledged, updated_at, project_name, task_title)
+          summary, acknowledged, updated_at, project_name, task_title, model_provider, model_id)
         VALUES (@source, @projectId, @runId, @attempt, @state, @sourceTime, @observedAt,
-          @summary, @acknowledged, @updatedAt, @projectName, @taskTitle)
+          @summary, @acknowledged, @updatedAt, @projectName, @taskTitle, @modelProvider, @modelId)
       `);
       for (const row of snapshot.runs) {
         const run = safeObservation(row, this.#aliases.get(row.projectId));
@@ -278,6 +286,8 @@ export class DeskStore {
           ...projected,
           projectName: projected.projectName ?? null,
           taskTitle: projected.taskTitle ?? null,
+          modelProvider: projected.modelProvider ?? prior?.modelProvider ?? null,
+          modelId: projected.modelId ?? prior?.modelId ?? null,
           acknowledged,
           updatedAt: snapshot.observedAt,
         });
@@ -295,9 +305,9 @@ export class DeskStore {
       const insertEvent = this.#eventInsert();
       const updateRun = this.#db.prepare(`
         INSERT INTO runs (source, project_id, run_id, attempt, state, source_time, last_observed_at,
-          summary, acknowledged, updated_at, project_name, task_title)
+          summary, acknowledged, updated_at, project_name, task_title, model_provider, model_id)
         VALUES (@source, @projectId, @runId, @attempt, @state, @sourceTime, @observedAt,
-          @summary, 0, @updatedAt, @projectName, @taskTitle)
+          @summary, 0, @updatedAt, @projectName, @taskTitle, @modelProvider, @modelId)
         ON CONFLICT (source, project_id, run_id, attempt) DO UPDATE SET
           state = excluded.state,
           source_time = excluded.source_time,
@@ -305,6 +315,8 @@ export class DeskStore {
           summary = excluded.summary,
           project_name = COALESCE(excluded.project_name, runs.project_name),
           task_title = COALESCE(excluded.task_title, runs.task_title),
+          model_provider = COALESCE(excluded.model_provider, runs.model_provider),
+          model_id = COALESCE(excluded.model_id, runs.model_id),
           acknowledged = CASE WHEN runs.state = excluded.state THEN runs.acknowledged ELSE 0 END,
           updated_at = excluded.updated_at
       `);
@@ -351,6 +363,8 @@ export class DeskStore {
           ...run,
           projectName: run.projectName ?? null,
           taskTitle: run.taskTitle ?? null,
+          modelProvider: run.modelProvider ?? null,
+          modelId: run.modelId ?? null,
           updatedAt,
         });
         if (notifiable) {
@@ -359,6 +373,8 @@ export class DeskStore {
             summary: run.summary,
             ...(run.projectName ? { projectName: run.projectName } : {}),
             ...(run.taskTitle ? { taskTitle: run.taskTitle } : {}),
+            ...(run.modelProvider ? { modelProvider: run.modelProvider } : {}),
+            ...(run.modelId ? { modelId: run.modelId } : {}),
             ...(delayed ? { delayed } : {}),
           });
           if (enqueue.run({ ...run, eventKey: event.eventKey, updatedAt, payloadJson }).changes) queued = true;
@@ -430,7 +446,10 @@ export class DeskStore {
       : undefined;
     const summary = safeSummary(row, state, alias, failure && { class: failure }, display);
     const delayed = "delayed" in payload && payload.delayed === true ? "【延迟通知】" : "";
-    return `AI Desk · 【${state === "completed" ? "完成" : "失败"}】${delayed}${summary}`;
+    const modelId = "modelId" in payload ? cleanPublicModelToken(payload.modelId, true) : undefined;
+    const modelProvider = "modelProvider" in payload ? cleanPublicModelToken(payload.modelProvider) : undefined;
+    const emoji = modelBrandEmoji(modelId, modelProvider);
+    return `AI Desk · 【${state === "completed" ? "完成" : "失败"}】${delayed}${emoji} ${summary}`;
   }
 
   recordNotifierDiagnostic(result: "accepted" | "auth_failed", at: string): void {
@@ -553,21 +572,24 @@ export class DeskStore {
   }
 
   #migrateDisplayColumns(): void {
-    for (const table of ["runs", "events"] as const) {
-      const existing = new Set(
-        (this.#db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()).map((col) => col.name),
-      );
-      if (!existing.has("project_name")) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN project_name TEXT`);
-      if (!existing.has("task_title")) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN task_title TEXT`);
-    }
+    this.#db.transaction(() => {
+      for (const table of ["runs", "events"] as const) {
+        const existing = new Set(
+          (this.#db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()).map((col) => col.name),
+        );
+        for (const column of ["project_name", "task_title", "model_provider", "model_id"]) {
+          if (!existing.has(column)) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+        }
+      }
+    }).immediate();
   }
 
   #eventInsert(): (event: EventInput) => StoredEvent | undefined {
     const insert = this.#db.prepare<unknown[], EventRow>(`
       INSERT INTO events (event_key, run_key, type, source, project_id, project_name, run_id, attempt,
-        state, source_time, observed_at, summary, task_title, delayed, schema_version)
+        state, source_time, observed_at, summary, task_title, model_provider, model_id, delayed, schema_version)
       SELECT @eventKey, @runKey, @type, @source, @projectId, @projectName, @runId, @attempt, @state,
-        @sourceTime, @observedAt, @summary, @taskTitle, @delayed, @schemaVersion
+        @sourceTime, @observedAt, @summary, @taskTitle, @modelProvider, @modelId, @delayed, @schemaVersion
       WHERE NOT EXISTS (SELECT 1 FROM events WHERE event_key = @eventKey)
       RETURNING ${eventColumns}
     `);
@@ -576,6 +598,8 @@ export class DeskStore {
         ...event,
         projectName: event.projectName ?? null,
         taskTitle: event.taskTitle ?? null,
+        modelProvider: event.modelProvider ?? null,
+        modelId: event.modelId ?? null,
         delayed: Number(Boolean(event.delayed)),
       });
       return row && storedEvent(row);

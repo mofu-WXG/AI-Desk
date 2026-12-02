@@ -77,6 +77,33 @@ test("probe and initial snapshot read live WAL without changing database or WAL 
   assertRedacted({ initial, probe }, [fixture.path]);
 });
 
+test("run models come from both supported run fields and never from the thread defaults", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const updates = subscribe(t, watcher, baseline(watcher).cursor);
+  addRun(fixture.db, "default", "running");
+  addRun(fixture.db, "claude", "completed", {
+    model: { providerInstanceId: "antigravity", modelSelection: { instanceId: "codex", model: "claude-opus-5-5" } },
+  });
+  addRun(fixture.db, "nested", "running", {
+    model: { modelSelection: { instanceId: "opencode", model: "deepseek/deepseek-flash" } },
+  });
+  addRun(fixture.db, "invalid", "running", {
+    model: { providerInstanceId: "codex\n", modelSelection: { instanceId: "codex", model: "bad\u0000model" } },
+  });
+  addRun(fixture.db, "missing", "running", { model: {} });
+
+  const events = (await next(updates, "changes")).events;
+  const expected = [
+    ["codex", "gpt-6.2-sol"], ["antigravity", "claude-opus-5-5"], ["opencode", "deepseek/deepseek-flash"],
+    [undefined, undefined], [undefined, undefined],
+  ];
+  const fields = ({ modelProvider, modelId }) => [modelProvider, modelId];
+  assert.deepEqual(events.map(fields), expected);
+  const snapshot = baseline(watcher);
+  assert.deepEqual(events.map(({ runId }) => fields(snapshot.runs.find((run) => run.runId === runId))), expected);
+});
+
 test("running, failed command step, completion, direct failure and interruption map separately", async (t) => {
   const fixture = makeSource(t);
   const watcher = createWatcher(fixture, { pageSize: 2, projectAliases: new Map([[projectId, "契约项目"]]) });

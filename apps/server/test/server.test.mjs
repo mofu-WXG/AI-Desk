@@ -34,6 +34,8 @@ test("real watcher establishes a silent baseline, resumes persisted cursor and m
   equal(before.visualState, "running");
   equal(before.health.notifier.pendingCount, 0);
   equal(before.runs.length, 2);
+  equal(before.focusRun.modelProvider, "codex");
+  equal(before.focusRun.modelId, "gpt-6.2-sol");
   await app.close();
 
   const downtime = dateAt(started - 100);
@@ -47,6 +49,8 @@ test("real watcher establishes a silent baseline, resumes persisted cursor and m
   equal(event.runId, runId("paused"));
   equal(event.sourceTime, downtime);
   equal(event.delayed, true);
+  equal(event.modelProvider, "codex");
+  equal(event.modelId, "gpt-6.2-sol");
 
   const db = f.reader();
   const row = db.prepare("SELECT payload_json, state FROM outbox").get();
@@ -55,6 +59,8 @@ test("real watcher establishes a silent baseline, resumes persisted cursor and m
     summary: event.summary,
     projectName: "AI-DESK",
     taskTitle: "副屏状态与飞书推送联调",
+    modelProvider: "codex",
+    modelId: "gpt-6.2-sol",
     delayed: true,
   });
   equal(row.state, "pending");
@@ -288,6 +294,67 @@ test("desk, events, health, websocket and outbox expose only safe source and met
   }
   await app.close();
   ok(started && detached && stopped);
+});
+
+test("desk and stream publish only sanitized, latest model usage independently of task sequences", async (t) => {
+  const f = setup(t);
+  const when = dateAt(Date.now());
+  const sample = {
+    sampledAt: when, timezone: secretPath, coverage: "partial", cacheObservedAt: when, reason: secretPrompt,
+    quotas: [{
+      providerInstanceId: "codex", displayName: secretPath, brand: "codex", status: "ok", observedAt: when,
+      windows: [{
+        id: "primary", label: secretPrompt, usedPercent: 12, remainingPercent: 0, windowMinutes: 300,
+        resetAt: secretToken, extra: secretPath,
+      }],
+      reason: secretToken,
+    }],
+    usage: [
+      {
+        provider: "antigravity", modelId: "claude-opus-5-5", brand: secretPath, todayTokens: 1, weekTokens: 2,
+        todaySessions: 1, weekSessions: 1, weekCostUsd: 2, costKind: "reported", volume: secretToken,
+      },
+      { provider: "codex", modelId: secretPath },
+    ],
+    sourceFile: secretPath,
+  };
+  let emit;
+  const lifecycle = [];
+  const app = await f.start({
+    modelUsageProvider: {
+      start() { lifecycle.push("start"); },
+      stop() { lifecycle.push("stop"); },
+      getSnapshot() { return sample; },
+      onUpdate(listener) { emit = listener; return () => lifecycle.push("detach"); },
+    },
+  });
+  const { socket, messages } = socketFor(t, app, 0);
+  await once(socket, "open");
+  const initial = await until(() => messages.find(({ kind }) => kind === "model_usage"));
+  const desk = await json(app, deskPath);
+  deepEqual(initial.modelUsage, desk.modelUsage);
+  equal(desk.modelUsage.timezone, "Asia/Shanghai");
+  equal(desk.modelUsage.quotas[0].displayName, "codex");
+  deepEqual(desk.modelUsage.quotas[0].windows[0], {
+    id: "primary", usedPercent: 12, remainingPercent: 88, windowMinutes: 300, label: "5小时窗口",
+    resetAt: null, expired: false,
+  });
+  equal(desk.modelUsage.usage.length, 1);
+  equal(desk.modelUsage.usage[0].brand, "claude");
+  const updates = () => messages.filter(({ kind }) => kind === "model_usage");
+  emit({ ...sample, cacheObservedAt: dateAt(Date.parse(when) + 1) });
+  const latest = { ...sample, cacheObservedAt: dateAt(Date.parse(when) + 2) };
+  emit(latest);
+  emit(latest);
+  await until(() => updates().length === 2);
+  equal(updates()[1].modelUsage.cacheObservedAt, latest.cacheObservedAt);
+  equal((await json(app, deskPath)).seq, 0);
+  equal((await json(app, historyPath)).events.length, 0);
+  for (const secret of [secretPath, secretPrompt, secretToken, "sourceFile", "volume"]) {
+    ok(!JSON.stringify({ modelUsage: desk.modelUsage, updates: updates() }).includes(secret));
+  }
+  await app.close();
+  deepEqual(lifecycle, ["start", "detach", "stop"]);
 });
 
 test("watcher source problems preserve the last observation and recover without inventing a terminal", async (t) => {

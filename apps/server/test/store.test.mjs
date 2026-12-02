@@ -139,3 +139,39 @@ test("existing source databases cannot be opened as writable store paths, includ
   match(JSON.stringify(tables), /orchestration_events/);
   ok(!tables.some(({ name }) => name === "source_offsets"));
 });
+
+test("adding model columns keeps legacy runs, event sequences, outbox and cursor intact", (t) => {
+  const f = setup(t);
+  let store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath });
+  f.onClose(() => store.close());
+  const snapshot = new T3CodeWatcher({ databasePath: f.sourcePath }).snapshot();
+  ok(snapshot.complete);
+  store.writeSnapshot(snapshot);
+  const when = dateAt(Date.now());
+  const legacy = batch(snapshot.cursor, [task("legacy", "completed", 1, when)]);
+  store.commitBatch(legacy);
+  store.close();
+  const db = f.reader();
+  db.exec(`
+    ALTER TABLE runs DROP COLUMN model_provider;
+    ALTER TABLE runs DROP COLUMN model_id;
+    ALTER TABLE events DROP COLUMN model_provider;
+    ALTER TABLE events DROP COLUMN model_id;
+  `);
+  const oldPayload = db.prepare("SELECT payload_json FROM outbox").get().payload_json;
+  store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath });
+  deepEqual(store.readCheckpoint().cursor, legacy.cursor);
+  equal(store.readDesk().runs[0].modelId, undefined);
+  equal(store.readEvents(0, 10).events[0].seq, 1);
+  equal(store.readEvents(0, 10).events[0].modelId, undefined);
+  equal(db.prepare("SELECT payload_json FROM outbox").get().payload_json, oldPayload);
+
+  const model = { modelProvider: "antigravity", modelId: "claude-opus-5-5" };
+  store.commitBatch(batch(legacy.cursor, [task("new", "completed", 2, when, { overrides: model })]));
+  const { latestEvent, runs } = store.readDesk();
+  for (const fields of [latestEvent, runs.find((run) => run.runId === latestEvent.runId)]) {
+    equal(fields.modelProvider, model.modelProvider);
+    equal(fields.modelId, model.modelId);
+  }
+  equal(store.readEvents(0, 10).nextAfter, 2);
+});

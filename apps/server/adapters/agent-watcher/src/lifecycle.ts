@@ -3,11 +3,13 @@ import type {
   RunDisplayInfo, RunIdentity, RunObservation, RunState, TaskEvent, TaskEventType, TerminalState,
 } from "@ai-desk/shared";
 import type { AttemptCheckpoint, CompleteSnapshot, WatchCursor } from "./contracts.js";
+import { cleanPublicModelToken } from "./model-identity.js";
 import { anchorFor, isSequence, isSourceId, isSourceTime, ReadProblem } from "./source-db.js";
 import type { SourceRead } from "./source-db.js";
 
 type JsonObject = Record<string, unknown>;
 type LifecycleState = AttemptCheckpoint["state"];
+type ModelIdentity = Pick<RunObservation, "modelProvider" | "modelId">;
 
 export function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -48,6 +50,13 @@ function identity(projectId: string, runId: string, attempt: number): RunIdentit
   return { source, projectId: opaqueId("project", projectId), runId: opaqueId("run", runId), attempt };
 }
 
+function modelIdentity(payload: JsonObject): ModelIdentity {
+  const selection = isObject(payload.modelSelection) ? payload.modelSelection : undefined;
+  const modelProvider = cleanPublicModelToken(payload.providerInstanceId ?? selection?.instanceId);
+  const modelId = cleanPublicModelToken(selection?.model, true);
+  return { ...(modelProvider ? { modelProvider } : {}), ...(modelId ? { modelId } : {}) };
+}
+
 function observe(
   run: RunIdentity,
   state: RunState,
@@ -55,7 +64,7 @@ function observe(
   observedAt: string,
   alias?: string,
   failure?: unknown,
-  display?: RunDisplayInfo,
+  display?: RunDisplayInfo & ModelIdentity,
 ): RunObservation {
   const projectName = cleanDisplayText(display?.projectName, 48);
   const taskTitle = cleanDisplayText(display?.taskTitle, 72);
@@ -68,6 +77,8 @@ function observe(
     summary,
     ...(projectName ? { projectName } : {}),
     ...(taskTitle ? { taskTitle } : {}),
+    ...(display?.modelProvider ? { modelProvider: display.modelProvider } : {}),
+    ...(display?.modelId ? { modelId: display.modelId } : {}),
   };
 }
 
@@ -87,6 +98,7 @@ function readRunProjections(read: SourceRead, problem: ReadProblem) {
     threadId: string;
     activeAttemptId: string;
     failure: unknown;
+    model: ModelIdentity;
     hasActiveAttempt: boolean;
   }>();
 
@@ -109,6 +121,7 @@ function readRunProjections(read: SourceRead, problem: ReadProblem) {
       threadId: row.thread_id,
       activeAttemptId: payload.activeAttemptId,
       failure: payload.failure,
+      model: modelIdentity(payload),
       hasActiveAttempt: false,
     });
   }
@@ -168,7 +181,10 @@ export function buildBaseline(
 
     const sourceTime = active ? run.time : timeFor(payload, state, undefined, problem);
     const alias = aliases.get(run.projectId) ?? aliases.get(key.projectId);
-    const display: RunDisplayInfo = { projectName: run.projectName, taskTitle: run.taskTitle };
+    const display = {
+      projectName: run.projectName, taskTitle: run.taskTitle,
+      ...(active ? run.model : modelIdentity(payload)),
+    };
     const hasPreviousTerminal = Boolean(previous && Object.keys(previous.terminalTimes).length > 0);
     if (isTerminal(state)) {
       const terminalTimes = mergeTerminalTimes(previous?.terminalTimes, state, sourceTime);
@@ -294,9 +310,10 @@ export function readPage(
 
     attempts[key] = change.checkpoint;
     const alias = aliases.get(resolved.project_id) ?? aliases.get(run.projectId);
-    const display: RunDisplayInfo = {
+    const display = {
       projectName: cleanDisplayText(resolved.project_title, 48),
       taskTitle: cleanDisplayText(resolved.thread_title, 72),
+      ...modelIdentity(payload),
     };
     events.push({
       ...observe(run, state, change.time, read.observedAt, alias, payload.failure, display),
