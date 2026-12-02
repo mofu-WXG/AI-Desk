@@ -212,3 +212,8 @@ Reviewed-by: <Grok-4.7 / Neon / Human（如适用）>
 - **项目默认主控**：`Antigravity · Gemini 4 Neon`（`thought_level: high`），新建线程默认启用 `worktree` 隔离；环境后台调度为 `performance`，Source Control 风格为 `conventional_commits`。
 - **GitHub 提交流程**：仓库绑定 `https://github.com/mofu-WXG/AI-Desk.git`，提交身份 `mofu-WXG <144998571+mofu-WXG@users.noreply.github.com>`；功能开发采用短生命周期分支 + PR（推荐 Squash Merge），合入前通过自动验证与独立审查。
 - **OpenCode DeepSeek 渠道**：优先 `deepseek/deepseek-flash`，额度受限时降级 `opencode/deepseek-v4.1-flash-free`；连续失败 ≥ 3 次严格触发 4.2 升级机制。
+- **独立审查暂行基线（在 Grok 重新登录并恢复可用额度前默认生效，无需重复询问）**：严格采用**“审查者 ≠ 实现者”跨模型交叉只读审查**：
+  - **Codex 6.2 实现的任务** → 由 **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`）只读审查；
+  - **Antigravity · Gemini 4 Neon 实现的任务** → 由 **OpenCode · DeepSeek V4 Pro**（`opencode / deepseek/deepseek-v4-pro`, `variant: high`）或 **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: high`）只读审查；
+  - **OpenCode · DeepSeek 实现的任务** → 由 **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: high`）或 **Antigravity · Gemini 4 Neon**（`thought_level: xhigh`）只读审查；
+  - 待 Grok 恢复登录与额度后再切回默认 **Grok 4.7** 独立审查。
