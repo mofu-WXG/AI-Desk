@@ -91,4 +91,10 @@ expect(delays == [2, 4, 8, 16, 30, 30, 30, 30], "retry starts at 2 seconds and c
 backoff.reset()
 expect(backoff.nextDelay() == 2, "success can reset retry delay")
 
+let launchServices = try ShellConfiguration(
+    arguments: ["-psn_0_12345", "-NSDocumentRevisionsDebugMode", "YES", "-AppleLanguages", "(zh-Hans)", "--kiosk"],
+    environment: [:]
+)
+expect(launchServices.kiosk && launchServices.targetURL.absoluteString == ShellConfiguration.defaultURL, "ignores macOS LaunchServices flags")
+
 print("ShellLogic: \(checks) checks passed")

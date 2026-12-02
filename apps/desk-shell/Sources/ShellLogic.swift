@@ -72,14 +72,26 @@ struct ShellConfiguration {
         var displayName = environment["AI_DESK_DISPLAY_NAME"] ?? Self.defaultDisplayName
         var kiosk = false
         var checkOnly = false
-        var arguments = arguments.makeIterator()
-
-        while let option = arguments.next() {
+        var idx = 0
+        while idx < arguments.count {
+            let option = arguments[idx]
+            idx += 1
+            if option.hasPrefix("-psn_") {
+                continue
+            }
+            if option.hasPrefix("-NS") || option.hasPrefix("-Apple") {
+                if idx < arguments.count, !arguments[idx].hasPrefix("-") {
+                    idx += 1
+                }
+                continue
+            }
             switch option {
             case "--url", "--display":
-                guard let value = arguments.next(), !value.hasPrefix("--") else {
+                guard idx < arguments.count, !arguments[idx].hasPrefix("--") else {
                     throw Error.missingValue(option)
                 }
+                let value = arguments[idx]
+                idx += 1
                 if option == "--url" {
                     urlValue = value
                 } else {
