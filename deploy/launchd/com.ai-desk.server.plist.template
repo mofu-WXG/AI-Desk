@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ai-desk.server</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__NODE_BIN__</string>
+		<string>__REPO_ROOT__/apps/server/dist/cli.js</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__REPO_ROOT__</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>AI_DESK_PORT</key>
+		<string>__PORT__</string>
+		<key>AI_DESK_STORE</key>
+		<string>__DATA_DIR__/desk.sqlite</string>
+		<key>AI_DESK_UI_DIST</key>
+		<string>__REPO_ROOT__/apps/ui/dist</string>
+		<key>HOME</key>
+		<string>__HOME__</string>
+		<key>PATH</key>
+		<string>__PATH__</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>__DATA_DIR__/logs/server.stdout.log</string>
+	<key>StandardErrorPath</key>
+	<string>__DATA_DIR__/logs/server.stderr.log</string>
+</dict>
+</plist>
