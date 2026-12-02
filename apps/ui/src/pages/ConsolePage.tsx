@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  Gauge,
   KeyRound,
   Monitor,
   Radio,
@@ -14,17 +15,25 @@ import {
   Server,
 } from "lucide-react";
 import { useState } from "react";
+import { ModelBrandBadge, ModelBrandIcon } from "../components/ModelBrandIcon";
 import { acknowledgeRun, sendTestNotification } from "../lib/api";
 import {
   eventTypeLabel,
+  formatCompactTokens,
+  formatCountdown,
   formatGiB,
   formatPercent,
+  formatQuotaWindowLabel,
   formatRunKey,
   formatTimeWithSeconds,
+  formatUsd,
   freshnessStatusLabel,
   healthStatusLabel,
+  isQuotaWindowExpired,
+  modelUsageCoverageLabel,
   runStateLabel,
 } from "../lib/format";
+import { formatModelShortName, hasModelMetadata } from "../lib/model-brand";
 import { useDeskStream } from "../lib/useDeskStream";
 
 interface ConsolePageProps {
@@ -42,7 +51,7 @@ function readStoredToken(): string {
 }
 
 export function ConsolePage({ onNavigate }: ConsolePageProps) {
-  const { state, refreshSnapshot, loadOlderEvents } = useDeskStream({
+  const { state, nowMs, refreshSnapshot, loadOlderEvents } = useDeskStream({
     loadInitialTimeline: true,
   });
   const [adminToken, setAdminToken] = useState<string>(readStoredToken);
@@ -60,7 +69,18 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const snapshot = state.snapshot;
   const health = snapshot?.health;
   const metrics = snapshot?.metrics;
+  const modelUsage = snapshot?.modelUsage;
   const freshness = snapshot?.freshness;
+
+  const readableQuotas = (modelUsage?.quotas ?? [])
+    .filter((q) => q.status !== "unavailable" && q.windows.length > 0)
+    .sort((a, b) => (a.status === "ok" ? 0 : 1) - (b.status === "ok" ? 0 : 1));
+  const unavailableQuotas = (modelUsage?.quotas ?? []).filter(
+    (q) => q.status === "unavailable" || q.windows.length === 0,
+  );
+  const sortedUsage = [...(modelUsage?.usage ?? [])].sort(
+    (a, b) => b.weekTokens - a.weekTokens || b.todayTokens - a.todayTokens,
+  );
 
   function handleSaveToken(value: string) {
     setAdminToken(value);
@@ -158,7 +178,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
               <div className="flex items-center gap-2">
                 <span className="font-bold tracking-tight text-lg">AI Desk</span>
                 <span className="text-xs font-mono-tabular text-[#5b6864] border border-[#d6dbd3] rounded px-1.5 py-0.5">
-                  V0.5 · 桌面控制台
+                  V0.6 · 桌面控制台
                 </span>
               </div>
             </div>
@@ -290,6 +310,198 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           </div>
         </section>
 
+        {/* Model Usage & Quota Overview (Read-only) */}
+        <section
+          aria-label="模型配额与本地用量概要"
+          className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Gauge className="h-4.5 w-4.5 text-[#385243]" />
+              <h2 className="font-bold text-base">模型配额与本地用量</h2>
+              {modelUsage && (
+                <span className="text-[11px] font-medium rounded-full border border-[#d6dbd3] bg-[#f5f6f1] px-2 py-0.5 text-[#4d5d54]">
+                  {modelUsageCoverageLabel(modelUsage.coverage)}
+                </span>
+              )}
+            </div>
+            <span className="text-xs font-mono-tabular text-[#5b6864]">
+              上次采样：{formatTimeWithSeconds(modelUsage?.sampledAt)}
+              {modelUsage?.timezone ? ` · ${modelUsage.timezone}` : ""}
+            </span>
+          </div>
+
+          {!modelUsage ? (
+            <p className="text-xs text-[#5b6864] py-2">
+              等待本机低频采样器上报模型配额与近 7 日已观测用量...
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Quotas */}
+              <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-[#384942]">配额与剩余期限</h3>
+                  <span className="text-[11px] text-[#6a7970]">仅展示本地可核验窗口</span>
+                </div>
+
+                {readableQuotas.length > 0 ? (
+                  <div className="space-y-3">
+                    {readableQuotas.map((quota) => (
+                      <div key={quota.providerInstanceId} className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#202928]">
+                            <ModelBrandIcon
+                              brand={quota.brand}
+                              modelProvider={quota.providerInstanceId}
+                              tone="light"
+                              className="w-4 h-4 shrink-0"
+                            />
+                            {quota.displayName}
+                          </span>
+                          <span
+                            className={`text-[11px] rounded-full border px-2 py-0.5 font-medium ${
+                              quota.status === "stale"
+                                ? "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]"
+                                : "bg-[#eaf1e6] text-[#29492f] border-[#c6d1c3]"
+                            }`}
+                          >
+                            {quota.status === "stale" ? "已过期" : "可读"}
+                          </span>
+                        </div>
+
+                        <div className="space-y-2">
+                          {quota.windows.map((win) => {
+                            const expired =
+                              quota.status === "stale" || isQuotaWindowExpired(win, nowMs);
+                            const remainingPct = Number.isFinite(win.remainingPercent)
+                              ? Math.max(0, Math.min(100, Math.round(win.remainingPercent)))
+                              : 0;
+                            const countdown = formatCountdown(win.resetAt, nowMs, expired);
+                            const isWarn = expired || remainingPct <= 15;
+
+                            return (
+                              <div key={win.id} className="space-y-1">
+                                <div className="flex items-baseline justify-between gap-2 text-xs">
+                                  <span className="text-[#45554d]">
+                                    {formatQuotaWindowLabel(win)}
+                                  </span>
+                                  <span
+                                    title={
+                                      win.resetAt
+                                        ? `重置时间：${formatTimeWithSeconds(win.resetAt)}`
+                                        : undefined
+                                    }
+                                    className={`font-mono-tabular ${
+                                      expired
+                                        ? "text-[#9c4a1a] font-semibold"
+                                        : isWarn
+                                          ? "text-[#9c4a1a] font-medium"
+                                          : "text-[#24322b]"
+                                    }`}
+                                  >
+                                    剩余 {remainingPct}% · {expired ? "已过期" : countdown}
+                                  </span>
+                                </div>
+                                <div className="h-1.5 rounded-full bg-[#e3e7de] overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full transition-[width] duration-300 ${
+                                      isWarn ? "bg-[#d47d3b]" : "bg-[#5c8d64]"
+                                    }`}
+                                    style={{ width: `${remainingPct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#5b6864]">当前无可读的本地配额窗口</p>
+                )}
+
+                {unavailableQuotas.length > 0 && (
+                  <div className="border-t border-[#e4e7df] pt-2.5 flex flex-wrap items-center gap-1.5">
+                    {unavailableQuotas.map((provider) => (
+                      <span
+                        key={provider.providerInstanceId}
+                        title={provider.reason ?? "该提供方无本地余量缓存"}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#d9ded5] bg-[#fffefa] px-2 py-0.5 text-[11px] text-[#55655d]"
+                      >
+                        <ModelBrandIcon
+                          brand={provider.brand}
+                          modelProvider={provider.providerInstanceId}
+                          tone="light"
+                          className="w-3.5 h-3.5 shrink-0"
+                        />
+                        <span>{provider.displayName}</span>
+                        <span className="text-[#7c8c83]">· 余量不可读</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Local Observed Usage */}
+              <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-[#384942]">本地已观测用量（今日 / 近 7 日）</h3>
+                  <span className="text-[11px] font-mono-tabular text-[#6a7970]">
+                    共 {sortedUsage.length} 个模型
+                  </span>
+                </div>
+
+                {sortedUsage.length > 0 ? (
+                  <div className="divide-y divide-[#e6e9e1] max-h-[210px] overflow-auto">
+                    {sortedUsage.slice(0, 8).map((entry) => (
+                      <div
+                        key={`${entry.provider}:${entry.modelId}`}
+                        className="py-2 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <ModelBrandIcon
+                            brand={entry.brand}
+                            modelId={entry.modelId}
+                            modelProvider={entry.provider}
+                            tone="light"
+                            className="w-4 h-4 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-medium text-[#202928] truncate">
+                              {formatModelShortName(entry.modelId, entry.provider)}
+                            </div>
+                            <div className="text-[11px] font-mono-tabular text-[#66756d]">
+                              今日 {entry.todaySessions} 次 · 近7日 {entry.weekSessions} 次
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="font-mono-tabular text-right shrink-0">
+                          <div className="font-semibold text-[#202928]">
+                            7日 {formatCompactTokens(entry.weekTokens)}
+                            <span className="font-normal text-[#5b6864] ml-2">
+                              今日 {formatCompactTokens(entry.todayTokens)}
+                            </span>
+                          </div>
+                          {entry.weekCostUsd !== null && (
+                            <div className="text-[11px] text-[#66756d]">
+                              {formatUsd(entry.weekCostUsd)}
+                              {entry.costKind === "estimated" ? "（估算）" : ""}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#5b6864] py-2">暂无近 7 日本地模型用量记录</p>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
         {/* Main Two-Column Grid: Runs & Diagnostics */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
           {/* Runs & Alerts */}
@@ -314,7 +526,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                 return (
                   <div key={key} className="py-3 flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center flex-wrap gap-2">
                         <span
                           className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ${
                             run.state === "failed"
@@ -333,6 +545,14 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                           )}
                           {runStateLabel(run.state)}
                         </span>
+                        {hasModelMetadata(run.modelId, run.modelProvider) && (
+                          <ModelBrandBadge
+                            modelId={run.modelId}
+                            modelProvider={run.modelProvider}
+                            tone="light"
+                            size="console"
+                          />
+                        )}
                         <span className="text-xs font-mono-tabular text-[#5b6864]">
                           attempt #{run.attempt} · {formatTimeWithSeconds(run.sourceTime)}
                         </span>
@@ -461,6 +681,14 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                   {formatTimeWithSeconds(event.observedAt)}
                 </time>
                 <div className="min-w-0 flex items-center gap-2">
+                  {hasModelMetadata(event.modelId, event.modelProvider) && (
+                    <ModelBrandBadge
+                      modelId={event.modelId}
+                      modelProvider={event.modelProvider}
+                      tone="light"
+                      size="console-sm"
+                    />
+                  )}
                   <span className="truncate text-[#202928]">{event.summary}</span>
                   {event.delayed && (
                     <span className="shrink-0 rounded bg-[#fff0e4] text-[#8a3f19] px-1.5 py-0.5 text-[10px]">

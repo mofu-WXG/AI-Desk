@@ -1,16 +1,16 @@
-import { Activity, AlertTriangle, CheckCircle2, Cpu, Folder, SlidersHorizontal } from "lucide-react";
+import { Activity, AlertTriangle, CheckCircle2, Folder, SlidersHorizontal } from "lucide-react";
+import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { PixelAvatar } from "../components/PixelAvatar";
-import { Sparkline } from "../components/Sparkline";
+import { RightPanelDeck } from "../components/RightPanelDeck";
 import { computeDeskPresentation, computeDisplayElapsedSec } from "../lib/client-state";
 import {
   formatClock,
   formatDuration,
-  formatGiB,
-  formatPercent,
   formatTimeWithSeconds,
   pixelFaceForDesk,
   stateTitleForDesk,
 } from "../lib/format";
+import { hasModelMetadata } from "../lib/model-brand";
 import { useDeskStream } from "../lib/useDeskStream";
 
 interface DeskPageProps {
@@ -85,22 +85,11 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
               : "已同步本机最新任务状态");
 
   const metrics = snapshot?.metrics;
-  const cpuPercent = metrics?.cpu.percent ?? null;
-  const memUsedGiB = formatGiB(metrics?.memory.usedBytes ?? null, 1);
-  const memTotalGiB = formatGiB(metrics?.memory.totalBytes ?? null, 0);
-  const memRawPct = metrics?.memory.usedPercent;
-  const memBarPct =
-    typeof memRawPct === "number" && Number.isFinite(memRawPct)
-      ? Math.max(0, Math.min(100, memRawPct))
-      : 0;
-
-  const diskUsedGiB = formatGiB(metrics?.disk.usedBytes ?? null, 0);
-  const diskTotalGiB = formatGiB(metrics?.disk.totalBytes ?? null, 0);
-  const diskRawPct = metrics?.disk.usedPercent;
-  const diskBarPct =
-    typeof diskRawPct === "number" && Number.isFinite(diskRawPct)
-      ? Math.max(0, Math.min(100, diskRawPct))
-      : 0;
+  const focusHasModel = Boolean(focusRun && hasModelMetadata(focusRun.modelId, focusRun.modelProvider));
+  const latestEvent = isSourceHealthy ? snapshot?.latestEvent ?? null : null;
+  const latestEventHasModel = Boolean(
+    latestEvent && hasModelMetadata(latestEvent.modelId, latestEvent.modelProvider),
+  );
 
   const health = snapshot?.health;
   const serverOk = connected && health?.server.status === "healthy" && health?.storage.status === "healthy";
@@ -182,81 +171,51 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             </div>
 
             <div className="min-w-0 pt-[0.4cqw]">
-              <div className="font-mono-tabular text-[1.75cqw] text-[#9cae9f]">{taskLabel}</div>
+              <div className="flex items-center gap-[0.95cqw] min-w-0">
+                <div className="font-mono-tabular text-[1.75cqw] text-[#9cae9f] shrink-0">{taskLabel}</div>
+                {focusHasModel && focusRun && (
+                  <ModelBrandBadge
+                    modelId={focusRun.modelId}
+                    modelProvider={focusRun.modelProvider}
+                    size="desk"
+                    className="max-w-[70%]"
+                  />
+                )}
+              </div>
               <div className="font-semibold text-[3.05cqw] leading-[1.3] text-[#f1f5ed] mt-[0.4cqw] line-clamp-2 break-words">
                 {taskSummary}
               </div>
             </div>
           </section>
 
-          {/* Mac mini M4 Host Metrics Card */}
-          <aside
-            aria-label="Mac mini 主机指标"
-            className="rounded-[1.4cqw] border border-[#3c4940] bg-[#202a24] px-[2.2cqw] py-[1.8cqw] flex flex-col justify-between min-h-0"
-          >
-            <div className="flex items-center justify-between text-[#e4ebdf] text-[2.15cqw] font-semibold">
-              <span className="truncate">{metrics?.hostLabel ?? "Mac mini M4"}</span>
-              <Cpu className="w-[2.4cqw] h-[2.4cqw] text-[#a4b6a9] shrink-0" />
-            </div>
-
-            {/* CPU */}
-            <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.55cqw]">
-              <span className="text-[#c3d0c3] text-[2.05cqw]">CPU</span>
-              <span className="font-mono-tabular font-semibold text-[2.6cqw] text-[#eaf1e7]">
-                {formatPercent(cpuPercent)}
-              </span>
-              <Sparkline values={state.cpuHistory} className="col-span-2 w-full h-[3.2cqw]" />
-            </div>
-
-            {/* Memory */}
-            <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.55cqw]">
-              <span className="text-[#c3d0c3] text-[2.05cqw]">内存</span>
-              <span className="font-mono-tabular font-semibold text-[2.45cqw] text-[#eaf1e7]">
-                {memUsedGiB}
-                <small className="text-[1.75cqw] text-[#b9c8b9] font-normal">
-                  {memTotalGiB !== "—" ? ` / ${memTotalGiB} GB` : ""}
-                </small>
-              </span>
-              <div className="col-span-2 h-[0.75cqw] rounded-full bg-[#37453a] overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-[#92b695] transition-[width] duration-300"
-                  style={{ width: `${memBarPct}%` }}
-                />
-              </div>
-            </div>
-
-            {/* Disk */}
-            <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.55cqw]">
-              <span className="text-[#c3d0c3] text-[2.05cqw] truncate">
-                {metrics?.disk.volume ? `磁盘 · ${metrics.disk.volume}` : "磁盘"}
-              </span>
-              <span className="font-mono-tabular font-semibold text-[2.45cqw] text-[#eaf1e7]">
-                {diskUsedGiB}
-                <small className="text-[1.75cqw] text-[#b9c8b9] font-normal">
-                  {diskTotalGiB !== "—" ? ` / ${diskTotalGiB} GB` : ""}
-                </small>
-              </span>
-              <div className="col-span-2 h-[0.75cqw] rounded-full bg-[#37453a] overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-[#92b695] transition-[width] duration-300"
-                  style={{ width: `${diskBarPct}%` }}
-                />
-              </div>
-            </div>
-          </aside>
+          {/* Switchable Right Panel Deck (Host Metrics / Model Usage & Quotas / Reserved V1.0 Smart Home) */}
+          <RightPanelDeck
+            metrics={metrics}
+            cpuHistory={state.cpuHistory}
+            modelUsage={snapshot?.modelUsage}
+            nowMs={nowMs}
+          />
         </main>
 
         {/* Event Highlight Band */}
         <div
           role="status"
           aria-live="polite"
-          className="flex items-center gap-[1.3cqw] px-[1.6cqw] py-[1.15cqw] rounded-[0.5cqw] min-w-0 shrink-0"
+          className="flex items-center gap-[1.2cqw] px-[1.6cqw] py-[1.15cqw] rounded-[0.5cqw] min-w-0 shrink-0"
           style={{
             backgroundColor: "var(--status-soft)",
             borderLeft: "0.48cqw solid var(--status)",
           }}
         >
           <BandIcon className="w-[2.2cqw] h-[2.2cqw] shrink-0" style={{ color: "var(--status)" }} />
+          {latestEventHasModel && latestEvent && (
+            <ModelBrandBadge
+              modelId={latestEvent.modelId}
+              modelProvider={latestEvent.modelProvider}
+              size="desk-band"
+              showName={false}
+            />
+          )}
           <span className="text-[2.1cqw] text-[#e6eee2] leading-snug truncate">{bandText}</span>
         </div>
 

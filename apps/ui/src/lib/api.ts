@@ -115,10 +115,19 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
     if (
       kind === "event" ||
       kind === "metrics" ||
+      kind === "model_usage" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
     ) {
+      if (
+        kind === "model_usage" &&
+        (!("modelUsage" in parsed) ||
+          typeof (parsed as { modelUsage: unknown }).modelUsage !== "object" ||
+          (parsed as { modelUsage: unknown }).modelUsage === null)
+      ) {
+        return null;
+      }
       return parsed as StreamServerMessage;
     }
     return null;

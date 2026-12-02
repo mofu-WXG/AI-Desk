@@ -13,12 +13,33 @@ import {
   nextReconnectDelayMs,
 } from "../dist-test/src/lib/client-state.js";
 import {
+  formatCompactTokens,
+  formatCountdown,
   formatDuration,
   formatGiB,
   formatPercent,
+  formatQuotaWindowLabel,
+  isQuotaWindowExpired,
   pixelFaceForDesk,
   stateTitleForDesk,
 } from "../dist-test/src/lib/format.js";
+import {
+  formatModelShortName,
+  hasModelMetadata,
+  resolveModelBrand,
+} from "../dist-test/src/lib/model-brand.js";
+import {
+  DEFAULT_ROTATE_INTERVAL_MS,
+  RIGHT_PANELS,
+  createInitialPanelDeckState,
+  getEnabledPanelIds,
+  selectPanel,
+  setAutoRotate,
+  stepPanel,
+  tickAutoRotate,
+  toPanelControlState,
+  togglePanelLock,
+} from "../dist-test/src/lib/panel-deck.js";
 
 const T0 = "2026-12-01T10:00:00.000Z";
 const T1 = "2026-12-01T10:00:10.000Z";
@@ -377,4 +398,247 @@ test("reconnect backoff and formatters handle null metrics safely", () => {
   assert.equal(formatGiB(16 * 1024 ** 3, 0), "16");
   assert.equal(formatPercent(null), "—");
   assert.equal(formatPercent(28.4), "28%");
+  assert.equal(formatCompactTokens(1_240_000), "1.2M");
+  assert.equal(formatCompactTokens(120_000), "120K");
+  assert.equal(formatCompactTokens(1_500), "1.5K");
+  assert.equal(formatCompactTokens(950), "950");
+  assert.equal(formatCompactTokens(null), "—");
+
+  const baseNow = Date.parse("2026-12-01T10:00:00.000Z");
+  assert.equal(
+    formatCountdown("2026-12-01T12:15:00.000Z", baseNow, false),
+    "2h15m后重置",
+  );
+  assert.equal(
+    formatCountdown("2026-12-04T14:00:00.000Z", baseNow, false),
+    "3d4h后重置",
+  );
+  assert.equal(
+    formatCountdown("2026-12-01T10:00:30.000Z", baseNow, false),
+    "<1m后重置",
+  );
+  assert.equal(
+    formatCountdown("2026-12-01T09:59:00.000Z", baseNow, false),
+    "已过期",
+  );
+  assert.equal(
+    formatCountdown("2026-12-01T12:15:00.000Z", baseNow, true),
+    "已过期",
+  );
+  assert.equal(
+    isQuotaWindowExpired({ expired: false, resetAt: "2026-12-01T09:59:00.000Z" }, baseNow),
+    true,
+  );
+  assert.equal(formatQuotaWindowLabel({ label: "5h", windowMinutes: 300 }), "5小时窗口");
+  assert.equal(formatQuotaWindowLabel({ label: "7天窗口", windowMinutes: 10_080 }), "7天窗口");
+});
+
+test("resolveModelBrand matches backend modelId-first rules and fallbacks", () => {
+  assert.equal(resolveModelBrand("claude-opus-5-5", "antigravity"), "claude");
+  assert.equal(resolveModelBrand("gemini-4-neon", "antigravity"), "gemini");
+  assert.equal(resolveModelBrand("gpt-6.2-sol", "codex"), "codex");
+  assert.equal(resolveModelBrand("o3-mini", undefined), "codex");
+  assert.equal(resolveModelBrand("grok-4.7", "grok"), "grok");
+  assert.equal(resolveModelBrand("deepseek/deepseek-flash", "opencode"), "deepseek");
+
+  // Provider fallback when modelId is missing
+  assert.equal(resolveModelBrand(null, "antigravity"), "gemini");
+  assert.equal(resolveModelBrand(undefined, "claudeAgent"), "claude");
+  assert.equal(resolveModelBrand("", "codex"), "codex");
+  assert.equal(resolveModelBrand("", "grok"), "grok");
+
+  // Empty / unknown fallback
+  assert.equal(resolveModelBrand(null, null), "unknown");
+  assert.equal(resolveModelBrand(undefined, undefined), "unknown");
+  assert.equal(resolveModelBrand("custom-local-llm", "ollama"), "unknown");
+
+  assert.equal(formatModelShortName("deepseek/deepseek-flash", "opencode"), "deepseek-flash");
+  assert.equal(formatModelShortName(null, "codex"), "Codex");
+  assert.equal(hasModelMetadata("gemini-4-neon", null), true);
+  assert.equal(hasModelMetadata("", "  "), false);
+});
+
+test("applyStreamMessage handles model_usage without altering seq or disconnect freeze invariants", () => {
+  const initialUsage = {
+    sampledAt: T1,
+    timezone: "Asia/Shanghai",
+    coverage: "partial",
+    cacheObservedAt: T1,
+    quotas: [
+      {
+        providerInstanceId: "codex",
+        displayName: "Codex",
+        brand: "codex",
+        status: "ok",
+        observedAt: T1,
+        windows: [
+          {
+            id: "5h",
+            label: "5小时窗口",
+            usedPercent: 18,
+            remainingPercent: 82,
+            windowMinutes: 300,
+            resetAt: "2026-12-01T12:15:00.000Z",
+            expired: false,
+          },
+        ],
+      },
+    ],
+    usage: [
+      {
+        provider: "codex",
+        modelId: "gpt-6.2-sol",
+        brand: "codex",
+        todayTokens: 120_000,
+        weekTokens: 1_200_000,
+        todaySessions: 2,
+        weekSessions: 9,
+        weekCostUsd: 4.5,
+        costKind: "estimated",
+      },
+    ],
+  };
+
+  const runningRun = {
+    source: "agent-primary",
+    projectId: P1,
+    runId: R1,
+    attempt: 1,
+    state: "running",
+    sourceTime: T0,
+    observedAt: T1,
+    summary: "AI Desk · 副屏开发 · 任务运行中",
+    projectName: "AI Desk",
+    taskTitle: "副屏开发",
+    modelProvider: "antigravity",
+    modelId: "claude-opus-5-5",
+  };
+
+  let state = applyDeskSnapshot(
+    createInitialDeskClientState(),
+    makeSnapshot({
+      seq: 10,
+      runs: [runningRun],
+      focusRun: runningRun,
+      activeCount: 1,
+      visualState: "running",
+      modelUsage: initialUsage,
+    }),
+    Date.parse(T1),
+  );
+  state = applyConnectionState(state, "live", null, Date.parse(T1));
+  state = applyConnectionState(state, "disconnected", "ws_closed", Date.parse(T1) + 2_000);
+  const frozenBefore = state.frozenPresentation;
+  const lastSyncBefore = state.lastClientSyncAt;
+  assert.equal(frozenBefore?.focusRun?.runId, R1);
+
+  const updatedUsage = {
+    ...initialUsage,
+    sampledAt: T2,
+    usage: [
+      {
+        ...initialUsage.usage[0],
+        todayTokens: 240_000,
+        weekTokens: 1_450_000,
+      },
+    ],
+  };
+
+  state = applyStreamMessage(
+    state,
+    { kind: "model_usage", modelUsage: updatedUsage },
+    Date.parse(T2),
+  );
+  assert.equal(state.snapshot.seq, 10);
+  assert.equal(state.lastClientSyncAt, lastSyncBefore);
+  assert.deepEqual(state.frozenPresentation, frozenBefore);
+  assert.equal(state.snapshot.modelUsage?.usage[0].todayTokens, 240_000);
+
+  // Snapshot omitting modelUsage preserves last known modelUsage
+  state = applyDeskSnapshot(state, makeSnapshot({ seq: 11 }), Date.parse(T2) + 1_000);
+  assert.equal(state.snapshot.seq, 11);
+  assert.equal(state.snapshot.modelUsage?.usage[0].todayTokens, 240_000);
+
+  // Task event preserves model metadata on runs
+  state = applyStreamMessage(
+    state,
+    {
+      kind: "event",
+      event: {
+        schemaVersion: 1,
+        seq: 12,
+        eventKey: "e12-model",
+        runKey: `agent-primary:${P1}:${R1}:2`,
+        type: "task.started",
+        source: "agent-primary",
+        projectId: P1,
+        projectName: "AI Desk",
+        runId: R1,
+        attempt: 2,
+        state: "running",
+        sourceTime: T2,
+        observedAt: T2,
+        summary: "AI Desk · 模型图标任务 · 任务运行中",
+        taskTitle: "模型图标任务",
+        modelProvider: "antigravity",
+        modelId: "claude-opus-5-5",
+      },
+    },
+    Date.parse(T2) + 2_000,
+  );
+  assert.equal(state.snapshot.runs[0].modelId, "claude-opus-5-5");
+  assert.equal(state.snapshot.runs[0].modelProvider, "antigravity");
+  assert.equal(state.snapshot.runs[0].taskTitle, "模型图标任务");
+});
+
+test("right-panel deck cycles enabled panels, respects lock, and ignores unknown or reserved panel ids", () => {
+  const enabled = getEnabledPanelIds(RIGHT_PANELS);
+  assert.deepEqual(enabled, ["host_metrics", "model_usage"]);
+  assert.equal(RIGHT_PANELS.some((p) => p.id === "smart_home" && !p.enabled), true);
+
+  let deck = createInitialPanelDeckState(enabled);
+  assert.equal(deck.activePanelId, "host_metrics");
+  assert.equal(deck.autoRotate, true);
+  assert.equal(deck.locked, false);
+
+  // Next wraps around
+  deck = stepPanel(deck, 1, enabled);
+  assert.equal(deck.activePanelId, "model_usage");
+  deck = stepPanel(deck, 1, enabled);
+  assert.equal(deck.activePanelId, "host_metrics");
+
+  // Prev wraps backward
+  deck = stepPanel(deck, -1, enabled);
+  assert.equal(deck.activePanelId, "model_usage");
+
+  // Auto-rotate ticks when unlocked
+  deck = tickAutoRotate(deck, enabled);
+  assert.equal(deck.activePanelId, "host_metrics");
+
+  // Locking prevents auto-rotate, while manual step still works
+  deck = togglePanelLock(deck);
+  assert.equal(deck.locked, true);
+  assert.equal(deck.autoRotate, false);
+  assert.equal(tickAutoRotate(deck, enabled).activePanelId, "host_metrics");
+  deck = stepPanel(deck, 1, enabled);
+  assert.equal(deck.activePanelId, "model_usage");
+
+  // Re-enabling auto-rotate unlocks
+  deck = setAutoRotate(deck, true);
+  assert.equal(deck.locked, false);
+  assert.equal(deck.autoRotate, true);
+
+  // Unknown or disabled panelId is ignored
+  const beforeInvalid = deck;
+  assert.equal(selectPanel(deck, "nonexistent", enabled), beforeInvalid);
+  assert.equal(selectPanel(deck, "smart_home", enabled), beforeInvalid);
+
+  // Valid enabled panelId switches cleanly
+  deck = selectPanel(deck, "host_metrics", enabled);
+  assert.equal(deck.activePanelId, "host_metrics");
+
+  const controlState = toPanelControlState(deck, enabled);
+  assert.equal(controlState.activePanelId, "host_metrics");
+  assert.deepEqual(controlState.enabledPanels, ["host_metrics", "model_usage"]);
+  assert.equal(controlState.rotateIntervalMs, DEFAULT_ROTATE_INTERVAL_MS);
 });

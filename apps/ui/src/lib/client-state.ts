@@ -149,7 +149,10 @@ export function applyDeskSnapshot(
 
   // When storage read degrades temporarily, server returns runs: [] with storage: degraded.
   // Keep the last known runs/focus so the desk never flashes empty/idle during a storage hiccup.
-  let effectiveSnapshot = snapshot;
+  let effectiveSnapshot: DeskSnapshotResponse =
+    snapshot.modelUsage === undefined && state.snapshot?.modelUsage !== undefined
+      ? { ...snapshot, modelUsage: state.snapshot.modelUsage }
+      : snapshot;
   if (
     state.snapshot &&
     snapshot.health.storage.status === "degraded" &&
@@ -157,7 +160,7 @@ export function applyDeskSnapshot(
     state.snapshot.runs.length > 0
   ) {
     effectiveSnapshot = {
-      ...snapshot,
+      ...effectiveSnapshot,
       runs: state.snapshot.runs,
       activeCount: state.snapshot.activeCount,
       focusRun: state.snapshot.focusRun,
@@ -236,6 +239,10 @@ function applyTaskEventToRuns(runs: readonly DeskRunCard[], event: StoredEvent):
     sourceTime: event.sourceTime,
     observedAt: event.observedAt,
     summary: event.summary,
+    ...(event.projectName ? { projectName: event.projectName } : {}),
+    ...(event.taskTitle ? { taskTitle: event.taskTitle } : {}),
+    ...(event.modelProvider ? { modelProvider: event.modelProvider } : {}),
+    ...(event.modelId ? { modelId: event.modelId } : {}),
     acknowledged: false,
   };
   const targetKey = formatRunKey(incoming);
@@ -251,6 +258,18 @@ function applyTaskEventToRuns(runs: readonly DeskRunCard[], event: StoredEvent):
   }
   nextRuns[existingIndex] = {
     ...incoming,
+    ...(incoming.projectName ?? existing.projectName
+      ? { projectName: incoming.projectName ?? existing.projectName }
+      : {}),
+    ...(incoming.taskTitle ?? existing.taskTitle
+      ? { taskTitle: incoming.taskTitle ?? existing.taskTitle }
+      : {}),
+    ...(incoming.modelProvider ?? existing.modelProvider
+      ? { modelProvider: incoming.modelProvider ?? existing.modelProvider }
+      : {}),
+    ...(incoming.modelId ?? existing.modelId
+      ? { modelId: incoming.modelId ?? existing.modelId }
+      : {}),
     acknowledged: existing.state === incoming.state ? existing.acknowledged : false,
   };
   return nextRuns;
@@ -290,6 +309,16 @@ export function applyStreamMessage(
       snapshot: {
         ...state.snapshot,
         metrics: message.metrics,
+      },
+    };
+  }
+
+  if (message.kind === "model_usage") {
+    return {
+      ...state,
+      snapshot: {
+        ...state.snapshot,
+        modelUsage: message.modelUsage,
       },
     };
   }
