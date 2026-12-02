@@ -1,8 +1,12 @@
 import { cleanPublicModelToken } from "@ai-desk/agent-watcher";
+import {
+  cleanHomeLabel, emptyHomeSnapshot, homeOutcomeMessages, isForbiddenHomeDevice, isHomeEntityId,
+  isHomeHvacMode, newHomeActionResponse, safeHomeState,
+} from "@ai-desk/ha-client";
 import { cleanDisplayText, failureReasons, resolveModelBrand, safeSummary, source } from "@ai-desk/shared";
 import type {
-  HostMetricsSnapshot, ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary,
-  RunObservation, RunState,
+  HomeActionResponse, HostMetricsSnapshot, ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary,
+  RunObservation, RunState, SmartHomeDevice, SmartHomeSnapshot,
 } from "@ai-desk/shared";
 
 const digest = /^[0-9a-f]{64}$/;
@@ -167,5 +171,109 @@ export function safeModelUsage(snapshot: ModelUsageSnapshot): ModelUsageSnapshot
     quotas: Array.isArray(snapshot.quotas) ? snapshot.quotas.slice(0, 64).flatMap(safeQuota) : [],
     usage: coverage !== "unavailable" && Array.isArray(snapshot.usage) ? snapshot.usage.slice(0, 8).flatMap(safeUsageEntry) : [],
     ...(coverage === "unavailable" ? { reason: "usage_cache_unavailable" } : {}),
+  };
+}
+
+const homeReasons = new Set([
+  "home_not_configured", "home_unavailable", "device_unavailable", "home_devices_unavailable", "home_busy",
+  "ha_invalid_credentials", "ha_keychain_unavailable", "ha_auth_failed", "ha_unreachable", "ha_request_failed",
+  "ha_invalid_response", "ha_temperature_unit_unavailable", "forbidden_l4_device", "entity_not_allowed",
+  "action_not_supported", "capability_unsupported", "temperature_out_of_range", "brightness_out_of_range",
+  "position_out_of_range", "hvac_mode_unsupported", "invalid_home_action", "origin_rejected",
+  "session_required", "rate_limited", "audit_unavailable",
+]);
+const safeHomeReasonPattern = /^[a-z0-9_.-]{1,64}$/;
+const homeActionId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const homePermissions = new Set(["L0", "L1", "L2", "L3", "L4"]);
+
+function safeHomeReason(reason: unknown): string | undefined {
+  if (typeof reason === "string" && safeHomeReasonPattern.test(reason) && homeReasons.has(reason)) return reason;
+}
+
+function safeHomeDevice(device: SmartHomeDevice): SmartHomeDevice | undefined {
+  const { entityId, category, alias, room } = device;
+  if (!isHomeEntityId(entityId) || isForbiddenHomeDevice(entityId, alias)
+    || (category !== "light" && category !== "climate" && category !== "cover")
+    || !entityId.startsWith(category + ".")
+    || (device.readback !== "confirmed" && device.readback !== "unconfirmed_ir")) return;
+
+  const state = safeHomeState(category, device.state);
+  const capabilities = device.capabilities ?? {};
+  const finite = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+  const brightness = capabilities.supportsBrightness;
+  const min = finite(capabilities.minTemp);
+  const max = finite(capabilities.maxTemp);
+  const modes = Array.isArray(capabilities.supportedHvacModes) ? capabilities.supportedHvacModes : [];
+  const position = capabilities.supportsPosition;
+  const base: SmartHomeDevice = {
+    entityId, category,
+    alias: cleanHomeLabel(alias, 48) ?? "家居设备",
+    room: cleanHomeLabel(room, 32) ?? "未命名房间",
+    state,
+    available: device.available === true && state !== "unknown" && state !== "unavailable",
+    permissionLevel: category === "light" ? "L1" : "L2",
+    readback: device.readback,
+    lastUpdatedAt: metricTime(device.lastUpdatedAt),
+    capabilities: {},
+    ...(device.unconfirmed === true && { unconfirmed: true }),
+  };
+  switch (category) {
+    case "light":
+      return {
+        ...base, brightnessPercent: metricValue(device.brightnessPercent ?? null, 100),
+        capabilities: { ...(typeof brightness === "boolean" && { supportsBrightness: brightness }) },
+      };
+    case "climate":
+      return {
+        ...base, hvacMode: isHomeHvacMode(device.hvacMode) ? device.hvacMode : null,
+        currentTemperature: finite(device.currentTemperature), targetTemperature: finite(device.targetTemperature),
+        capabilities: {
+          ...(min !== null && { minTemp: min }), ...(max !== null && { maxTemp: max }),
+          supportedHvacModes: [...new Set(modes.filter(isHomeHvacMode))],
+        },
+      };
+    case "cover":
+      return {
+        ...base, positionPercent: metricValue(device.positionPercent ?? null, 100),
+        capabilities: { ...(typeof position === "boolean" && { supportsPosition: position }) },
+      };
+  }
+}
+
+export function safeHomeSnapshot(snapshot: SmartHomeSnapshot): SmartHomeSnapshot {
+  const { status } = snapshot;
+  if (status !== "healthy" && status !== "degraded" && status !== "offline") return emptyHomeSnapshot;
+  const devices = Array.isArray(snapshot.devices)
+    ? snapshot.devices.slice(0, 512).flatMap((device) => {
+      const safe = device && safeHomeDevice(device);
+      if (!safe) return [];
+      return status === "offline" ? [{ ...safe, available: false }] : [safe];
+    }) : [];
+  const reason = safeHomeReason(snapshot.reason);
+  return {
+    status, sampledAt: metricTime(snapshot.sampledAt), lastOkAt: metricTime(snapshot.lastOkAt), devices,
+    configuredCount: devices.length, onlineCount: devices.filter(({ available }) => available).length,
+    ...(reason && { reason }),
+  };
+}
+
+export function safeHomeActionResponse(response: HomeActionResponse): HomeActionResponse {
+  const fallback = newHomeActionResponse(response.entityId, metricTime(response.requestedAt) ?? new Date().toISOString());
+  const haAcceptedAt = metricTime(response.haAcceptedAt);
+  const confirmedAt = metricTime(response.confirmedAt);
+  const outcome = response.outcome === "confirmed" && haAcceptedAt && confirmedAt ? "confirmed"
+    : (response.outcome === "accepted_unconfirmed" || response.outcome === "confirmed") && haAcceptedAt ? "accepted_unconfirmed"
+    : response.outcome === "failed" ? "failed" : "rejected";
+  const ok = outcome === "confirmed" || outcome === "accepted_unconfirmed";
+  const reason = safeHomeReason(response.reason);
+  const device = response.device && safeHomeDevice(response.device);
+  return {
+    ...fallback,
+    actionId: typeof response.actionId === "string" && homeActionId.test(response.actionId) ? response.actionId : fallback.actionId,
+    permissionLevel: homePermissions.has(response.permissionLevel) ? response.permissionLevel : fallback.permissionLevel,
+    ok, outcome, haAcceptedAt: ok ? haAcceptedAt : null, confirmedAt: outcome === "confirmed" ? confirmedAt : null,
+    message: cleanDisplayText(homeOutcomeMessages[outcome], 64) ?? fallback.message,
+    ...(reason && { reason }),
+    ...(device && device.entityId === fallback.entityId && { device }),
   };
 }

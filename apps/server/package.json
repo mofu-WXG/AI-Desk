@@ -13,7 +13,8 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc && chmod +x dist/keychain-cli.js",
     "test": "pnpm --filter '@ai-desk/server...' build && node --test test/*.test.mjs",
-    "start": "node dist/cli.js"
+    "start": "node dist/cli.js",
+    "ha:keychain": "node dist/ha-keychain-cli.js"
   },
   "dependencies": {
     "@ai-desk/shared": "workspace:*",
@@ -21,7 +22,8 @@
     "@ai-desk/host-metrics": "workspace:*",
     "@fastify/websocket": "11.3.8",
     "better-sqlite3": "13.2.0",
-    "fastify": "5.12.8"
+    "fastify": "5.12.8",
+    "@ai-desk/ha-client": "workspace:*"
   },
   "devDependencies": {
     "@types/better-sqlite3": "7.6.13",

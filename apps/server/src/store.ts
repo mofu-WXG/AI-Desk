@@ -6,7 +6,8 @@ import { cleanPublicModelToken, defaultDatabasePath, isWatchCursor } from "@ai-d
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
 import { cleanDisplayText, failureReasons, modelBrandEmoji, opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, DeskRunCard, EventsPageResponse, RunIdentity, RunState, StoredEvent,
+  ComponentStatusDetail, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
+  HomeActionOutcome, RunIdentity, RunState, StoredEvent,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
 import { isDigest, isTimestamp, safeObservation } from "./safe-data.js";
@@ -103,6 +104,15 @@ const deliverySummaries = {
   auth_failed: "飞书通道配置校验失败，已暂停",
   delivery_uncertain: "飞书通知受理结果未知",
   process_interrupted: "服务中断，飞书通知受理结果未知",
+};
+const homeActionLabels: Record<HomeActionRequest["action"] | "invalid", string> = {
+  turn_on: "开灯", turn_off: "关灯", set_brightness: "调节灯光亮度",
+  set_hvac_mode: "设置空调模式", set_temperature: "设置空调温度",
+  open: "打开窗帘", close: "关闭窗帘", stop: "停止窗帘", set_position: "设置窗帘位置",
+  invalid: "家居动作",
+};
+const homeOutcomeLabels: Record<HomeActionOutcome, string> = {
+  confirmed: "状态已确认", accepted_unconfirmed: "已发送，设备状态未确认", rejected: "已拦截", failed: "执行失败",
 };
 const testAccepted = "飞书已受理测试通知";
 
@@ -456,6 +466,16 @@ export class DeskStore {
 
   recordNotifierDiagnostic(result: "accepted" | "auth_failed", at: string): void {
     const event = this.#write(() => this.#deliveryEvent(at, result === "accepted" ? testAccepted : deliverySummaries.auth_failed));
+    if (event) this.events.emit("event", event);
+  }
+
+  recordHomeAction(action: HomeActionRequest["action"] | "invalid", result: HomeActionResponse): void {
+    const event = this.#write(() => this.#eventInsert()({
+      schemaVersion, eventKey: opaqueId("event", randomUUID()), type: "home.action", source: "home-assistant",
+      runKey: null, projectId: null, runId: null, attempt: null, state: null,
+      sourceTime: result.requestedAt, observedAt: new Date(this.#now()).toISOString(),
+      summary: `${homeActionLabels[action]} · ${homeOutcomeLabels[result.outcome]}`,
+    }));
     if (event) this.events.emit("event", event);
   }
 

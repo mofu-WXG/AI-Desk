@@ -4,10 +4,14 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { T3CodeWatcher } from "@ai-desk/agent-watcher";
 import type { WatcherOptions } from "@ai-desk/agent-watcher";
+import {
+  emptyHomeSnapshot, homeOutcomeMessages, isForbiddenHomeDevice, isHomeActionName, isHomeEntityId,
+  newHomeActionResponse, parseHomeActionRequest, rejectHomeAction,
+} from "@ai-desk/ha-client";
 import { schemaVersion } from "@ai-desk/shared";
 import type {
-  DeskHealthSummary, DeskSnapshotResponse, EventsPageResponse, HealthResponse, HostMetricsProvider,
-  ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse, StreamServerMessage,
+  DeskHealthSummary, DeskSnapshotResponse, EventsPageResponse, HealthResponse, HomeActionResponse, HostMetricsProvider,
+  ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse, SmartHomeProvider, SmartHomeSnapshot, StreamServerMessage,
 } from "@ai-desk/shared";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
@@ -19,7 +23,9 @@ import type { FeishuFetch } from "./feishu.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
 import { FeishuNotifier } from "./notifier.js";
-import { emptyMetrics, emptyModelUsage, runKeyPattern, safeMetrics, safeModelUsage } from "./safe-data.js";
+import {
+  emptyMetrics, emptyModelUsage, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot, safeMetrics, safeModelUsage,
+} from "./safe-data.js";
 import { streamEvents } from "./stream.js";
 import { DeskStore } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
@@ -28,6 +34,9 @@ const loopback = "127.0.0.1";
 const defaultPort = 4170;
 const defaultStorePath = resolve(homedir(), ".ai-desk", "desk.sqlite");
 const notifyIntervalMs = 10_000;
+const homeActionWindowMs = 1_000;
+const homeActionWindowLimit = 6;
+const homeActionPath = "/api/v1/home/action";
 const allowedHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/;
 
 export interface ServerOptions {
@@ -35,6 +44,7 @@ export interface ServerOptions {
   watcherOptions?: WatcherOptions;
   metricsProvider?: HostMetricsProvider;
   modelUsageProvider?: ModelUsageProvider;
+  homeProvider?: SmartHomeProvider;
   adminToken?: string;
   uiDistDir?: string;
   timing?: Partial<DeskTiming>;
@@ -79,6 +89,19 @@ function rejectedDiagnostic(reply: FastifyReply, code: number, message: string):
   return reply.code(code).send(response);
 }
 
+function homeActionStatus(result: HomeActionResponse): number {
+  if (result.outcome === "confirmed" || result.outcome === "accepted_unconfirmed") return 200;
+  if (result.outcome === "failed") return 502;
+  switch (result.reason) {
+    case "forbidden_l4_device": return 403;
+    case "entity_not_allowed": return 404;
+    case "home_unavailable":
+    case "device_unavailable":
+    case "home_busy": return 409;
+    default: return 400;
+  }
+}
+
 export function createServer(options: ServerOptions = {}): FastifyInstance {
   const now = options.now ?? Date.now;
   const timing = timingOptions(options.timing);
@@ -104,6 +127,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let modelUsage = usageProvider ? emptyModelUsage : undefined;
   let modelUsageRevision = 0;
   let detachModelUsage: (() => void) | undefined;
+  const homeProvider = options.homeProvider;
+  let home = emptyHomeSnapshot;
+  let homeRevision = 0;
+  let detachHome: (() => void) | undefined;
+  const restrictedHomeIds = new Set<string>();
+  let homeActionWindowStart = -Infinity;
+  let homeActionCount = 0;
   let lastKnownSeq = 0;
   const app = Fastify({
     bodyLimit: 4_096,
@@ -126,7 +156,11 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         ...(freshness.status === "unknown" ? { reason: "source_unverified" } : {}),
       },
       notifier: notifierHealth,
+      home: home.status === "unconfigured"
+        ? { status: "unknown", lastOkAt: null, reason: "home_not_configured" }
+        : { status: home.status, lastOkAt: home.lastOkAt, ...(home.reason && { reason: home.reason }) },
     };
+    // Home connectivity is independent of the core development observation service.
     health.overall = worstHealth(
       health.server.status, health.storage.status, health.watcher.status,
       notifierHealth.status === "unknown" ? "healthy" : notifierHealth.status,
@@ -159,6 +193,23 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     modelUsageRevision++;
   }
 
+  function updateHome(snapshot: SmartHomeSnapshot) {
+    let safe = emptyHomeSnapshot;
+    try {
+      for (const device of snapshot.devices) {
+        if (isHomeEntityId(device.entityId) && isForbiddenHomeDevice(device.entityId, device.alias)) {
+          restrictedHomeIds.add(device.entityId);
+        }
+      }
+      safe = safeHomeSnapshot(snapshot);
+    } catch {
+      // An invalid provider snapshot cannot affect the core status.
+    }
+    if (JSON.stringify(home) === JSON.stringify(safe)) return;
+    home = safe;
+    homeRevision++;
+  }
+
   app.addHook("onReady", async () => {
     const provider = options.metricsProvider;
     if (provider) {
@@ -187,6 +238,15 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         updateModelUsage(emptyModelUsage);
       }
     }
+    if (homeProvider) {
+      try {
+        detachHome = homeProvider.onUpdate(updateHome);
+        homeProvider.start();
+        updateHome(homeProvider.getSnapshot());
+      } catch {
+        updateHome(emptyHomeSnapshot);
+      }
+    }
     collector.start();
     await notifier.start();
   });
@@ -198,8 +258,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         detachMetrics?.();
         options.metricsProvider?.stop();
       } finally {
-        detachModelUsage?.();
-        usageProvider?.stop();
+        try {
+          detachModelUsage?.();
+          usageProvider?.stop();
+        } finally {
+          detachHome?.();
+          homeProvider?.stop();
+        }
       }
       for (const result of stopped) {
         if (result.status === "rejected") throw result.reason;
@@ -213,9 +278,16 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     reply.header("Cache-Control", "no-store");
     return payload;
   });
-  app.setErrorHandler((error, _request, reply) => {
+  app.setErrorHandler((error, request, reply) => {
     const code = typeof error === "object" && error !== null && "statusCode" in error ? error.statusCode : undefined;
-    if (code === 400 || code === 413 || code === 415) return reply.code(code).send({ error: "invalid_request" });
+    if (code === 400 || code === 413 || code === 415) {
+      if (request.routeOptions.url === homeActionPath) {
+        return reply.code(code).send(rejectHomeAction(
+          newHomeActionResponse(undefined, new Date(now()).toISOString()), "invalid_home_action",
+        ));
+      }
+      return reply.code(code).send({ error: "invalid_request" });
+    }
     return reply.code(503).send({ error: "service_unavailable" });
   });
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: "not_found" }));
@@ -241,7 +313,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         lastKnownSeq = seq;
         const { health, freshness } = getHealth(checkedAt, outbox);
         return {
-          schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, modelUsage, health, freshness,
+          schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, modelUsage, home, health, freshness,
           ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
         };
       } catch {
@@ -257,6 +329,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           latestEvent: null,
           metrics,
           modelUsage,
+          home,
           health,
           freshness,
         };
@@ -271,6 +344,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         return store.readEvents(after, limit);
       },
     );
+
+    routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
 
     routes.get("/api/v1/health", (): HealthResponse => {
       const { health, checkedAt } = statusMessage();
@@ -293,10 +368,57 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         now,
         health: statusMessage,
         metrics: () => ({ revision: metricsRevision, message: { kind: "metrics", metrics } }),
+        home: () => ({ revision: homeRevision, message: { kind: "home", home } }),
         modelUsage: () => modelUsage && {
           revision: modelUsageRevision, message: { kind: "model_usage", modelUsage },
         },
       });
+    });
+
+    routes.post<{ Body: unknown }>(homeActionPath, {
+      onRequest: async (request, reply) => {
+        const denied = writeAccess(request);
+        if (!denied) return;
+        const response = newHomeActionResponse(undefined, new Date(now()).toISOString());
+        return reply.code(denied).send(rejectHomeAction(response, denied === 403 ? "origin_rejected" : "session_required"));
+      },
+    }, async (request, reply) => {
+      const input = request.body as { entityId?: unknown; action?: unknown } | null | undefined;
+      const checkedAt = now();
+      const fallback = newHomeActionResponse(input?.entityId, new Date(checkedAt).toISOString());
+      if (checkedAt - homeActionWindowStart >= homeActionWindowMs || checkedAt < homeActionWindowStart) {
+        homeActionWindowStart = checkedAt;
+        homeActionCount = 0;
+      }
+      if (homeActionCount >= homeActionWindowLimit) {
+        reply.header("Retry-After", String(Math.ceil((homeActionWindowStart + homeActionWindowMs - checkedAt) / 1_000)));
+        return reply.code(429).send(rejectHomeAction(fallback, "rate_limited"));
+      }
+      homeActionCount++;
+
+      const action = parseHomeActionRequest(input);
+      let result: HomeActionResponse;
+      if (isForbiddenHomeDevice(input?.entityId) || restrictedHomeIds.has(fallback.entityId)) {
+        result = rejectHomeAction(fallback, "forbidden_l4_device", "L4");
+      } else if (!action) {
+        return reply.code(400).send(rejectHomeAction(fallback, "invalid_home_action"));
+      } else if (!homeProvider) {
+        result = rejectHomeAction(fallback, "home_unavailable");
+      } else {
+        try {
+          const executed = await homeProvider.executeAction(action);
+          result = safeHomeActionResponse({ ...executed, entityId: action.entityId });
+        } catch {
+          result = { ...fallback, outcome: "failed", reason: "ha_request_failed", message: homeOutcomeMessages.failed };
+        }
+      }
+      try {
+        store.recordHomeAction(isHomeActionName(input?.action) ? input.action : "invalid", result);
+      } catch {
+        // HA may already have accepted the write. Preserve the outcome and report the audit failure.
+        return reply.code(503).send({ ...result, reason: "audit_unavailable" });
+      }
+      return reply.code(homeActionStatus(result)).send(result);
     });
 
     routes.post<{ Body: { confirmed?: boolean } }>("/api/v1/notify/test", {
