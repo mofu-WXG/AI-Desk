@@ -54,6 +54,16 @@ export async function mockHa(t, directory, { entries, states, handle, unit = "°
       case "/api/services/light/turn_off": observed.state = "off"; break;
       case "/api/services/climate/set_hvac_mode": observed.state = body.hvac_mode; break;
       case "/api/services/climate/set_temperature": observed.attributes.temperature = body.temperature; break;
+      case "/api/services/cover/open_cover":
+        observed.state = "open";
+        observed.attributes.current_position = 100;
+        break;
+      case "/api/services/cover/close_cover":
+        observed.state = "closed";
+        observed.attributes.current_position = 0;
+        break;
+      case "/api/services/cover/stop_cover":
+        break;
       case "/api/services/cover/set_cover_position":
         observed.attributes.current_position = body.position;
         observed.state = body.position === 0 ? "closed" : "open";

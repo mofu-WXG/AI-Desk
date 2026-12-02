@@ -50,7 +50,9 @@ test("L4 precedence covers domains, device IDs, config aliases and HA device met
     ["switch.gas_valve", "开关", "light"],
     ["climate.electric_heater", "空调", "climate"],
     ["light.guard", "门锁", "light"],
+    ["light.spaced_guard", "门 锁", "light"],
     ["light.hall", "读取燃气", "light"],
+    ["light.dashed_gas", "燃-气阀", "light"],
     ["climate.office", "电热设备", "climate"],
     ["light.unusual", "射灯", "light"],
     ["light.back", "背景灯", "light"],
@@ -69,6 +71,30 @@ test("L4 precedence covers domains, device IDs, config aliases and HA device met
     rejected(await execute(provider, id, "turn_on"), "forbidden_l4_device", "L4");
   }
   equal(posts().length, 0);
+});
+
+test("L4 word-boundary matching does not false-positive legitimate light/cover names", async (t) => {
+  const safeEntries = [
+    entity("light.living_room_clock", "客厅时钟灯", "light"),
+    entity("light.block", "积木氛围灯", "light"),
+    entity("light.home_theater", "影音室主灯", "light"),
+    entity("cover.woven_drapes", "布艺窗帘", "cover"),
+  ];
+  const { provider } = await setup(t, {
+    entries: safeEntries,
+    states: [
+      state("light.living_room_clock", "off", { friendly_name: "Living Room Clock Light" }),
+      state("light.block", "off", { friendly_name: "Block Lamp" }),
+      state("light.home_theater", "off", { friendly_name: "Home Theater Ceiling" }),
+      state("cover.woven_drapes", "closed", { friendly_name: "Woven Drapes", supported_features: 15, current_position: 0 }),
+    ],
+  });
+  const snapshot = await start(provider);
+  equal(snapshot.status, "healthy");
+  equal(snapshot.devices.length, 4);
+  equal((await execute(provider, "light.living_room_clock", "turn_on")).outcome, "confirmed");
+  equal((await execute(provider, "light.home_theater", "turn_on")).outcome, "confirmed");
+  equal((await execute(provider, "cover.woven_drapes", "open")).outcome, "confirmed");
 });
 
 test("live L4 metadata changes are checked before the service call", async (t) => {

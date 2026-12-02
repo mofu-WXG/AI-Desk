@@ -4,7 +4,9 @@ import type {
 
 const entityIdPattern = /^[a-z0-9_]+\.[a-z0-9_]+$/;
 const forbiddenDomains = /^(lock|alarm_control_panel|valve|siren)\./i;
-const forbiddenNames = /lock|deadbolt|door_lock|alarm|gas|methane|propane|valve|heater|space_heater|water_heater|stove|oven|kettle|induction|门锁|安防|报警|燃气|煤气|阀门|电热|取暖|暖风机|热水器|电磁炉|烤箱/iu;
+const forbiddenAsciiKeywords =
+  /(?:^|[^a-z0-9])(locks?|dead[ _-]?bolts?|door[ _-]?locks?|alarms?|gas|methane|propane|valves?|heaters?|space[ _-]?heaters?|water[ _-]?heaters?|stoves?|ovens?|kettles?|induction)(?:$|[^a-z0-9])/i;
+const forbiddenCjkKeywords = /门锁|安防|报警|燃气|煤气|阀门|电热|取暖|暖风机|热水器|电磁炉|烤箱/u;
 const hvacModes = new Set(["off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"]);
 const actionParameters = {
   turn_on: null, turn_off: null, set_brightness: "brightnessPercent",
@@ -50,9 +52,22 @@ export function parseHomeActionRequest(input: unknown): HomeActionRequest | unde
   }
 }
 
+function normalizeL4Text(raw: string): string {
+  return raw
+    .normalize("NFKC")
+    .replace(/[\p{Cc}\p{Cf}]/gu, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+}
+
 export function isForbiddenHomeDevice(entityId: unknown, ...names: unknown[]): boolean {
-  return (typeof entityId === "string" && forbiddenDomains.test(entityId))
-    || [entityId, ...names].some((name) => typeof name === "string" && forbiddenNames.test(name.normalize("NFKC").replace(/[\p{Cc}\p{Cf}]/gu, "")));
+  if (typeof entityId === "string" && forbiddenDomains.test(entityId.trim())) return true;
+  return [entityId, ...names].some((name) => {
+    if (typeof name !== "string") return false;
+    const normalized = normalizeL4Text(name);
+    if (forbiddenAsciiKeywords.test(normalized)) return true;
+    const compact = normalized.replace(/[\s_-]+/g, "");
+    return forbiddenCjkKeywords.test(compact);
+  });
 }
 
 export type HomePolicyDecision =
