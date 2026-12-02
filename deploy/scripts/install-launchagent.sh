@@ -55,6 +55,9 @@ info() {
 abs_path() {
   local p="$1"
   [[ -n "$p" ]] || die "路径参数不能为空"
+  if [[ "$p" == *$'\n'* || "$p" == *$'\r'* ]]; then
+    die "路径参数不能包含换行符"
+  fi
   if [[ "$p" == "~" ]]; then
     p="$HOME"
   elif [[ "$p" == "~/"* ]]; then

@@ -12,6 +12,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -37,7 +38,7 @@ const SHELL_TEMPLATE = path.join(LAUNCHD_DIR, "com.ai-desk.shell.plist.template"
 const tempDirs = [];
 
 function tempDir(prefix) {
-  const dir = mkdtempSync(path.join(tmpdir(), `ai-desk-${prefix}-`));
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), `ai-desk-${prefix}-`)));
   tempDirs.push(dir);
   return dir;
 }
@@ -648,7 +649,9 @@ exit 5
   assert.notEqual(res2.status, 0, "print 异常失败必须返回非零");
   assert.ok(existsSync(plistPath), "print 异常失败不得删除 plist");
 
-  // print 成功但 bootout 返回 113 时，安装与卸载都必须中止且保持原 plist 完整
+  // print 成功但 bootout 返回 113 时，安装与卸载（含 --all）都必须立即中止且保持全部原 plist 完整
+  const shellPlistPath = path.join(launchAgentsDir, "com.ai-desk.shell.plist");
+  writeFileSync(shellPlistPath, "<plist-shell/>");
   writeFileSync(
     bootoutFailStub,
     `#!/bin/sh
@@ -657,9 +660,10 @@ if [ "$1" = "bootout" ]; then echo "Could not find service" >&2; exit 113; fi
 exit 1
 `,
   );
-  const res3 = run(UNINSTALL, ["--launch-agents-dir", launchAgentsDir], env);
+  const res3 = run(UNINSTALL, ["--all", "--launch-agents-dir", launchAgentsDir], env);
   assert.notEqual(res3.status, 0, "print 成功后 bootout 返回 113 必须返回非零");
-  assert.equal(readFileSync(plistPath, "utf8"), "<plist/>", "不得删除或修改原 plist");
+  assert.equal(readFileSync(plistPath, "utf8"), "<plist/>", "不得删除或修改原 server plist");
+  assert.equal(readFileSync(shellPlistPath, "utf8"), "<plist-shell/>", "首个失败后应立即中止，不得触碰后续 shell plist");
 
   const { repo } = makeHealthyFixture();
   const fakeHome = tempDir("install-bootout-113");
@@ -672,7 +676,7 @@ exit 1
   assert.equal(readFileSync(plistPath, "utf8"), "<plist/>", "安装中止后原 plist 内容必须完整");
 });
 
-test("回归 P0-2：--dry-run --out-dir 禁止直接、通过符号链接或未创建父目录分量指向 LaunchAgents 目录", () => {
+test("回归 P0-2：--dry-run --out-dir 禁止直接、通过符号链接、未创建父目录分量或换行路径指向 LaunchAgents 目录", () => {
   const fakeHome = tempDir("dryrun-home");
   const realLa = path.join(fakeHome, "Library", "LaunchAgents");
   mkdirSync(realLa, { recursive: true });
@@ -680,15 +684,17 @@ test("回归 P0-2：--dry-run --out-dir 禁止直接、通过符号链接或未�
   writeFileSync(existing, "ORIGINAL_PLIST");
   const linkDir = path.join(fakeHome, "la-symlink");
   symlinkSync(realLa, linkDir);
-  const traversalDir = path.join(fakeHome, "not-created-yet", "..", "Library", "LaunchAgents");
+  // 故意用字符串拼接保留字面 not-created-yet/.. 传给脚本本身
+  const traversalDir = `${fakeHome}/not-created-yet/../Library/LaunchAgents`;
+  const newlineDir = `${fakeHome}/safe-out\nignored`;
 
-  for (const outDir of [realLa, linkDir, traversalDir]) {
+  for (const outDir of [realLa, linkDir, traversalDir, newlineDir]) {
     const res = run(
       INSTALL,
       ["--dry-run", "--out-dir", outDir, "--data-dir", path.join(fakeHome, "data")],
       { HOME: fakeHome },
     );
-    assert.notEqual(res.status, 0, `out-dir=${outDir} 应被拒绝`);
+    assert.notEqual(res.status, 0, `out-dir=${JSON.stringify(outDir)} 应被拒绝`);
     assert.equal(readFileSync(existing, "utf8"), "ORIGINAL_PLIST", "不得覆盖真实 plist");
   }
 });
@@ -729,12 +735,12 @@ test("回归 P1-2 & P1-3：缺失构建产物或空目录参数在修改作业�
     assert.notEqual(res.status, 0, `空参数 ${args.join(" ")} 应被拒绝`);
   }
 
-  // dry-run 与非 dry-run 均应拒绝经未创建父目录分量回指 HOME 的 data-dir，且保持原目录权限不变
+  // dry-run 与非 dry-run 均应拒绝经字面未创建父目录分量回指 HOME 的 data-dir，且保持原目录权限不变
   chmodSync(fakeHome, 0o755);
   const modeBefore = statSync(fakeHome).mode & 0o777;
-  const sneakDataDir = path.join(fakeHome, "nonexistent", "..");
+  const sneakDataDir = `${fakeHome}/nonexistent/..`;
   const dryRes = run(INSTALL, ["--dry-run", "--data-dir", sneakDataDir], { HOME: fakeHome });
-  assert.notEqual(dryRes.status, 0, "dry-run 必须拒绝指向 HOME 的 data-dir");
+  assert.notEqual(dryRes.status, 0, "dry-run 必须拒绝字面 nonexistent/.. 回指 HOME 的 data-dir");
   assert.equal(statSync(fakeHome).mode & 0o777, modeBefore, "拒绝后原目录权限不得改变");
 });
 

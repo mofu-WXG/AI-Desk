@@ -112,18 +112,16 @@ uninstall_agent() {
     else
       bootout_out="$(launchctl bootout "$DOMAIN/$label" 2>&1)" || bootout_code=$?
       if [[ "$bootout_code" -ne 0 ]]; then
-        info "错误: launchctl bootout $label 失败（退出码 $bootout_code），保留 $plist 以便排查"
-        FAILED=1
-        return
+        info "错误: launchctl bootout $label 失败（退出码 $bootout_code），中止卸载并保留 $plist"
+        exit 1
       fi
       info "已 bootout $label"
     fi
   elif launchd_service_missing "$print_code" "$print_out"; then
     info "未加载: ${label}（无需 bootout）"
   else
-    info "错误: launchctl print $label 查询失败（退出码 $print_code），无法确认卸载状态，保留 $plist"
-    FAILED=1
-    return
+    info "错误: launchctl print $label 查询失败（退出码 $print_code），中止卸载并保留 $plist"
+    exit 1
   fi
 
   if [[ -f "$plist" ]]; then
