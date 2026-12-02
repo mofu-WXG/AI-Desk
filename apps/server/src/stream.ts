@@ -9,17 +9,20 @@ const maxBufferedBytes = 1_048_576;
 
 type StatusMessage = Extract<StreamServerMessage, { kind: "health" }>;
 type MetricsMessage = Extract<StreamServerMessage, { kind: "metrics" }>;
+type ModelUsageMessage = Extract<StreamServerMessage, { kind: "model_usage" }>;
 
 interface StreamOptions {
   heartbeatMs: number;
   now: () => number;
   health: () => StatusMessage;
   metrics: () => { revision: number; message: MetricsMessage };
+  modelUsage?: () => { revision: number; message: ModelUsageMessage } | undefined;
 }
 
 export async function streamEvents(socket: WebSocket, store: DeskStore, after: number, options: StreamOptions) {
   let lastSequence = after;
   let metricsRevision = -1;
+  let modelUsageRevision = -1;
   let replaying = true;
   const buffered: StoredEvent[] = [];
   let heartbeat: NodeJS.Timeout | undefined;
@@ -69,6 +72,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   function publishStatus(): void {
     const { revision, message } = options.metrics();
     if (revision !== metricsRevision && send(message)) metricsRevision = revision;
+    const usage = options.modelUsage?.();
+    if (usage && usage.revision !== modelUsageRevision && send(usage.message)) modelUsageRevision = usage.revision;
     send(options.health());
   }
 

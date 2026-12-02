@@ -7,7 +7,7 @@ import type { WatcherOptions } from "@ai-desk/agent-watcher";
 import { schemaVersion } from "@ai-desk/shared";
 import type {
   DeskHealthSummary, DeskSnapshotResponse, EventsPageResponse, HealthResponse, HostMetricsProvider,
-  NotifyTestResponse, StreamServerMessage,
+  ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse, StreamServerMessage,
 } from "@ai-desk/shared";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
@@ -19,7 +19,7 @@ import type { FeishuFetch } from "./feishu.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
 import { FeishuNotifier } from "./notifier.js";
-import { emptyMetrics, runKeyPattern, safeMetrics } from "./safe-data.js";
+import { emptyMetrics, emptyModelUsage, runKeyPattern, safeMetrics, safeModelUsage } from "./safe-data.js";
 import { streamEvents } from "./stream.js";
 import { DeskStore } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
@@ -34,6 +34,7 @@ export interface ServerOptions {
   storePath?: string;
   watcherOptions?: WatcherOptions;
   metricsProvider?: HostMetricsProvider;
+  modelUsageProvider?: ModelUsageProvider;
   adminToken?: string;
   uiDistDir?: string;
   timing?: Partial<DeskTiming>;
@@ -99,6 +100,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let metrics = emptyMetrics;
   let metricsRevision = 0;
   let detachMetrics: (() => void) | undefined;
+  const usageProvider = options.modelUsageProvider;
+  let modelUsage = usageProvider ? emptyModelUsage : undefined;
+  let modelUsageRevision = 0;
+  let detachModelUsage: (() => void) | undefined;
   let lastKnownSeq = 0;
   const app = Fastify({
     bodyLimit: 4_096,
@@ -142,6 +147,18 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     if (!adminDigest || !token || !timingSafeEqual(adminDigest, tokenDigest(token))) return 401;
   }
 
+  function updateModelUsage(snapshot: ModelUsageSnapshot) {
+    let safe = emptyModelUsage;
+    try {
+      safe = safeModelUsage(snapshot);
+    } catch {
+      // An invalid provider snapshot should not affect collecting runs or serving the desk.
+    }
+    if (JSON.stringify(modelUsage) === JSON.stringify(safe)) return;
+    modelUsage = safe;
+    modelUsageRevision++;
+  }
+
   app.addHook("onReady", async () => {
     const provider = options.metricsProvider;
     if (provider) {
@@ -161,6 +178,15 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         metrics = emptyMetrics;
       }
     }
+    if (usageProvider) {
+      try {
+        detachModelUsage = usageProvider.onUpdate(updateModelUsage);
+        usageProvider.start();
+        updateModelUsage(usageProvider.getSnapshot());
+      } catch {
+        updateModelUsage(emptyModelUsage);
+      }
+    }
     collector.start();
     await notifier.start();
   });
@@ -168,8 +194,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   app.addHook("onClose", async () => {
     try {
       const stopped = await Promise.allSettled([collector.stop(), notifier.stop()]);
-      detachMetrics?.();
-      options.metricsProvider?.stop();
+      try {
+        detachMetrics?.();
+        options.metricsProvider?.stop();
+      } finally {
+        detachModelUsage?.();
+        usageProvider?.stop();
+      }
       for (const result of stopped) {
         if (result.status === "rejected") throw result.reason;
       }
@@ -210,7 +241,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         lastKnownSeq = seq;
         const { health, freshness } = getHealth(checkedAt, outbox);
         return {
-          schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, health, freshness,
+          schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, modelUsage, health, freshness,
           ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
         };
       } catch {
@@ -225,6 +256,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           runs: [],
           latestEvent: null,
           metrics,
+          modelUsage,
           health,
           freshness,
         };
@@ -261,6 +293,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         now,
         health: statusMessage,
         metrics: () => ({ revision: metricsRevision, message: { kind: "metrics", metrics } }),
+        modelUsage: () => modelUsage && {
+          revision: modelUsageRevision, message: { kind: "model_usage", modelUsage },
+        },
       });
     });
 

@@ -12,6 +12,7 @@ import type { SourceRead } from "./source-db.js";
 
 export type * from "./contracts.js";
 export { isWatchCursor } from "./lifecycle.js";
+export { cleanPublicModelToken } from "./model-identity.js";
 
 export const defaultDatabasePath = resolve(homedir(), ".t3", "userdata", "statev2.sqlite");
 

@@ -29,7 +29,9 @@ export function makeDatabase(path) {
       projection_name TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, last_sequence INTEGER NOT NULL
     );
     CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
-    CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT);
+    CREATE TABLE orchestration_v2_projection_threads (
+      thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, model_selection_json TEXT
+    );
     CREATE TABLE orchestration_v2_projection_runs (
       run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT, payload_json TEXT NOT NULL
     );
@@ -41,8 +43,8 @@ export function makeDatabase(path) {
     INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections', 2, 0);
   `);
   db.prepare("INSERT INTO projection_projects VALUES (?,?,?)").run(projectId, fixtureProjectTitle, secretPath);
-  db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?)")
-    .run(threadId, projectId, fixtureThreadTitle);
+  db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?)")
+    .run(threadId, projectId, fixtureThreadTitle, "grok", JSON.stringify({ instanceId: "grok", model: "grok-4.7" }));
   return db;
 }
 
@@ -85,10 +87,11 @@ export function addEvent(db, {
 
 export function addRun(db, runId, status, {
   attempt = 1, time = T1, startedAt = T0, failure, eventId, project = true, type = "run.updated", advance = true,
+  model = { providerInstanceId: "codex", modelSelection: { instanceId: "codex", model: "gpt-6.2-sol" } },
 } = {}) {
   const activeAttemptId = `attempt:${runId}:${attempt}`;
   const completedAt = ["completed", "failed", "interrupted"].includes(status) ? time : null;
-  const payload = { id: runId, status, threadId, activeAttemptId, requestedAt: T0, startedAt, completedAt, failure };
+  const payload = { id: runId, status, threadId, activeAttemptId, requestedAt: T0, startedAt, completedAt, failure, ...model };
   return db.transaction(() => {
     if (project) {
       db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?)")

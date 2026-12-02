@@ -1,5 +1,9 @@
-import { cleanDisplayText, failureReasons, safeSummary, source } from "@ai-desk/shared";
-import type { HostMetricsSnapshot, RunObservation, RunState } from "@ai-desk/shared";
+import { cleanPublicModelToken } from "@ai-desk/agent-watcher";
+import { cleanDisplayText, failureReasons, resolveModelBrand, safeSummary, source } from "@ai-desk/shared";
+import type {
+  HostMetricsSnapshot, ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary,
+  RunObservation, RunState,
+} from "@ai-desk/shared";
 
 const digest = /^[0-9a-f]{64}$/;
 const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -25,6 +29,8 @@ export function safeObservation(run: RunObservation, alias?: string): RunObserva
 
   const projectName = cleanDisplayText(run.projectName, 48);
   const taskTitle = cleanDisplayText(run.taskTitle, 72);
+  const modelProvider = cleanPublicModelToken(run.modelProvider);
+  const modelId = cleanPublicModelToken(run.modelId, true);
   const display = { projectName, taskTitle };
   const failureClass = state === "failed"
     ? Object.keys(failureReasons).find((reason) => run.summary === safeSummary(run, state, alias, { class: reason }, display))
@@ -41,6 +47,8 @@ export function safeObservation(run: RunObservation, alias?: string): RunObserva
     summary,
     ...(projectName ? { projectName } : {}),
     ...(taskTitle ? { taskTitle } : {}),
+    ...(modelProvider ? { modelProvider } : {}),
+    ...(modelId ? { modelId } : {}),
   };
 }
 
@@ -52,7 +60,7 @@ export const emptyMetrics: HostMetricsSnapshot = {
 };
 
 function metricValue(value: number | null, max = Infinity): number | null {
-  return value !== null && Number.isFinite(value) && value >= 0 && value <= max ? value : null;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= max ? value : null;
 }
 
 function metricTime(value: string | null): string | null {
@@ -89,5 +97,75 @@ export function safeMetrics(metrics: HostMetricsSnapshot): HostMetricsSnapshot {
     },
     memory: usageMetric(metrics.memory),
     disk: { volume: emptyMetrics.disk.volume, ...usageMetric(metrics.disk) },
+  };
+}
+
+export const emptyModelUsage: ModelUsageSnapshot = {
+  sampledAt: null, timezone: "Asia/Shanghai", coverage: "unavailable", cacheObservedAt: null,
+  quotas: [], usage: [], reason: "usage_cache_unavailable",
+};
+
+export function modelQuotaLabel(minutes: number): string {
+  if (minutes >= 1440) return `${Number((minutes / 1440).toFixed(2))}天窗口`;
+  if (minutes >= 60) return `${Number((minutes / 60).toFixed(2))}小时窗口`;
+  return `${minutes}分钟窗口`;
+}
+
+const modelDisplayNames = new Set(["Codex", "Antigravity", "Grok", "OpenCode", "Claude"]);
+const modelBrands = new Set(["gemini", "claude", "codex", "grok", "deepseek", "unknown"]);
+
+function safeQuotaWindow(window: ModelQuotaWindow): ModelQuotaWindow[] {
+  const id = cleanPublicModelToken(window?.id);
+  const usedPercent = metricValue(window?.usedPercent, 100);
+  const windowMinutes = window?.windowMinutes;
+  if (!id || usedPercent === null || !Number.isSafeInteger(windowMinutes) || windowMinutes < 1) return [];
+  const resetAt = metricTime(window.resetAt);
+  return [{
+    id, usedPercent, remainingPercent: Math.round(100 - usedPercent),
+    windowMinutes, label: modelQuotaLabel(windowMinutes), resetAt, expired: resetAt !== null && window.expired === true,
+  }];
+}
+
+function safeQuota(quota: ProviderQuotaSummary): ProviderQuotaSummary[] {
+  const providerInstanceId = cleanPublicModelToken(quota?.providerInstanceId);
+  if (!providerInstanceId) return [];
+  const observedAt = metricTime(quota.observedAt);
+  const windows = Array.isArray(quota.windows) ? quota.windows.slice(0, 32).flatMap(safeQuotaWindow) : [];
+  const status = observedAt && windows.length && (quota.status === "ok" || quota.status === "stale")
+    ? quota.status : "unavailable";
+  const displayName = modelDisplayNames.has(quota.displayName) ? quota.displayName : providerInstanceId;
+  const brand = modelBrands.has(quota.brand) ? quota.brand : resolveModelBrand(undefined, providerInstanceId);
+  return [{
+    providerInstanceId, displayName, brand, status,
+    observedAt: status === "unavailable" ? null : observedAt,
+    windows: status === "unavailable" ? [] : windows,
+    ...(status === "unavailable" ? { reason: "quota_unavailable" } : {}),
+    ...(status === "stale" ? { reason: "snapshot_stale" } : {}),
+  }];
+}
+
+function safeUsageEntry(entry: ModelUsageEntry): ModelUsageEntry[] {
+  const provider = cleanPublicModelToken(entry?.provider);
+  const modelId = cleanPublicModelToken(entry?.modelId, true);
+  if (!provider || !modelId) return [];
+  const { todayTokens, weekTokens, todaySessions, weekSessions } = entry;
+  if (![todayTokens, weekTokens, todaySessions, weekSessions].every((value) => Number.isSafeInteger(value) && value >= 0)) return [];
+  const weekCostUsd = entry.costKind === "reported" || entry.costKind === "estimated" ? metricValue(entry.weekCostUsd) : null;
+  return [{
+    provider, modelId, brand: resolveModelBrand(modelId, provider), todayTokens, weekTokens, todaySessions, weekSessions,
+    weekCostUsd, costKind: weekCostUsd === null ? "unknown" : entry.costKind,
+  }];
+}
+
+export function safeModelUsage(snapshot: ModelUsageSnapshot): ModelUsageSnapshot {
+  const cacheObservedAt = metricTime(snapshot.cacheObservedAt);
+  const coverage = cacheObservedAt && (snapshot.coverage === "complete" || snapshot.coverage === "partial")
+    ? snapshot.coverage : "unavailable";
+  return {
+    sampledAt: metricTime(snapshot.sampledAt), timezone: emptyModelUsage.timezone, coverage,
+    cacheObservedAt: coverage === "unavailable" ? null : cacheObservedAt,
+    quotas: Array.isArray(snapshot.quotas) ? snapshot.quotas.slice(0, 64).flatMap(safeQuota) : [],
+    usage: coverage !== "unavailable" && Array.isArray(snapshot.usage) ? snapshot.usage.slice(0, 8).flatMap(safeUsageEntry) : [],
+    ...(coverage === "unavailable" ? { reason: "usage_cache_unavailable" } : {}),
   };
 }
