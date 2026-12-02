@@ -15,6 +15,7 @@ interface NotifierOptions {
 }
 
 const credentialRefreshMs = 30_000;
+const credentialErrorRetryMs = 2_000;
 const storageRetryMs = 1_000;
 const maxBackoffMs = 60_000;
 const initialBackoffMs = 1_000;
@@ -182,6 +183,7 @@ export class FeishuNotifier {
   }
 
   async #refreshCredentials(): Promise<void> {
+    let nextDelay = credentialRefreshMs;
     try {
       const credentials = await this.options.credentialProvider.read();
       if (credentials && !validFeishuCredentials(credentials, this.options.allowLoopback)) {
@@ -190,10 +192,16 @@ export class FeishuNotifier {
       this.#credentials = credentials;
       this.#credentialError = undefined;
     } catch (error) {
-      this.#credentials = null;
-      this.#credentialError = error instanceof FeishuCredentialError ? error.reason : "keychain_unavailable";
+      const reason = error instanceof FeishuCredentialError ? error.reason : "keychain_unavailable";
+      this.#credentialError = reason;
+      if (reason === "invalid_credentials") {
+        this.#credentials = null;
+      } else {
+        // Keep last verified credentials on transient Keychain failure and retry quickly.
+        nextDelay = credentialErrorRetryMs;
+      }
     } finally {
-      this.#refreshAt = this.#now() + credentialRefreshMs;
+      this.#refreshAt = this.#now() + nextDelay;
     }
   }
 

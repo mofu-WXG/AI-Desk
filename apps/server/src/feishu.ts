@@ -19,10 +19,26 @@ interface DeliveryOptions {
 
 const authCodes = new Set([19001, 19021, 19022, 19024, 9499]);
 const authStatuses = new Set([401, 403, 404]);
+const retryableStatuses = new Set([429, 503]);
 const invalidRequestStatuses = new Set([400, 405, 413, 415, 422]);
+const preConnectErrorCodes = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH",
+  "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT",
+]);
 const uncertain: FeishuDeliveryResult = { kind: "uncertain" };
 const maxRetryAfterMs = 300_000;
 const httpDate = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+function isPreConnectError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    if ("code" in current && typeof current.code === "string" && preConnectErrorCodes.has(current.code)) {
+      return true;
+    }
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return false;
+}
 
 export function signFeishu(timestamp: string, signingSecret: string): string {
   return createHmac("sha256", `${timestamp}\n${signingSecret}`).update("").digest("base64");
@@ -67,9 +83,17 @@ export async function deliverFeishu(
       const retry = (): FeishuDeliveryResult => ({
         kind: "retryable", retryAfterMs: retryAfterMs(response.headers.get("Retry-After"), now()),
       });
-      if (authStatuses.has(response.status) || response.status === 429 || response.status >= 500) {
+      if (authStatuses.has(response.status)) {
         void response.body?.cancel().catch(() => undefined);
-        return authStatuses.has(response.status) ? { kind: "auth_failed" } : retry();
+        return { kind: "auth_failed" };
+      }
+      if (retryableStatuses.has(response.status)) {
+        void response.body?.cancel().catch(() => undefined);
+        return retry();
+      }
+      if (response.status >= 500) {
+        void response.body?.cancel().catch(() => undefined);
+        return uncertain;
       }
       const result: unknown = await response.json().catch(() => null);
       if (result && typeof result === "object") {
@@ -81,10 +105,13 @@ export async function deliverFeishu(
         const codes = [code, legacyCode];
         if (codes.some((value) => typeof value === "number" && authCodes.has(value))) return { kind: "auth_failed" };
         if (codes.includes(11232)) return retry();
-        if (invalidRequestStatuses.has(response.status)) return { kind: "failed_permanent" };
       }
+      if (invalidRequestStatuses.has(response.status)) return { kind: "failed_permanent" };
       return uncertain;
-    } catch {
+    } catch (error) {
+      if (!controller.signal.aborted && isPreConnectError(error)) {
+        return { kind: "retryable", retryAfterMs: 0 };
+      }
       return uncertain;
     }
   }

@@ -136,6 +136,17 @@ test("Feishu classifies explicit rejection, rate limiting and unconfirmed respon
   })), { kind: "retryable", retryAfterMs: 5_000 });
   deepEqual(await sendResponse(new Response(providerPayload)), { kind: "uncertain" });
   deepEqual(await sendResponse(Response.json({ code: 12345 })), { kind: "uncertain" });
+  for (const status of [500, 502, 504]) {
+    deepEqual(await sendResponse(new Response(providerPayload, { status })), { kind: "uncertain" });
+  }
+  deepEqual(await sendResponse(new Response("bad request", { status: 400 })), { kind: "failed_permanent" });
+  const preConnect = await deliverFeishu({ webhookUrl: fixtureUrl }, "test", {
+    now: () => fixedTime, allowLoopback: true,
+    fetch: async () => {
+      throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect"), { code: "ECONNREFUSED" }) });
+    },
+  });
+  deepEqual(preConnect, { kind: "retryable", retryAfterMs: 0 });
 });
 
 test("outbox commits T3 and publishes a sanitized delivery audit to the websocket", async (t) => {
