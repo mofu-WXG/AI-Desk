@@ -1,7 +1,7 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
 > 当前阶段：**W1～W4 · V0.5 研发感知副屏**
-> 阶段状态：**W3 已全部完成并验证通过（95/95 绿 + 全栈真机冒烟通过），待确认启动 W4 冲刺 V0.5 实机验收**
+> 阶段状态：**W4 开发与独立审查已全部合入 `main`（全仓 183/183 绿：Node 106 + Swift 原生壳 49 + launchd 部署 28），进入最后一步：Keychain 录入飞书凭据、实机体验 `AI Desk.app` 与 5 秒端到端真机验收**
 > 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)。
 
 ---
@@ -14,7 +14,7 @@
 | W1 | 真源勘验与锁定（T3 Code 0.1.13）、最小只读探针与 Grok 审查、两条真实轨迹实测、副屏实测与飞书通道锁定 | 已达标（仅剩外接麦克风插上补测，不阻塞后续） | Codex 6.2 + Grok 4.7 + 主控 + 项目负责人 |
 | W2 | Fastify 单进程、SQLite 4 表事务与游标持久化、归一化状态机、`outbox` 骨架、主机指标与健康检查 | 已完成 | Codex 6.2 + DeepSeek Flash + Grok 4.7 + 主控 |
 | W3 | `/desk`（实机 `1280×720` 副屏、三态像素形象、远距大字号、断线/过期态）与 `/console`（时间线/健康/诊断）及静态托管 | 已完成 | Gemini 4 Neon + Codex 6.2 + Grok 4.7 审查 |
-| W4（下一阶段） | 接入真实飞书群自定义机器人 Webhook（macOS Keychain 凭据 + HMAC-SHA256 签名 + outbox 投递循环 + `uncertain` 保护）、macOS `launchd` LaunchAgent 部署、`T0～T4 ≤ 5.0s` 真机锁屏验收 | 待确认启动 | Codex 6.2 + Grok 4.7 + 项目负责人（真机） |
+| W4（当前收官） | 飞书签名投递（Keychain + outbox 工作器 + `uncertain` 保护）、原生 macOS Swift `WKWebView` 副屏壳（`AI Desk.app`）、macOS `launchd` LaunchAgent 部署与自检、真机 5 秒端到端验收 | 开发与审查已完成，进入真机验收 | Codex 6.2 + DeepSeek Flash + Claude Opus 5.5 / Codex Astra 审查 + 主控 + 项目负责人（真机） |
 
 ---
 
@@ -65,6 +65,17 @@
 
 ---
 
+## 5.5 W4 任务拆解（并行 Worktree 开发：飞书推送 + 原生副屏壳 + launchd 部署）
+
+| 编号 | 任务 | 负责模型 / 所有权 | 交付物 / 完成判据 | 状态 |
+| --- | --- | --- | --- | --- |
+| W4-01 | `apps/server` 飞书自定义机器人 HMAC-SHA256 签名投递、macOS Keychain（`security -i` stdin 安全写入）与 SQLite `outbox` 异步投递工作器（重启残留 `sending → uncertain` 绝不重发、鉴权暂停、`/api/v1/notify/test` 真实联调） | Codex 6.2（worktree · `apps/server/**`） | 30/30 服务端测试全绿；通过 Claude Opus 5.5 独立只读审查 `APPROVE` 并补修 5xx `uncertain`/连接前重试/Keychain 降级，已合入 `main` | 已完成 |
+| W4-02 | `apps/desk-shell` 极简原生 macOS Swift `WKWebView` 副屏桌面壳（`AI Desk.app`：零第三方依赖、回环导航隔离、自动锁定 `Wokyis` 副屏与单屏防锁死安全阀、菜单栏控制、防休眠与断连自动恢复） | Codex 6.2（worktree · `apps/desk-shell/**`） | 49/49 Swift 逻辑校验 + 离屏 WebKit 验证 + ad-hoc 签名包构建全绿；通过 Claude Opus 5.5 独立只读审查 `APPROVE` 并补修 LaunchServices 参数与重复打开唤回，已合入 `main` | 已完成 |
+| W4-03 | `deploy/` macOS `launchd` LaunchAgent 模板（`com.ai-desk.server` & `com.ai-desk.shell`）、安装/卸载/状态/脱敏自检脚本与回归测试 | OpenCode DeepSeek V4.1 Flash（worktree · `deploy/**`） | 28/28 部署与安全回归测试全绿 + Bash 3.2 语法校验通过；经 Codex 6.2 Astra 多轮只读审查闭环全部 P0/P1/P2，已合入 `main` | 已完成 |
+| W4-04 | 集成验证（Node 106 + Swift 49 + Deploy 28 = 183 绿）、Keychain 录入飞书凭据、安装 `launchd` 与运行 `AI Desk.app`、执行 `N01`/`N02`/`S01`/`H01` 真机端到端验收并登记证据 | 主控 + 项目负责人（真机） | `T4 - T0 ≤ 5.0s` 真机锁屏实测通过，脱敏证据写入 `docs/evidence/` | 进行中 |
+
+---
+
 ## 6. W1-01 本机研发真源勘验结论（2026-12-01 · Codex 6.2 只读）
 
 - **唯一推荐进入 W1-02**：**T3 Code (Beta) 0.1.13**（主库 `~/.t3/userdata/statev2.sqlite` + WAL/SHM，严格 `mode=ro` + `query_only` 沙盒只读验证通过，12 次查询中位耗时约 `2.5 ms`、最大约 `3.9 ms`）。
@@ -97,10 +108,9 @@
 ## 6. 决策记录、阻塞项与模型升级日志
 
 ### 当前阻塞 / 待确认
-- **W3 已全部收口，待负责人确认启动 W4（最后一周 · V0.5 飞书推送 + launchd 部署 + 5 秒实机验收）**：
-  - 全栈（`shared` + `agent-watcher` + `host-metrics` + `server` + `ui`）已合入 `main`，**95/95 测试全绿**；
-  - 现已可在 T3 Code 快捷脚本点击 **`Run AI Desk (Live)`** 一键在 `http://127.0.0.1:4170/desk` 和 `/console` 查看真机运行效果（并可在 WOKYIS M5 5 英寸副屏上全屏查看远距可读性，顺手完成 `H01`）；
-  - 启动 W4 接通真实飞书推送时，我将通过 T3 Code 私密卡片（`request_secret`）接收你的飞书机器人 Webhook 与签名密钥并直接写入 macOS Keychain。
+- **W4 开发与交叉独立审查已全部合入 `main`（全仓 183/183 绿），进入最终实机验收**：
+  - 因本机 Grok CLI 临时未登录，经项目负责人确认采用交叉强模型只读审查（Claude Opus 5.5 审 W4-01/W4-02，Codex 6.2 Astra 审 W4-03），全部 P0/P1 已闭环；
+  - 待通过私密卡片（`request_secret`）将飞书群自定义机器人 Webhook URL 与 HMAC-SHA256 签名密钥写入 macOS Keychain（不进入聊天记录/仓库/日志），随后安装 `launchd` 自启、实机启动 `AI Desk.app` 并执行 `N01` / `N02` / `S01` / `H01` 真机验收。
 
 ### 模型升级日志（按 `AGENTS.md` 4.2 登记）
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |
