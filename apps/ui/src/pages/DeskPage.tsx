@@ -118,179 +118,181 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
     face === "alert" ? AlertTriangle : effectiveVisual === "completed" ? CheckCircle2 : Activity;
 
   return (
-    <div
-      data-face={face}
-      className="desk-screen h-dvh w-screen overflow-hidden select-none flex flex-col justify-between px-[3.2cqw] pt-[2.5cqw] pb-[2cqw] gap-[1.8cqw]"
-    >
-      {/* Top Bar */}
-      <header className="flex items-center justify-between border-b border-[#415046] pb-[1.4cqw] gap-[1.2cqw] shrink-0">
-        <div className="flex items-center gap-[1.1cqw] min-w-0">
-          <span className="font-bold tracking-[-0.05em] text-[#f3f6ed] text-[2.9cqw] leading-none">
-            AI Desk
-          </span>
-          <span className="border border-[#58675b] rounded-[0.65cqw] px-[0.8cqw] py-[0.3cqw] text-[#d0dbca] text-[1.4cqw] tracking-[0.03em]">
-            T3 Code
-          </span>
-          {activeCount > 0 && (
-            <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.8cqw] py-[0.3cqw] text-[#c7ee99] text-[1.4cqw] font-mono-tabular">
-              运行 {activeCount}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-[1.4cqw] shrink-0">
-          <button
-            type="button"
-            onClick={() => onNavigate("/console")}
-            title="打开桌面控制台"
-            className="inline-flex items-center gap-[0.5cqw] rounded-[0.7cqw] border border-[#3f4e44] bg-[#1e2823] px-[0.9cqw] py-[0.42cqw] text-[1.35cqw] text-[#b9c8bc] hover:bg-[#26332c] hover:text-[#edf4eb] transition-colors cursor-pointer"
-          >
-            <SlidersHorizontal className="w-[1.5cqw] h-[1.5cqw]" />
-            <span>控制台</span>
-          </button>
-          <time className="font-mono-tabular text-[3cqw] leading-none tracking-[-0.05em] text-[#f1f5ed]">
-            {formatClock(nowMs)}
-          </time>
-        </div>
-      </header>
-
-      {/* Main Split Body */}
-      <main className="grid grid-cols-[minmax(0,1.62fr)_minmax(0,1fr)] gap-[2.4cqw] flex-1 min-h-0">
-        {/* Primary Task Stage */}
-        <section className="flex flex-col justify-between min-w-0 py-[0.4cqw]">
-          <div className="flex items-center gap-[0.85cqw] text-[#c8d3c8] text-[1.85cqw] leading-tight truncate">
-            <Folder className="w-[2cqw] h-[2cqw] shrink-0 text-[#9db0a0]" />
-            <span className="truncate">{projectChip}</span>
-          </div>
-
-          <div className="flex items-center gap-[2.2cqw] my-auto">
-            <PixelAvatar face={face} className="w-[15.5cqw] h-[13cqw] shrink-0" />
-            <div className="min-w-0">
-              <h1
-                className="font-bold tracking-[-0.05em] leading-[1.1] text-[5.1cqw] truncate"
-                style={{ color: "var(--status)" }}
-              >
-                {title}
-              </h1>
-              <p className="font-mono-tabular text-[#ced8ce] text-[1.85cqw] mt-[0.8cqw] leading-snug">
-                {substateText}
-              </p>
-            </div>
-          </div>
-
-          <div className="min-w-0 pt-[0.6cqw]">
-            <div className="font-mono-tabular text-[1.5cqw] text-[#9cae9f]">{taskLabel}</div>
-            <div className="font-semibold text-[2.55cqw] leading-[1.35] text-[#f1f5ed] mt-[0.4cqw] line-clamp-2 break-words">
-              {taskSummary}
-            </div>
-          </div>
-        </section>
-
-        {/* Mac mini M4 Host Metrics Card */}
-        <aside
-          aria-label="Mac mini 主机指标"
-          className="rounded-[1.3cqw] border border-[#3c4940] bg-[#202a24] px-[2cqw] py-[1.7cqw] flex flex-col justify-between min-h-0"
-        >
-          <div className="flex items-center justify-between text-[#e4ebdf] text-[1.85cqw] font-semibold">
-            <span className="truncate">{metrics?.hostLabel ?? "Mac mini M4"}</span>
-            <Cpu className="w-[2.1cqw] h-[2.1cqw] text-[#a4b6a9] shrink-0" />
-          </div>
-
-          {/* CPU */}
-          <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.5cqw]">
-            <span className="text-[#c3d0c3] text-[1.7cqw]">CPU</span>
-            <span className="font-mono-tabular font-semibold text-[2cqw] text-[#eaf1e7]">
-              {formatPercent(cpuPercent)}
-            </span>
-            <Sparkline values={state.cpuHistory} className="col-span-2 w-full h-[2.5cqw]" />
-          </div>
-
-          {/* Memory */}
-          <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.5cqw]">
-            <span className="text-[#c3d0c3] text-[1.7cqw]">内存</span>
-            <span className="font-mono-tabular font-semibold text-[1.95cqw] text-[#eaf1e7]">
-              {memUsedGiB}
-              <small className="text-[1.4cqw] text-[#b9c8b9] font-normal">
-                {memTotalGiB !== "—" ? ` / ${memTotalGiB} GB` : ""}
-              </small>
-            </span>
-            <div className="col-span-2 h-[0.55cqw] rounded-full bg-[#37453a] overflow-hidden">
-              <div
-                className="h-full rounded-full bg-[#92b695] transition-[width] duration-300"
-                style={{ width: `${memBarPct}%` }}
-              />
-            </div>
-          </div>
-
-          {/* Disk */}
-          <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.5cqw]">
-            <span className="text-[#c3d0c3] text-[1.7cqw] truncate">
-              {metrics?.disk.volume ? `磁盘 · ${metrics.disk.volume}` : "磁盘"}
-            </span>
-            <span className="font-mono-tabular font-semibold text-[1.95cqw] text-[#eaf1e7]">
-              {diskUsedGiB}
-              <small className="text-[1.4cqw] text-[#b9c8b9] font-normal">
-                {diskTotalGiB !== "—" ? ` / ${diskTotalGiB} GB` : ""}
-              </small>
-            </span>
-            <div className="col-span-2 h-[0.55cqw] rounded-full bg-[#37453a] overflow-hidden">
-              <div
-                className="h-full rounded-full bg-[#92b695] transition-[width] duration-300"
-                style={{ width: `${diskBarPct}%` }}
-              />
-            </div>
-          </div>
-        </aside>
-      </main>
-
-      {/* Event Highlight Band */}
+    <div className="desk-viewport select-none">
       <div
-        role="status"
-        aria-live="polite"
-        className="flex items-center gap-[1.2cqw] px-[1.5cqw] py-[1.05cqw] rounded-[0.45cqw] min-w-0 shrink-0"
-        style={{
-          backgroundColor: "var(--status-soft)",
-          borderLeft: "0.42cqw solid var(--status)",
-        }}
+        data-face={face}
+        className="desk-screen overflow-hidden flex flex-col justify-between px-[3cqw] pt-[2.2cqw] pb-[1.8cqw] gap-[1.5cqw]"
       >
-        <BandIcon className="w-[1.95cqw] h-[1.95cqw] shrink-0" style={{ color: "var(--status)" }} />
-        <span className="text-[1.8cqw] text-[#e6eee2] leading-snug truncate">{bandText}</span>
-      </div>
+        {/* Top Bar */}
+        <header className="flex items-center justify-between border-b border-[#415046] pb-[1.3cqw] gap-[1.2cqw] shrink-0">
+          <div className="flex items-center gap-[1.2cqw] min-w-0">
+            <span className="font-bold tracking-[-0.05em] text-[#f3f6ed] text-[3.4cqw] leading-none">
+              AI Desk
+            </span>
+            <span className="border border-[#58675b] rounded-[0.65cqw] px-[0.9cqw] py-[0.35cqw] text-[#d0dbca] text-[1.65cqw] tracking-[0.03em]">
+              T3 Code
+            </span>
+            {activeCount > 0 && (
+              <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.9cqw] py-[0.35cqw] text-[#c7ee99] text-[1.65cqw] font-mono-tabular font-semibold">
+                运行 {activeCount}
+              </span>
+            )}
+          </div>
 
-      {/* Footer Health Strip */}
-      <footer className="flex items-center justify-between gap-[1.2cqw] text-[#a7b9ac] text-[1.45cqw] shrink-0">
-        <div className="flex items-center gap-[1.5cqw] min-w-0">
-          <span className="inline-flex items-center gap-[0.65cqw]">
-            <i
-              className={`inline-block w-[0.75cqw] h-[0.75cqw] rounded-full ${
-                serverOk ? "bg-[#bfdfa1]" : "bg-[#ffb67b]"
-              }`}
-            />
-            {serverOk ? "服务在线" : connected ? "存储降级" : "服务断线"}
-          </span>
-          <span className="inline-flex items-center gap-[0.65cqw]">
-            <i
-              className={`inline-block w-[0.75cqw] h-[0.75cqw] rounded-full ${
-                watcherOk ? "bg-[#bfdfa1]" : "bg-[#ffb67b]"
-              }`}
-            />
-            {watcherOk ? "采集正常" : freshness.status === "stale" ? "采集过期" : "采集异常"}
-          </span>
-          <span className="inline-flex items-center gap-[0.65cqw]">
-            <i
-              className={`inline-block w-[0.75cqw] h-[0.75cqw] rounded-full ${
-                health?.notifier.status === "healthy" && notifierUncertain === 0
-                  ? "bg-[#bfdfa1]"
-                  : "bg-[#ffb67b]"
-              }`}
-            />
-            {notifierStatusText}
-          </span>
+          <div className="flex items-center gap-[1.5cqw] shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate("/console")}
+              title="打开桌面控制台"
+              className="inline-flex items-center gap-[0.55cqw] rounded-[0.75cqw] border border-[#3f4e44] bg-[#1e2823] px-[1.05cqw] py-[0.45cqw] text-[1.6cqw] text-[#b9c8bc] hover:bg-[#26332c] hover:text-[#edf4eb] transition-colors cursor-pointer"
+            >
+              <SlidersHorizontal className="w-[1.7cqw] h-[1.7cqw]" />
+              <span>控制台</span>
+            </button>
+            <time className="font-mono-tabular font-semibold text-[3.6cqw] leading-none tracking-[-0.05em] text-[#f1f5ed]">
+              {formatClock(nowMs)}
+            </time>
+          </div>
+        </header>
+
+        {/* Main Split Body */}
+        <main className="grid grid-cols-[minmax(0,1.52fr)_minmax(0,1fr)] gap-[2.4cqw] flex-1 min-h-0">
+          {/* Primary Task Stage */}
+          <section className="flex flex-col justify-between min-w-0 py-[0.4cqw]">
+            <div className="flex items-center gap-[0.95cqw] text-[#c8d3c8] text-[2.15cqw] leading-tight truncate">
+              <Folder className="w-[2.3cqw] h-[2.3cqw] shrink-0 text-[#9db0a0]" />
+              <span className="truncate">{projectChip}</span>
+            </div>
+
+            <div className="flex items-center gap-[2.4cqw] my-auto">
+              <PixelAvatar face={face} className="w-[19cqw] h-[15.8cqw] shrink-0" />
+              <div className="min-w-0">
+                <h1
+                  className="font-bold tracking-[-0.05em] leading-[1.08] text-[6.6cqw] truncate"
+                  style={{ color: "var(--status)" }}
+                >
+                  {title}
+                </h1>
+                <p className="font-mono-tabular text-[#ced8ce] text-[2.35cqw] mt-[0.9cqw] leading-snug">
+                  {substateText}
+                </p>
+              </div>
+            </div>
+
+            <div className="min-w-0 pt-[0.4cqw]">
+              <div className="font-mono-tabular text-[1.75cqw] text-[#9cae9f]">{taskLabel}</div>
+              <div className="font-semibold text-[3.05cqw] leading-[1.3] text-[#f1f5ed] mt-[0.4cqw] line-clamp-2 break-words">
+                {taskSummary}
+              </div>
+            </div>
+          </section>
+
+          {/* Mac mini M4 Host Metrics Card */}
+          <aside
+            aria-label="Mac mini 主机指标"
+            className="rounded-[1.4cqw] border border-[#3c4940] bg-[#202a24] px-[2.2cqw] py-[1.8cqw] flex flex-col justify-between min-h-0"
+          >
+            <div className="flex items-center justify-between text-[#e4ebdf] text-[2.15cqw] font-semibold">
+              <span className="truncate">{metrics?.hostLabel ?? "Mac mini M4"}</span>
+              <Cpu className="w-[2.4cqw] h-[2.4cqw] text-[#a4b6a9] shrink-0" />
+            </div>
+
+            {/* CPU */}
+            <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.55cqw]">
+              <span className="text-[#c3d0c3] text-[2.05cqw]">CPU</span>
+              <span className="font-mono-tabular font-semibold text-[2.6cqw] text-[#eaf1e7]">
+                {formatPercent(cpuPercent)}
+              </span>
+              <Sparkline values={state.cpuHistory} className="col-span-2 w-full h-[3.2cqw]" />
+            </div>
+
+            {/* Memory */}
+            <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.55cqw]">
+              <span className="text-[#c3d0c3] text-[2.05cqw]">内存</span>
+              <span className="font-mono-tabular font-semibold text-[2.45cqw] text-[#eaf1e7]">
+                {memUsedGiB}
+                <small className="text-[1.75cqw] text-[#b9c8b9] font-normal">
+                  {memTotalGiB !== "—" ? ` / ${memTotalGiB} GB` : ""}
+                </small>
+              </span>
+              <div className="col-span-2 h-[0.75cqw] rounded-full bg-[#37453a] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#92b695] transition-[width] duration-300"
+                  style={{ width: `${memBarPct}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Disk */}
+            <div className="grid grid-cols-[1fr_auto] items-center gap-x-[1cqw] gap-y-[0.55cqw]">
+              <span className="text-[#c3d0c3] text-[2.05cqw] truncate">
+                {metrics?.disk.volume ? `磁盘 · ${metrics.disk.volume}` : "磁盘"}
+              </span>
+              <span className="font-mono-tabular font-semibold text-[2.45cqw] text-[#eaf1e7]">
+                {diskUsedGiB}
+                <small className="text-[1.75cqw] text-[#b9c8b9] font-normal">
+                  {diskTotalGiB !== "—" ? ` / ${diskTotalGiB} GB` : ""}
+                </small>
+              </span>
+              <div className="col-span-2 h-[0.75cqw] rounded-full bg-[#37453a] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#92b695] transition-[width] duration-300"
+                  style={{ width: `${diskBarPct}%` }}
+                />
+              </div>
+            </div>
+          </aside>
+        </main>
+
+        {/* Event Highlight Band */}
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-[1.3cqw] px-[1.6cqw] py-[1.15cqw] rounded-[0.5cqw] min-w-0 shrink-0"
+          style={{
+            backgroundColor: "var(--status-soft)",
+            borderLeft: "0.48cqw solid var(--status)",
+          }}
+        >
+          <BandIcon className="w-[2.2cqw] h-[2.2cqw] shrink-0" style={{ color: "var(--status)" }} />
+          <span className="text-[2.1cqw] text-[#e6eee2] leading-snug truncate">{bandText}</span>
         </div>
-        <span className="font-mono-tabular shrink-0">
-          上次观测 {formatTimeWithSeconds(freshness.lastObservedAt)}
-        </span>
-      </footer>
+
+        {/* Footer Health Strip */}
+        <footer className="flex items-center justify-between gap-[1.2cqw] text-[#a7b9ac] text-[1.75cqw] shrink-0">
+          <div className="flex items-center gap-[1.8cqw] min-w-0">
+            <span className="inline-flex items-center gap-[0.75cqw]">
+              <i
+                className={`inline-block w-[0.9cqw] h-[0.9cqw] rounded-full ${
+                  serverOk ? "bg-[#bfdfa1]" : "bg-[#ffb67b]"
+                }`}
+              />
+              {serverOk ? "服务在线" : connected ? "存储降级" : "服务断线"}
+            </span>
+            <span className="inline-flex items-center gap-[0.75cqw]">
+              <i
+                className={`inline-block w-[0.9cqw] h-[0.9cqw] rounded-full ${
+                  watcherOk ? "bg-[#bfdfa1]" : "bg-[#ffb67b]"
+                }`}
+              />
+              {watcherOk ? "采集正常" : freshness.status === "stale" ? "采集过期" : "采集异常"}
+            </span>
+            <span className="inline-flex items-center gap-[0.75cqw]">
+              <i
+                className={`inline-block w-[0.9cqw] h-[0.9cqw] rounded-full ${
+                  health?.notifier.status === "healthy" && notifierUncertain === 0
+                    ? "bg-[#bfdfa1]"
+                    : "bg-[#ffb67b]"
+                }`}
+              />
+              {notifierStatusText}
+            </span>
+          </div>
+          <span className="font-mono-tabular shrink-0">
+            上次观测 {formatTimeWithSeconds(freshness.lastObservedAt)}
+          </span>
+        </footer>
+      </div>
     </div>
   );
 }

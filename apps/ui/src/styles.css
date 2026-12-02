@@ -25,9 +25,21 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Desk 5-inch instrument screen theme (1280x720 16:9 native WOKYIS M5 + 800x480 fluid) */
+/* Desk 5-inch instrument screen theme (1280x720 16:9 native WOKYIS M5) */
+.desk-viewport {
+  background: #171f1c;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .desk-screen {
   container-type: inline-size;
+  width: min(100vw, calc(100dvh * 16 / 9));
+  height: min(100dvh, calc(100vw * 9 / 16));
   background: #171f1c;
   color: #f1f5ed;
   --status: #c7ee99;
