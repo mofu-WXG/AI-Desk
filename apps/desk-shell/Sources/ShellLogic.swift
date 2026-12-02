@@ -1,5 +1,39 @@
 import Foundation
 
+enum DeskRightPanel: String, CaseIterable {
+    case hostMetrics = "host_metrics"
+    case modelUsage = "model_usage"
+}
+
+enum DeskPanelMode: Equatable {
+    case automatic
+    case locked(DeskRightPanel)
+}
+
+enum DeskPanelCommand {
+    case setMode(DeskPanelMode)
+    case next
+
+    var javaScript: String {
+        let action = switch self {
+        case .setMode(.automatic):
+            "control.setAutoRotate(true);"
+        case .setMode(.locked(let panel)):
+            "control.setPanel(\"\(panel.rawValue)\"); control.setAutoRotate(false);"
+        case .next:
+            "control.next();"
+        }
+        return """
+        (() => {
+            const control = window.__aiDeskPanelControl;
+            if (!control) return false;
+            \(action)
+            return true;
+        })()
+        """
+    }
+}
+
 struct LoopbackOrigin: Equatable {
     let host: String
     let port: Int

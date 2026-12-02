@@ -97,4 +97,25 @@ let launchServices = try ShellConfiguration(
 )
 expect(launchServices.kiosk && launchServices.targetURL.absoluteString == ShellConfiguration.defaultURL, "ignores macOS LaunchServices flags")
 
+expect(DeskRightPanel.allCases.map(\.rawValue) == ["host_metrics", "model_usage"], "allows only the two V0.6 panels")
+expect(DeskRightPanel(rawValue: "smart_home") == nil, "rejects unlisted panel IDs")
+expect(DeskRightPanel(rawValue: "host_metrics\"); control.next(); //") == nil, "rejects script fragments as panel IDs")
+
+let panelScripts: [(DeskPanelCommand, String)] = [
+    (.setMode(.automatic), "control.setAutoRotate(true);"),
+    (.setMode(.locked(.hostMetrics)), "control.setPanel(\"host_metrics\"); control.setAutoRotate(false);"),
+    (.setMode(.locked(.modelUsage)), "control.setPanel(\"model_usage\"); control.setAutoRotate(false);"),
+    (.next, "control.next();"),
+]
+for (command, action) in panelScripts {
+    expect(command.javaScript == """
+    (() => {
+        const control = window.__aiDeskPanelControl;
+        if (!control) return false;
+        \(action)
+        return true;
+    })()
+    """, "generates guarded panel command: \(action)")
+}
+
 print("ShellLogic: \(checks) checks passed")
