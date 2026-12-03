@@ -209,12 +209,28 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         wakeResumeTask = nil
         configChangeTask?.cancel()
         configChangeTask = nil
+        turnTask?.cancel()
+        turnTask = nil
+        postSpeechResumeTask?.cancel()
+        postSpeechResumeTask = nil
         stopAudioCapture()
+        speechGeneration &+= 1
+        activeSpeechGeneration = nil
         if synthesizer.isSpeaking {
-            speechGeneration &+= 1
-            activeSpeechGeneration = nil
             synthesizer.stopSpeaking(at: .immediate)
         }
+        liveTranscript = nil
+        let resolution = VoiceStatusResolver.resolveStandby(
+            wakeWordEnabled: wakeWordEnabled,
+            micPermission: micPermission,
+            speechPermission: speechPermission,
+            recognizerAvailable: isRecognizerAvailable,
+            hasInputDevice: inputDeviceName != nil
+        )
+        state = resolution.state
+        reason = resolution.reason
+        onStateChanged?()
+        scheduleStateReport(immediate: true)
     }
 
     func resumeAfterWake() {
@@ -224,13 +240,12 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
             // Allow external USB microphones to re-enumerate after macOS wake.
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled, let self, !self.isShutDown else { return }
-            self.refreshSystemStatus()
-            if self.state != .thinking && self.state != .speaking {
-                self.stopAudioCapture()
-                self.enterStandby(reportImmediately: true)
-            } else {
-                self.reportCurrentStateNow()
-            }
+            self.turnTask?.cancel()
+            self.turnTask = nil
+            self.postSpeechResumeTask?.cancel()
+            self.postSpeechResumeTask = nil
+            self.stopAudioCapture()
+            self.enterStandby(reportImmediately: true)
         }
     }
 
@@ -258,14 +273,21 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
             NSSound.beep()
             return
         }
-        if state == .thinking {
-            return
-        }
-        if state == .listening {
+        if state == .thinking || state == .listening {
             return
         }
         if state == .speaking {
             interruptSpeechWithoutResume()
+            let generation = speechGeneration
+            postSpeechResumeTask = Task { [weak self] in
+                // Wait out speaker acoustic tail before opening microphone capture.
+                try? await Task.sleep(for: .milliseconds(VoiceEndpointTimings.postSpeechEchoGuardMilliseconds))
+                guard !Task.isCancelled, let self, !self.isShutDown else { return }
+                guard self.speechGeneration == generation else { return }
+                NSSound(named: "Tink")?.play()
+                self.enterListening(source: .hotkey, initialRemainder: "", keepExistingSession: false)
+            }
+            return
         }
 
         NSSound(named: "Tink")?.play()
@@ -290,15 +312,12 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         refreshSystemStatus()
 
         if !wakeWordEnabled {
-            if state == .idle || state == .listening || state == .unavailable {
-                stopAudioCapture()
-                liveTranscript = nil
-                enterStandby(reportImmediately: true)
-            } else {
-                // Keep thinking/speaking running; it will settle into muted upon completion.
-                onStateChanged?()
-                scheduleStateReport(immediate: true)
-            }
+            turnTask?.cancel()
+            turnTask = nil
+            interruptSpeechWithoutResume()
+            stopAudioCapture()
+            liveTranscript = nil
+            enterStandby(reportImmediately: true)
         } else {
             if needsPermissionRequest {
                 requestPermissions(startListeningAfterGrant: false)
@@ -362,7 +381,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         if speechRecognizer == nil {
             speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
         }
-        return speechRecognizer?.isAvailable ?? false
+        guard let recognizer = speechRecognizer else { return false }
+        return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
     }
 
     private func refreshSystemStatus() {
@@ -548,6 +568,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         guard state == .thinking else { return }
         switch result {
         case .success(let response):
+            guard response.ok else {
+                liveTranscript = nil
+                enterStandby(reportImmediately: true, transientReason: response.reason ?? "voice_turn_rejected")
+                return
+            }
             if let panelCmd = response.panelCommand?.deskPanelCommand {
                 onPanelCommand?(panelCmd)
             }
@@ -720,7 +745,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
 
     private func startRecognitionSession() -> Bool {
         guard let recognizer = speechRecognizer ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")),
-              recognizer.isAvailable else {
+              recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition else {
             return false
         }
         speechRecognizer = recognizer
@@ -737,9 +763,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
         request.contextualStrings = wakeWords
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        request.requiresOnDeviceRecognition = true
 
         recognitionRequest = request
         recognitionSessionStartedAt = Date()
