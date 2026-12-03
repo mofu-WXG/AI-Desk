@@ -595,7 +595,7 @@ export async function clearVoiceHistory(
   const safeReason = extractSafeReason(body);
   const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
 
-  if (res.ok && body.ok !== false) {
+  if (res.ok && body.ok === true) {
     return {
       ok: true,
       message: rawMessage ?? "已清空多轮对话上下文",
@@ -604,7 +604,9 @@ export async function clearVoiceHistory(
 
   return {
     ok: false,
-    message: rawMessage ?? fallbackVoiceClearMessage(res.status, retryAfterSec),
+    message:
+      rawMessage ??
+      (res.ok ? "服务端返回异常响应，未确认已清空上下文" : fallbackVoiceClearMessage(res.status, retryAfterSec)),
     reason: safeReason ?? (res.ok ? "invalid_response" : `http_${res.status}`),
   };
 }

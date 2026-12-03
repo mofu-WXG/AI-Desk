@@ -1349,6 +1349,14 @@ test("sendVoiceTurn and clearVoiceHistory handle 2xx and non-2xx (401/403/429/50
       assert.equal(res.reason, `http_${status}`);
       assert.match(res.message, expectedPattern);
     }
+    // 8. clearVoiceHistory malformed 2xx responses must never pretend ok: true
+    for (const payload of ["not json", JSON.stringify({}), JSON.stringify({ ok: false })]) {
+      globalThis.fetch = async () =>
+        new Response(payload, { status: 200, headers: { "Content-Type": "application/json" } });
+      const malformedClear = await clearVoiceHistory("admin-tok");
+      assert.equal(malformedClear.ok, false);
+      assert.equal(malformedClear.reason, "invalid_response");
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

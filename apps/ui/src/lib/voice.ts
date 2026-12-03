@@ -164,7 +164,7 @@ export function resolveDeskVoiceCapsule(
     };
   }
 
-  if (voice.state === "listening" && voice.micPermission === "granted") {
+  if (voice.state === "listening" && voice.micPermission === "granted" && voice.speechPermission === "granted") {
     return {
       tone: "listening",
       label: "聆听中",
