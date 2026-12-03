@@ -14,7 +14,7 @@ import type {
   DeskHealthSummary, DeskPanelCommandEvent, DeskSnapshotResponse, EventsPageResponse, HealthResponse,
   HomeActionResponse, HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
   SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
-  VoiceMemoryCategory, VoicePermissionState, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
+  VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
   VoiceTtsVoiceId, VoiceTurnResponse,
 } from "@ai-desk/shared";
 import websocket from "@fastify/websocket";
@@ -53,6 +53,9 @@ const voiceTurnWindowLimit = 6;
 const voiceTtsPath = "/api/v1/voice/tts";
 const voiceTtsWindowMs = 10_000;
 const voiceTtsWindowLimit = 20;
+const voiceRemindersPath = "/api/v1/voice/reminders";
+const voiceReminderWriteWindowMs = 10_000;
+const voiceReminderWriteWindowLimit = 20;
 const allowedHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/;
 const voiceLifecycleStates = new Set<VoiceLifecycleState>([
   "idle", "listening", "thinking", "speaking", "muted", "unavailable",
@@ -86,6 +89,7 @@ export interface ServerOptions {
   voiceFetch?: typeof fetch;
   voiceTimeoutMs?: number;
   voiceTtsService?: VoiceTtsService;
+  reminderTickMs?: number;
   ttsCacheDir?: string;
 }
 
@@ -204,6 +208,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       ? ensureVoiceBridgeToken(defaultVoiceBridgeTokenPath)
       : randomBytes(32).toString("hex");
   const voiceBridgeDigest = tokenDigest(voiceBridgeToken);
+  const voiceSecrets = [voiceBridgeToken, ...(options.adminToken ? [options.adminToken] : [])];
   let lastNotifyAt = -Infinity;
   let metrics = emptyMetrics;
   let metricsRevision = 0;
@@ -224,6 +229,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let voiceTurnCount = 0;
   let voiceTtsWindowStart = -Infinity;
   let voiceTtsCount = 0;
+  let voiceReminderWriteWindowStart = -Infinity;
+  let voiceReminderWriteCount = 0;
+  let reminderTimer: ReturnType<typeof setInterval> | undefined;
   let voice: VoiceSnapshot = emptyVoiceSnapshot;
   let voiceRevision = 0;
   let detachVoice: (() => void) | undefined;
@@ -271,7 +279,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     fetch: options.voiceFetch,
     timeoutMs: options.voiceTimeoutMs,
     now,
-    extraSecrets: [voiceBridgeToken, ...(options.adminToken ? [options.adminToken] : [])],
+    extraSecrets: voiceSecrets,
     context: {
       getDeskStatus() {
         const checkedAt = now();
@@ -315,6 +323,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       listMemories: (category) => store.listVoiceMemories(category),
       addMemory: (category, content, memorySource) => store.addVoiceMemory(category, content, memorySource),
       forgetMemoriesByQuery: (query) => store.forgetVoiceMemoriesByQuery(query),
+      reminders: store,
       getTtsVoice: () => store.getVoiceTtsVoice(),
       setTtsVoice: (nextVoice) => {
         const saved = store.setVoiceTtsVoice(nextVoice);
@@ -388,17 +397,42 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     if (!bridgeMatch && !adminMatch) return 401;
   }
 
-  function updateVoice(snapshot: VoiceSnapshot) {
+  async function guardVoiceReminderWrite(request: FastifyRequest, reply: FastifyReply) {
+    const denied = voiceWriteAccess(request);
+    if (denied) {
+      return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+    }
+    const checkedAt = now();
+    if (checkedAt - voiceReminderWriteWindowStart >= voiceReminderWriteWindowMs || checkedAt < voiceReminderWriteWindowStart) {
+      voiceReminderWriteWindowStart = checkedAt;
+      voiceReminderWriteCount = 0;
+    }
+    if (voiceReminderWriteCount >= voiceReminderWriteWindowLimit) {
+      const retrySeconds = Math.ceil((voiceReminderWriteWindowStart + voiceReminderWriteWindowMs - checkedAt) / 1_000);
+      return reply.header("Retry-After", String(retrySeconds)).code(429).send({ ok: false, reason: "rate_limited" });
+    }
+    voiceReminderWriteCount++;
+  }
+
+  function updateVoice(snapshot: VoiceSnapshot, force = false) {
     let safe = emptyVoiceSnapshot;
     try {
       safe = safeVoiceSnapshot(snapshot);
     } catch {
       // An invalid voice snapshot must never disturb core desk streaming.
     }
-    if (JSON.stringify(voice) === JSON.stringify(safe)) return;
+    if (!force && JSON.stringify(voice) === JSON.stringify(safe)) return;
     voice = safe;
     voiceRevision++;
     voiceBus.emit("voice", voiceRevision, { kind: "voice", voice });
+  }
+
+  function tickReminders(): void {
+    try {
+      if (store.tickVoiceReminders(now()).changed) voiceEngine.syncMetadata(true);
+    } catch {
+      // Store health records SQLite failures. Try again on the next tick.
+    }
   }
 
   function updateModelUsage(snapshot: ModelUsageSnapshot) {
@@ -475,6 +509,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
     }
     detachVoice = voiceEngine.onUpdate(updateVoice);
+    tickReminders();
+    reminderTimer = setInterval(tickReminders, options.reminderTickMs ?? 1_000);
+    reminderTimer.unref();
     await voiceEngine.refreshCredentials();
     updateVoice(voiceEngine.getSnapshot());
     if (ttsService) {
@@ -489,6 +526,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   });
 
   app.addHook("onClose", async () => {
+    clearInterval(reminderTimer);
     try {
       const stopped = await Promise.allSettled([
         collector.stop(),
@@ -540,6 +578,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
       if (request.routeOptions.url === voiceTtsPath) {
         return reply.code(code).send({ ok: false, reason: "invalid_tts_request" });
+      }
+      if (request.routeOptions.url === voiceRemindersPath) {
+        return reply.code(code).send({ ok: false, reason: "invalid_reminder" });
       }
       return reply.code(code).send({ error: "invalid_request" });
     }
@@ -728,6 +769,50 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         .header("Content-Type", "audio/mpeg")
         .header("X-Voice-Id", resolvedVoice)
         .send(audio);
+    });
+
+    routes.get(voiceRemindersPath, (): VoiceReminderListResponse => {
+      const reminders = store.listVoiceReminders();
+      return {
+        reminders,
+        ringing: reminders.filter((record) => record.status === "ringing"),
+        scheduledCount: reminders.filter((record) => record.status === "scheduled").length,
+      };
+    });
+
+    routes.post<{ Body: unknown }>(voiceRemindersPath, { onRequest: guardVoiceReminderWrite }, (request, reply) => {
+      const result = store.createVoiceReminder(request.body, "console", voiceSecrets);
+      if (!result.ok) return reply.code(400).send(result);
+      voiceEngine.syncMetadata(true);
+      return result;
+    });
+
+    routes.post<{ Params: { id: string } }>(`${voiceRemindersPath}/:id/ack`, {
+      onRequest: guardVoiceReminderWrite,
+    }, (request, reply) => {
+      const { id } = request.params;
+      const wasRinging = store.getVoiceReminderById(id)?.status === "ringing";
+      const record = store.acknowledgeVoiceReminder(id, "console_ack");
+      if (!record) return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
+      if (wasRinging && record.status === "acknowledged") voiceEngine.syncMetadata(true);
+      return { ok: true, record };
+    });
+
+    routes.post(`${voiceRemindersPath}/ack-all`, { onRequest: guardVoiceReminderWrite }, () => {
+      const count = store.acknowledgeAllRingingReminders("console_ack").length;
+      if (count > 0) voiceEngine.syncMetadata(true);
+      return { ok: true, count };
+    });
+
+    routes.delete<{ Params: { id: string } }>(`${voiceRemindersPath}/:id`, {
+      onRequest: guardVoiceReminderWrite,
+    }, (request, reply) => {
+      const { id } = request.params;
+      if (!store.deleteOrCancelVoiceReminder(id, "console_cancel")) {
+        return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
+      }
+      voiceEngine.syncMetadata(true);
+      return { ok: true, id };
     });
 
     routes.get<{ Querystring: { category?: string } }>("/api/v1/voice/memories", (request, reply) => {

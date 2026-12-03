@@ -8,7 +8,7 @@ import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
   SmartHomeDevice, SmartHomeSnapshot, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
-  VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnRecord,
+  VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 
 const digest = /^[0-9a-f]{64}$/;
@@ -325,8 +325,51 @@ const voicePanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", 
 const voiceToolNames = new Set([
   "get_desk_status", "get_host_metrics", "get_model_usage", "get_smart_home_status",
   "switch_desk_panel", "control_smart_home", "get_weather", "get_current_time",
-  "remember_memory", "forget_memory", "list_memories", "set_voice_persona", "unknown_tool",
+  "remember_memory", "forget_memory", "list_memories", "set_voice_persona",
+  "set_reminder", "list_reminders", "cancel_reminder", "ack_reminder",
 ]);
+
+const voiceSensitivePatterns: readonly RegExp[] = [
+  /(?<![A-Za-z0-9])sk-[A-Za-z0-9]/i,
+  /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]*/i,
+  /(?<![A-Za-z0-9])Bearer\s/i,
+  /https?:\/\/[^/\s]*@/i,
+  /\/Users\//i,
+  /\/etc\//i,
+  /\/private\//i,
+  /\/home\/[^/\s]+\//i,
+  /[A-Za-z]:\\Users\\/i,
+  /webhook/i,
+  /signing[-_ ]?secret/i,
+  /api[-_ ]?key/i,
+  /access[-_ ]?token/i,
+  /refresh[-_ ]?token/i,
+  /private[-_ ]?key/i,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/i,
+  /\b(?:password|passwd|pwd)\s*[:=：]\s*\S+/i,
+  /(?:密码|密钥|令牌)\s*(?:是|为|[:=：])\s*\S+/i,
+  /\btoken\s*[:=：]\s*\S+/i,
+];
+const reminderPathPatterns = [
+  /\bfile:\/\/|[A-Za-z]:[\\/]|\\\\[^\s]+\\/i,
+  /(?:~|\.{1,2})[\\/][\p{L}\p{N}._~-]+/u,
+  /(?<![\p{L}\p{N}_/])\/[\p{L}\p{N}._~-]+/u,
+  /(?<![\w/])\/[\p{L}\p{N}._~-]+\/[\p{L}\p{N}._~-]+/u,
+  /(?<![\w/])[\w.-]+[\\/][\w.-]+\.[a-z][a-z0-9]{0,9}\b/i,
+];
+
+export function isSensitiveVoiceContent(value: string): boolean {
+  return voiceSensitivePatterns.some((pattern) => pattern.test(value));
+}
+
+export function isSensitiveReminderContent(value: string): boolean {
+  return isSensitiveVoiceContent(value) || reminderPathPatterns.some((pattern) => pattern.test(value));
+}
+
+export function redactReminderUtterance(value: string): string {
+  return /闹钟|提醒|叫我/.test(value) && isSensitiveReminderContent(value) ? "[已脱敏]" : value;
+}
+
 const voiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);
 const voiceReasons = new Set([
   "voice_llm_unconfigured", "voice_llm_auth_failed", "voice_llm_error", "voice_llm_invalid_credentials",
@@ -373,6 +416,26 @@ function safeVoiceTurn(turn: VoiceTurnRecord): VoiceTurnRecord[] {
   return [{ id, source: sourceValue, userText, replyText, mode, toolCalls, createdAt, latencyMs }];
 }
 
+function safeVoiceReminderSummary(
+  summary: VoiceReminderSummary | null | undefined,
+  status: "scheduled" | "ringing",
+): VoiceReminderSummary | null {
+  if (!summary || typeof summary !== "object" || summary.status !== status) return null;
+  const { id, kind, label, fireAt, ringCount, maxRepeats, repeatIntervalSec, nextRingAt } = summary;
+  const cleanedLabel = cleanDisplayText(label, Infinity);
+  if (typeof id !== "string" || !homeActionId.test(id) || (kind !== "alarm" && kind !== "reminder")
+    || typeof label !== "string" || !cleanedLabel || [...cleanedLabel].length > 80 || isSensitiveReminderContent(label)
+    || typeof fireAt !== "string" || !isTimestamp(fireAt)
+    || !Number.isSafeInteger(maxRepeats) || maxRepeats < 1 || maxRepeats > 20
+    || !Number.isSafeInteger(repeatIntervalSec) || repeatIntervalSec < 5 || repeatIntervalSec > 120
+    || !Number.isSafeInteger(ringCount) || ringCount < 0 || ringCount > maxRepeats
+    || (status === "scheduled" && (ringCount !== 0 || nextRingAt !== null))
+    || (status === "ringing" && (ringCount === 0 || typeof nextRingAt !== "string" || !isTimestamp(nextRingAt)))) {
+    return null;
+  }
+  return { id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt };
+}
+
 export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
   const inputName = scrubVoiceText(snapshot.inputDeviceName, 64);
   const safeInput = inputName && !/^(\/|~\/|[A-Za-z]:\\)/.test(inputName) ? inputName : null;
@@ -382,6 +445,7 @@ export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
     && Number.isSafeInteger(snapshot.memoryCount) && snapshot.memoryCount >= 0
     ? snapshot.memoryCount
     : undefined;
+  const activeRemindersCount = snapshot.activeRemindersCount;
   return {
     state: voiceLifecycleStates.has(snapshot.state) ? snapshot.state : "idle",
     wakeWordEnabled: snapshot.wakeWordEnabled === true,
@@ -391,11 +455,17 @@ export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
     inputDeviceName: safeInput,
     llmStatus: voiceLlmStatuses.has(snapshot.llmStatus) ? snapshot.llmStatus : "unconfigured",
     llmModel: cleanModelToken(snapshot.llmModel, 128) ?? null,
-    liveTranscript: scrubVoiceText(snapshot.liveTranscript, 200) ?? null,
+    liveTranscript: typeof snapshot.liveTranscript === "string"
+      ? scrubVoiceText(redactReminderUtterance(snapshot.liveTranscript), 200) ?? null
+      : null,
     lastUpdatedAt: metricTime(snapshot.lastUpdatedAt),
     turns: Array.isArray(snapshot.turns) ? snapshot.turns.slice(-20).flatMap(safeVoiceTurn) : [],
     ...(ttsVoice ? { ttsVoice } : {}),
     ...(memoryCount !== undefined ? { memoryCount } : {}),
+    ...(typeof activeRemindersCount === "number" && Number.isSafeInteger(activeRemindersCount)
+      && activeRemindersCount >= 0 && activeRemindersCount <= 50 ? { activeRemindersCount } : {}),
+    ...(snapshot.nextReminder !== undefined ? { nextReminder: safeVoiceReminderSummary(snapshot.nextReminder, "scheduled") } : {}),
+    ...(snapshot.ringingReminder !== undefined ? { ringingReminder: safeVoiceReminderSummary(snapshot.ringingReminder, "ringing") } : {}),
     ...(reason ? { reason } : {}),
   };
 }

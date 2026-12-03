@@ -8,10 +8,11 @@ import { cleanDisplayText, failureReasons, modelBrandEmoji, opaqueId, runKey, sa
 import type {
   ComponentStatusDetail, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
   HomeActionOutcome, RunIdentity, RunState, StoredEvent, VoiceMemoryCategory, VoiceMemoryRecord,
-  VoiceTtsVoiceId, VoiceTurnRecord,
+  VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
-import { isDigest, isTimestamp, safeObservation } from "./safe-data.js";
+import { isDigest, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation } from "./safe-data.js";
+import { parseReminderFireAt } from "./voice-reminders.js";
 
 type Changes = Extract<WatchUpdate, { kind: "changes" }>;
 
@@ -76,6 +77,26 @@ const schema = `
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS voice_reminders (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    fire_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    repeat_interval_sec INTEGER NOT NULL,
+    max_repeats INTEGER NOT NULL,
+    ring_count INTEGER NOT NULL DEFAULT 0,
+    next_ring_at TEXT,
+    last_ring_at TEXT,
+    acknowledged_at TEXT,
+    ack_reason TEXT,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS voice_reminders_fire_at ON voice_reminders (status, fire_at);
+  CREATE INDEX IF NOT EXISTS voice_reminders_next_ring_at ON voice_reminders (status, next_ring_at);
 `;
 
 const eventColumns = `seq, event_key AS eventKey, run_key AS runKey, type, source, project_id AS projectId,
@@ -134,36 +155,34 @@ const homeOutcomeLabels: Record<HomeActionOutcome, string> = {
 const testAccepted = "飞书已受理测试通知";
 const defaultVoiceTtsVoice: VoiceTtsVoiceId = "zh-CN-XiaoxiaoNeural";
 const validMemoryCategories = new Set<VoiceMemoryCategory>(["preference", "fact", "note"]);
-const validMemorySources = new Set<"voice" | "console">(["voice", "console"]);
+const validVoiceSources = new Set<"voice" | "console">(["voice", "console"]);
 const validVoiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);
 const maxVoiceMemories = 100;
 const maxVoiceMemoryLength = 240;
 const voiceMemoryColumns = `id, category, content, source, created_at AS createdAt, updated_at AS updatedAt`;
 
-const sensitiveMemoryPatterns: readonly RegExp[] = [
-  /(?<![A-Za-z0-9])sk-[A-Za-z0-9]/i,
-  /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]*/i,
-  /(?<![A-Za-z0-9])Bearer\s/i,
-  /https?:\/\/[^/\s]*@/i,
-  /\/Users\//i,
-  /\/etc\//i,
-  /\/private\//i,
-  /\/home\/[^/\s]+\//i,
-  /[A-Za-z]:\\Users\\/i,
-  /webhook/i,
-  /signing[-_ ]?secret/i,
-  /api[-_ ]?key/i,
-  /access[-_ ]?token/i,
-  /refresh[-_ ]?token/i,
-  /private[-_ ]?key/i,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/i,
-  /\b(?:password|passwd|pwd)\s*[:=：]\s*\S+/i,
-  /(?:密码|密钥|令牌)\s*(?:是|为|[:=：])\s*\S+/i,
-  /\btoken\s*[:=：]\s*\S+/i,
-];
+const maxActiveReminders = 50;
+const reminderActiveStatuses = "('scheduled', 'ringing')";
+const voiceReminderColumns = `id, kind, label, fire_at AS fireAt, status,
+  repeat_interval_sec AS repeatIntervalSec, max_repeats AS maxRepeats, ring_count AS ringCount,
+  next_ring_at AS nextRingAt, last_ring_at AS lastRingAt, acknowledged_at AS acknowledgedAt,
+  ack_reason AS ackReason, source, created_at AS createdAt, updated_at AS updatedAt`;
 
-function isSensitiveMemoryContent(text: string): boolean {
-  return sensitiveMemoryPatterns.some((pattern) => pattern.test(text));
+function reminderSummary(record: VoiceReminderRecord | undefined): VoiceReminderSummary | null {
+  if (!record) return null;
+  const { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt } = record;
+  return { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt };
+}
+
+function safeReminderReason(reason: string, fallback: string): string {
+  return typeof reason === "string" && /^[a-z][a-z0-9_]{0,39}$/.test(reason)
+    && !isSensitiveReminderContent(reason) ? reason : fallback;
+}
+
+function reminderInteger(value: unknown, fallback: number, min: number, max: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value)) return NaN;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
 function normalizeMemoryForDedup(text: string): string {
@@ -173,6 +192,10 @@ function normalizeMemoryForDedup(text: string): string {
 export type AddVoiceMemoryResult =
   | { ok: true; record: VoiceMemoryRecord; deduplicated: boolean }
   | { ok: false; reason: string };
+
+type CreateVoiceReminderResult =
+  | { ok: true; record: VoiceReminderRecord }
+  | { ok: false; reason: "invalid_reminder" | "sensitive_reminder_rejected" | "reminder_limit_reached" };
 
 export interface NotifierStoreStatus {
   pendingCount: number;
@@ -690,14 +713,14 @@ export class DeskStore {
     content: string,
     memorySource: "voice" | "console",
   ): AddVoiceMemoryResult {
-    if (!validMemoryCategories.has(category) || !validMemorySources.has(memorySource) || typeof content !== "string") {
+    if (!validMemoryCategories.has(category) || !validVoiceSources.has(memorySource) || typeof content !== "string") {
       return { ok: false, reason: "invalid_memory" };
     }
     const rawCleaned = content.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
     if (!rawCleaned) {
       return { ok: false, reason: "invalid_memory" };
     }
-    if (isSensitiveMemoryContent(rawCleaned)) {
+    if (isSensitiveVoiceContent(rawCleaned)) {
       return { ok: false, reason: "sensitive_memory_rejected" };
     }
     const cleaned = cleanDisplayText(rawCleaned, maxVoiceMemoryLength);
@@ -798,6 +821,182 @@ export class DeskStore {
       `).run(voice, nowIso);
       return voice;
     });
+  }
+
+  createVoiceReminder(
+    input: unknown,
+    sourceOverride?: VoiceReminderRecord["source"],
+    sensitiveValues: readonly string[] = [],
+  ): CreateVoiceReminderResult {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return { ok: false, reason: "invalid_reminder" };
+    }
+    const body = input as Record<string, unknown>;
+    const nowMs = this.#now();
+    const kind = body.kind === undefined ? "reminder" : body.kind;
+    const reminderSource = body.source === undefined ? "console" : body.source;
+    const fireAt = parseReminderFireAt(body.fireAt, body.delaySeconds, nowMs);
+    const repeatIntervalSec = reminderInteger(body.repeatIntervalSec, 15, 5, 120);
+    const maxRepeats = reminderInteger(body.maxRepeats, 10, 1, 20);
+    const label = cleanDisplayText(body.label, Infinity);
+    if ((kind !== "alarm" && kind !== "reminder") || (reminderSource !== "voice" && reminderSource !== "console")
+      || !fireAt || !Number.isFinite(repeatIntervalSec) || !Number.isFinite(maxRepeats) || !label) {
+      return { ok: false, reason: "invalid_reminder" };
+    }
+    if (isSensitiveReminderContent(label)
+      || sensitiveValues.some((value) => value.length >= 4 && label.includes(value))) {
+      return { ok: false, reason: "sensitive_reminder_rejected" };
+    }
+    if ([...label].length > 80) return { ok: false, reason: "invalid_reminder" };
+
+    return this.#write((): CreateVoiceReminderResult => {
+      const { count } = this.#db.prepare<[], { count: number }>(`
+        SELECT COUNT(*) AS count FROM voice_reminders WHERE status IN ${reminderActiveStatuses}
+      `).get()!;
+      if (count >= maxActiveReminders) return { ok: false, reason: "reminder_limit_reached" };
+
+      const nowIso = new Date(nowMs).toISOString();
+      const record: VoiceReminderRecord = {
+        id: randomUUID(), kind, label, fireAt, status: "scheduled", repeatIntervalSec, maxRepeats, ringCount: 0,
+        nextRingAt: null, lastRingAt: null, acknowledgedAt: null, ackReason: null,
+        source: sourceOverride ?? reminderSource, createdAt: nowIso, updatedAt: nowIso,
+      };
+      this.#db.prepare(`
+        INSERT INTO voice_reminders (id, kind, label, fire_at, status, repeat_interval_sec, max_repeats, ring_count,
+          next_ring_at, last_ring_at, acknowledged_at, ack_reason, source, created_at, updated_at)
+        VALUES (@id, @kind, @label, @fireAt, @status, @repeatIntervalSec, @maxRepeats, @ringCount,
+          @nextRingAt, @lastRingAt, @acknowledgedAt, @ackReason, @source, @createdAt, @updatedAt)
+      `).run(record);
+      return { ok: true, record };
+    });
+  }
+
+  listVoiceReminders({ activeOnly = false, historyLimit = 20 }: { activeOnly?: boolean; historyLimit?: number } = {}): VoiceReminderRecord[] {
+    return this.#access(() => this.#db.transaction(() => {
+      const active = this.#db.prepare<[], VoiceReminderRecord>(`
+        SELECT ${voiceReminderColumns} FROM voice_reminders WHERE status IN ${reminderActiveStatuses}
+        ORDER BY CASE status WHEN 'ringing' THEN 0 ELSE 1 END, fire_at ASC, rowid ASC
+      `).all();
+      if (activeOnly || historyLimit === 0) return active;
+      const history = this.#db.prepare<[number], VoiceReminderRecord>(`
+        SELECT ${voiceReminderColumns} FROM voice_reminders WHERE status NOT IN ${reminderActiveStatuses}
+        ORDER BY updated_at DESC, rowid DESC LIMIT ?
+      `).all(Number.isSafeInteger(historyLimit) && historyLimit >= 0 ? historyLimit : 20);
+      return [...active, ...history];
+    }).deferred());
+  }
+
+  getVoiceReminderById(id: string): VoiceReminderRecord | undefined {
+    return this.#access(() => this.#voiceReminderById(id));
+  }
+
+  tickVoiceReminders(nowMs: number, { missedGraceMs = 10 * 60 * 1_000 } = {}) {
+    const nowIso = new Date(nowMs).toISOString();
+    return this.#write(() => {
+      const due = this.#db.prepare<[{ now: string }], VoiceReminderRecord>(`
+        SELECT ${voiceReminderColumns} FROM voice_reminders
+        WHERE (status = 'scheduled' AND fire_at <= @now) OR (status = 'ringing' AND next_ring_at <= @now)
+        ORDER BY fire_at ASC, rowid ASC
+      `).all({ now: nowIso });
+      const newlyRinging: VoiceReminderRecord[] = [];
+      const repeated: VoiceReminderRecord[] = [];
+      const expired: VoiceReminderRecord[] = [];
+      if (!due.length) return { changed: false, newlyRinging, repeated, expired };
+
+      const update = this.#db.prepare(`
+        UPDATE voice_reminders SET status = @status, ring_count = @ringCount, last_ring_at = @lastRingAt,
+          next_ring_at = @nextRingAt, ack_reason = @ackReason, updated_at = @updatedAt WHERE id = @id
+      `);
+      for (const record of due) {
+        const scheduled = record.status === "scheduled";
+        const dueAt = scheduled ? record.fireAt : record.nextRingAt!;
+        const missed = nowMs - Date.parse(dueAt) > missedGraceMs;
+        record.updatedAt = nowIso;
+        if (missed || (!scheduled && record.ringCount >= record.maxRepeats)) {
+          record.status = "expired";
+          record.ackReason = missed ? "missed_offline" : "max_repeats_reached";
+          record.nextRingAt = null;
+          expired.push(record);
+        } else {
+          record.status = "ringing";
+          record.ringCount++;
+          record.lastRingAt = nowIso;
+          record.nextRingAt = new Date(nowMs + record.repeatIntervalSec * 1_000).toISOString();
+          (scheduled ? newlyRinging : repeated).push(record);
+        }
+        update.run(record);
+      }
+      return { changed: true, newlyRinging, repeated, expired };
+    });
+  }
+
+  acknowledgeVoiceReminder(id: string, reason: string, nowMs = this.#now()): VoiceReminderRecord | undefined {
+    const params = { id, at: new Date(nowMs).toISOString(), reason: safeReminderReason(reason, "console_ack") };
+    return this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRecord>(`
+      UPDATE voice_reminders
+      SET status = 'acknowledged', acknowledged_at = @at, ack_reason = @reason, next_ring_at = NULL, updated_at = @at
+      WHERE id = @id AND status = 'ringing' RETURNING ${voiceReminderColumns}
+    `).get(params) ?? this.#voiceReminderById(id));
+  }
+
+  acknowledgeAllRingingReminders(reason: string, nowMs = this.#now()): VoiceReminderRecord[] {
+    const params = { at: new Date(nowMs).toISOString(), reason: safeReminderReason(reason, "console_ack") };
+    return this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRecord>(`
+      UPDATE voice_reminders
+      SET status = 'acknowledged', acknowledged_at = @at, ack_reason = @reason, next_ring_at = NULL, updated_at = @at
+      WHERE status = 'ringing' RETURNING ${voiceReminderColumns}
+    `).all(params));
+  }
+
+  cancelActiveVoiceReminders(
+    filter: { id: string } | { query: string } | { all: true; kind?: VoiceReminderRecord["kind"] },
+  ): number {
+    return this.#write(() => {
+      const active = this.listVoiceReminders({ activeOnly: true });
+      const at = new Date(this.#now()).toISOString();
+      const cancel = this.#db.prepare(`
+        UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = 'voice_cancel', updated_at = ?
+        WHERE id = ?
+      `);
+      const query = "query" in filter ? filter.query.toLowerCase() : undefined;
+      let count = 0;
+      for (const record of active) {
+        if ("id" in filter && record.id !== filter.id) continue;
+        if (query !== undefined && (!query || !record.label.toLowerCase().includes(query))) continue;
+        if ("all" in filter && filter.kind !== undefined && record.kind !== filter.kind) continue;
+        count += cancel.run(at, record.id).changes;
+      }
+      return count;
+    });
+  }
+
+  deleteOrCancelVoiceReminder(
+    id: string, reason = "cancelled", nowMs = this.#now(),
+  ): VoiceReminderRecord | { deleted: true; id: string } | undefined {
+    const at = new Date(nowMs).toISOString();
+    return this.#write(() => {
+      const cancelled = this.#db.prepare<[string, string, string], VoiceReminderRecord>(`
+        UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = ?, updated_at = ?
+        WHERE id = ? AND status IN ${reminderActiveStatuses} RETURNING ${voiceReminderColumns}
+      `).get(safeReminderReason(reason, "cancelled"), at, id);
+      if (cancelled) return cancelled;
+      if (this.#db.prepare("DELETE FROM voice_reminders WHERE id = ?").run(id).changes) return { deleted: true, id };
+    });
+  }
+
+  getVoiceReminderSnapshotSummary() {
+    const active = this.listVoiceReminders({ activeOnly: true });
+    return {
+      activeRemindersCount: active.length,
+      nextReminder: reminderSummary(active.find((record) => record.status === "scheduled")),
+      ringingReminder: reminderSummary(active.find((record) => record.status === "ringing")),
+    };
+  }
+
+  #voiceReminderById(id: string): VoiceReminderRecord | undefined {
+    return this.#db.prepare<[string], VoiceReminderRecord>(`
+      SELECT ${voiceReminderColumns} FROM voice_reminders WHERE id = ?
+    `).get(id);
   }
 
   #offset(includeCursor: false): Pick<OffsetRow, "prunedThrough"> | undefined;

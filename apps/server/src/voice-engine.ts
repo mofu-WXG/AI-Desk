@@ -26,6 +26,8 @@ import type {
   VoiceTurnRequest,
   VoiceTurnResponse,
 } from "@ai-desk/shared";
+import { isSensitiveReminderContent, redactReminderUtterance } from "./safe-data.js";
+import type { DeskStore } from "./store.js";
 import {
   isLoopbackLlmUrl,
   validateVoiceLlmApiKey,
@@ -34,6 +36,7 @@ import {
   VoiceLlmCredentialError,
 } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider, VoiceLlmCredentials } from "./voice-keychain.js";
+import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, parseLocalReminder } from "./voice-reminders.js";
 import { lookupWeather } from "./voice-weather.js";
 
 const maxHistoryTurns = 20;
@@ -72,6 +75,7 @@ const systemPrompt = [
   "涉及实时天气、空气质量或穿衣建议时，必须调用 get_weather 工具（用户未指定城市时可不传 city 参数自动查所在地）；涉及当前日期、星期或时间时调用 get_current_time 工具。",
   "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造数字。",
   "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
+  "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
   "如果工具返回权限拦截、敏感信息拒绝或未配置，请如实、简洁地向用户说明原因。",
 ].join("\n");
@@ -260,9 +264,63 @@ const voiceToolDefinitions = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "set_reminder",
+      description: "设置一次闹钟或提醒。相对时间和绝对时间只传其一。",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["alarm", "reminder"] },
+          label: { type: "string", minLength: 1, maxLength: 80 },
+          delaySeconds: { type: "number", minimum: 3, maximum: 2_592_000 },
+          fireAt: { type: "string", description: "带 +08:00 偏移的 ISO-8601 时间。" },
+          repeatIntervalSec: { type: "integer", minimum: 5, maximum: 120, default: 15 },
+          maxRepeats: { type: "integer", minimum: 1, maximum: 20, default: 10 },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_reminders",
+      description: "列出响铃中和待响的闹钟与提醒，包含北京时间和剩余时长。",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "cancel_reminder",
+      description: "按 id、标题关键词 query 或 all=true 取消活跃提醒。三者只传其一。取消某一类别全部提醒时附加 kind。",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          query: { type: "string" },
+          all: { type: "boolean" },
+          kind: { type: "string", enum: ["alarm", "reminder"] },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "ack_reminder",
+      description: "应答并立即停止所有正在响铃的闹钟与提醒。",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
 ] as const;
 
 type AllowedToolName = (typeof voiceToolDefinitions)[number]["function"]["name"];
+type ReminderToolName = Extract<AllowedToolName, "set_reminder" | "list_reminders" | "cancel_reminder" | "ack_reminder">;
+const reminderMutationTools = new Set<string>(["set_reminder", "cancel_reminder", "ack_reminder"]);
 const allowedToolNames = new Set<string>(voiceToolDefinitions.map((tool) => tool.function.name));
 
 export interface VoiceDeskStatusInput {
@@ -289,6 +347,9 @@ export interface VoiceEngineContext {
   forgetMemoriesByQuery?: (query: string) => VoiceMemoryRecord[];
   getTtsVoice?: () => VoiceTtsVoiceId;
   setTtsVoice?: (voice: VoiceTtsVoiceId) => VoiceTtsVoiceId;
+  reminders?: Pick<DeskStore,
+    "createVoiceReminder" | "listVoiceReminders" | "cancelActiveVoiceReminders"
+    | "acknowledgeAllRingingReminders" | "getVoiceReminderSnapshotSummary">;
 }
 
 export interface VoiceEngineOptions {
@@ -479,7 +540,7 @@ function parseToolArgs(raw: unknown): Record<string, unknown> {
 }
 
 export class VoiceEngine {
-  readonly #events = new EventEmitter<{ update: [VoiceSnapshot] }>();
+  readonly #events = new EventEmitter<{ update: [VoiceSnapshot, boolean] }>();
   readonly #context: VoiceEngineContext;
   readonly #credentialProvider?: VoiceLlmCredentialProvider;
   readonly #fetch: typeof fetch;
@@ -511,7 +572,7 @@ export class VoiceEngine {
     this.#extraSecrets = options.extraSecrets ?? [];
   }
 
-  onUpdate(listener: (snapshot: VoiceSnapshot) => void): () => void {
+  onUpdate(listener: (snapshot: VoiceSnapshot, force: boolean) => void): () => void {
     this.#events.on("update", listener);
     return () => this.#events.off("update", listener);
   }
@@ -538,13 +599,14 @@ export class VoiceEngine {
       })),
       ttsVoice: this.#readTtsVoice(),
       memoryCount: this.#readMemoryCount(),
+      ...this.#readReminderSummary(),
       ...(this.#reason ? { reason: this.#reason } : {}),
     };
   }
 
-  syncMetadata(): VoiceSnapshot {
+  syncMetadata(force = false): VoiceSnapshot {
     this.#lastUpdatedAt = this.#isoNow();
-    return this.#emitUpdate();
+    return this.#emitUpdate(force);
   }
 
   getHealth(): ComponentStatusDetail {
@@ -691,7 +753,7 @@ export class VoiceEngine {
     this.#turnInFlight = true;
     const previousState = this.#state;
     this.#state = "thinking";
-    this.#liveTranscript = userText;
+    this.#liveTranscript = redactReminderUtterance(redactSecrets(userText, this.#extraSecrets));
     this.#lastUpdatedAt = this.#isoNow();
     this.#emitUpdate();
 
@@ -700,7 +762,8 @@ export class VoiceEngine {
     const secretsToRedact: string[] = [...this.#extraSecrets];
 
     try {
-      const creds = await this.refreshCredentials();
+      const localAck = isReminderAcknowledgement(userText) && this.#readReminderSummary()?.ringingReminder;
+      const creds = localAck ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
 
@@ -709,7 +772,7 @@ export class VoiceEngine {
         secretsToRedact.push(creds.baseUrl);
         const llmResult = await this.#runLlmTurn(creds, userText, toolCalls, (cmd) => {
           panelCommand = cmd;
-        });
+        }, secretsToRedact);
         if (llmResult !== null) {
           mode = "llm";
           replyText = llmResult;
@@ -717,14 +780,24 @@ export class VoiceEngine {
       }
 
       if (mode === "local_fallback") {
-        const fallback = await this.#runLocalFallback(userText, toolCalls, (cmd) => {
-          panelCommand = cmd;
-        });
-        replyText = fallback;
+        // A failed completion after a tool round must not replay a committed mutation.
+        const committed = toolCalls.filter((call) => call.ok && reminderMutationTools.has(call.name));
+        replyText = committed.length > 0
+          ? committed.map((call) => call.summary).join("；")
+          : await this.#runLocalFallback(userText, toolCalls, (cmd) => {
+            panelCommand = cmd;
+          }, secretsToRedact);
       }
 
-      const safeReply = cleanDisplayText(redactSecrets(replyText, secretsToRedact), 800) ?? "已处理完成。";
-      const safeUser = cleanDisplayText(redactSecrets(userText, secretsToRedact), 300) ?? "语音指令";
+      const reminderTurn = toolCalls.some((call) => call.name === "list_reminders" || reminderMutationTools.has(call.name));
+      const publicReply = redactSecrets(replyText, secretsToRedact);
+      const safeReply = reminderTurn && isSensitiveReminderContent(publicReply)
+        ? "提醒指令已处理，涉及敏感信息的回复已隐藏。"
+        : cleanDisplayText(publicReply, 800) ?? "已处理完成。";
+      const publicUser = redactSecrets(userText, secretsToRedact);
+      const safeUser = reminderTurn && isSensitiveReminderContent(publicUser)
+        ? "[已脱敏]"
+        : cleanDisplayText(redactReminderUtterance(publicUser), 300) ?? "语音指令";
       const speechText = formatSpeechText(safeReply);
       const createdAt = this.#isoNow();
       const latencyMs = Math.max(0, Math.round(this.#now() - startedAt));
@@ -774,6 +847,7 @@ export class VoiceEngine {
     userText: string,
     toolCalls: VoiceToolCallRecord[],
     onPanelCommand: (command: DeskPanelCommandEvent) => void,
+    secrets: readonly string[],
   ): Promise<string | null> {
     let baseUrl: URL;
     try {
@@ -854,7 +928,7 @@ export class VoiceEngine {
           const toolName = typeof call.function?.name === "string" ? call.function.name : "";
           const callId = typeof call.id === "string" && call.id ? call.id : randomUUID();
           const args = parseToolArgs(call.function?.arguments);
-          const result = await this.#executeTool(toolName, args, toolCalls, onPanelCommand);
+          const result = await this.#executeTool(toolName, args, toolCalls, onPanelCommand, secrets);
           messages.push({
             role: "tool",
             tool_call_id: callId,
@@ -882,6 +956,7 @@ export class VoiceEngine {
     args: Record<string, unknown>,
     toolCalls: VoiceToolCallRecord[],
     onPanelCommand: (command: DeskPanelCommandEvent) => void,
+    secrets: readonly string[] = this.#extraSecrets,
   ): Promise<Record<string, unknown>> {
     if (!allowedToolNames.has(toolName)) {
       toolCalls.push({ name: "unknown_tool", ok: false, summary: "已拒绝非白名单工具调用" });
@@ -889,6 +964,21 @@ export class VoiceEngine {
     }
 
     switch (toolName as AllowedToolName) {
+      case "set_reminder":
+      case "list_reminders":
+      case "cancel_reminder":
+      case "ack_reminder": {
+        try {
+          const { changed, ...result } = this.#runReminderTool(toolName as ReminderToolName, args, secrets);
+          toolCalls.push({ name: toolName, ok: result.ok, summary: result.summary });
+          if (changed) this.syncMetadata(true);
+          return result;
+        } catch {
+          const summary = "提醒存储暂时不可用";
+          toolCalls.push({ name: toolName, ok: false, summary });
+          return { ok: false, reason: "storage_unavailable", summary };
+        }
+      }
       case "get_desk_status": {
         const status = this.#buildDeskStatusPayload();
         const summary = this.#summarizeDeskStatus(status);
@@ -1139,12 +1229,87 @@ export class VoiceEngine {
     }
   }
 
+  #runReminderTool(
+    tool: ReminderToolName,
+    args: Record<string, unknown>,
+    secrets: readonly string[],
+  ): { ok: boolean; summary: string; changed?: boolean; [key: string]: unknown } {
+    const reminders = this.#context.reminders;
+    if (!reminders) return { ok: false, reason: "reminders_unavailable", summary: "提醒存储未启用" };
+    switch (tool) {
+      case "set_reminder": {
+        const label = args.label === undefined ? (args.kind === "alarm" ? "闹钟" : "时间提醒") : args.label;
+        const result = reminders.createVoiceReminder({ ...args, label }, "voice", secrets);
+        if (!result.ok) {
+          const messages = {
+            invalid_reminder: "提醒的标题、时间或重复参数无效",
+            sensitive_reminder_rejected: "标题包含凭据或文件路径，无法保存提醒",
+            reminder_limit_reached: "已有 50 条待响或响铃的提醒，请先取消一条",
+          };
+          return { ...result, summary: messages[result.reason] };
+        }
+        const { id, kind, label: savedLabel, fireAt, repeatIntervalSec, maxRepeats } = result.record;
+        const beijingTime = formatBeijingTime(fireAt);
+        const summary = `已设置${kind === "alarm" ? "闹钟" : "提醒"}「${savedLabel}」，北京时间${beijingTime}`;
+        return { ok: true, changed: true, id, kind, label: savedLabel, fireAt, beijingTime, repeatIntervalSec, maxRepeats, summary };
+      }
+      case "list_reminders": {
+        const nowMs = this.#now();
+        const active = reminders.listVoiceReminders({ activeOnly: true });
+        const entries = active.map(({ id, kind, label, status, fireAt }) => ({
+          id, kind, label, status, fireAt, beijingTime: formatBeijingTime(fireAt),
+          remainingSeconds: Math.max(0, Math.ceil((Date.parse(fireAt) - nowMs) / 1_000)),
+          remainingTime: formatRemainingTime(fireAt, nowMs),
+        }));
+        if (!entries.length) return { ok: true, reminders: entries, summary: "目前没有待响或正在响铃的提醒" };
+        const preview = entries.slice(0, 3).map(({ label, status, beijingTime, remainingTime }) => (
+          status === "ringing" ? `「${label}」正在响铃` : `「${label}」在${beijingTime}，还有${remainingTime}`
+        ));
+        return { ok: true, reminders: entries, summary: `共有 ${entries.length} 条提醒，${preview.join("；")}` };
+      }
+      case "cancel_reminder": {
+        const { id, query, all, kind } = args;
+        const selectors = Number(id !== undefined) + Number(query !== undefined) + Number(all === true);
+        const invalid = { ok: false, reason: "invalid_reminder_selector", summary: "请按编号、标题关键词或明确指定取消全部" };
+        if (selectors !== 1 || (all !== undefined && typeof all !== "boolean")
+          || (kind !== undefined && (all !== true || (kind !== "alarm" && kind !== "reminder")))) return invalid;
+        let count: number;
+        if (all === true) {
+          count = reminders.cancelActiveVoiceReminders({ all: true, kind });
+        } else if (typeof id === "string" && id.trim() && id.length <= 64) {
+          count = reminders.cancelActiveVoiceReminders({ id: id.trim() });
+        } else if (typeof query === "string" && query.trim() && query.length <= 160) {
+          count = reminders.cancelActiveVoiceReminders({ query: query.trim() });
+        } else {
+          return invalid;
+        }
+        const summary = count > 0 ? `已取消 ${count} 条提醒` : "没有找到符合条件的待响或响铃提醒";
+        return { ok: true, changed: count > 0, count, summary };
+      }
+      case "ack_reminder": {
+        const count = reminders.acknowledgeAllRingingReminders("voice_ack").length;
+        const summary = count > 0 ? `已停止 ${count} 条响铃提醒` : "当前没有正在响铃的提醒";
+        return { ok: true, changed: count > 0, count, summary };
+      }
+    }
+  }
+
   async #runLocalFallback(
     userText: string,
     toolCalls: VoiceToolCallRecord[],
     onPanelCommand: (command: DeskPanelCommandEvent) => void,
+    secrets: readonly string[],
   ): Promise<string> {
     const text = userText.trim();
+    if (isReminderAcknowledgement(text) && this.#readReminderSummary()?.ringingReminder) {
+      const result = await this.#executeTool("ack_reminder", {}, toolCalls, onPanelCommand);
+      return String(result.summary);
+    }
+    const reminder = parseLocalReminder(text, this.#now());
+    if (reminder) {
+      const result = await this.#executeTool(reminder.tool, reminder.args, toolCalls, onPanelCommand, secrets);
+      return String(result.summary);
+    }
 
     // 1. Panel switching commands
     if (/自动轮播|恢复轮播|取消锁定/.test(text)) {
@@ -1484,9 +1649,18 @@ export class VoiceEngine {
     return this.#readMemories().length;
   }
 
+  #readReminderSummary() {
+    try {
+      return this.#context.reminders?.getVoiceReminderSnapshotSummary();
+    } catch {
+      return undefined;
+    }
+  }
+
   #buildSystemPrompt(): string {
+    const prompt = `${systemPrompt}\n当前北京时间（Asia/Shanghai）为 ${formatBeijingTime(this.#now())}。`;
     const memories = this.#readMemories();
-    if (memories.length === 0) return systemPrompt;
+    if (memories.length === 0) return prompt;
 
     const groups: Array<{ category: VoiceMemoryCategory; label: string; items: string[] }> = [
       { category: "preference", label: "用户偏好与习惯", items: [] },
@@ -1519,7 +1693,7 @@ export class VoiceEngine {
       }
     }
 
-    return block === header ? systemPrompt : `${systemPrompt}${block}`;
+    return block === header ? prompt : `${prompt}${block}`;
   }
 
   #setLlmStatus(status: VoiceLlmStatus, model: string | null, reason?: string): void {
@@ -1537,9 +1711,9 @@ export class VoiceEngine {
     return new Date(this.#now()).toISOString();
   }
 
-  #emitUpdate(): VoiceSnapshot {
+  #emitUpdate(force = false): VoiceSnapshot {
     const snapshot = this.getSnapshot();
-    this.#events.emit("update", snapshot);
+    this.#events.emit("update", snapshot, force);
     return snapshot;
   }
 }
