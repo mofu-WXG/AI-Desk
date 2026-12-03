@@ -7,7 +7,7 @@ import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@
 import { cleanDisplayText, failureReasons, modelBrandEmoji, opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  HomeActionOutcome, RunIdentity, RunState, StoredEvent,
+  HomeActionOutcome, RunIdentity, RunState, StoredEvent, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
 import { isDigest, isTimestamp, safeObservation } from "./safe-data.js";
@@ -477,6 +477,34 @@ export class DeskStore {
       summary: `${homeActionLabels[action]} · ${homeOutcomeLabels[result.outcome]}`,
     }));
     if (event) this.events.emit("event", event);
+  }
+
+  recordVoiceTurnEvent(turn: VoiceTurnRecord): StoredEvent | undefined {
+    const modeLabel = turn.mode === "llm" ? "大模型" : "本地";
+    const userSnippet = cleanDisplayText(turn.userText, 40) ?? "语音指令";
+    const tools = turn.toolCalls
+      .map((call) => call.name)
+      .filter((name) => /^[a-z0-9_]{1,32}$/.test(name))
+      .slice(0, 3);
+    const toolSuffix = tools.length > 0 ? ` · ${tools.join(",")}` : "";
+    const summary = cleanDisplayText(`语音对话（${modeLabel}）：${userSnippet}${toolSuffix}`, 140) ?? "语音对话";
+    const nowIso = new Date(this.#now()).toISOString();
+    const event = this.#write(() => this.#eventInsert()({
+      schemaVersion,
+      eventKey: opaqueId("event", `voice-turn:${turn.id}`),
+      type: "voice.turn",
+      source: "voice-assistant",
+      runKey: null,
+      projectId: null,
+      runId: null,
+      attempt: null,
+      state: null,
+      sourceTime: isTimestamp(turn.createdAt) ? turn.createdAt : nowIso,
+      observedAt: nowIso,
+      summary,
+    }));
+    if (event) this.events.emit("event", event);
+    return event;
   }
 
   readDesk() {

@@ -1,0 +1,614 @@
+import { deepEqual, equal, match, ok, throws } from "node:assert/strict";
+import { readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { createHomeAssistantProvider } from "@ai-desk/ha-client";
+import WebSocket from "ws";
+import { addRun, secretPath } from "../adapters/agent-watcher/test/fixture.mjs";
+import { entity, mockHa, state } from "../adapters/ha-client/test/mock-ha.mjs";
+import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
+import {
+  isLoopbackLlmUrl,
+  validateVoiceLlmApiKey,
+  validateVoiceLlmBaseUrl,
+  validateVoiceLlmModel,
+} from "../dist/voice-keychain.js";
+import { dateAt, json, setup, until } from "./support.mjs";
+
+const adminToken = "synthetic-voice-admin-token";
+const fakeLlmApiKey = "sk-synthetic-voice-key-9876543210abcdef";
+const fakeLlmBaseUrl = "https://api.deepseek.com/v1";
+const componentStatuses = new Set(["healthy", "stale", "offline", "degraded", "unknown"]);
+const safeReasonPattern = /^[a-z0-9_.-]{1,64}$/;
+const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+function watchStream(fixture, app) {
+  const socket = new WebSocket(`ws://127.0.0.1:${app.server.address().port}/api/v1/stream?after=0`);
+  fixture.onClose(() => socket.terminate());
+  const messages = [];
+  socket.on("message", (data) => messages.push(JSON.parse(data)));
+  return messages;
+}
+
+function makeChatResponse(message) {
+  return new Response(JSON.stringify({ choices: [{ message }] }), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+test("voice LLM credential validators allow safe HTTPS/loopback endpoints and block unsafe URLs", () => {
+  for (const validUrl of [
+    "https://api.deepseek.com/v1",
+    "https://api.openai.com/v1",
+    "http://127.0.0.1:11434/v1",
+    "http://localhost:11434/v1",
+    "http://[::1]:11434/v1",
+  ]) {
+    ok(validateVoiceLlmBaseUrl(validUrl) instanceof URL, validUrl);
+  }
+  equal(isLoopbackLlmUrl("http://127.0.0.1:11434/v1"), true);
+  equal(isLoopbackLlmUrl("http://localhost:11434/v1"), true);
+  equal(isLoopbackLlmUrl("https://api.deepseek.com/v1"), false);
+
+  for (const unsafeUrl of [
+    "",
+    "http://api.deepseek.com/v1",
+    "http://192.168.1.10:11434/v1",
+    "http://2130706433:11434/v1",
+    "https://user:pass@api.deepseek.com/v1",
+    "https://@api.deepseek.com/v1",
+    "http://user@127.0.0.1:11434/v1",
+    "https://api.deepseek.com/v1\nX-Injected: 1",
+    "https://api.deepseek.com/v1?key=1",
+    "https://api.deepseek.com/v1#frag",
+    "https://api.deepseek.com:0/v1",
+    "file:///etc/passwd",
+  ]) {
+    throws(() => validateVoiceLlmBaseUrl(unsafeUrl), `should reject ${unsafeUrl}`);
+  }
+
+  equal(validateVoiceLlmModel("deepseek-chat"), true);
+  equal(validateVoiceLlmModel("qwen2.5:14b"), true);
+  equal(validateVoiceLlmModel("openai/gpt-4o-mini"), true);
+  equal(validateVoiceLlmModel(""), false);
+  equal(validateVoiceLlmModel("bad model with spaces"), false);
+  equal(validateVoiceLlmModel("bad\nmodel"), false);
+
+  equal(validateVoiceLlmApiKey(fakeLlmApiKey), true);
+  equal(validateVoiceLlmApiKey(""), false);
+  equal(validateVoiceLlmApiKey("sk-has space"), false);
+  equal(validateVoiceLlmApiKey("sk-has\nnewline"), false);
+});
+
+test("voice bridge token creates 0600 file, reuses across restarts, rejects symlinks, and enforces auth & rate limits", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "nested", "voice-bridge.token");
+  const firstToken = ensureVoiceBridgeToken(tokenPath);
+  match(firstToken, /^[0-9a-f]{64}$/);
+  equal(statSync(tokenPath).mode & 0o777, 0o600);
+  equal(ensureVoiceBridgeToken(tokenPath), firstToken);
+
+  const realTarget = join(fixture.directory, "real-target.txt");
+  writeFileSync(realTarget, `${"a".repeat(64)}\n`);
+  const symlinkPath = join(fixture.directory, "symlink.token");
+  symlinkSync(realTarget, symlinkPath);
+  throws(() => ensureVoiceBridgeToken(symlinkPath));
+
+  let now = Date.now();
+  const app = await fixture.start({
+    adminToken,
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: { async read() { return null; } },
+    now: () => now,
+  });
+  equal(readFileSync(tokenPath, "utf8").trim(), firstToken);
+
+  const postTurn = (headers, payload = { text: "几点了", source: "console" }) => app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers,
+    payload,
+  });
+
+  // Spoofed Origin rejected with 403
+  for (const origin of ["http://evil.example", "https://localhost", "http://127.0.0.1"]) {
+    const res = await postTurn({ origin, authorization: `Bearer ${adminToken}` });
+    equal(res.statusCode, 403);
+    equal(res.json().reason, "origin_rejected");
+  }
+
+  // Missing or wrong bearer rejected with 401
+  equal((await postTurn({})).statusCode, 401);
+  equal((await postTurn({ authorization: "Bearer wrong-token" })).statusCode, 401);
+  equal((await postTurn({ origin: "http://localhost" })).statusCode, 401);
+  // Browser request (with Origin) must use adminToken, NOT voiceBridgeToken
+  equal((await postTurn({ origin: "http://localhost", authorization: `Bearer ${firstToken}` })).statusCode, 401);
+
+  // Native client (no Origin) with voiceBridgeToken succeeds
+  const stateRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/state",
+    headers: { authorization: `Bearer ${firstToken}` },
+    payload: {
+      state: "listening",
+      wakeWordEnabled: true,
+      micPermission: "granted",
+      speechPermission: "granted",
+      inputDeviceName: "UGREEN USB MIC-CM769",
+      liveTranscript: "你好小桌",
+    },
+  });
+  equal(stateRes.statusCode, 200);
+  equal(stateRes.json().voice.state, "listening");
+  equal(stateRes.json().voice.inputDeviceName, "UGREEN USB MIC-CM769");
+
+  const nativeTurn = await postTurn({ authorization: `Bearer ${firstToken}` }, { text: "现在几点了", source: "wake_word" });
+  equal(nativeTurn.statusCode, 200);
+  equal(nativeTurn.json().ok, true);
+
+  // Browser client (matching Origin) with adminToken succeeds
+  const browserTurn = await postTurn(
+    { origin: "http://localhost", authorization: `Bearer ${adminToken}` },
+    { text: "现在几点了", source: "console" },
+  );
+  equal(browserTurn.statusCode, 200);
+
+  // Invalid turn payload rejected with 400
+  const invalidPayload = await postTurn(
+    { authorization: `Bearer ${firstToken}` },
+    { text: "   ", source: "console" },
+  );
+  equal(invalidPayload.statusCode, 400);
+  equal(invalidPayload.json().reason, "invalid_voice_turn");
+
+  // Rate limiting triggers after 6 turns in 10s window
+  for (let i = 0; i < 4; i++) {
+    equal((await postTurn({ authorization: `Bearer ${firstToken}` })).statusCode, 200);
+  }
+  const limited = await postTurn({ authorization: `Bearer ${firstToken}` });
+  equal(limited.statusCode, 429);
+  equal(limited.json().reason, "rate_limited");
+  ok(Number(limited.headers["retry-after"]) >= 1);
+
+  now += 10_000;
+  equal((await postTurn({ authorization: `Bearer ${firstToken}` })).statusCode, 200);
+});
+
+test("mock LLM multi-turn dialogue calls get_desk_status and switch_desk_panel, broadcasts WS, redacts secrets, and clears history", async (t) => {
+  const fixture = setup(t);
+  const when = dateAt(Date.now());
+  addRun(fixture.sourceDb, "voice-active-run", "running", { time: when, startedAt: when });
+
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  const llmRequests = [];
+  let llmCallIndex = 0;
+
+  const mockFetch = async (url, init) => {
+    const parsedBody = JSON.parse(String(init?.body ?? "{}"));
+    llmRequests.push({ url: String(url), headers: init?.headers, redirect: init?.redirect, body: parsedBody });
+    llmCallIndex++;
+    if (llmCallIndex === 1) {
+      return makeChatResponse({
+        content: null,
+        tool_calls: [
+          { id: "call_desk", type: "function", function: { name: "get_desk_status", arguments: "{}" } },
+          {
+            id: "call_panel",
+            type: "function",
+            function: { name: "switch_desk_panel", arguments: JSON.stringify({ mode: "lock", panelId: "model_usage" }) },
+          },
+        ],
+      });
+    }
+    if (llmCallIndex === 2) {
+      // Deliberately try to echo secrets + markdown to verify redaction and speech cleaning.
+      return makeChatResponse({
+        content: `**当前有 1 个活动任务**，已切到\`模型用量\`面板。调试回显：${fakeLlmApiKey} ${fakeLlmBaseUrl} ${bridgeToken} ${secretPath}`,
+      });
+    }
+    return makeChatResponse({ content: "第二轮对话正常收到上下文。" });
+  };
+
+  const app = await fixture.start({
+    adminToken,
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: {
+      async read() {
+        return { apiKey: fakeLlmApiKey, baseUrl: fakeLlmBaseUrl, model: "deepseek-chat" };
+      },
+    },
+    voiceFetch: mockFetch,
+    sourceAppProvider: {
+      start() {},
+      stop() {},
+      getStatus() { return { status: "healthy", lastOkAt: when }; },
+    },
+  });
+
+  await until(() => json(app, "/api/v1/desk"), (d) => d.activeCount === 1);
+  const messages = watchStream(fixture, app);
+  await until(() => messages.find(({ kind }) => kind === "voice"));
+
+  const turnRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text: "查一下研发状态并切到模型用量面板", source: "wake_word" },
+  });
+  equal(turnRes.statusCode, 200);
+  const turnBody = turnRes.json();
+  equal(turnBody.ok, true);
+  equal(turnBody.turn.mode, "llm");
+  deepEqual(turnBody.turn.toolCalls.map((c) => [c.name, c.ok]), [
+    ["get_desk_status", true],
+    ["switch_desk_panel", true],
+  ]);
+  equal(turnBody.panelCommand.mode, "lock");
+  equal(turnBody.panelCommand.panelId, "model_usage");
+  ok(!turnBody.speechText.includes("**"));
+  ok(!turnBody.speechText.includes("`"));
+
+  // Verify LLM request format and that tool payloads sent to LLM contain no raw paths
+  equal(llmRequests.length, 2);
+  equal(llmRequests[0].url, "https://api.deepseek.com/v1/chat/completions");
+  equal(llmRequests[0].redirect, "error");
+  equal(llmRequests[0].headers.Authorization, `Bearer ${fakeLlmApiKey}`);
+  const toolMessages = llmRequests[1].body.messages.filter((m) => m.role === "tool");
+  equal(toolMessages.length, 2);
+  const deskToolResult = JSON.parse(toolMessages[0].content);
+  equal(deskToolResult.t3CodeRunning, true);
+  equal(deskToolResult.activeCount, 1);
+  ok(!JSON.stringify(llmRequests[1].body.messages).includes(secretPath));
+
+  // Verify WS broadcasts panel_command, voice, and voice.turn event
+  const panelMsg = await until(() => messages.find(({ kind }) => kind === "panel_command"));
+  deepEqual(panelMsg.command, turnBody.panelCommand);
+  const voiceEvent = await until(() => messages.find(({ kind, event }) => kind === "event" && event.type === "voice.turn"));
+  equal(voiceEvent.event.source, "voice-assistant");
+  const voiceMsg = await until(() => messages.filter(({ kind }) => kind === "voice").at(-1), (m) => m.voice.turns.length === 1);
+  equal(voiceMsg.voice.turns[0].id, turnBody.turn.id);
+
+  // Verify audit event is persisted in SQLite
+  const db = fixture.reader();
+  const persisted = db.prepare("SELECT type, source, summary FROM events WHERE type = 'voice.turn'").all();
+  equal(persisted.length, 1);
+  equal(persisted[0].source, "voice-assistant");
+
+  // Second turn receives first turn in multi-turn history
+  const secondTurn = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text: "继续刚才的话题", source: "hotkey" },
+  });
+  equal(secondTurn.statusCode, 200);
+  const thirdReqMessages = llmRequests[2].body.messages;
+  ok(thirdReqMessages.some((m) => m.role === "user" && m.content.includes("查一下研发状态")));
+  ok(thirdReqMessages.some((m) => m.role === "assistant" && m.content.includes("当前有 1 个活动任务")));
+
+  // Clear history resets turns and subsequent LLM calls have no prior history
+  const clearRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/clear",
+    headers: { origin: "http://localhost", authorization: `Bearer ${adminToken}` },
+  });
+  equal(clearRes.statusCode, 200);
+  deepEqual(clearRes.json().voice.turns, []);
+  deepEqual((await json(app, "/api/v1/voice")).turns, []);
+
+  // Zero leakage of API Key, Base URL, Bridge Token, or raw path across responses, WS, and SQLite
+  const health = await json(app, "/api/v1/health");
+  const desk = await json(app, "/api/v1/desk");
+  const voiceSnap = await json(app, "/api/v1/voice");
+  const exposed = JSON.stringify([turnBody, messages, persisted, health, desk, voiceSnap]);
+  for (const secret of [fakeLlmApiKey, fakeLlmBaseUrl, bridgeToken, adminToken, secretPath]) {
+    ok(!exposed.includes(secret), `must not leak ${secret}`);
+  }
+});
+
+test("voice control_smart_home enforces server L4 hard block and executes allowed L1 action with audit", async (t) => {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [entity("light.desk", "书桌灯", "light")],
+    states: [state("light.desk", "off", { supported_color_modes: ["brightness"] })],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath,
+    credentialProvider: ha.credentialProvider,
+    readbackIntervalMs: 0,
+  });
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+
+  let step = 0;
+  let observedToolOutputs = [];
+  const mockFetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    step++;
+    if (step === 1) {
+      return makeChatResponse({
+        content: null,
+        tool_calls: [{
+          id: "call_l4",
+          type: "function",
+          function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: "lock.front", action: "turn_on" }) },
+        }],
+      });
+    }
+    if (step === 2) {
+      observedToolOutputs.push(JSON.parse(body.messages.at(-1).content));
+      return makeChatResponse({ content: "门锁属于 L4 禁止操作设备，服务端已拦截。" });
+    }
+    if (step === 3) {
+      return makeChatResponse({
+        content: null,
+        tool_calls: [{
+          id: "call_l1",
+          type: "function",
+          function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: "light.desk", action: "turn_on" }) },
+        }],
+      });
+    }
+    observedToolOutputs.push(JSON.parse(body.messages.at(-1).content));
+    return makeChatResponse({ content: "已经帮你打开书桌灯。" });
+  };
+
+  const app = await fixture.start({
+    adminToken,
+    homeProvider,
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: {
+      async read() { return { apiKey: fakeLlmApiKey, baseUrl: fakeLlmBaseUrl, model: "deepseek-chat" }; },
+    },
+    voiceFetch: mockFetch,
+  });
+  await until(() => json(app, "/api/v1/home"), ({ status }) => status === "healthy");
+
+  // L4 lock device MUST be hard blocked
+  const l4Turn = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text: "把前门门锁打开", source: "wake_word" },
+  });
+  equal(l4Turn.statusCode, 200);
+  equal(observedToolOutputs[0].ok, false);
+  equal(observedToolOutputs[0].permissionLevel, "L4");
+  equal(observedToolOutputs[0].reason, "forbidden_l4_device");
+  equal(ha.posts().length, 0);
+
+  // Allowed L1 light executes via HA and confirms
+  const l1Turn = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text: "打开书桌灯", source: "wake_word" },
+  });
+  equal(l1Turn.statusCode, 200);
+  equal(observedToolOutputs[1].ok, true);
+  equal(observedToolOutputs[1].outcome, "confirmed");
+  equal(observedToolOutputs[1].permissionLevel, "L1");
+  equal(ha.posts().length, 1);
+
+  const db = fixture.reader();
+  const homeAudit = db.prepare("SELECT type, source, summary FROM events WHERE type = 'home.action' ORDER BY seq").all();
+  equal(homeAudit.length, 2);
+  match(homeAudit[0].summary, /已拦截/);
+  match(homeAudit[1].summary, /状态已确认/);
+});
+
+test("unconfigured local fallback handles desk status, host metrics, model usage, panel switching, time, and honest chat; health satisfies self-check without degrading overall", async (t) => {
+  const fixture = setup(t);
+  const when = dateAt(Date.now());
+  addRun(fixture.sourceDb, "fallback-run", "running", { time: when, startedAt: when });
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+
+  const metricsProvider = {
+    start() {},
+    stop() {},
+    getSnapshot() {
+      return {
+        hostLabel: "Mac mini M4",
+        cpu: { percent: 34, sampledAt: when },
+        memory: { usedBytes: 8 * 1024 ** 3, totalBytes: 16 * 1024 ** 3, usedPercent: 50, sampledAt: when },
+        disk: { volume: "数据卷", usedBytes: 100 * 1024 ** 3, totalBytes: 228 * 1024 ** 3, usedPercent: 44, sampledAt: when },
+      };
+    },
+    onUpdate() { return () => {}; },
+  };
+  const modelUsageProvider = {
+    start() {},
+    stop() {},
+    getSnapshot() {
+      return {
+        sampledAt: when,
+        timezone: "Asia/Shanghai",
+        coverage: "complete",
+        cacheObservedAt: when,
+        quotas: [{
+          providerInstanceId: "codex",
+          displayName: "Codex",
+          brand: "codex",
+          status: "ok",
+          observedAt: when,
+          windows: [{
+            id: "primary",
+            label: "5小时窗口",
+            usedPercent: 25,
+            remainingPercent: 75,
+            windowMinutes: 300,
+            resetAt: when,
+            expired: false,
+          }],
+        }],
+        usage: [{
+          provider: "codex",
+          modelId: "gpt-6.2-sol",
+          brand: "codex",
+          todayTokens: 120_000,
+          weekTokens: 1_500_000,
+          todaySessions: 3,
+          weekSessions: 14,
+          weekCostUsd: 4.5,
+          costKind: "estimated",
+        }],
+      };
+    },
+    onUpdate() { return () => {}; },
+  };
+
+  let now = Date.now();
+  const app = await fixture.start({
+    adminToken,
+    metricsProvider,
+    modelUsageProvider,
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: { async read() { return null; } },
+    now: () => now,
+  });
+
+  await until(() => json(app, "/api/v1/desk"), (d) => d.activeCount === 1);
+  const messages = watchStream(fixture, app);
+  await until(() => messages.find(({ kind }) => kind === "voice"));
+
+  const ask = async (text) => {
+    now += 11_000;
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/voice/turn",
+      headers: { authorization: `Bearer ${bridgeToken}` },
+      payload: { text, source: "hotkey" },
+    });
+    equal(res.statusCode, 200);
+    return res.json();
+  };
+
+  const deskTurn = await ask("现在什么状态");
+  equal(deskTurn.turn.mode, "local_fallback");
+  equal(deskTurn.turn.toolCalls[0].name, "get_desk_status");
+  match(deskTurn.replyText, /1 个活动任务/);
+
+  const hostTurn = await ask("CPU 多少");
+  equal(hostTurn.turn.toolCalls[0].name, "get_host_metrics");
+  match(hostTurn.replyText, /34%/);
+
+  const usageTurn = await ask("今天用了多少 token");
+  equal(usageTurn.turn.toolCalls[0].name, "get_model_usage");
+  match(usageTurn.replyText, /120\.0K/);
+  match(usageTurn.replyText, /75%/);
+
+  const nextPanel = await ask("切换面板");
+  equal(nextPanel.panelCommand.mode, "next");
+  const hostPanel = await ask("看 CPU");
+  deepEqual([hostPanel.panelCommand.mode, hostPanel.panelCommand.panelId], ["lock", "host_metrics"]);
+  const homePanel = await ask("看家居");
+  deepEqual([homePanel.panelCommand.mode, homePanel.panelCommand.panelId], ["lock", "smart_home"]);
+  const autoPanel = await ask("自动轮播");
+  equal(autoPanel.panelCommand.mode, "auto");
+
+  const chatTurn = await ask("帮我讲一个编程笑话");
+  equal(chatTurn.turn.mode, "local_fallback");
+  match(chatTurn.replyText, /尚未配置语音对话大模型密钥/);
+  match(chatTurn.replyText, /voice:keychain/);
+
+  // Verify health endpoint complies with deploy/scripts/self-check.sh and keeps overall healthy
+  const health = await until(() => json(app, "/api/v1/health"), (h) => h.status === "healthy");
+  equal(health.status, "healthy");
+  equal(health.components.overall, "healthy");
+  ok(health.components.voice);
+  ok(componentStatuses.has(health.components.voice.status));
+  equal(health.components.voice.status, "unknown");
+  match(health.components.voice.reason, safeReasonPattern);
+  if (health.components.voice.lastOkAt !== null) {
+    match(health.components.voice.lastOkAt, isoPattern);
+  }
+  ok(!/webhook|signing|secret|token|bearer |\/Users\//i.test(JSON.stringify(health)));
+});
+
+test("LLM 401 marks llmStatus auth_failed and degrades voice health without degrading overall health", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  const app = await fixture.start({
+    adminToken,
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: {
+      async read() { return { apiKey: fakeLlmApiKey, baseUrl: fakeLlmBaseUrl, model: "deepseek-chat" }; },
+    },
+    voiceFetch: async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+  });
+
+  const turn = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text: "随便聊聊天", source: "console" },
+  });
+  equal(turn.statusCode, 200);
+  equal(turn.json().turn.mode, "local_fallback");
+  match(turn.json().replyText, /鉴权失败/);
+
+  const voice = await json(app, "/api/v1/voice");
+  equal(voice.llmStatus, "auth_failed");
+
+  const health = await until(() => json(app, "/api/v1/health"), (h) => h.components.overall === "healthy");
+  equal(health.components.overall, "healthy");
+  equal(health.components.voice.status, "degraded");
+  equal(health.components.voice.reason, "voice_llm_auth_failed");
+});
+
+test("loopback Ollama endpoint works without API key and concurrent voice turns return 409 voice_busy", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  let releaseFirst;
+  let capturedHeaders;
+  let capturedUrl;
+
+  const app = await fixture.start({
+    adminToken,
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: {
+      async read() { return { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" }; },
+    },
+    voiceFetch: async (url, init) => {
+      capturedUrl = String(url);
+      capturedHeaders = init?.headers;
+      await new Promise((resolve) => { releaseFirst = resolve; });
+      return makeChatResponse({ content: "本地 Ollama 正常响应。" });
+    },
+  });
+
+  const firstPromise = app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text: "你好小桌", source: "wake_word" },
+  });
+  await until(() => Boolean(releaseFirst));
+
+  const concurrent = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text: "插队一条", source: "hotkey" },
+  });
+  equal(concurrent.statusCode, 409);
+  equal(concurrent.json().reason, "voice_busy");
+
+  releaseFirst();
+  const first = await firstPromise;
+  equal(first.statusCode, 200);
+  equal(first.json().turn.mode, "llm");
+  equal(capturedUrl, "http://127.0.0.1:11434/v1/chat/completions");
+  equal(capturedHeaders.Authorization, undefined);
+});

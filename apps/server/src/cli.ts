@@ -4,6 +4,8 @@ import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startServer } from "./server.js";
+import { defaultVoiceBridgeTokenPath } from "./voice-bridge.js";
+import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 
 const defaultUiDist = fileURLToPath(new URL("../../ui/dist", import.meta.url));
 
@@ -20,6 +22,9 @@ try {
     modelUsageProvider: createT3ModelUsageProvider(),
     homeProvider: createHomeAssistantProvider(),
     sourceAppProvider: createT3CodeAppProvider(),
+    voiceEnabled: true,
+    voiceBridgeTokenPath: process.env.AI_DESK_VOICE_BRIDGE_TOKEN?.trim() || defaultVoiceBridgeTokenPath,
+    voiceLlmCredentialProvider: createMacKeychainVoiceLlmCredentialProvider(),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN,
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });

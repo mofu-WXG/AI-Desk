@@ -1,0 +1,49 @@
+#!/usr/bin/env node
+import { checkVoiceKeychain, deleteVoiceKeychain, setVoiceKeychain } from "./voice-keychain.js";
+
+async function readCredential(): Promise<string> {
+  const data: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    const bytes = Buffer.from(chunk);
+    size += bytes.length;
+    if (size > 8_194) throw new Error("invalid_voice_credential");
+    data.push(bytes);
+  }
+  const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  return decode.decode(Buffer.concat(data, size)).replace(/\r?\n$/, "");
+}
+
+const args = process.argv.slice(2);
+try {
+  const option = args.length === 1 ? args[0] : undefined;
+  switch (option) {
+    case "--status":
+      process.stdout.write(JSON.stringify(await checkVoiceKeychain()) + "\n");
+      break;
+    case "--set-api-key":
+      await setVoiceKeychain("api-key", await readCredential());
+      process.stdout.write("语音大模型 API Key 已写入 macOS Keychain\n");
+      break;
+    case "--set-base-url":
+      await setVoiceKeychain("base-url", await readCredential());
+      process.stdout.write("语音大模型 Base URL 已写入 macOS Keychain\n");
+      break;
+    case "--set-model":
+      await setVoiceKeychain("model", await readCredential());
+      process.stdout.write("语音大模型名称已写入 macOS Keychain\n");
+      break;
+    case "--delete":
+      await deleteVoiceKeychain();
+      process.stdout.write("语音大模型凭据已删除\n");
+      break;
+    default:
+      process.stderr.write(
+        "用法：voice:keychain --status | --set-api-key | --set-base-url | --set-model | --delete（设置时从 stdin 读取）\n",
+      );
+      process.exitCode = 1;
+  }
+} catch {
+  process.stderr.write("语音大模型凭据操作失败\n");
+  process.exitCode = 1;
+}

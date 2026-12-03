@@ -11,6 +11,8 @@ type StatusMessage = Extract<StreamServerMessage, { kind: "health" }>;
 type MetricsMessage = Extract<StreamServerMessage, { kind: "metrics" }>;
 type ModelUsageMessage = Extract<StreamServerMessage, { kind: "model_usage" }>;
 type HomeMessage = Extract<StreamServerMessage, { kind: "home" }>;
+type VoiceMessage = Extract<StreamServerMessage, { kind: "voice" }>;
+type PanelCommandMessage = Extract<StreamServerMessage, { kind: "panel_command" }>;
 
 interface StreamOptions {
   heartbeatMs: number;
@@ -19,6 +21,9 @@ interface StreamOptions {
   metrics: () => { revision: number; message: MetricsMessage };
   modelUsage?: () => { revision: number; message: ModelUsageMessage } | undefined;
   home?: () => { revision: number; message: HomeMessage };
+  voice?: () => { revision: number; message: VoiceMessage } | undefined;
+  onVoiceUpdate?: (listener: (revision: number, message: VoiceMessage) => void) => () => void;
+  onPanelCommand?: (listener: (message: PanelCommandMessage) => void) => () => void;
 }
 
 export async function streamEvents(socket: WebSocket, store: DeskStore, after: number, options: StreamOptions) {
@@ -26,12 +31,20 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   let metricsRevision = -1;
   let modelUsageRevision = -1;
   let homeRevision = -1;
+  let voiceRevision = -1;
   let replaying = true;
   const buffered: StoredEvent[] = [];
+  const bufferedPanelCommands: PanelCommandMessage[] = [];
   let heartbeat: NodeJS.Timeout | undefined;
+  let detachVoice: (() => void) | undefined;
+  let detachPanelCommand: (() => void) | undefined;
 
   function stop() {
     store.events.off("event", receive);
+    detachVoice?.();
+    detachVoice = undefined;
+    detachPanelCommand?.();
+    detachPanelCommand = undefined;
     clearInterval(heartbeat);
   }
 
@@ -79,7 +92,23 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     if (usage && usage.revision !== modelUsageRevision && send(usage.message)) modelUsageRevision = usage.revision;
     const home = options.home?.();
     if (home && home.revision !== homeRevision && send(home.message)) homeRevision = home.revision;
+    const voice = options.voice?.();
+    if (voice && voice.revision !== voiceRevision && send(voice.message)) voiceRevision = voice.revision;
     send(options.health());
+  }
+
+  function receiveVoice(revision: number, message: VoiceMessage) {
+    if (replaying || revision === voiceRevision) return;
+    if (send(message)) voiceRevision = revision;
+  }
+
+  function receivePanelCommand(message: PanelCommandMessage) {
+    if (!replaying) {
+      send(message);
+      return;
+    }
+    if (bufferedPanelCommands.length >= 64) bufferedPanelCommands.shift();
+    bufferedPanelCommands.push(message);
   }
 
   socket.on("error", () => {
@@ -88,6 +117,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   });
   socket.once("close", stop);
   store.events.on("event", receive);
+  detachVoice = options.onVoiceUpdate?.(receiveVoice);
+  detachPanelCommand = options.onPanelCommand?.(receivePanelCommand);
 
   try {
     const replayHead = store.highSequence();
@@ -116,6 +147,10 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     replaying = false;
 
     publishStatus();
+    for (const command of bufferedPanelCommands) {
+      if (!send(command)) return;
+    }
+    bufferedPanelCommands.length = 0;
     if (socket.readyState !== socket.OPEN) return;
     heartbeat = setInterval(() => {
       try {

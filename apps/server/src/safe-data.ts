@@ -3,10 +3,12 @@ import {
   cleanHomeLabel, emptyHomeSnapshot, homeOutcomeMessages, isForbiddenHomeDevice, isHomeEntityId,
   isHomeHvacMode, newHomeActionResponse, safeHomeState,
 } from "@ai-desk/ha-client";
-import { cleanDisplayText, failureReasons, resolveModelBrand, safeSummary, source } from "@ai-desk/shared";
+import { cleanDisplayText, cleanModelToken, failureReasons, resolveModelBrand, safeSummary, source } from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, HomeActionResponse, HostMetricsSnapshot, ModelQuotaWindow, ModelUsageEntry,
-  ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState, SmartHomeDevice, SmartHomeSnapshot,
+  ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HostMetricsSnapshot,
+  ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
+  SmartHomeDevice, SmartHomeSnapshot, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
+  VoiceToolCallRecord, VoiceTriggerSource, VoiceTurnRecord,
 } from "@ai-desk/shared";
 
 const digest = /^[0-9a-f]{64}$/;
@@ -292,4 +294,126 @@ export function safeHomeActionResponse(response: HomeActionResponse): HomeAction
     ...(reason && { reason }),
     ...(device && device.entityId === fallback.entityId && { device }),
   };
+}
+
+export const emptyVoiceSnapshot: VoiceSnapshot = {
+  state: "idle",
+  wakeWordEnabled: false,
+  wakeWord: "你好小桌",
+  micPermission: "not_determined",
+  speechPermission: "not_determined",
+  inputDeviceName: null,
+  llmStatus: "unconfigured",
+  llmModel: null,
+  liveTranscript: null,
+  lastUpdatedAt: null,
+  turns: [],
+};
+
+const voiceLifecycleStates = new Set<VoiceLifecycleState>([
+  "idle", "listening", "thinking", "speaking", "muted", "unavailable",
+]);
+const voicePermissionStates = new Set<VoicePermissionState>([
+  "granted", "denied", "not_determined", "unavailable",
+]);
+const voiceLlmStatuses = new Set<VoiceLlmStatus>([
+  "configured", "unconfigured", "auth_failed", "error",
+]);
+const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console"]);
+const voicePanelIds = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
+const voicePanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
+const voiceToolNames = new Set([
+  "get_desk_status", "get_host_metrics", "get_model_usage", "get_smart_home_status",
+  "switch_desk_panel", "control_smart_home", "unknown_tool",
+]);
+const voiceReasons = new Set([
+  "voice_llm_unconfigured", "voice_llm_auth_failed", "voice_llm_error", "voice_llm_invalid_credentials",
+  "voice_keychain_unavailable", "voice_mic_denied", "voice_speech_denied", "voice_unavailable", "voice_muted",
+]);
+
+function scrubVoiceText(value: unknown, maxLength: number): string | undefined {
+  const cleaned = cleanDisplayText(value, maxLength);
+  if (!cleaned) return;
+  return cleanDisplayText(
+    cleaned
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [已脱敏]")
+      .replace(/(?<=^|[\s"'`（(：:])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g, "[本地路径]"),
+    maxLength,
+  );
+}
+
+function safeVoiceReason(reason: unknown): string | undefined {
+  if (typeof reason === "string" && safeHomeReasonPattern.test(reason) && voiceReasons.has(reason)) {
+    return reason;
+  }
+}
+
+function safeVoiceToolCall(call: VoiceToolCallRecord): VoiceToolCallRecord[] {
+  if (!call || typeof call !== "object") return [];
+  const name = typeof call.name === "string" && voiceToolNames.has(call.name) ? call.name : "unknown_tool";
+  const summary = scrubVoiceText(call.summary, 160);
+  if (!summary) return [];
+  return [{ name, ok: call.ok === true, summary }];
+}
+
+function safeVoiceTurn(turn: VoiceTurnRecord): VoiceTurnRecord[] {
+  if (!turn || typeof turn !== "object") return [];
+  const id = typeof turn.id === "string" && homeActionId.test(turn.id) ? turn.id : undefined;
+  const createdAt = metricTime(turn.createdAt);
+  const userText = scrubVoiceText(turn.userText, 300);
+  const replyText = scrubVoiceText(turn.replyText, 800);
+  const sourceValue = voiceTriggerSources.has(turn.source) ? turn.source : undefined;
+  const mode = turn.mode === "llm" || turn.mode === "local_fallback" ? turn.mode : undefined;
+  if (!id || !createdAt || !userText || !replyText || !sourceValue || !mode) return [];
+  const latencyMs = typeof turn.latencyMs === "number" && Number.isFinite(turn.latencyMs) && turn.latencyMs >= 0
+    ? Math.round(turn.latencyMs) : 0;
+  const toolCalls = Array.isArray(turn.toolCalls) ? turn.toolCalls.slice(0, 12).flatMap(safeVoiceToolCall) : [];
+  return [{ id, source: sourceValue, userText, replyText, mode, toolCalls, createdAt, latencyMs }];
+}
+
+export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
+  const inputName = scrubVoiceText(snapshot.inputDeviceName, 64);
+  const safeInput = inputName && !/^(\/|~\/|[A-Za-z]:\\)/.test(inputName) ? inputName : null;
+  const reason = safeVoiceReason(snapshot.reason);
+  return {
+    state: voiceLifecycleStates.has(snapshot.state) ? snapshot.state : "idle",
+    wakeWordEnabled: snapshot.wakeWordEnabled === true,
+    wakeWord: scrubVoiceText(snapshot.wakeWord, 32) ?? emptyVoiceSnapshot.wakeWord,
+    micPermission: voicePermissionStates.has(snapshot.micPermission) ? snapshot.micPermission : "not_determined",
+    speechPermission: voicePermissionStates.has(snapshot.speechPermission) ? snapshot.speechPermission : "not_determined",
+    inputDeviceName: safeInput,
+    llmStatus: voiceLlmStatuses.has(snapshot.llmStatus) ? snapshot.llmStatus : "unconfigured",
+    llmModel: cleanModelToken(snapshot.llmModel, 128) ?? null,
+    liveTranscript: scrubVoiceText(snapshot.liveTranscript, 200) ?? null,
+    lastUpdatedAt: metricTime(snapshot.lastUpdatedAt),
+    turns: Array.isArray(snapshot.turns) ? snapshot.turns.slice(-20).flatMap(safeVoiceTurn) : [],
+    ...(reason ? { reason } : {}),
+  };
+}
+
+export function safeVoiceHealth(detail: ComponentStatusDetail | undefined): ComponentStatusDetail {
+  const lastOkAt = metricTime(detail?.lastOkAt ?? null);
+  const status = detail?.status;
+  if (status === "healthy") {
+    return { status: "healthy", lastOkAt };
+  }
+  const reason = safeVoiceReason(detail?.reason);
+  if (status === "degraded" || status === "offline" || status === "stale" || status === "unknown") {
+    return { status, lastOkAt, ...(reason ? { reason } : {}) };
+  }
+  return { status: "unknown", lastOkAt, reason: "voice_llm_unconfigured" };
+}
+
+export function safePanelCommand(command: DeskPanelCommandEvent | undefined): DeskPanelCommandEvent | undefined {
+  if (!command || typeof command !== "object") return;
+  const id = typeof command.id === "string" && homeActionId.test(command.id) ? command.id : undefined;
+  const mode = voicePanelModes.has(command.mode) ? command.mode : undefined;
+  const issuedAt = metricTime(command.issuedAt);
+  if (!id || !mode || !issuedAt) return;
+  if (mode === "lock") {
+    const panelId = command.panelId && voicePanelIds.has(command.panelId) ? command.panelId : undefined;
+    if (!panelId) return;
+    return { id, mode, panelId, issuedAt };
+  }
+  return { id, mode, issuedAt };
 }
