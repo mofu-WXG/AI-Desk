@@ -3,6 +3,8 @@ import type {
   VoiceLlmStatus,
   VoiceMemoryCategory,
   VoicePermissionState,
+  VoiceReminderKind,
+  VoiceReminderStatus,
   VoiceSnapshot,
   VoiceTriggerSource,
   VoiceTtsVoiceId,
@@ -132,9 +134,70 @@ export function voiceToolLabel(name: string): string {
       return "读取记忆";
     case "set_voice_persona":
       return "切换音色";
+    case "set_reminder":
+      return "设闹钟/提醒";
+    case "list_reminders":
+      return "查闹钟/提醒";
+    case "cancel_reminder":
+      return "取消提醒";
+    case "ack_reminder":
+      return "关闭响铃";
     default:
       return name.trim() || "未知工具";
   }
+}
+
+export function voiceReminderKindLabel(kind: VoiceReminderKind): string {
+  return kind === "alarm" ? "闹钟" : "提醒";
+}
+
+export function voiceReminderStatusLabel(status: VoiceReminderStatus): string {
+  switch (status) {
+    case "scheduled":
+      return "待响铃";
+    case "ringing":
+      return "响铃中";
+    case "acknowledged":
+      return "已应答";
+    case "expired":
+      return "已超时取消";
+    case "cancelled":
+      return "已取消";
+  }
+}
+
+const reminderClock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const reminderDate = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+export function formatReminderTime(iso: string, includeDate = false): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "—";
+  const time = reminderClock.format(ms);
+  return includeDate ? `${reminderDate.format(ms)} ${time}` : time;
+}
+
+export function formatReminderCountdown(fireAt: string, nowMs: number): string {
+  const fireMs = Date.parse(fireAt);
+  if (!Number.isFinite(fireMs) || !Number.isFinite(nowMs)) return "—";
+  const remainingMs = fireMs - nowMs;
+  if (remainingMs <= 0) return "响铃中";
+  if (remainingMs < 60_000) return `${Math.ceil(remainingMs / 1_000)} 秒后`;
+  if (remainingMs < 3_600_000) return `${Math.ceil(remainingMs / 60_000)} 分钟后`;
+
+  const fireDate = new Date(fireMs).toDateString();
+  const now = new Date(nowMs);
+  if (fireDate === now.toDateString()) return `今天 ${formatReminderTime(fireAt)}`;
+  now.setDate(now.getDate() + 1);
+  if (fireDate === now.toDateString()) return `明天 ${formatReminderTime(fireAt)}`;
+  return formatReminderTime(fireAt, true);
 }
 
 export function voiceStateLabel(state?: VoiceLifecycleState | null): string {

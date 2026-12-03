@@ -395,6 +395,62 @@ test("self-check.sh --skip-http 对缺失源库与缺失构建产物给出 FAIL 
   assert.doesNotMatch(output, /https?:\/\//i);
 });
 
+test("self-check.sh 仅在 shell bundle 存在时检查持久化签名并脱敏", () => {
+  const { repo, dataDir, sourceDb } = makeHealthyFixture();
+  const fakeHome = tempDir("signing-home");
+  const fakeBin = tempDir("signing-bin");
+  const bundle = path.join(repo, "apps", "desk-shell", "dist", "AI Desk.app");
+  const invocationLog = path.join(fakeHome, "codesign-invocations");
+  const codesign = path.join(fakeBin, "codesign");
+  const security = path.join(fakeBin, "security");
+  writeFileSync(security, "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+  writeFileSync(codesign, `#!/bin/bash
+set -eu
+[[ "$#" -eq 3 && "$3" == "$EXPECTED_BUNDLE" ]] || exit 2
+printf '%s\\n' "$1" >> "$CODESIGN_INVOCATIONS"
+if [[ "$1" == "--verify" && "$2" == "--strict" ]]; then
+  [[ "$SIGNATURE_CASE" != "tampered" ]] || { echo "raw-signing-secret" >&2; exit 1; }
+  exit 0
+fi
+[[ "$1" == "-dr" && "$2" == "-" ]] || exit 2
+echo "Executable=/fixture/private/cdhash/AI Desk" >&2
+case "$SIGNATURE_CASE" in
+  adhoc) echo '# designated => cdhash H"fixture-hash"' >&2 ;;
+  persistent|tampered) echo 'designated => identifier "fixture" and certificate leaf = H"fixture-hash"' >&2 ;;
+  unsigned) echo "raw-signing-secret" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+
+  const args = ["--skip-http", "--repo-root", repo, "--data-dir", dataDir, "--source-db", sourceDb];
+  const env = {
+    HOME: fakeHome,
+    PATH: `${fakeBin}:${process.env.PATH}`,
+    EXPECTED_BUNDLE: bundle,
+    CODESIGN_INVOCATIONS: invocationLog,
+  };
+  const withoutBundle = run(SELF_CHECK, args, { ...env, SIGNATURE_CASE: "persistent" });
+  assert.equal(withoutBundle.status, 0, withoutBundle.stderr);
+  assert.doesNotMatch(withoutBundle.stdout, /AI Desk\.app/);
+  assert.equal(existsSync(invocationLog), false);
+  mkdirSync(bundle, { recursive: true });
+
+  for (const [signature, expected, invokesVerify] of [
+    ["persistent", /PASS {2}AI Desk\.app 已启用持久化代码签名（升级不重置麦克风权限）/, true],
+    ["adhoc", /WARN {2}AI Desk\.app 当前为临时签名，建议运行 \.\/apps\/desk-shell\/setup-signing\.sh 固定签名/, false],
+    ["unsigned", /WARN {2}无法验证 AI Desk\.app 代码签名/, false],
+    ["tampered", /WARN {2}无法验证 AI Desk\.app 代码签名/, true],
+  ]) {
+    writeFileSync(invocationLog, "");
+    const result = run(SELF_CHECK, args, { ...env, SIGNATURE_CASE: signature });
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 0, output);
+    assert.match(output, expected);
+    assert.match(output, /FAIL 0/);
+    assert.doesNotMatch(output, /fixture-hash|\/fixture\/private|raw-signing-secret/);
+    assert.equal(readFileSync(invocationLog, "utf8"), invokesVerify ? "-dr\n--verify\n" : "-dr\n");
+  }
+});
+
 test("self-check.sh --skip-http 对宽松权限的数据目录给出 WARN（不升级为 FAIL）", () => {
   const { repo, sourceDb } = makeHealthyFixture();
   const dataDir = path.join(tempDir("data-loose"), "data");

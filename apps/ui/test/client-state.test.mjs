@@ -3,14 +3,22 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
+  ackAllVoiceReminders,
+  ackVoiceReminder,
   clearVoiceHistory,
   createVoiceMemory,
+  createVoiceReminder,
   deleteVoiceMemory,
+  deleteVoiceReminder,
   executeHomeAction,
+  fetchDesk,
   fetchVoiceMemories,
+  fetchVoiceReminders,
   isDeskPanelCommandEvent,
   isSmartHomeSnapshot,
   isVoiceMemoryRecord,
+  isVoiceReminderRecord,
+  isVoiceReminderSummary,
   isVoiceSnapshot,
   parseStreamMessage,
   sendVoiceTurn,
@@ -75,6 +83,8 @@ import {
   sortHomeDevicesForDesk,
 } from "../dist-test/src/lib/smart-home.js";
 import {
+  formatReminderCountdown,
+  formatReminderTime,
   formatVoiceLatency,
   mergeVoiceTurns,
   resolveDeskVoiceCapsule,
@@ -82,6 +92,8 @@ import {
   voiceLlmStatusLabel,
   voiceMemoryCategoryLabel,
   voicePermissionLabel,
+  voiceReminderKindLabel,
+  voiceReminderStatusLabel,
   voiceStateLabel,
   voiceToolLabel,
   voiceTriggerSourceLabel,
@@ -1536,7 +1548,7 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
   );
 });
 
-test("voiceTtsVoiceLabel, voiceMemoryCategoryLabel, and voiceToolLabel map all V1.1-07 labels accurately", () => {
+test("voiceTtsVoiceLabel, voiceMemoryCategoryLabel, and voiceToolLabel map all 16 tools and their labels", () => {
   assert.equal(voiceTtsVoiceLabel("zh-CN-XiaoxiaoNeural"), "晓晓 · 自然女声");
   assert.equal(voiceTtsVoiceLabel("zh-CN-YunxiNeural"), "云希 · 温暖男声");
   assert.equal(voiceTtsVoiceLabel(undefined), "晓晓 · 自然女声");
@@ -1558,9 +1570,217 @@ test("voiceTtsVoiceLabel, voiceMemoryCategoryLabel, and voiceToolLabel map all V
   assert.equal(voiceToolLabel("forget_memory"), "遗忘记忆");
   assert.equal(voiceToolLabel("list_memories"), "读取记忆");
   assert.equal(voiceToolLabel("set_voice_persona"), "切换音色");
+  assert.equal(voiceToolLabel("set_reminder"), "设闹钟/提醒");
+  assert.equal(voiceToolLabel("list_reminders"), "查闹钟/提醒");
+  assert.equal(voiceToolLabel("cancel_reminder"), "取消提醒");
+  assert.equal(voiceToolLabel("ack_reminder"), "关闭响铃");
   assert.equal(voiceToolLabel("custom_tool"), "custom_tool");
   assert.equal(voiceToolLabel("toString"), "toString");
   assert.equal(voiceToolLabel("   "), "未知工具");
+});
+
+const nextVoiceReminder = {
+  id: "reminder/1",
+  kind: "alarm",
+  label: "起床",
+  fireAt: T2,
+  status: "scheduled",
+  ringCount: 0,
+  maxRepeats: 10,
+  repeatIntervalSec: 15,
+  nextRingAt: null,
+};
+const ringingVoiceReminder = {
+  ...nextVoiceReminder,
+  id: "reminder/2",
+  kind: "reminder",
+  label: "喝水",
+  fireAt: T0,
+  status: "ringing",
+  ringCount: 2,
+  nextRingAt: T2,
+};
+const reminderRecordFields = {
+  lastRingAt: null,
+  acknowledgedAt: null,
+  ackReason: null,
+  source: "console",
+  createdAt: T0,
+  updatedAt: T1,
+};
+const scheduledReminderRecord = { ...nextVoiceReminder, ...reminderRecordFields };
+const ringingReminderRecord = { ...ringingVoiceReminder, ...reminderRecordFields, lastRingAt: T1 };
+
+test("voice reminder summaries and records are validated in snapshots and stream messages", async (t) => {
+  assert.equal(isVoiceSnapshot(makeVoiceSnapshot()), true);
+  assert.equal(isVoiceSnapshot(makeVoiceSnapshot({
+    activeRemindersCount: 0, nextReminder: null, ringingReminder: null,
+  })), true);
+  const voice = makeVoiceSnapshot({
+    activeRemindersCount: 2,
+    nextReminder: nextVoiceReminder,
+    ringingReminder: ringingVoiceReminder,
+  });
+  assert.equal(isVoiceSnapshot(voice), true);
+  const event = { kind: "voice", voice };
+  assert.deepEqual(parseStreamMessage(JSON.stringify(event)), event);
+
+  for (const invalid of [-1, 1.5, 51, NaN, Infinity, "2", null]) {
+    assert.equal(isVoiceSnapshot({ ...voice, activeRemindersCount: invalid }), false);
+  }
+  for (const invalid of [
+    {},
+    { ...ringingVoiceReminder, kind: "timer" },
+    { ...ringingVoiceReminder, label: " " },
+    { ...ringingVoiceReminder, label: "响".repeat(81) },
+    { ...ringingVoiceReminder, status: "unknown" },
+    { ...ringingVoiceReminder, fireAt: "tomorrow" },
+    { ...ringingVoiceReminder, fireAt: "2026-02-30T10:00:00Z" },
+    { ...ringingVoiceReminder, nextRingAt: undefined },
+    { ...ringingVoiceReminder, nextRingAt: null },
+    { ...ringingVoiceReminder, ringCount: 11 },
+    { ...ringingVoiceReminder, ringCount: -1 },
+    { ...ringingVoiceReminder, ringCount: 0 },
+    { ...ringingVoiceReminder, maxRepeats: 0 },
+    { ...ringingVoiceReminder, repeatIntervalSec: 15.5 },
+    { ...ringingVoiceReminder, repeatIntervalSec: 121 },
+  ]) {
+    assert.equal(isVoiceReminderSummary(invalid), false);
+    assert.equal(isVoiceSnapshot({ ...voice, ringingReminder: invalid }), false);
+    assert.equal(parseStreamMessage(JSON.stringify({
+      kind: "voice", voice: { ...voice, ringingReminder: invalid },
+    })), null);
+  }
+  assert.equal(isVoiceSnapshot({ ...voice, ringingReminder: nextVoiceReminder }), false);
+  assert.equal(isVoiceSnapshot({ ...voice, nextReminder: ringingVoiceReminder }), false);
+  assert.equal(isVoiceReminderRecord(scheduledReminderRecord), true);
+  assert.equal(isVoiceReminderRecord(ringingReminderRecord), true);
+  assert.equal(isVoiceReminderRecord(nextVoiceReminder), false);
+  assert.equal(isVoiceReminderRecord({ ...scheduledReminderRecord, source: "unknown" }), false);
+  assert.equal(isVoiceReminderRecord({ ...scheduledReminderRecord, lastRingAt: 12 }), false);
+  assert.equal(isVoiceReminderRecord({ ...scheduledReminderRecord, acknowledgedAt: "today" }), false);
+  assert.equal(isVoiceReminderRecord({ ...scheduledReminderRecord, ackReason: 99 }), false);
+  assert.equal(isVoiceReminderRecord({ ...scheduledReminderRecord, createdAt: "yesterday" }), false);
+  assert.equal(isVoiceReminderRecord({ ...scheduledReminderRecord, updatedAt: null }), false);
+
+  const snapshot = makeSnapshot({ voice });
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json(snapshot));
+  assert.deepEqual((await fetchDesk()).voice, voice);
+  fetchMock.mock.mockImplementation(async () => Response.json({
+    ...snapshot,
+    voice: { ...voice, nextReminder: { ...nextVoiceReminder, label: 42 } },
+  }));
+  assert.deepEqual(await fetchDesk(), makeSnapshot());
+});
+
+test("reminder labels, countdown and local calendar formatting", () => {
+  const now = new Date(2026, 11, 1, 22, 45).getTime();
+  const tomorrow = new Date(2026, 11, 2, 7, 0).toISOString();
+  assert.equal(formatReminderTime(tomorrow), "07:00");
+  assert.equal(formatReminderTime(tomorrow, true), "2026/12/02 07:00");
+  assert.equal(formatReminderTime("invalid"), "—");
+  assert.equal(formatReminderCountdown(new Date(now + 45_000).toISOString(), now), "45 秒后");
+  assert.equal(formatReminderCountdown(new Date(now + 12 * 60_000).toISOString(), now), "12 分钟后");
+  assert.equal(formatReminderCountdown(new Date(now + 1).toISOString(), now), "1 秒后");
+  assert.equal(formatReminderCountdown(new Date(now).toISOString(), now), "响铃中");
+  assert.equal(formatReminderCountdown(new Date(now - 1000).toISOString(), now), "响铃中");
+  assert.equal(formatReminderCountdown(tomorrow, now), "明天 07:00");
+  assert.equal(formatReminderCountdown("invalid", now), "—");
+  assert.equal(voiceReminderKindLabel("alarm"), "闹钟");
+  assert.equal(voiceReminderKindLabel("reminder"), "提醒");
+  assert.deepEqual(
+    ["scheduled", "ringing", "acknowledged", "expired", "cancelled"].map(voiceReminderStatusLabel),
+    ["待响铃", "响铃中", "已应答", "已超时取消", "已取消"],
+  );
+});
+
+test("reminder client verifies list and mutations and uses encoded same-origin Bearer requests", async (t) => {
+  const path = "/api/v1/voice/reminders";
+  const list = { reminders: [scheduledReminderRecord, ringingReminderRecord], ringing: [ringingReminderRecord], scheduledCount: 1 };
+  const signal = new AbortController().signal;
+  const fetchMock = t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, path);
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.signal, signal);
+    return Response.json(list);
+  });
+  assert.deepEqual(await fetchVoiceReminders(signal), list);
+  fetchMock.mock.mockImplementation(async () => Response.json({ ...list, ringing: [scheduledReminderRecord] }));
+  await assert.rejects(() => fetchVoiceReminders(), /invalid_response/);
+  fetchMock.mock.mockImplementation(async () => new Response("", { status: 503 }));
+  await assert.rejects(() => fetchVoiceReminders(), /voice_reminders_http_503/);
+
+  const input = { kind: "alarm", label: "起床", delaySeconds: 900, source: "console" };
+  fetchMock.mock.mockImplementation(async (url, init) => {
+    assert.equal(url, path);
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.Authorization, "Bearer admin-tok");
+    assert.equal(init.headers["Content-Type"], "application/json");
+    assert.equal(init.signal, signal);
+    assert.deepEqual(JSON.parse(init.body), input);
+    return Response.json({ ok: true, record: scheduledReminderRecord }, { status: 201 });
+  });
+  assert.deepEqual(await createVoiceReminder("admin-tok", input, signal), {
+    ok: true, record: scheduledReminderRecord,
+  });
+
+  for (const [payload, status] of [
+    ["not json", 200],
+    [JSON.stringify({ ok: false, record: scheduledReminderRecord }), 200],
+    [JSON.stringify({ ok: "true", record: scheduledReminderRecord }), 200],
+    [JSON.stringify({ ok: true }), 200],
+    [JSON.stringify({ ok: true, record: nextVoiceReminder }), 200],
+    [JSON.stringify({ ok: true, record: scheduledReminderRecord }), 503],
+  ]) {
+    fetchMock.mock.mockImplementation(async () => new Response(payload, { status }));
+    const result = await createVoiceReminder("admin-tok", input);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, status === 200 ? "invalid_response" : "http_503");
+  }
+
+  fetchMock.mock.mockImplementation(async (url, init) => {
+    assert.equal(url, `${path}/ack-all`);
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.Authorization, "Bearer admin-tok");
+    assert.equal(init.signal, signal);
+    assert.deepEqual(JSON.parse(init.body), { reason: "console_ack" });
+    return Response.json({ ok: true, count: 2 });
+  });
+  const acked = await ackAllVoiceReminders("admin-tok", "console_ack", signal);
+  assert.deepEqual(acked, { ok: true, count: 2 });
+  for (const [payload, status] of [
+    ["not json", 200],
+    ["null", 200],
+    [JSON.stringify({ ok: false, count: 2 }), 200],
+    [JSON.stringify({ ok: 1, count: 2 }), 200],
+    [JSON.stringify({ ok: true, count: -1 }), 200],
+    [JSON.stringify({ ok: true, count: 0 }), 403],
+  ]) {
+    fetchMock.mock.mockImplementation(async () => new Response(payload, { status }));
+    const result = await ackAllVoiceReminders("admin-tok");
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, status === 200 ? "invalid_response" : "http_403");
+  }
+
+  for (const [call, endpoint, method, payload] of [
+    [ackVoiceReminder, "/reminder%2F1/ack", "POST", "{}"],
+    [deleteVoiceReminder, "/reminder%2F1", "DELETE", undefined],
+  ]) {
+    fetchMock.mock.mockImplementation(async (url, init) => {
+      assert.equal(url, path + endpoint);
+      assert.equal(init.method, method);
+      assert.equal(init.headers.Authorization, "Bearer admin-tok");
+      assert.equal(init.body, payload);
+      return Response.json({ ok: true });
+    });
+    assert.equal((await call("admin-tok", "reminder/1")).ok, true);
+    assert.equal((await call("admin-tok", " ")).reason, "invalid_id");
+  }
+
+  const controller = new AbortController();
+  controller.abort();
+  fetchMock.mock.mockImplementation(async (_url, init) => init.signal.throwIfAborted());
+  await assert.rejects(() => ackAllVoiceReminders("admin-tok", undefined, controller.signal), { name: "AbortError" });
 });
 
 test("fetchVoiceMemories, createVoiceMemory, deleteVoiceMemory, and updateVoiceSettings enforce strict response validation", async () => {

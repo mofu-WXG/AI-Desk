@@ -187,6 +187,20 @@ if [[ -f "$REPO_ROOT/apps/ui/dist/index.html" ]]; then
 else
   fail "缺少前端构建产物 apps/ui/dist/index.html（运行 pnpm build）"
 fi
+app_bundle="$REPO_ROOT/apps/desk-shell/dist/AI Desk.app"
+if [[ -d "$app_bundle" ]]; then
+  requirement=""
+  if signing_output="$(codesign -dr - "$app_bundle" 2>&1)"; then
+    requirement="$(printf '%s\n' "$signing_output" | sed -n 's/^\(# \)\{0,1\}designated => //p')"
+  fi
+  if [[ "$requirement" == *cdhash* ]]; then
+    warn "AI Desk.app 当前为临时签名，建议运行 ./apps/desk-shell/setup-signing.sh 固定签名"
+  elif [[ -n "$requirement" ]] && codesign --verify --strict "$app_bundle" >/dev/null 2>&1; then
+    pass "AI Desk.app 已启用持久化代码签名（升级不重置麦克风权限）"
+  else
+    warn "无法验证 AI Desk.app 代码签名，建议重新构建后再次自检"
+  fi
+fi
 
 # 4. Keychain 配置状态（只查是否存在，绝不读取或打印凭据内容）
 if ! command -v security >/dev/null 2>&1; then
