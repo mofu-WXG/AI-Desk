@@ -158,7 +158,8 @@ const VALID_HOME_INVENTORY_MEASUREMENTS = new Set<unknown>([
 ] satisfies typeof homeInventoryMeasurements);
 const VALID_HOME_INVENTORY_UNITS = new Set<unknown>([
   "", "%", "°C", "°F", "W", "kW", "kWh", "Wh", "V", "A", "mA", "mV", "ppm", "µg/m³", "μg/m³", "hPa", "Pa",
-  "lx", "dB", "s", "min", "h", "L", "m³", "°", "mm", "cm", "m", "km", "g", "kg", "Hz", "kHz", "m/s", "km/h",
+  "lx", "dB", "s", "min", "h", "d", "L", "m³", "°", "mm", "cm", "m", "km", "g", "kg", "Hz", "kHz", "m/s", "km/h",
+  "KiB/s", "pages",
 ] satisfies typeof homeInventoryUnits);
 const VALID_HOME_OUTCOMES = new Set<HomeActionOutcome>([
   "confirmed",
