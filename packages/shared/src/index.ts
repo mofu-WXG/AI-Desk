@@ -246,6 +246,26 @@ export type VoiceLifecycleState = "idle" | "listening" | "thinking" | "speaking"
 export type VoicePermissionState = "granted" | "denied" | "not_determined" | "unavailable";
 export type VoiceTriggerSource = "wake_word" | "hotkey" | "console";
 export type VoiceLlmStatus = "configured" | "unconfigured" | "auth_failed" | "error";
+export type VoiceTtsVoiceId = "zh-CN-XiaoxiaoNeural" | "zh-CN-YunxiNeural";
+export type VoiceMemoryCategory = "preference" | "fact" | "note";
+
+export interface VoiceMemoryRecord {
+  id: string;
+  category: VoiceMemoryCategory;
+  content: string;
+  source: "voice" | "console";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VoiceMemoryCreateRequest {
+  category: VoiceMemoryCategory;
+  content: string;
+}
+
+export interface VoiceSettingsUpdateRequest {
+  ttsVoice: VoiceTtsVoiceId;
+}
 
 export interface VoiceToolCallRecord {
   name: string;
@@ -283,6 +303,8 @@ export interface VoiceSnapshot {
   liveTranscript: string | null;
   lastUpdatedAt: string | null;
   turns: VoiceTurnRecord[];
+  ttsVoice?: VoiceTtsVoiceId;
+  memoryCount?: number;
   reason?: string;
 }
 

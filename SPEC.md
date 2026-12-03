@@ -191,3 +191,13 @@
 - `POST /api/v1/voice/turn`：处理一次语音/控制台对话，执行 LLM 对话或本地降级并写入脱敏 `voice.turn` 审计事件后广播，返回 `{ ok, turn, replyText, speechText, panelCommand? }`；
 - `POST /api/v1/voice/clear`：清空多轮对话上下文；
 - `GET /api/v1/desk` 新增可选 `voice?: VoiceSnapshot`；`GET /api/v1/health` 可选新增 `components.voice`（不拉低核心研发 `overall`）；`WS /api/v1/stream` 新增 `{ kind: "voice", voice }` 与 `{ kind: "panel_command", command }`。
+
+### 9.4 拟人音色（Edge Neural TTS）、零延迟唤醒应答与长期记忆系统（V1.1 体验升级）
+- **免费神经拟人 TTS 与热连接**：
+  - 服务端内置纯 TypeScript `EdgeTtsService`（`Sec-MS-GEC v2` 握手、时钟偏移自动修正、持久化预热 WebSocket 长连接），支持切换 **`zh-CN-XiaoxiaoNeural`（晓晓，默认）** 与 **`zh-CN-YunxiNeural`（云希）**；
+  - `POST /api/v1/voice/tts`（回环 + `voiceWriteAccess` 鉴权）输出 `audio/mpeg` 供 `AI Desk.app` 经 `AVAudioPlayer` 播放，异常/断网时端侧无缝回落 macOS `AVSpeechSynthesizer`；
+  - `GET /api/v1/voice/wake-audio?index=0..2` 返回磁盘预缓存的同音色唤醒短应答（「我在呢」「嗯，请说」「来啦」），端侧唤醒瞬间 **0ms 零延迟播报**，播报前停麦、播报结束 250ms 后开启全新离线识别会话，消除冷启动丢字。
+- **三层个人记忆系统（SQLite 持久化）**：
+  - 在 `desk.sqlite` 增设 `voice_memories` 表（`preference` / `fact` / `note`，最多 100 条，严格拒绝写入密钥/Token/原始路径）与 `voice_settings` 表（持久化 `ttsVoice`）；
+  - 为大模型新增白名单工具：`remember_memory`、`forget_memory`、`list_memories` 与 `set_voice_persona`；每轮对话自动将已保存的长期记忆注入系统提示词；
+  - 暴露 `GET /api/v1/voice/memories`、`POST /api/v1/voice/memories`、`DELETE /api/v1/voice/memories/:id` 与 `POST /api/v1/voice/settings`，在 `/console` 提供可视化音色切换与记忆增删管理。
