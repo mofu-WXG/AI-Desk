@@ -63,7 +63,7 @@ export function parseHomeAreas(value: unknown, accessToken: string): HomeAreas |
 }
 
 function sensorReading(state: unknown, rawUnit: unknown): Measurement | undefined {
-  const unit = homeInventoryUnits.find((allowed) => allowed === rawUnit);
+  const unit = homeInventoryUnits.find((allowed) => allowed === (rawUnit ?? ""));
   if (unit === undefined || typeof state !== "string" || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(state)) return;
   const value = Number(state);
   if (Number.isFinite(value)) return { kind: "reading", value, unit };
@@ -89,6 +89,7 @@ function deviceMeasurements(
       addPercent("humidity", attributes.current_humidity);
       break;
     case "cover": addPercent("position", attributes.current_position); break;
+    case "switch": add("power", attributes.current_power_w, "W"); break;
     case "fan": addPercent("speed", attributes.percentage); break;
     case "humidifier": addPercent("humidity", attributes.current_humidity); break;
     case "media_player": addPercent("volume", attributes.volume_level, 1); break;
