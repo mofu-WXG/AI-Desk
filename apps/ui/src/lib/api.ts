@@ -1,4 +1,6 @@
 import type {
+  DeskPanelCommandEvent,
+  DeskRightPanelId,
   DeskSnapshotResponse,
   EventsPageResponse,
   HealthResponse,
@@ -10,6 +12,15 @@ import type {
   SmartHomeDevice,
   SmartHomeSnapshot,
   StreamServerMessage,
+  VoiceLifecycleState,
+  VoiceLlmStatus,
+  VoicePermissionState,
+  VoiceSnapshot,
+  VoiceToolCallRecord,
+  VoiceTriggerSource,
+  VoiceTurnRecord,
+  VoiceTurnRequest,
+  VoiceTurnResponse,
 } from "@ai-desk/shared";
 
 export interface ApiErrorResult {
@@ -327,6 +338,277 @@ export function buildStreamUrl(after: number): string {
   return `${protocol}//${window.location.host}/api/v1/stream?after=${Math.max(0, Math.floor(after))}`;
 }
 
+const VALID_VOICE_STATES = new Set<VoiceLifecycleState>([
+  "idle",
+  "listening",
+  "thinking",
+  "speaking",
+  "muted",
+  "unavailable",
+]);
+const VALID_VOICE_PERMISSIONS = new Set<VoicePermissionState>([
+  "granted",
+  "denied",
+  "not_determined",
+  "unavailable",
+]);
+const VALID_VOICE_SOURCES = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console"]);
+const VALID_VOICE_LLM_STATUSES = new Set<VoiceLlmStatus>([
+  "configured",
+  "unconfigured",
+  "auth_failed",
+  "error",
+]);
+const VALID_VOICE_TURN_MODES = new Set<VoiceTurnRecord["mode"]>(["llm", "local_fallback"]);
+const VALID_PANEL_COMMAND_MODES = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
+const VALID_PANEL_IDS = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
+
+function isVoiceToolCallRecord(value: unknown): value is VoiceToolCallRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.name === "string" &&
+    obj.name.trim().length > 0 &&
+    typeof obj.ok === "boolean" &&
+    typeof obj.summary === "string"
+  );
+}
+
+function isVoiceTurnRecord(value: unknown): value is VoiceTurnRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.id !== "string" ||
+    obj.id.trim().length === 0 ||
+    typeof obj.source !== "string" ||
+    !VALID_VOICE_SOURCES.has(obj.source as VoiceTriggerSource) ||
+    typeof obj.userText !== "string" ||
+    typeof obj.replyText !== "string" ||
+    typeof obj.mode !== "string" ||
+    !VALID_VOICE_TURN_MODES.has(obj.mode as VoiceTurnRecord["mode"]) ||
+    !Array.isArray(obj.toolCalls) ||
+    !obj.toolCalls.every(isVoiceToolCallRecord) ||
+    typeof obj.createdAt !== "string" ||
+    typeof obj.latencyMs !== "number" ||
+    !Number.isFinite(obj.latencyMs) ||
+    obj.latencyMs < 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isVoiceSnapshot(value: unknown): value is VoiceSnapshot {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.state !== "string" || !VALID_VOICE_STATES.has(obj.state as VoiceLifecycleState)) {
+    return false;
+  }
+  if (typeof obj.wakeWordEnabled !== "boolean" || typeof obj.wakeWord !== "string") {
+    return false;
+  }
+  if (
+    typeof obj.micPermission !== "string" ||
+    !VALID_VOICE_PERMISSIONS.has(obj.micPermission as VoicePermissionState) ||
+    typeof obj.speechPermission !== "string" ||
+    !VALID_VOICE_PERMISSIONS.has(obj.speechPermission as VoicePermissionState)
+  ) {
+    return false;
+  }
+  if (!isStringOrNull(obj.inputDeviceName)) return false;
+  if (
+    typeof obj.llmStatus !== "string" ||
+    !VALID_VOICE_LLM_STATUSES.has(obj.llmStatus as VoiceLlmStatus)
+  ) {
+    return false;
+  }
+  if (
+    !isStringOrNull(obj.llmModel) ||
+    !isStringOrNull(obj.liveTranscript) ||
+    !isStringOrNull(obj.lastUpdatedAt)
+  ) {
+    return false;
+  }
+  if (!Array.isArray(obj.turns) || !obj.turns.every(isVoiceTurnRecord)) return false;
+  if (obj.reason !== undefined && typeof obj.reason !== "string") return false;
+  return true;
+}
+
+export function isDeskPanelCommandEvent(value: unknown): value is DeskPanelCommandEvent {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.id !== "string" || obj.id.trim().length === 0) return false;
+  if (
+    typeof obj.mode !== "string" ||
+    !VALID_PANEL_COMMAND_MODES.has(obj.mode as DeskPanelCommandEvent["mode"])
+  ) {
+    return false;
+  }
+  if (
+    obj.panelId !== undefined &&
+    (typeof obj.panelId !== "string" || !VALID_PANEL_IDS.has(obj.panelId as DeskRightPanelId))
+  ) {
+    return false;
+  }
+  if (typeof obj.issuedAt !== "string" || obj.issuedAt.trim().length === 0) return false;
+  return true;
+}
+
+function extractSafeReason(body: Record<string, unknown>): string | undefined {
+  if (typeof body.reason === "string" && /^[a-z0-9_.-]{1,64}$/.test(body.reason)) {
+    return body.reason;
+  }
+  if (typeof body.error === "string" && /^[a-z0-9_.-]{1,64}$/.test(body.error)) {
+    return body.error;
+  }
+  return undefined;
+}
+
+function parseRetryAfterSeconds(res: Response): number | undefined {
+  const retryHeader = res.headers.get("retry-after");
+  const parsed = retryHeader ? Number(retryHeader) : undefined;
+  return parsed !== undefined && Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function fallbackVoiceTurnMessage(status: number, retryAfterSec?: number): string {
+  if (status === 401) return "需要输入正确的本地管理员会话令牌";
+  if (status === 403) return "请求来源未通过同源校验";
+  if (status === 400) return "对话内容无效或为空，请输入后再试";
+  if (status === 429) {
+    return retryAfterSec !== undefined
+      ? `对话请求过于频繁，请 ${retryAfterSec} 秒后再试`
+      : "对话请求过于频繁，请稍后再试";
+  }
+  if (status === 503) return "语音对话服务暂不可用，请稍后重试";
+  return "语音对话请求失败，请稍后重试";
+}
+
+function fallbackVoiceClearMessage(status: number, retryAfterSec?: number): string {
+  if (status === 401) return "需要输入正确的本地管理员会话令牌";
+  if (status === 403) return "请求来源未通过同源校验";
+  if (status === 429) {
+    return retryAfterSec !== undefined
+      ? `操作过于频繁，请 ${retryAfterSec} 秒后再试`
+      : "操作过于频繁，请稍后再试";
+  }
+  if (status === 503) return "语音对话服务暂不可用，请稍后重试";
+  return "清空对话上下文失败，请稍后重试";
+}
+
+export async function sendVoiceTurn(
+  request: VoiceTurnRequest,
+  adminToken: string,
+): Promise<VoiceTurnResponse> {
+  let res: Response;
+  try {
+    res = await fetch("/api/v1/voice/turn", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(request),
+    });
+  } catch {
+    return {
+      ok: false,
+      replyText: "无法连接本机 AI Desk 服务，请检查服务状态",
+      speechText: "",
+      reason: "network_error",
+    };
+  }
+
+  const retryAfterSec = parseRetryAfterSeconds(res);
+  let body: Record<string, unknown> = {};
+  try {
+    const json: unknown = await res.json();
+    if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+      body = json as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to status-based sanitized message below.
+  }
+
+  const safeReason = extractSafeReason(body);
+  const rawReplyText = typeof body.replyText === "string" && body.replyText.trim() ? body.replyText : undefined;
+  const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+
+  if (res.ok) {
+    if (body.ok === true && rawReplyText !== undefined) {
+      return {
+        ok: true,
+        replyText: rawReplyText,
+        speechText: typeof body.speechText === "string" ? body.speechText : rawReplyText,
+        ...(isVoiceTurnRecord(body.turn) ? { turn: body.turn } : {}),
+        ...(isDeskPanelCommandEvent(body.panelCommand) ? { panelCommand: body.panelCommand } : {}),
+        ...(safeReason !== undefined ? { reason: safeReason } : {}),
+      };
+    }
+    return {
+      ok: false,
+      replyText: rawReplyText ?? rawMessage ?? "服务端返回异常响应，请稍后重试",
+      speechText: "",
+      reason: safeReason ?? "invalid_response",
+    };
+  }
+
+  return {
+    ok: false,
+    replyText: rawReplyText ?? rawMessage ?? fallbackVoiceTurnMessage(res.status, retryAfterSec),
+    speechText: typeof body.speechText === "string" ? body.speechText : "",
+    reason: safeReason ?? `http_${res.status}`,
+  };
+}
+
+export async function clearVoiceHistory(
+  adminToken: string,
+): Promise<{ ok: boolean; message: string; reason?: string }> {
+  let res: Response;
+  try {
+    res = await fetch("/api/v1/voice/clear", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify({}),
+    });
+  } catch {
+    return {
+      ok: false,
+      message: "无法连接本机 AI Desk 服务，请检查服务状态",
+      reason: "network_error",
+    };
+  }
+
+  const retryAfterSec = parseRetryAfterSeconds(res);
+  let body: Record<string, unknown> = {};
+  try {
+    const json: unknown = await res.json();
+    if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+      body = json as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to status-based message below.
+  }
+
+  const safeReason = extractSafeReason(body);
+  const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+
+  if (res.ok && body.ok !== false) {
+    return {
+      ok: true,
+      message: rawMessage ?? "已清空多轮对话上下文",
+    };
+  }
+
+  return {
+    ok: false,
+    message: rawMessage ?? fallbackVoiceClearMessage(res.status, retryAfterSec),
+    reason: safeReason ?? (res.ok ? "invalid_response" : `http_${res.status}`),
+  };
+}
+
 export function parseStreamMessage(raw: string): StreamServerMessage | null {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -337,6 +619,8 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "metrics" ||
       kind === "model_usage" ||
       kind === "home" ||
+      kind === "voice" ||
+      kind === "panel_command" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
@@ -352,6 +636,19 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       if (
         kind === "home" &&
         (!("home" in parsed) || !isSmartHomeSnapshot((parsed as { home: unknown }).home))
+      ) {
+        return null;
+      }
+      if (
+        kind === "voice" &&
+        (!("voice" in parsed) || !isVoiceSnapshot((parsed as { voice: unknown }).voice))
+      ) {
+        return null;
+      }
+      if (
+        kind === "panel_command" &&
+        (!("command" in parsed) ||
+          !isDeskPanelCommandEvent((parsed as { command: unknown }).command))
       ) {
         return null;
       }

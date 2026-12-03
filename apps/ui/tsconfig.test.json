@@ -11,6 +11,7 @@
     "src/lib/api.ts",
     "src/lib/format.ts",
     "src/lib/smart-home.ts",
+    "src/lib/voice.ts",
     "src/lib/client-state.ts",
     "src/lib/model-brand.ts",
     "src/lib/panel-deck.ts"

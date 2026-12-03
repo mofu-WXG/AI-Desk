@@ -3,9 +3,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
+  clearVoiceHistory,
   executeHomeAction,
+  isDeskPanelCommandEvent,
   isSmartHomeSnapshot,
+  isVoiceSnapshot,
   parseStreamMessage,
+  sendVoiceTurn,
 } from "../dist-test/src/lib/api.js";
 import {
   DEFAULT_TIMELINE_LIMIT,
@@ -40,6 +44,7 @@ import {
 import {
   DEFAULT_ROTATE_INTERVAL_MS,
   RIGHT_PANELS,
+  applyPanelCommand,
   createInitialPanelDeckState,
   getEnabledPanelIds,
   isValidPanelId,
@@ -64,6 +69,17 @@ import {
   isDeviceUnconfirmed,
   sortHomeDevicesForDesk,
 } from "../dist-test/src/lib/smart-home.js";
+import {
+  formatVoiceLatency,
+  mergeVoiceTurns,
+  resolveDeskVoiceCapsule,
+  resolveDeskVoiceSubtitle,
+  voiceLlmStatusLabel,
+  voicePermissionLabel,
+  voiceStateLabel,
+  voiceTriggerSourceLabel,
+  voiceTurnModeLabel,
+} from "../dist-test/src/lib/voice.js";
 
 const T0 = "2026-12-01T10:00:00.000Z";
 const T1 = "2026-12-01T10:00:10.000Z";
@@ -1051,6 +1067,421 @@ test("resolveSourceAppPresentation maps T3 Code running/stopped/unknown states h
     consoleLabel: "未知",
     lastRunningAt: null,
   });
+});
+
+function makeVoiceTurn(overrides = {}) {
+  return {
+    id: "turn-1",
+    source: "wake_word",
+    userText: "现在有什么任务？",
+    replyText: "当前有 1 个研发任务正在运行。",
+    mode: "llm",
+    toolCalls: [{ name: "get_desk_status", ok: true, summary: "活动任务 1" }],
+    createdAt: T1,
+    latencyMs: 420,
+    ...overrides,
+  };
+}
+
+function makeVoiceSnapshot(overrides = {}) {
+  return {
+    state: "idle",
+    wakeWordEnabled: true,
+    wakeWord: "你好小桌",
+    micPermission: "granted",
+    speechPermission: "granted",
+    inputDeviceName: "UGREEN USB MIC-CM769",
+    llmStatus: "configured",
+    llmModel: "deepseek-chat",
+    liveTranscript: null,
+    lastUpdatedAt: T1,
+    turns: [makeVoiceTurn()],
+    ...overrides,
+  };
+}
+
+test("parseStreamMessage validates voice and panel_command messages, and applyStreamMessage preserves seq and disconnect freeze", () => {
+  const validVoice = makeVoiceSnapshot();
+  const parsedVoice = parseStreamMessage(JSON.stringify({ kind: "voice", voice: validVoice }));
+  assert.ok(parsedVoice && parsedVoice.kind === "voice");
+  assert.equal(parsedVoice.voice.inputDeviceName, "UGREEN USB MIC-CM769");
+  assert.equal(isVoiceSnapshot(validVoice), true);
+
+  const validCommand = {
+    id: "cmd-1",
+    mode: "lock",
+    panelId: "model_usage",
+    issuedAt: T1,
+  };
+  const parsedCmd = parseStreamMessage(
+    JSON.stringify({ kind: "panel_command", command: validCommand }),
+  );
+  assert.ok(parsedCmd && parsedCmd.kind === "panel_command");
+  assert.equal(parsedCmd.command.panelId, "model_usage");
+  assert.equal(isDeskPanelCommandEvent(validCommand), true);
+
+  // Malformed voice & panel_command messages must be rejected
+  assert.equal(parseStreamMessage(JSON.stringify({ kind: "voice" })), null);
+  assert.equal(parseStreamMessage(JSON.stringify({ kind: "voice", voice: null })), null);
+  assert.equal(
+    parseStreamMessage(JSON.stringify({ kind: "voice", voice: { ...validVoice, state: "bogus" } })),
+    null,
+  );
+  assert.equal(
+    parseStreamMessage(
+      JSON.stringify({ kind: "voice", voice: { ...validVoice, micPermission: "maybe" } }),
+    ),
+    null,
+  );
+  assert.equal(
+    parseStreamMessage(
+      JSON.stringify({
+        kind: "voice",
+        voice: { ...validVoice, turns: [{ ...makeVoiceTurn(), mode: "magic" }] },
+      }),
+    ),
+    null,
+  );
+  assert.equal(parseStreamMessage(JSON.stringify({ kind: "panel_command" })), null);
+  assert.equal(
+    parseStreamMessage(
+      JSON.stringify({ kind: "panel_command", command: { ...validCommand, id: "" } }),
+    ),
+    null,
+  );
+  assert.equal(
+    parseStreamMessage(
+      JSON.stringify({ kind: "panel_command", command: { ...validCommand, mode: "invalid" } }),
+    ),
+    null,
+  );
+  assert.equal(
+    parseStreamMessage(
+      JSON.stringify({ kind: "panel_command", command: { ...validCommand, panelId: "unknown_panel" } }),
+    ),
+    null,
+  );
+
+  const runningRun = {
+    source: "agent-primary",
+    projectId: P1,
+    runId: R1,
+    attempt: 1,
+    state: "running",
+    sourceTime: T0,
+    observedAt: T1,
+    summary: "AI Desk · 语音测试 · 任务运行中",
+  };
+
+  let state = applyDeskSnapshot(
+    createInitialDeskClientState(),
+    makeSnapshot({
+      seq: 10,
+      runs: [runningRun],
+      focusRun: runningRun,
+      activeCount: 1,
+      visualState: "running",
+      voice: validVoice,
+    }),
+    Date.parse(T1),
+  );
+  state = applyConnectionState(state, "live", null, Date.parse(T1));
+  state = applyConnectionState(state, "disconnected", "ws_closed", Date.parse(T1) + 2_000);
+  const frozenBefore = state.frozenPresentation;
+  const lastSyncBefore = state.lastClientSyncAt;
+  const visualBefore = state.snapshot.visualState;
+
+  const listeningVoice = makeVoiceSnapshot({
+    state: "listening",
+    liveTranscript: "切换到模型用量",
+    lastUpdatedAt: T2,
+  });
+  state = applyStreamMessage(state, { kind: "voice", voice: listeningVoice }, Date.parse(T2));
+  assert.equal(state.snapshot.seq, 10);
+  assert.equal(state.snapshot.visualState, visualBefore);
+  assert.equal(state.lastClientSyncAt, lastSyncBefore);
+  assert.deepEqual(state.frozenPresentation, frozenBefore);
+  assert.equal(state.snapshot.voice?.state, "listening");
+  assert.equal(state.snapshot.voice?.liveTranscript, "切换到模型用量");
+
+  state = applyStreamMessage(
+    state,
+    { kind: "panel_command", command: validCommand },
+    Date.parse(T2) + 500,
+  );
+  assert.equal(state.snapshot.seq, 10);
+  assert.equal(state.snapshot.visualState, visualBefore);
+  assert.equal(state.lastClientSyncAt, lastSyncBefore);
+  assert.deepEqual(state.frozenPresentation, frozenBefore);
+  assert.deepEqual(state.latestPanelCommand, validCommand);
+
+  // Snapshot omitting voice preserves last known voice
+  state = applyDeskSnapshot(state, makeSnapshot({ seq: 11 }), Date.parse(T2) + 1_000);
+  assert.equal(state.snapshot.seq, 11);
+  assert.equal(state.snapshot.voice?.liveTranscript, "切换到模型用量");
+
+  // applyPanelCommand handles lock / next / auto cleanly
+  const enabled = getEnabledPanelIds(RIGHT_PANELS);
+  let deck = createInitialPanelDeckState(enabled);
+  deck = applyPanelCommand(deck, validCommand, enabled);
+  assert.equal(deck.activePanelId, "model_usage");
+  assert.equal(deck.locked, true);
+  assert.equal(deck.autoRotate, false);
+
+  deck = applyPanelCommand(deck, { id: "cmd-2", mode: "next", issuedAt: T2 }, enabled);
+  assert.equal(deck.activePanelId, "smart_home");
+  assert.equal(deck.locked, true);
+
+  deck = applyPanelCommand(deck, { id: "cmd-3", mode: "auto", issuedAt: T2 }, enabled);
+  assert.equal(deck.locked, false);
+  assert.equal(deck.autoRotate, true);
+  assert.equal(deck.activePanelId, "smart_home");
+});
+
+test("sendVoiceTurn and clearVoiceHistory handle 2xx and non-2xx (401/403/429/503) responses safely", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. sendVoiceTurn 200 ok
+    let capturedHeaders = null;
+    let capturedBody = null;
+    const expectedTurn = makeVoiceTurn({
+      id: "turn-console-1",
+      source: "console",
+      userText: "切换到模型用量",
+      replyText: "已为你切换到模型用量与期限面板。",
+      mode: "local_fallback",
+      toolCalls: [{ name: "switch_desk_panel", ok: true, summary: "lock model_usage" }],
+      latencyMs: 35,
+    });
+    const expectedCmd = {
+      id: "cmd-voice-1",
+      mode: "lock",
+      panelId: "model_usage",
+      issuedAt: T1,
+    };
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, "/api/v1/voice/turn");
+      capturedHeaders = init?.headers;
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          turn: expectedTurn,
+          replyText: expectedTurn.replyText,
+          speechText: expectedTurn.replyText,
+          panelCommand: expectedCmd,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const okTurn = await sendVoiceTurn({ text: "切换到模型用量", source: "console" }, "admin-tok");
+    assert.equal(okTurn.ok, true);
+    assert.equal(okTurn.replyText, expectedTurn.replyText);
+    assert.equal(okTurn.turn?.id, "turn-console-1");
+    assert.equal(okTurn.panelCommand?.id, "cmd-voice-1");
+    assert.equal(capturedHeaders.Authorization, "Bearer admin-tok");
+    assert.deepEqual(capturedBody, { text: "切换到模型用量", source: "console" });
+
+    // 2. sendVoiceTurn 401 unauthorized
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    const unauthTurn = await sendVoiceTurn({ text: "hi", source: "console" }, "");
+    assert.equal(unauthTurn.ok, false);
+    assert.equal(unauthTurn.reason, "unauthorized");
+    assert.match(unauthTurn.replyText, /令牌/);
+
+    // 3. sendVoiceTurn 403 origin rejected
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ reason: "origin_not_allowed" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      });
+    const forbiddenTurn = await sendVoiceTurn({ text: "hi", source: "console" }, "admin-tok");
+    assert.equal(forbiddenTurn.ok, false);
+    assert.equal(forbiddenTurn.reason, "origin_not_allowed");
+    assert.match(forbiddenTurn.replyText, /同源/);
+
+    // 4. sendVoiceTurn 429 rate limited with Retry-After
+    globalThis.fetch = async () =>
+      new Response("too many requests", { status: 429, headers: { "Retry-After": "9" } });
+    const throttledTurn = await sendVoiceTurn({ text: "hi", source: "console" }, "admin-tok");
+    assert.equal(throttledTurn.ok, false);
+    assert.equal(throttledTurn.reason, "http_429");
+    assert.match(throttledTurn.replyText, /9/);
+
+    // 5. sendVoiceTurn 503 service unavailable with raw path error sanitized
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: "raw /Users/wxg/secret.key failure" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    const unavailTurn = await sendVoiceTurn({ text: "hi", source: "console" }, "admin-tok");
+    assert.equal(unavailTurn.ok, false);
+    assert.equal(unavailTurn.reason, "http_503");
+    assert.match(unavailTurn.replyText, /暂不可用/);
+
+    // 6. clearVoiceHistory 200 ok
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, "/api/v1/voice/clear");
+      assert.equal(init?.headers?.Authorization, "Bearer admin-tok");
+      return new Response(JSON.stringify({ ok: true, message: "对话上下文已清空" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const clearedOk = await clearVoiceHistory("admin-tok");
+    assert.deepEqual(clearedOk, { ok: true, message: "对话上下文已清空" });
+
+    // 7. clearVoiceHistory 401 / 403 / 429 / 503
+    for (const [status, expectedPattern] of [
+      [401, /令牌/],
+      [403, /同源/],
+      [429, /频繁/],
+      [503, /暂不可用/],
+    ]) {
+      globalThis.fetch = async () => new Response("", { status });
+      const res = await clearVoiceHistory("admin-tok");
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, `http_${status}`);
+      assert.match(res.message, expectedPattern);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("voice.ts labels, honest desk capsule states, live subtitle resolution, and eventTypeLabel work as specified", () => {
+  assert.equal(voiceStateLabel("idle"), "待命监听");
+  assert.equal(voiceStateLabel("listening"), "正在聆听");
+  assert.equal(voiceStateLabel("thinking"), "思考中");
+  assert.equal(voiceStateLabel("speaking"), "正在播报");
+  assert.equal(voiceStateLabel("muted"), "已静音");
+  assert.equal(voiceStateLabel("unavailable"), "未就绪");
+
+  assert.equal(voicePermissionLabel("granted"), "已授权");
+  assert.equal(voicePermissionLabel("denied"), "已拒绝");
+  assert.equal(voicePermissionLabel("not_determined"), "待授权");
+  assert.equal(voicePermissionLabel("unavailable"), "不可用");
+
+  assert.equal(voiceLlmStatusLabel("configured"), "大模型已就绪");
+  assert.equal(voiceLlmStatusLabel("unconfigured"), "未配置 API Key（仅本地指令）");
+  assert.equal(voiceLlmStatusLabel("auth_failed"), "大模型鉴权失败");
+  assert.equal(voiceLlmStatusLabel("error"), "大模型暂不可用");
+
+  assert.equal(voiceTriggerSourceLabel("wake_word"), "唤醒词");
+  assert.equal(voiceTriggerSourceLabel("hotkey"), "快捷键");
+  assert.equal(voiceTriggerSourceLabel("console"), "控制台");
+  assert.equal(voiceTurnModeLabel("llm"), "大模型对话");
+  assert.equal(voiceTurnModeLabel("local_fallback"), "本地指令");
+  assert.equal(formatVoiceLatency(380), "380 ms");
+  assert.equal(formatVoiceLatency(1450), "1.5s");
+  assert.equal(formatVoiceLatency(null), "—");
+  assert.equal(eventTypeLabel("voice.turn"), "语音对话");
+
+  // Desk voice capsule honesty checks
+  assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "idle" }), true), {
+    tone: "idle",
+    label: "小桌待命",
+    micActive: true,
+    pulse: false,
+  });
+  assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "listening" }), true), {
+    tone: "listening",
+    label: "聆听中",
+    micActive: true,
+    pulse: true,
+  });
+  assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "thinking" }), true), {
+    tone: "thinking",
+    label: "思考中",
+    micActive: true,
+    pulse: true,
+  });
+  assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "speaking" }), true), {
+    tone: "speaking",
+    label: "播报中",
+    micActive: true,
+    pulse: false,
+  });
+  assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "muted" }), true), {
+    tone: "muted",
+    label: "已静音",
+    micActive: false,
+    pulse: false,
+  });
+  // Denied mic or wakeWord disabled must NOT pretend to be listening/standby
+  assert.equal(
+    resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "idle", micPermission: "denied" }), true).label,
+    "语音未启用",
+  );
+  assert.equal(
+    resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "idle", wakeWordEnabled: false }), true).label,
+    "语音未启用",
+  );
+  assert.equal(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "idle" }), false).label, "语音未启用");
+
+  // Desk live subtitle bar resolution
+  assert.equal(resolveDeskVoiceSubtitle(makeVoiceSnapshot({ state: "idle" }), true), null);
+  assert.equal(resolveDeskVoiceSubtitle(makeVoiceSnapshot({ state: "muted" }), true), null);
+  assert.deepEqual(
+    resolveDeskVoiceSubtitle(makeVoiceSnapshot({ state: "listening", liveTranscript: null }), true),
+    {
+      state: "listening",
+      tag: "「正在聆听」",
+      text: "请说出您的指令或问题...",
+      allowTwoLines: false,
+    },
+  );
+  assert.deepEqual(
+    resolveDeskVoiceSubtitle(
+      makeVoiceSnapshot({ state: "listening", liveTranscript: "现在有什么任务" }),
+      true,
+    ),
+    {
+      state: "listening",
+      tag: "「正在聆听」",
+      text: "现在有什么任务",
+      allowTwoLines: false,
+    },
+  );
+  assert.deepEqual(
+    resolveDeskVoiceSubtitle(
+      makeVoiceSnapshot({ state: "thinking", liveTranscript: "今天 CPU 怎么样" }),
+      true,
+    ),
+    {
+      state: "thinking",
+      tag: "「思考中」",
+      text: "今天 CPU 怎么样",
+      allowTwoLines: false,
+    },
+  );
+  assert.deepEqual(
+    resolveDeskVoiceSubtitle(makeVoiceSnapshot({ state: "speaking" }), true),
+    {
+      state: "speaking",
+      tag: "「播报中」",
+      text: "当前有 1 个研发任务正在运行。",
+      allowTwoLines: true,
+    },
+  );
+
+  // mergeVoiceTurns deduplicates pending turn and caps at 20
+  const turnA = makeVoiceTurn({ id: "t-a" });
+  const turnB = makeVoiceTurn({ id: "t-b" });
+  assert.deepEqual(
+    mergeVoiceTurns([turnA, turnB], turnA, 20).map((t) => t.id),
+    ["t-a", "t-b"],
+  );
+  const turnNew = makeVoiceTurn({ id: "t-new" });
+  assert.deepEqual(
+    mergeVoiceTurns([turnA, turnB], turnNew, 2).map((t) => t.id),
+    ["t-new", "t-a"],
+  );
 });
 
 test("apps/ui only uses type-only imports from @ai-desk/shared and build bundle excludes node:crypto", () => {

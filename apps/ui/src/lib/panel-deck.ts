@@ -1,4 +1,4 @@
-import type { DeskRightPanelId } from "@ai-desk/shared";
+import type { DeskPanelCommandEvent, DeskRightPanelId } from "@ai-desk/shared";
 
 export interface RightPanelDescriptor {
   id: DeskRightPanelId;
@@ -159,6 +159,28 @@ export function setAutoRotate(state: PanelDeckState, enabled: boolean): PanelDec
 
 export function togglePanelLock(state: PanelDeckState): PanelDeckState {
   return setAutoRotate(state, state.locked);
+}
+
+export function applyPanelCommand(
+  state: PanelDeckState,
+  command: DeskPanelCommandEvent,
+  enabledPanels: readonly DeskRightPanelId[] = getEnabledPanelIds(),
+): PanelDeckState {
+  if (command.mode === "next") {
+    return stepPanel(state, 1, enabledPanels);
+  }
+  if (command.mode === "auto") {
+    const withAuto = setAutoRotate(state, true);
+    return command.panelId ? selectPanel(withAuto, command.panelId, enabledPanels) : withAuto;
+  }
+  // mode === "lock"
+  if (command.panelId !== undefined) {
+    if (!isValidPanelId(command.panelId, enabledPanels)) {
+      return state;
+    }
+    return selectPanel(setAutoRotate(state, false), command.panelId, enabledPanels);
+  }
+  return setAutoRotate(state, false);
 }
 
 export function toPanelControlState(
