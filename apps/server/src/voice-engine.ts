@@ -14,11 +14,14 @@ import type {
   SmartHomeSnapshot,
   VoiceLifecycleState,
   VoiceLlmStatus,
+  VoiceMemoryCategory,
+  VoiceMemoryRecord,
   VoicePermissionState,
   VoiceSnapshot,
   VoiceStateUpdateRequest,
   VoiceToolCallRecord,
   VoiceTriggerSource,
+  VoiceTtsVoiceId,
   VoiceTurnRecord,
   VoiceTurnRequest,
   VoiceTurnResponse,
@@ -38,6 +41,15 @@ const maxToolRounds = 3;
 const maxToolCallsPerRound = 4;
 const defaultTimeoutMs = 20_000;
 const defaultWakeWord = "你好小桌";
+const defaultTtsVoice: VoiceTtsVoiceId = "zh-CN-XiaoxiaoNeural";
+const maxMemoryPromptChars = 1_500;
+const validMemoryCategories = new Set<VoiceMemoryCategory>(["preference", "fact", "note"]);
+const voicePersonaMap: Record<string, { id: VoiceTtsVoiceId; label: string }> = {
+  xiaoxiao: { id: "zh-CN-XiaoxiaoNeural", label: "晓晓（女声）" },
+  yunxi: { id: "zh-CN-YunxiNeural", label: "云希（男声）" },
+  "zh-CN-XiaoxiaoNeural": { id: "zh-CN-XiaoxiaoNeural", label: "晓晓（女声）" },
+  "zh-CN-YunxiNeural": { id: "zh-CN-YunxiNeural", label: "云希（男声）" },
+};
 
 const validLifecycleStates = new Set<VoiceLifecycleState>([
   "idle", "listening", "thinking", "speaking", "muted", "unavailable",
@@ -59,8 +71,9 @@ const systemPrompt = [
   "对于通用知识、生活建议、技术问答、创意闲聊等任意问题，请直接发挥你的知识自然作答，绝不要声称「我只能查副屏状态」。",
   "涉及实时天气、空气质量或穿衣建议时，必须调用 get_weather 工具（用户未指定城市时可不传 city 参数自动查所在地）；涉及当前日期、星期或时间时调用 get_current_time 工具。",
   "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造数字。",
+  "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
-  "如果工具返回权限拦截或未配置，请如实、简洁地向用户说明原因。",
+  "如果工具返回权限拦截、敏感信息拒绝或未配置，请如实、简洁地向用户说明原因。",
 ].join("\n");
 
 const voiceToolDefinitions = [
@@ -169,6 +182,84 @@ const voiceToolDefinitions = [
       parameters: { type: "object", properties: {}, additionalProperties: false },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "remember_memory",
+      description: "将用户的偏好习惯、已知事实或备忘事项保存到本地长期记忆库。严禁写入密钥、令牌、密码或文件路径。",
+      parameters: {
+        type: "object",
+        properties: {
+          category: {
+            type: "string",
+            enum: ["preference", "fact", "note"],
+            description: "记忆分类：preference（用户偏好与习惯）、fact（已知事实）、note（主动备忘）。",
+          },
+          content: {
+            type: "string",
+            description: "简洁清晰的记忆内容，不超过 240 字，不得包含密钥、密码或文件路径。",
+          },
+        },
+        required: ["category", "content"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "forget_memory",
+      description: "按关键词从长期记忆库中匹配并删除相应记忆。",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "待遗忘记忆的关键词（大小写不敏感子串匹配）。",
+          },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_memories",
+      description: "列出已保存在本地长期记忆库中的用户偏好、事实与备忘。",
+      parameters: {
+        type: "object",
+        properties: {
+          category: {
+            type: "string",
+            enum: ["preference", "fact", "note"],
+            description: "可选，仅筛选指定分类的记忆。",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "set_voice_persona",
+      description: "切换语音助手的神经拟人播报音色（晓晓女声或云希男声）并持久化保存。",
+      parameters: {
+        type: "object",
+        properties: {
+          voice: {
+            type: "string",
+            enum: ["xiaoxiao", "yunxi"],
+            description: "xiaoxiao（晓晓，女声）或 yunxi（云希，男声）。",
+          },
+        },
+        required: ["voice"],
+        additionalProperties: false,
+      },
+    },
+  },
 ] as const;
 
 type AllowedToolName = (typeof voiceToolDefinitions)[number]["function"]["name"];
@@ -189,6 +280,15 @@ export interface VoiceEngineContext {
   getModelUsage: () => ModelUsageSnapshot | undefined;
   getSmartHomeStatus: () => SmartHomeSnapshot;
   executeSmartHomeAction: (input: unknown) => Promise<HomeActionResponse>;
+  listMemories?: (category?: VoiceMemoryCategory) => VoiceMemoryRecord[];
+  addMemory?: (
+    category: VoiceMemoryCategory,
+    content: string,
+    source: "voice" | "console",
+  ) => { ok: true; record: VoiceMemoryRecord; deduplicated: boolean } | { ok: false; reason: string };
+  forgetMemoriesByQuery?: (query: string) => VoiceMemoryRecord[];
+  getTtsVoice?: () => VoiceTtsVoiceId;
+  setTtsVoice?: (voice: VoiceTtsVoiceId) => VoiceTtsVoiceId;
 }
 
 export interface VoiceEngineOptions {
@@ -436,8 +536,15 @@ export class VoiceEngine {
         ...turn,
         toolCalls: turn.toolCalls.map((call) => ({ ...call })),
       })),
+      ttsVoice: this.#readTtsVoice(),
+      memoryCount: this.#readMemoryCount(),
       ...(this.#reason ? { reason: this.#reason } : {}),
     };
+  }
+
+  syncMetadata(): VoiceSnapshot {
+    this.#lastUpdatedAt = this.#isoNow();
+    return this.#emitUpdate();
   }
 
   getHealth(): ComponentStatusDetail {
@@ -677,7 +784,7 @@ export class VoiceEngine {
     }
 
     const endpoint = `${baseUrl.href.replace(/\/+$/, "")}/chat/completions`;
-    const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }];
+    const messages: ChatMessage[] = [{ role: "system", content: this.#buildSystemPrompt() }];
     for (const past of this.#turns.slice(-maxHistoryTurns)) {
       messages.push({ role: "user", content: past.userText });
       messages.push({ role: "assistant", content: past.replyText });
@@ -894,6 +1001,141 @@ export class VoiceEngine {
         toolCalls.push({ name: "get_current_time", ok: true, summary });
         return { ok: true, timezone: "Asia/Shanghai", formatted, summary };
       }
+      case "remember_memory": {
+        const category = typeof args.category === "string" && validMemoryCategories.has(args.category as VoiceMemoryCategory)
+          ? args.category as VoiceMemoryCategory
+          : undefined;
+        const content = typeof args.content === "string" ? args.content : "";
+        if (!category || !content.trim()) {
+          const summary = "记忆参数无效，请提供分类与有效内容";
+          toolCalls.push({ name: "remember_memory", ok: false, summary });
+          return { ok: false, reason: "invalid_memory", summary };
+        }
+        if (!this.#context.addMemory) {
+          const summary = "长期记忆存储未启用";
+          toolCalls.push({ name: "remember_memory", ok: false, summary });
+          return { ok: false, reason: "memory_unavailable", summary };
+        }
+        try {
+          const saved = this.#context.addMemory(category, content, "voice");
+          if (!saved.ok) {
+            const summary = saved.reason === "sensitive_memory_rejected"
+              ? "因包含密钥、令牌、密码或文件路径等敏感信息，已拒绝保存该记忆"
+              : "记忆内容无效，未能保存";
+            toolCalls.push({ name: "remember_memory", ok: false, summary });
+            return { ok: false, reason: saved.reason, summary };
+          }
+          const summary = saved.deduplicated
+            ? `已更新已有记忆：${saved.record.content}`
+            : `已记住：${saved.record.content}`;
+          toolCalls.push({ name: "remember_memory", ok: true, summary });
+          this.#lastUpdatedAt = this.#isoNow();
+          this.#emitUpdate();
+          return {
+            ok: true,
+            deduplicated: saved.deduplicated,
+            memory: {
+              id: saved.record.id,
+              category: saved.record.category,
+              content: saved.record.content,
+            },
+            summary,
+          };
+        } catch {
+          const summary = "保存长期记忆失败，存储暂时不可用";
+          toolCalls.push({ name: "remember_memory", ok: false, summary });
+          return { ok: false, reason: "storage_unavailable", summary };
+        }
+      }
+      case "forget_memory": {
+        const query = typeof args.query === "string" ? args.query.trim() : "";
+        if (!query) {
+          const summary = "请提供要遗忘的记忆关键词";
+          toolCalls.push({ name: "forget_memory", ok: false, summary });
+          return { ok: false, reason: "invalid_query", summary };
+        }
+        if (!this.#context.forgetMemoriesByQuery) {
+          const summary = "长期记忆存储未启用";
+          toolCalls.push({ name: "forget_memory", ok: false, summary });
+          return { ok: false, reason: "memory_unavailable", summary };
+        }
+        try {
+          const deleted = this.#context.forgetMemoriesByQuery(query);
+          const summary = deleted.length > 0
+            ? `已遗忘 ${deleted.length} 条关于「${query}」的记忆`
+            : `未找到与「${query}」相关的长期记忆`;
+          toolCalls.push({ name: "forget_memory", ok: true, summary });
+          if (deleted.length > 0) {
+            this.#lastUpdatedAt = this.#isoNow();
+            this.#emitUpdate();
+          }
+          return {
+            ok: true,
+            deletedCount: deleted.length,
+            deleted: deleted.map((item) => ({ id: item.id, category: item.category, content: item.content })),
+            summary,
+          };
+        } catch {
+          const summary = "遗忘记忆失败，存储暂时不可用";
+          toolCalls.push({ name: "forget_memory", ok: false, summary });
+          return { ok: false, reason: "storage_unavailable", summary };
+        }
+      }
+      case "list_memories": {
+        const rawCategory = args.category;
+        const category = rawCategory === undefined
+          ? undefined
+          : typeof rawCategory === "string" && validMemoryCategories.has(rawCategory as VoiceMemoryCategory)
+            ? rawCategory as VoiceMemoryCategory
+            : null;
+        if (category === null) {
+          const summary = "记忆分类参数无效";
+          toolCalls.push({ name: "list_memories", ok: false, summary });
+          return { ok: false, reason: "invalid_memory_category", summary };
+        }
+        const memories = this.#readMemories(category);
+        const summary = memories.length > 0
+          ? `共找到 ${memories.length} 条长期记忆`
+          : "当前还没有保存任何长期记忆";
+        toolCalls.push({ name: "list_memories", ok: true, summary });
+        return {
+          ok: true,
+          count: memories.length,
+          memories: memories.slice(0, 30).map((item) => ({
+            id: item.id,
+            category: item.category,
+            content: item.content,
+            updatedAt: item.updatedAt,
+          })),
+          summary,
+        };
+      }
+      case "set_voice_persona": {
+        const rawVoice = typeof args.voice === "string" ? args.voice.trim() : "";
+        const persona = voicePersonaMap[rawVoice] ?? voicePersonaMap[rawVoice.toLowerCase()];
+        if (!persona) {
+          const summary = "不支持的音色选项，目前支持晓晓和云希";
+          toolCalls.push({ name: "set_voice_persona", ok: false, summary });
+          return { ok: false, reason: "invalid_voice_persona", summary };
+        }
+        if (!this.#context.setTtsVoice) {
+          const summary = "音色设置存储未启用";
+          toolCalls.push({ name: "set_voice_persona", ok: false, summary });
+          return { ok: false, reason: "voice_settings_unavailable", summary };
+        }
+        try {
+          const savedVoice = this.#context.setTtsVoice(persona.id);
+          const summary = `已切换语音音色为${persona.label}`;
+          toolCalls.push({ name: "set_voice_persona", ok: true, summary });
+          this.#lastUpdatedAt = this.#isoNow();
+          this.#emitUpdate();
+          return { ok: true, voice: savedVoice, label: persona.label, summary };
+        } catch {
+          const summary = "切换音色失败，存储暂时不可用";
+          toolCalls.push({ name: "set_voice_persona", ok: false, summary });
+          return { ok: false, reason: "storage_unavailable", summary };
+        }
+      }
     }
   }
 
@@ -977,7 +1219,49 @@ export class VoiceEngine {
       return typeof result.summary === "string" ? result.summary : "天气服务暂时不可用。";
     }
 
-    // 8. Honest unconfigured / error reply for general chat
+    // 8. Voice persona switching
+    if (/(?:换|切换|改成|改用|用|声音换).*(?:云希|男声)|^(?:云希|男声)$/.test(text)) {
+      const result = await this.#executeTool("set_voice_persona", { voice: "yunxi" }, toolCalls, onPanelCommand);
+      return typeof result.summary === "string" ? `${result.summary}。` : "已切换到云希男声。";
+    }
+    if (/(?:换|切换|改成|改用|用|声音换).*(?:晓晓|女声)|^(?:晓晓|女声)$/.test(text)) {
+      const result = await this.#executeTool("set_voice_persona", { voice: "xiaoxiao" }, toolCalls, onPanelCommand);
+      return typeof result.summary === "string" ? `${result.summary}。` : "已切换到晓晓女声。";
+    }
+
+    // 9. Long-term memory lookup / forget / remember
+    if (/(?:你记住了(?:我)?什么|查看记忆|我的记忆|记住的(?:东西|事情|内容)|有哪些记忆)/.test(text)) {
+      const result = await this.#executeTool("list_memories", {}, toolCalls, onPanelCommand);
+      const items = Array.isArray(result.memories)
+        ? (result.memories as Array<{ content?: string }>).map((m) => m.content).filter(Boolean)
+        : [];
+      if (items.length === 0) return "我目前还没有保存你的长期记忆，你可以对我说「记住……」。";
+      const preview = items.slice(0, 5).join("；");
+      return `我记住了 ${items.length} 条内容：${preview}${items.length > 5 ? " 等" : ""}。`;
+    }
+    const forgetMatch = text.match(/^(?:请|帮我)?(?:忘掉|忘记|删掉|删除)(?:关于)?(.+?)(?:的记忆)?[。！!？?]*$/);
+    if (forgetMatch?.[1] && /(?:忘掉|忘记|删掉|删除).*记忆|^(?:请|帮我)?(?:忘掉|忘记)/.test(text)) {
+      const query = forgetMatch[1].trim();
+      if (query) {
+        const result = await this.#executeTool("forget_memory", { query }, toolCalls, onPanelCommand);
+        return typeof result.summary === "string" ? `${result.summary}。` : "已处理遗忘请求。";
+      }
+    }
+    const rememberMatch = text.match(/^(?:请|帮我)?(?:记住|记一下|帮我记)(?:一下)?[：:，,\s]*(.+?)[。！!]*$/);
+    if (rememberMatch?.[1]) {
+      const content = rememberMatch[1].trim();
+      if (content) {
+        const category: VoiceMemoryCategory = /(?:喜欢|偏好|习惯|以后|不要|希望)/.test(content)
+          ? "preference"
+          : /(?:提醒|待办|会议|明天|周五|记得|安排)/.test(content)
+            ? "note"
+            : "fact";
+        const result = await this.#executeTool("remember_memory", { category, content }, toolCalls, onPanelCommand);
+        return typeof result.summary === "string" ? `${result.summary}。` : "已处理记忆请求。";
+      }
+    }
+
+    // 10. Honest unconfigured / error reply for general chat
     if (this.#llmStatus === "unconfigured") {
       return "尚未配置语音对话大模型密钥，请通过 voice:keychain 配置 DeepSeek 或 OpenAI 兼容 API；本地查状态、看主机指标和切面板仍可直接使用。";
     }
@@ -1178,6 +1462,64 @@ export class VoiceEngine {
       .map((d) => `${d.alias}${d.available ? `（${d.state}）` : "（离线）"}`)
       .join("、");
     return `智能家居已接入 ${home.configuredCount} 台设备，当前在线 ${home.onlineCount} 台：${summary}。`;
+  }
+
+  #readTtsVoice(): VoiceTtsVoiceId {
+    try {
+      return this.#context.getTtsVoice?.() ?? defaultTtsVoice;
+    } catch {
+      return defaultTtsVoice;
+    }
+  }
+
+  #readMemories(category?: VoiceMemoryCategory): VoiceMemoryRecord[] {
+    try {
+      return this.#context.listMemories?.(category) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  #readMemoryCount(): number {
+    return this.#readMemories().length;
+  }
+
+  #buildSystemPrompt(): string {
+    const memories = this.#readMemories();
+    if (memories.length === 0) return systemPrompt;
+
+    const groups: Array<{ category: VoiceMemoryCategory; label: string; items: string[] }> = [
+      { category: "preference", label: "用户偏好与习惯", items: [] },
+      { category: "fact", label: "已知事实", items: [] },
+      { category: "note", label: "主动备忘", items: [] },
+    ];
+    for (const mem of memories) {
+      const group = groups.find((g) => g.category === mem.category);
+      if (group) group.items.push(mem.content);
+    }
+
+    const header = "\n\n【关于用户的长期记忆（请在回答中自然参考）】";
+    let block = header;
+    for (const group of groups) {
+      if (group.items.length === 0) continue;
+      const prefix = `\n- ${group.label}：`;
+      if (block.length + prefix.length >= maxMemoryPromptChars) break;
+      let line = prefix;
+      let addedAny = false;
+      for (const item of group.items) {
+        const sep = addedAny ? "；" : "";
+        if (block.length + line.length + sep.length + item.length > maxMemoryPromptChars) {
+          break;
+        }
+        line += `${sep}${item}`;
+        addedAny = true;
+      }
+      if (addedAny) {
+        block += line;
+      }
+    }
+
+    return block === header ? systemPrompt : `${systemPrompt}${block}`;
   }
 
   #setLlmStatus(status: VoiceLlmStatus, model: string | null, reason?: string): void {

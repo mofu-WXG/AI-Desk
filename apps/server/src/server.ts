@@ -14,7 +14,8 @@ import type {
   DeskHealthSummary, DeskPanelCommandEvent, DeskSnapshotResponse, EventsPageResponse, HealthResponse,
   HomeActionResponse, HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
   SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
-  VoicePermissionState, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource, VoiceTurnResponse,
+  VoiceMemoryCategory, VoicePermissionState, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
+  VoiceTtsVoiceId, VoiceTurnResponse,
 } from "@ai-desk/shared";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
@@ -37,6 +38,7 @@ import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bri
 import { VoiceEngine } from "./voice-engine.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
+import type { VoiceTtsService, WakeAudioIndex } from "./voice-tts.js";
 
 const loopback = "127.0.0.1";
 const defaultPort = 4170;
@@ -48,6 +50,9 @@ const homeActionPath = "/api/v1/home/action";
 const voiceTurnPath = "/api/v1/voice/turn";
 const voiceTurnWindowMs = 10_000;
 const voiceTurnWindowLimit = 6;
+const voiceTtsPath = "/api/v1/voice/tts";
+const voiceTtsWindowMs = 10_000;
+const voiceTtsWindowLimit = 20;
 const allowedHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/;
 const voiceLifecycleStates = new Set<VoiceLifecycleState>([
   "idle", "listening", "thinking", "speaking", "muted", "unavailable",
@@ -56,6 +61,8 @@ const voicePermissionStates = new Set<VoicePermissionState>([
   "granted", "denied", "not_determined", "unavailable",
 ]);
 const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console"]);
+const voiceMemoryCategories = new Set<VoiceMemoryCategory>(["preference", "fact", "note"]);
+const voiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);
 
 export interface ServerOptions {
   storePath?: string;
@@ -78,6 +85,8 @@ export interface ServerOptions {
   voiceLlmCredentialProvider?: VoiceLlmCredentialProvider;
   voiceFetch?: typeof fetch;
   voiceTimeoutMs?: number;
+  voiceTtsService?: VoiceTtsService;
+  ttsCacheDir?: string;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -184,8 +193,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     fetch: options.feishuFetch, allowLoopback: options.feishuAllowLoopback, timeoutMs: options.feishuTimeoutMs, now,
   });
   const adminDigest = options.adminToken ? tokenDigest(options.adminToken) : undefined;
+  const ttsService = options.voiceTtsService;
   const voiceHealthEnabled = Boolean(
-    options.voiceEnabled || options.voiceLlmCredentialProvider || options.voiceBridgeTokenPath || options.voiceFetch,
+    options.voiceEnabled || options.voiceLlmCredentialProvider || options.voiceBridgeTokenPath
+    || options.voiceFetch || options.voiceTtsService,
   );
   const voiceBridgeToken = options.voiceBridgeTokenPath
     ? ensureVoiceBridgeToken(options.voiceBridgeTokenPath)
@@ -211,6 +222,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let homeActionCount = 0;
   let voiceTurnWindowStart = -Infinity;
   let voiceTurnCount = 0;
+  let voiceTtsWindowStart = -Infinity;
+  let voiceTtsCount = 0;
   let voice: VoiceSnapshot = emptyVoiceSnapshot;
   let voiceRevision = 0;
   let detachVoice: (() => void) | undefined;
@@ -298,6 +311,15 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           };
         }
         return result;
+      },
+      listMemories: (category) => store.listVoiceMemories(category),
+      addMemory: (category, content, memorySource) => store.addVoiceMemory(category, content, memorySource),
+      forgetMemoriesByQuery: (query) => store.forgetVoiceMemoriesByQuery(query),
+      getTtsVoice: () => store.getVoiceTtsVoice(),
+      setTtsVoice: (nextVoice) => {
+        const saved = store.setVoiceTtsVoice(nextVoice);
+        void ttsService?.ensureWakeCache(saved).catch(() => {});
+        return saved;
       },
     },
   });
@@ -455,13 +477,24 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     detachVoice = voiceEngine.onUpdate(updateVoice);
     await voiceEngine.refreshCredentials();
     updateVoice(voiceEngine.getSnapshot());
+    if (ttsService) {
+      try {
+        ttsService.start(store.getVoiceTtsVoice());
+      } catch {
+        // TTS prewarm is advisory and must not block core startup.
+      }
+    }
     collector.start();
     await notifier.start();
   });
 
   app.addHook("onClose", async () => {
     try {
-      const stopped = await Promise.allSettled([collector.stop(), notifier.stop()]);
+      const stopped = await Promise.allSettled([
+        collector.stop(),
+        notifier.stop(),
+        Promise.resolve().then(() => ttsService?.stop()),
+      ]);
       try {
         detachMetrics?.();
         options.metricsProvider?.stop();
@@ -504,6 +537,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
       if (request.routeOptions.url === voiceTurnPath) {
         return rejectedVoiceTurn(reply, code, "invalid_voice_turn", "语音请求格式无效。");
+      }
+      if (request.routeOptions.url === voiceTtsPath) {
+        return reply.code(code).send({ ok: false, reason: "invalid_tts_request" });
       }
       return reply.code(code).send({ error: "invalid_request" });
     }
@@ -616,7 +652,164 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       const update = parseVoiceStateUpdate(request.body);
       if (!update) return reply.code(400).send({ error: "invalid_voice_state" });
       voiceEngine.updateState(update);
+      if (update.state === "listening") {
+        ttsService?.prewarm();
+      }
       return { ok: true, voice };
+    });
+
+    routes.post<{ Body: unknown }>(voiceTtsPath, {
+      onRequest: async (request, reply) => {
+        const denied = voiceWriteAccess(request);
+        if (denied) {
+          return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+        }
+      },
+    }, async (request, reply) => {
+      const checkedAt = now();
+      if (checkedAt - voiceTtsWindowStart >= voiceTtsWindowMs || checkedAt < voiceTtsWindowStart) {
+        voiceTtsWindowStart = checkedAt;
+        voiceTtsCount = 0;
+      }
+      if (voiceTtsCount >= voiceTtsWindowLimit) {
+        reply.header("Retry-After", String(Math.ceil((voiceTtsWindowStart + voiceTtsWindowMs - checkedAt) / 1_000)));
+        return reply.code(429).send({ ok: false, reason: "rate_limited" });
+      }
+
+      const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+        ? request.body as Record<string, unknown>
+        : undefined;
+      const text = typeof body?.text === "string" ? body.text : undefined;
+      const requestedVoice = body?.voice;
+      if (!text || !text.trim() || text.length > 1_000) {
+        return reply.code(400).send({ ok: false, reason: "invalid_tts_request" });
+      }
+      if (requestedVoice !== undefined && (typeof requestedVoice !== "string" || !voiceTtsVoices.has(requestedVoice as VoiceTtsVoiceId))) {
+        return reply.code(400).send({ ok: false, reason: "invalid_tts_request" });
+      }
+
+      voiceTtsCount++;
+      if (!ttsService) {
+        return reply.code(503).send({ ok: false, reason: "tts_unavailable" });
+      }
+
+      const resolvedVoice = (requestedVoice as VoiceTtsVoiceId | undefined) ?? store.getVoiceTtsVoice();
+      try {
+        const audio = await ttsService.synthesize(text, resolvedVoice);
+        return reply
+          .code(200)
+          .header("Content-Type", "audio/mpeg")
+          .header("X-Voice-Id", resolvedVoice)
+          .send(audio);
+      } catch {
+        return reply.code(503).send({ ok: false, reason: "tts_unavailable" });
+      }
+    });
+
+    routes.get<{ Querystring: { index?: string; voice?: string } }>("/api/v1/voice/wake-audio", (request, reply) => {
+      const idx = parseInteger(request.query.index, NaN, 0, 2);
+      if (Number.isNaN(idx)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_wake_audio_query" });
+      }
+      const requestedVoice = request.query.voice;
+      if (requestedVoice !== undefined && !voiceTtsVoices.has(requestedVoice as VoiceTtsVoiceId)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_wake_audio_query" });
+      }
+      if (!ttsService) {
+        return reply.code(204).send();
+      }
+      const resolvedVoice = (requestedVoice as VoiceTtsVoiceId | undefined) ?? store.getVoiceTtsVoice();
+      const audio = ttsService.getWakeAudio(resolvedVoice, idx as WakeAudioIndex);
+      if (!audio) {
+        return reply.code(204).send();
+      }
+      return reply
+        .code(200)
+        .header("Content-Type", "audio/mpeg")
+        .header("X-Voice-Id", resolvedVoice)
+        .send(audio);
+    });
+
+    routes.get<{ Querystring: { category?: string } }>("/api/v1/voice/memories", (request, reply) => {
+      const requestedCategory = request.query.category;
+      if (requestedCategory !== undefined && !voiceMemoryCategories.has(requestedCategory as VoiceMemoryCategory)) {
+        return reply.code(400).send({ error: "invalid_memory_category" });
+      }
+      const memories = store.listVoiceMemories(requestedCategory as VoiceMemoryCategory | undefined);
+      return { memories, count: memories.length };
+    });
+
+    routes.post<{ Body: unknown }>("/api/v1/voice/memories", {
+      onRequest: async (request, reply) => {
+        const denied = voiceWriteAccess(request);
+        if (denied) {
+          return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+        }
+      },
+    }, (request, reply) => {
+      const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+        ? request.body as Record<string, unknown>
+        : undefined;
+      const category = typeof body?.category === "string" && voiceMemoryCategories.has(body.category as VoiceMemoryCategory)
+        ? body.category as VoiceMemoryCategory
+        : undefined;
+      const content = typeof body?.content === "string" ? body.content : undefined;
+      if (!category || content === undefined) {
+        return reply.code(400).send({ ok: false, reason: "invalid_memory" });
+      }
+      const saved = store.addVoiceMemory(category, content, "console");
+      if (!saved.ok) {
+        return reply.code(400).send(saved);
+      }
+      voiceEngine.syncMetadata();
+      return reply.code(200).send({
+        ok: true,
+        memory: saved.record,
+        deduplicated: saved.deduplicated,
+        count: store.countVoiceMemories(),
+      });
+    });
+
+    routes.delete<{ Params: { id: string } }>("/api/v1/voice/memories/:id", {
+      onRequest: async (request, reply) => {
+        const denied = voiceWriteAccess(request);
+        if (denied) {
+          return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+        }
+      },
+    }, (request, reply) => {
+      const id = request.params.id;
+      if (typeof id !== "string" || !id.trim() || id.length > 64) {
+        return reply.code(400).send({ ok: false, reason: "invalid_memory_id" });
+      }
+      if (!store.deleteVoiceMemory(id)) {
+        return reply.code(404).send({ ok: false, reason: "memory_not_found" });
+      }
+      voiceEngine.syncMetadata();
+      return reply.code(200).send({ ok: true, id, count: store.countVoiceMemories() });
+    });
+
+    routes.post<{ Body: unknown }>("/api/v1/voice/settings", {
+      onRequest: async (request, reply) => {
+        const denied = voiceWriteAccess(request);
+        if (denied) {
+          return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+        }
+      },
+    }, (request, reply) => {
+      const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+        ? request.body as Record<string, unknown>
+        : undefined;
+      const ttsVoice = typeof body?.ttsVoice === "string" && voiceTtsVoices.has(body.ttsVoice as VoiceTtsVoiceId)
+        ? body.ttsVoice as VoiceTtsVoiceId
+        : undefined;
+      if (!ttsVoice) {
+        return reply.code(400).send({ ok: false, reason: "invalid_voice_settings" });
+      }
+      const saved = store.setVoiceTtsVoice(ttsVoice);
+      void ttsService?.ensureWakeCache(saved).catch(() => {});
+      voiceEngine.syncMetadata();
+      return reply.code(200).send({ ok: true, ttsVoice: saved, voice });
     });
 
     routes.post<{ Body: unknown }>(voiceTurnPath, {

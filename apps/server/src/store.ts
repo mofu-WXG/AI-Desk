@@ -7,7 +7,8 @@ import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@
 import { cleanDisplayText, failureReasons, modelBrandEmoji, opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  HomeActionOutcome, RunIdentity, RunState, StoredEvent, VoiceTurnRecord,
+  HomeActionOutcome, RunIdentity, RunState, StoredEvent, VoiceMemoryCategory, VoiceMemoryRecord,
+  VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
 import { isDigest, isTimestamp, safeObservation } from "./safe-data.js";
@@ -59,6 +60,22 @@ const schema = `
     UNIQUE (source, project_id, run_id, attempt, terminal_state, channel)
   );
   CREATE INDEX IF NOT EXISTS outbox_state ON outbox (state, next_try_at);
+
+  CREATE TABLE IF NOT EXISTS voice_memories (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL CHECK (category IN ('preference', 'fact', 'note')),
+    content TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('voice', 'console')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS voice_memories_updated_at ON voice_memories (updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS voice_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `;
 
 const eventColumns = `seq, event_key AS eventKey, run_key AS runKey, type, source, project_id AS projectId,
@@ -115,6 +132,47 @@ const homeOutcomeLabels: Record<HomeActionOutcome, string> = {
   confirmed: "状态已确认", accepted_unconfirmed: "已发送，设备状态未确认", rejected: "已拦截", failed: "执行失败",
 };
 const testAccepted = "飞书已受理测试通知";
+const defaultVoiceTtsVoice: VoiceTtsVoiceId = "zh-CN-XiaoxiaoNeural";
+const validMemoryCategories = new Set<VoiceMemoryCategory>(["preference", "fact", "note"]);
+const validMemorySources = new Set<"voice" | "console">(["voice", "console"]);
+const validVoiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);
+const maxVoiceMemories = 100;
+const maxVoiceMemoryLength = 240;
+const voiceMemoryColumns = `id, category, content, source, created_at AS createdAt, updated_at AS updatedAt`;
+
+const sensitiveMemoryPatterns: readonly RegExp[] = [
+  /(?<![A-Za-z0-9])sk-[A-Za-z0-9]/i,
+  /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]*/i,
+  /(?<![A-Za-z0-9])Bearer\s/i,
+  /https?:\/\/[^/\s]*@/i,
+  /\/Users\//i,
+  /\/etc\//i,
+  /\/private\//i,
+  /\/home\/[^/\s]+\//i,
+  /[A-Za-z]:\\Users\\/i,
+  /webhook/i,
+  /signing[-_ ]?secret/i,
+  /api[-_ ]?key/i,
+  /access[-_ ]?token/i,
+  /refresh[-_ ]?token/i,
+  /private[-_ ]?key/i,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/i,
+  /\b(?:password|passwd|pwd)\s*[:=：]\s*\S+/i,
+  /(?:密码|密钥|令牌)\s*(?:是|为|[:=：])\s*\S+/i,
+  /\btoken\s*[:=：]\s*\S+/i,
+];
+
+function isSensitiveMemoryContent(text: string): boolean {
+  return sensitiveMemoryPatterns.some((pattern) => pattern.test(text));
+}
+
+function normalizeMemoryForDedup(text: string): string {
+  return text.replace(/\s+/g, "").toLowerCase();
+}
+
+export type AddVoiceMemoryResult =
+  | { ok: true; record: VoiceMemoryRecord; deduplicated: boolean }
+  | { ok: false; reason: string };
 
 export interface NotifierStoreStatus {
   pendingCount: number;
@@ -599,6 +657,146 @@ export class DeskStore {
           .run(attemptsDeleted ? JSON.stringify({ ...cursor, attempts }) : offset.cursorJson, prunedThrough, source);
       }
       return { eventsDeleted, attemptsDeleted };
+    });
+  }
+
+  listVoiceMemories(category?: VoiceMemoryCategory): VoiceMemoryRecord[] {
+    return this.#access(() => {
+      if (category !== undefined) {
+        if (!validMemoryCategories.has(category)) return [];
+        return this.#db.prepare<[VoiceMemoryCategory, number], VoiceMemoryRecord>(`
+          SELECT ${voiceMemoryColumns} FROM voice_memories
+          WHERE category = ?
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT ?
+        `).all(category, maxVoiceMemories);
+      }
+      return this.#db.prepare<[number], VoiceMemoryRecord>(`
+        SELECT ${voiceMemoryColumns} FROM voice_memories
+        ORDER BY updated_at DESC, rowid DESC
+        LIMIT ?
+      `).all(maxVoiceMemories);
+    });
+  }
+
+  countVoiceMemories(): number {
+    return this.#access(() => this.#db.prepare<[], { count: number }>(
+      "SELECT COUNT(*) AS count FROM voice_memories",
+    ).get()?.count ?? 0);
+  }
+
+  addVoiceMemory(
+    category: VoiceMemoryCategory,
+    content: string,
+    memorySource: "voice" | "console",
+  ): AddVoiceMemoryResult {
+    if (!validMemoryCategories.has(category) || !validMemorySources.has(memorySource) || typeof content !== "string") {
+      return { ok: false, reason: "invalid_memory" };
+    }
+    const rawCleaned = content.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!rawCleaned) {
+      return { ok: false, reason: "invalid_memory" };
+    }
+    if (isSensitiveMemoryContent(rawCleaned)) {
+      return { ok: false, reason: "sensitive_memory_rejected" };
+    }
+    const cleaned = cleanDisplayText(rawCleaned, maxVoiceMemoryLength);
+    if (!cleaned) {
+      return { ok: false, reason: "invalid_memory" };
+    }
+    const normalized = normalizeMemoryForDedup(cleaned);
+
+    return this.#write((): AddVoiceMemoryResult => {
+      const nowIso = new Date(this.#now()).toISOString();
+      const existingRows = this.#db.prepare<[], VoiceMemoryRecord>(`
+        SELECT ${voiceMemoryColumns} FROM voice_memories ORDER BY updated_at DESC, rowid DESC
+      `).all();
+
+      const matched = existingRows.find((row) => normalizeMemoryForDedup(row.content) === normalized);
+      if (matched) {
+        this.#db.prepare("UPDATE voice_memories SET updated_at = ? WHERE id = ?").run(nowIso, matched.id);
+        return {
+          ok: true,
+          record: { ...matched, updatedAt: nowIso },
+          deduplicated: true,
+        };
+      }
+
+      const record: VoiceMemoryRecord = {
+        id: randomUUID(),
+        category,
+        content: cleaned,
+        source: memorySource,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      this.#db.prepare(`
+        INSERT INTO voice_memories (id, category, content, source, created_at, updated_at)
+        VALUES (@id, @category, @content, @source, @createdAt, @updatedAt)
+      `).run(record);
+
+      this.#db.prepare(`
+        DELETE FROM voice_memories
+        WHERE id NOT IN (
+          SELECT id FROM voice_memories
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT ?
+        )
+      `).run(maxVoiceMemories);
+
+      return { ok: true, record, deduplicated: false };
+    });
+  }
+
+  deleteVoiceMemory(id: string): boolean {
+    if (typeof id !== "string" || !id.trim() || id.length > 64) return false;
+    return this.#write(() => this.#db.prepare("DELETE FROM voice_memories WHERE id = ?").run(id).changes > 0);
+  }
+
+  forgetVoiceMemoriesByQuery(query: string): VoiceMemoryRecord[] {
+    if (typeof query !== "string") return [];
+    const cleaned = query.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!cleaned) return [];
+    const needle = cleaned.toLowerCase();
+
+    return this.#write(() => {
+      const rows = this.#db.prepare<[], VoiceMemoryRecord>(`
+        SELECT ${voiceMemoryColumns} FROM voice_memories ORDER BY updated_at DESC, rowid DESC
+      `).all();
+      const matched = rows.filter((row) => row.content.toLowerCase().includes(needle));
+      if (matched.length === 0) return [];
+      const del = this.#db.prepare("DELETE FROM voice_memories WHERE id = ?");
+      for (const row of matched) {
+        del.run(row.id);
+      }
+      return matched;
+    });
+  }
+
+  getVoiceTtsVoice(): VoiceTtsVoiceId {
+    return this.#access(() => {
+      const row = this.#db.prepare<[string], { value: string }>(
+        "SELECT value FROM voice_settings WHERE key = ?",
+      ).get("tts_voice");
+      if (row && validVoiceTtsVoices.has(row.value as VoiceTtsVoiceId)) {
+        return row.value as VoiceTtsVoiceId;
+      }
+      return defaultVoiceTtsVoice;
+    });
+  }
+
+  setVoiceTtsVoice(voice: VoiceTtsVoiceId): VoiceTtsVoiceId {
+    if (!validVoiceTtsVoices.has(voice)) {
+      throw new TypeError("invalid_tts_voice");
+    }
+    return this.#write(() => {
+      const nowIso = new Date(this.#now()).toISOString();
+      this.#db.prepare(`
+        INSERT INTO voice_settings (key, value, updated_at)
+        VALUES ('tts_voice', ?, ?)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run(voice, nowIso);
+      return voice;
     });
   }
 

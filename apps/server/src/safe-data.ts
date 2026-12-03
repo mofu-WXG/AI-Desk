@@ -8,7 +8,7 @@ import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
   SmartHomeDevice, SmartHomeSnapshot, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
-  VoiceToolCallRecord, VoiceTriggerSource, VoiceTurnRecord,
+  VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 
 const digest = /^[0-9a-f]{64}$/;
@@ -324,8 +324,10 @@ const voicePanelIds = new Set<DeskRightPanelId>(["host_metrics", "model_usage", 
 const voicePanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
 const voiceToolNames = new Set([
   "get_desk_status", "get_host_metrics", "get_model_usage", "get_smart_home_status",
-  "switch_desk_panel", "control_smart_home", "unknown_tool",
+  "switch_desk_panel", "control_smart_home", "get_weather", "get_current_time",
+  "remember_memory", "forget_memory", "list_memories", "set_voice_persona", "unknown_tool",
 ]);
+const voiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);
 const voiceReasons = new Set([
   "voice_llm_unconfigured", "voice_llm_auth_failed", "voice_llm_error", "voice_llm_invalid_credentials",
   "voice_keychain_unavailable", "voice_mic_denied", "voice_speech_denied", "voice_unavailable", "voice_muted",
@@ -375,6 +377,11 @@ export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
   const inputName = scrubVoiceText(snapshot.inputDeviceName, 64);
   const safeInput = inputName && !/^(\/|~\/|[A-Za-z]:\\)/.test(inputName) ? inputName : null;
   const reason = safeVoiceReason(snapshot.reason);
+  const ttsVoice = snapshot.ttsVoice && voiceTtsVoices.has(snapshot.ttsVoice) ? snapshot.ttsVoice : undefined;
+  const memoryCount = typeof snapshot.memoryCount === "number"
+    && Number.isSafeInteger(snapshot.memoryCount) && snapshot.memoryCount >= 0
+    ? snapshot.memoryCount
+    : undefined;
   return {
     state: voiceLifecycleStates.has(snapshot.state) ? snapshot.state : "idle",
     wakeWordEnabled: snapshot.wakeWordEnabled === true,
@@ -387,6 +394,8 @@ export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
     liveTranscript: scrubVoiceText(snapshot.liveTranscript, 200) ?? null,
     lastUpdatedAt: metricTime(snapshot.lastUpdatedAt),
     turns: Array.isArray(snapshot.turns) ? snapshot.turns.slice(-20).flatMap(safeVoiceTurn) : [],
+    ...(ttsVoice ? { ttsVoice } : {}),
+    ...(memoryCount !== undefined ? { memoryCount } : {}),
     ...(reason ? { reason } : {}),
   };
 }
