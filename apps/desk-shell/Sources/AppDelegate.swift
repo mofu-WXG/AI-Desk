@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let visibilityItem = NSMenuItem()
     private let fullScreenItem = NSMenuItem()
     private let preventSleepItem = NSMenuItem()
+    private let voiceDismissReminderItem = NSMenuItem()
     private let voiceStatusItem = NSMenuItem()
     private let voiceTalkItem = NSMenuItem()
     private let voiceStopSpeakingItem = NSMenuItem()
@@ -122,6 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 }
                 if event.charactersIgnoringModifiers?.lowercased() == "m" {
                     self.toggleVoiceWakeWord()
+                    return nil
+                }
+                if event.charactersIgnoringModifiers?.lowercased() == "x", self.voice.hasRingingReminder {
+                    self.dismissVoiceReminder()
                     return nil
                 }
             }
@@ -287,6 +292,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panelMenu.addItem(menuItem("切换下一个面板", action: #selector(switchToNextPanel)))
         refreshPanelMenu()
 
+        configure(voiceDismissReminderItem, title: "停止响铃", action: #selector(dismissVoiceReminder))
+        voiceDismissReminderItem.keyEquivalent = "x"
+        voiceDismissReminderItem.keyEquivalentModifierMask = [.command, .shift]
         voiceStatusItem.isEnabled = false
         configure(voiceTalkItem, title: "立即说话", action: #selector(triggerVoiceTalk))
         voiceTalkItem.keyEquivalent = " "
@@ -309,6 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             title: "打开系统隐私设置",
             action: #selector(openVoicePrivacySettings)
         )
+        voiceMenu.addItem(voiceDismissReminderItem)
         voiceMenu.addItem(voiceStatusItem)
         voiceMenu.addItem(.separator())
         voiceMenu.addItem(voiceTalkItem)
@@ -399,6 +408,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func refreshVoiceMenu() {
+        let reminder = voice.primaryRingingReminder
+        voiceDismissReminderItem.isHidden = reminder == nil
+        voiceDismissReminderItem.isEnabled = reminder != nil
+        if let reminder {
+            voiceDismissReminderItem.title = "⏰ 停止响铃：\(reminder.label) (第 \(reminder.ringCount)/\(reminder.maxRepeats) 次)"
+        }
         voiceStatusItem.title = voice.statusMenuTitle
         voiceTalkItem.isEnabled = voice.state != .thinking
         voiceStopSpeakingItem.isEnabled = voice.state == .speaking
@@ -485,6 +500,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func stopVoiceSpeaking() {
         voice.stopSpeaking()
         refreshVoiceMenu()
+    }
+
+    @objc private func dismissVoiceReminder() {
+        voice.dismissActiveReminders(reason: "menu")
     }
 
     @objc private func toggleVoiceWakeWord() {
