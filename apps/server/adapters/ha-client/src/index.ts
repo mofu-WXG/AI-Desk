@@ -15,6 +15,7 @@ import { HomeAssistantTransport } from "./transport.js";
 import type { HomeConnection, TransportFailure } from "./transport.js";
 
 export { cleanHomeLabel, safeHomeState } from "./device.js";
+export { isPrivateHomeInventoryEntity } from "./inventory.js";
 export { checkHomeKeychain, deleteHomeKeychain, setHomeKeychain, validatePrivateHomeAssistantUrl } from "./keychain.js";
 export {
   evaluateHomeActionPolicy, isForbiddenHomeDevice, isHomeActionName, isHomeEntityId, isHomeHvacMode, parseHomeActionRequest,

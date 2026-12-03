@@ -1,7 +1,7 @@
 import { cleanPublicModelToken } from "@ai-desk/agent-watcher";
 import {
   cleanHomeLabel, emptyHomeSnapshot, homeOutcomeMessages, isForbiddenHomeDevice, isHomeEntityId,
-  isHomeHvacMode, newHomeActionResponse, safeHomeState,
+  isHomeHvacMode, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
 } from "@ai-desk/ha-client";
 import {
   cleanDisplayText, cleanModelToken, failureReasons, homeInventoryDomains, homeInventoryMeasurements,
@@ -257,7 +257,7 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
   for (const entity of inventory.entities.slice(0, 2048)) {
     if (!entity || !isHomeEntityId(entity.entityId) || !homeInventoryDomains.includes(entity.domain)
       || !entity.entityId.startsWith(`${entity.domain}.`) || seen.has(entity.entityId)
-      || isForbiddenHomeDevice(entity.entityId, entity.alias)) continue;
+      || isForbiddenHomeDevice(entity.entityId, entity.alias) || isPrivateHomeInventoryEntity(entity.entityId, entity.alias)) continue;
     const state = homeInventoryStates.includes(entity.state) ? entity.state : "unknown";
     const available = !offline && entity.available === true && state !== "unavailable" && state !== "unknown";
     const measurements = Array.isArray(entity.measurements) && available

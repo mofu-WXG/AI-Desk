@@ -69,6 +69,7 @@ test("read-only discovery works without a control file and projects only allowed
       state("binary_sensor.incorrect", "playing"),
       state("light.disconnected", "unavailable", { brightness: 200 }),
       state("sensor.gas_meter", "1", { unit_of_measurement: "m³" }),
+      state("sensor.access_pin", "123321"),
       state("binary_sensor.monitor", "on", { device_class: "propane" }),
       state("switch.relay", "on", { friendly_name: "取 暖 器" }),
       state("lock.front", "locked"),
@@ -84,7 +85,7 @@ test("read-only discovery works without a control file and projects only allowed
   deepEqual(snapshot.inventory.areas, ["工作室"]);
   const directory = new Map(snapshot.inventory.entities.map((entry) => [entry.entityId, entry]));
   equal(directory.size, 17);
-  for (const id of ["sensor.gas_meter", "binary_sensor.monitor", "switch.relay", "lock.front", "camera.front"]) {
+  for (const id of ["sensor.gas_meter", "sensor.access_pin", "binary_sensor.monitor", "switch.relay", "lock.front", "camera.front"]) {
     equal(directory.has(id), false);
   }
   deepEqual(directory.get("light.desk"), {

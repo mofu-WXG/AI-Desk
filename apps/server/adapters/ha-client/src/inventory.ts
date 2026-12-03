@@ -32,6 +32,11 @@ const domainLabels: Record<Domain, string> = {
   media_player: "播放器", vacuum: "清扫设备", sensor: "传感器", binary_sensor: "二值传感器",
 };
 
+export function isPrivateHomeInventoryEntity(...identifiers: unknown[]): boolean {
+  const credential = /(?:^|[^a-z0-9])(?:password|passphrase|passcode|pin(?:[ _-]?(?:code|number))?|token|api[ _-]?key|access[ _-]?key|secret|credentials?|verification[ _-]?code)(?:$|[^a-z0-9])|密码|口令|令牌|密钥|验证码|凭据/iu;
+  return identifiers.some((value) => typeof value === "string" && credential.test(value.normalize("NFKC")));
+}
+
 function cleanInventoryLabel(value: unknown, max: number, accessToken: string): string | undefined {
   if (typeof value !== "string" || value.includes(accessToken)) return;
   const label = cleanHomeLabel(value, max);
@@ -110,7 +115,8 @@ export function projectHomeInventory(
     const domain = homeInventoryDomains.find((allowed) => id.startsWith(allowed + "."));
     if (!domain || isRestricted(id)) continue;
     const attributes = asRecord(raw.attributes) ?? {};
-    if (entities.has(id) || isForbiddenHomeDevice(id, attributes.device_class, attributes.friendly_name)) {
+    if (entities.has(id) || isForbiddenHomeDevice(id, attributes.device_class, attributes.friendly_name)
+      || isPrivateHomeInventoryEntity(id, attributes.friendly_name)) {
       entities.set(id, undefined);
       continue;
     }
