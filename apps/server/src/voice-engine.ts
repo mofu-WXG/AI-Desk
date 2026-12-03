@@ -31,6 +31,7 @@ import {
   VoiceLlmCredentialError,
 } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider, VoiceLlmCredentials } from "./voice-keychain.js";
+import { lookupWeather } from "./voice-weather.js";
 
 const maxHistoryTurns = 20;
 const maxToolRounds = 3;
@@ -53,9 +54,11 @@ const panelLabels: Record<DeskRightPanelId, string> = {
 };
 
 const systemPrompt = [
-  "你是运行在 Mac mini 桌面副屏上的中文语音助手「小桌」（AI Desk）。",
-  "回答必须简洁、口语化、自然，适合直接语音播报，避免使用 Markdown 标题、表格、代码块或冗长列表。",
-  "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造或猜测数字。",
+  "你是运行在 Mac mini 桌面副屏上的全能中文语音助手「小桌」（AI Desk），既负责本机研发副屏与家居交互，也随时支持通用百科、编程技术、生活常识、翻译、写作与日常多轮聊天。",
+  "回答必须口语化、自然、直奔主题，默认控制在 1 到 3 句话（约 40 到 100 字内），适合直接语音播报；除非用户明确要求详细展开，否则不要念冗长列表，也不要使用 Markdown 标题、表格或代码块。",
+  "对于通用知识、生活建议、技术问答、创意闲聊等任意问题，请直接发挥你的知识自然作答，绝不要声称「我只能查副屏状态」。",
+  "涉及实时天气、空气质量或穿衣建议时，必须调用 get_weather 工具（用户未指定城市时可不传 city 参数自动查所在地）；涉及当前日期、星期或时间时调用 get_current_time 工具。",
+  "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造数字。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
   "如果工具返回权限拦截或未配置，请如实、简洁地向用户说明原因。",
 ].join("\n");
@@ -142,6 +145,28 @@ const voiceToolDefinitions = [
         required: ["entityId", "action"],
         additionalProperties: false,
       },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_weather",
+      description: "查询中国主要城市的实时天气、温度、风力、空气质量 AQI 及今明两天预报。用户未指定城市时可省略 city 自动定位本地城市。",
+      parameters: {
+        type: "object",
+        properties: {
+          city: { type: "string", description: "可选，中文城市名，例如 上海、北京、深圳、杭州" },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_current_time",
+      description: "查询当前北京时间（日期、星期与时分）。",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
     },
   },
 ] as const;
@@ -847,6 +872,28 @@ export class VoiceEngine {
           } : {}),
         };
       }
+      case "get_weather": {
+        const city = typeof args.city === "string" ? args.city.trim() : undefined;
+        const weather = await lookupWeather(city || undefined, { fetch: this.#fetch, now: this.#now });
+        toolCalls.push({ name: "get_weather", ok: weather.ok, summary: weather.summary });
+        return { ...weather };
+      }
+      case "get_current_time": {
+        const current = new Date(this.#now());
+        const formatted = new Intl.DateTimeFormat("zh-CN", {
+          timeZone: "Asia/Shanghai",
+          year: "numeric",
+          month: "numeric",
+          day: "numeric",
+          weekday: "long",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        }).format(current);
+        const summary = `当前北京时间：${formatted}`;
+        toolCalls.push({ name: "get_current_time", ok: true, summary });
+        return { ok: true, timezone: "Asia/Shanghai", formatted, summary };
+      }
     }
   }
 
@@ -911,20 +958,26 @@ export class VoiceEngine {
 
     // 6. Current local time
     if (/(?:几点|现在时间|当前时间|今天几号|星期几|周几)/.test(text)) {
-      const current = new Date(this.#now());
-      const formatted = new Intl.DateTimeFormat("zh-CN", {
-        timeZone: "Asia/Shanghai",
-        month: "numeric",
-        day: "numeric",
-        weekday: "long",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      }).format(current);
-      return `现在是北京时间 ${formatted}。`;
+      const result = await this.#executeTool("get_current_time", {}, toolCalls, onPanelCommand);
+      return typeof result.summary === "string" ? `${result.summary}。` : "无法获取当前时间。";
     }
 
-    // 7. Honest unconfigured / error reply for general chat
+    // 7. Live weather query
+    if (/(?:天气|气温|下雨|空气质量|pm2\.?5|aqi|穿什么)/i.test(text)) {
+      const cityMatch = text.match(/([\u4e00-\u9fff]{2,6}?)(?:市)?(?:今天|明天|现在|当前|最近)?(?:的)?(?:天气|气温|空气质量)/);
+      const candidateCity = cityMatch?.[1] && !/^(?:今天|明天|现在|当前|这里|本地|外面|查一下|看看|帮我看)$/.test(cityMatch[1])
+        ? cityMatch[1]
+        : undefined;
+      const result = await this.#executeTool(
+        "get_weather",
+        candidateCity ? { city: candidateCity } : {},
+        toolCalls,
+        onPanelCommand,
+      );
+      return typeof result.summary === "string" ? result.summary : "天气服务暂时不可用。";
+    }
+
+    // 8. Honest unconfigured / error reply for general chat
     if (this.#llmStatus === "unconfigured") {
       return "尚未配置语音对话大模型密钥，请通过 voice:keychain 配置 DeepSeek 或 OpenAI 兼容 API；本地查状态、看主机指标和切面板仍可直接使用。";
     }

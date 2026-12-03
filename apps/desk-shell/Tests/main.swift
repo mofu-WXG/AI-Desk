@@ -138,8 +138,10 @@ let voiceChecksStart = checks
 expect(
     VoiceWakeMatcher.defaultWakeWords == [
         "你好小桌", "小桌小桌", "嘿小桌",
-        "你好小卓", "小卓小卓",
+        "你好小卓", "小卓小卓", "嘿小卓",
+        "你好小猪", "小猪小猪", "嘿小猪",
         "你好小左", "小左小左",
+        "你好小作", "小作小作",
         "AI Desk", "嘿 AI Desk",
     ],
     "default wake words match SPEC"
@@ -397,5 +399,28 @@ let readyStatus = VoiceStatusResolver.resolveStandby(
     hasInputDevice: true
 )
 expect(readyStatus.state == .idle && readyStatus.reason == nil, "resolves idle when permissions, recognizer, and input device are ready")
+
+// Homophone wake words & repeated address stripping
+if let m = VoiceWakeMatcher.match(transcript: "你好小桌，小猪今天天气怎么样") {
+    expect(m.matchedWord == "你好小桌", "matched primary wake word")
+    expect(m.remainder == "今天天气怎么样", "strips repeated homophone address prefix")
+} else {
+    expect(false, "expected repeated homophone wake match")
+}
+
+if let m = VoiceWakeMatcher.match(transcript: "你好小猪查一下上海天气") {
+    expect(m.matchedWord == "你好小猪", "matches zh-CN ASR homophone 小猪")
+    expect(m.remainder == "查一下上海天气", "extracts remainder after homophone wake word")
+} else {
+    expect(false, "expected homophone 小猪 wake match")
+}
+
+expect(VoiceTextCleaner.isNoiseFragment("小"), "single char 小 is treated as noise fragment")
+expect(VoiceTextCleaner.isNoiseFragment("嗯。"), "single filler 嗯 is treated as noise fragment")
+expect(!VoiceTextCleaner.isNoiseFragment("你好"), "two-char greeting is not noise")
+expect(!VoiceTextCleaner.isNoiseFragment("开灯"), "two-char command is not noise")
+expect(VoiceTextCleaner.isDismissalPhrase("再见"), "dismissal phrase ends follow-up window")
+expect(VoiceTextCleaner.isDismissalPhrase("好了没事了"), "没事了 ends follow-up window")
+expect(!VoiceTextCleaner.isDismissalPhrase("今天上海天气怎么样"), "normal question keeps follow-up window")
 
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")

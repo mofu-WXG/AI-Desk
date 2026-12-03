@@ -133,6 +133,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
 
     private var activeTriggerSource: VoiceTriggerSource = .wakeWord
     private var stripWakeInCurrentSession = false
+    private var inFollowUpWindow = false
+    private var shouldOpenFollowUpAfterSpeech = false
     private var deduplicator = VoiceTranscriptDeduplicator()
 
     private var speechGeneration: UInt64 = 0
@@ -140,6 +142,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
 
     private var rolloverTask: Task<Void, Never>?
     private var silenceEndpointTask: Task<Void, Never>?
+    private var noSpeechTimeoutTask: Task<Void, Never>?
     private var maxListeningTask: Task<Void, Never>?
     private var restartRetryTask: Task<Void, Never>?
     private var postSpeechResumeTask: Task<Void, Never>?
@@ -296,6 +299,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
 
     func stopSpeaking() {
         guard !isShutDown, state == .speaking else { return }
+        shouldOpenFollowUpAfterSpeech = false
         postSpeechResumeTask?.cancel()
         postSpeechResumeTask = nil
         speechGeneration &+= 1
@@ -431,8 +435,12 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         guard !isShutDown else { return }
         silenceEndpointTask?.cancel()
         silenceEndpointTask = nil
+        noSpeechTimeoutTask?.cancel()
+        noSpeechTimeoutTask = nil
         maxListeningTask?.cancel()
         maxListeningTask = nil
+        inFollowUpWindow = false
+        shouldOpenFollowUpAfterSpeech = false
         postSpeechResumeTask?.cancel()
         postSpeechResumeTask = nil
         rolloverTask?.cancel()
@@ -477,7 +485,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
     private func enterListening(
         source: VoiceTriggerSource,
         initialRemainder: String,
-        keepExistingSession: Bool
+        keepExistingSession: Bool,
+        followUp: Bool = false
     ) {
         guard !isShutDown else { return }
         rolloverTask?.cancel()
@@ -488,10 +497,13 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         postSpeechResumeTask = nil
         silenceEndpointTask?.cancel()
         silenceEndpointTask = nil
+        noSpeechTimeoutTask?.cancel()
+        noSpeechTimeoutTask = nil
         maxListeningTask?.cancel()
         maxListeningTask = nil
 
         activeTriggerSource = source
+        inFollowUpWindow = followUp
         state = .listening
         reason = nil
 
@@ -507,6 +519,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
                 state = .unavailable
                 reason = "无法启动语音采集"
                 liveTranscript = nil
+                inFollowUpWindow = false
                 onStateChanged?()
                 scheduleStateReport(immediate: true)
                 scheduleStandbyRetry()
@@ -519,7 +532,12 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         scheduleMaxListeningTimeout()
 
         if !cleanedInitial.isEmpty {
-            scheduleSilenceEndpoint()
+            scheduleSilenceEndpoint(for: cleanedInitial)
+        } else {
+            let waitSeconds = followUp
+                ? VoiceEndpointTimings.followUpListeningSeconds
+                : VoiceEndpointTimings.noSpeechTimeoutSeconds
+            scheduleNoSpeechTimeout(seconds: waitSeconds)
         }
     }
 
@@ -527,8 +545,13 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         guard !isShutDown, state == .listening else { return }
         silenceEndpointTask?.cancel()
         silenceEndpointTask = nil
+        noSpeechTimeoutTask?.cancel()
+        noSpeechTimeoutTask = nil
         maxListeningTask?.cancel()
         maxListeningTask = nil
+
+        let wasFollowUp = inFollowUpWindow
+        inFollowUpWindow = false
 
         let capturedText = VoiceTextCleaner.clean(liveTranscript ?? "")
         let source = activeTriggerSource
@@ -536,8 +559,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         // Stop microphone capture immediately before thinking / speaking.
         stopAudioCapture()
 
-        guard !capturedText.isEmpty else {
-            NSSound(named: "Pop")?.play()
+        guard !capturedText.isEmpty, !VoiceTextCleaner.isNoiseFragment(capturedText) else {
+            if !wasFollowUp && !timedOut {
+                NSSound(named: "Pop")?.play()
+            }
             liveTranscript = nil
             enterStandby(reportImmediately: true)
             return
@@ -549,6 +574,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
             return
         }
 
+        shouldOpenFollowUpAfterSpeech = !VoiceTextCleaner.isDismissalPhrase(capturedText)
         state = .thinking
         liveTranscript = capturedText
         reason = nil
@@ -645,12 +671,23 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
 
     private func schedulePostSpeechResume(generation: UInt64) {
         postSpeechResumeTask?.cancel()
+        let openFollowUp = shouldOpenFollowUpAfterSpeech
+        shouldOpenFollowUpAfterSpeech = false
         postSpeechResumeTask = Task { [weak self] in
             // 350ms acoustic tail guard prevents speaker echo from re-triggering wake word.
             try? await Task.sleep(for: .milliseconds(VoiceEndpointTimings.postSpeechEchoGuardMilliseconds))
             guard !Task.isCancelled, let self, !self.isShutDown else { return }
             guard self.speechGeneration == generation, self.state == .speaking else { return }
-            self.enterStandby(reportImmediately: true)
+            if openFollowUp && self.wakeWordEnabled && self.isRecognizerAvailable && self.micPermission == .granted && self.speechPermission == .granted {
+                self.enterListening(
+                    source: .wakeWord,
+                    initialRemainder: "",
+                    keepExistingSession: false,
+                    followUp: true
+                )
+            } else {
+                self.enterStandby(reportImmediately: true)
+            }
         }
     }
 
@@ -788,8 +825,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         rolloverTask = nil
         silenceEndpointTask?.cancel()
         silenceEndpointTask = nil
+        noSpeechTimeoutTask?.cancel()
+        noSpeechTimeoutTask = nil
         maxListeningTask?.cancel()
         maxListeningTask = nil
+        inFollowUpWindow = false
         restartRetryTask?.cancel()
         restartRetryTask = nil
 
@@ -828,13 +868,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         case .idle:
             if !transcript.isEmpty,
                let match = VoiceWakeMatcher.match(transcript: transcript, wakeWords: wakeWords) {
-                NSSound(named: "Tink")?.play()
-                let sessionAge = recognitionSessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-                let keepExisting = !match.remainder.isEmpty || sessionAge < 40.0
+                NSSound(named: "Glass")?.play()
+                // Only keep the active recognition session for one-shot commands with non-empty remainder;
+                // pure wake words start a fresh session so wake-word revisions never leak into liveTranscript.
+                let keepExisting = !match.remainder.isEmpty
                 enterListening(
                     source: .wakeWord,
                     initialRemainder: match.remainder,
-                    keepExistingSession: keepExisting
+                    keepExistingSession: keepExisting,
+                    followUp: false
                 )
                 return
             }
@@ -857,8 +899,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
             }
 
             if let extracted, !extracted.isEmpty, extracted != liveTranscript {
+                noSpeechTimeoutTask?.cancel()
+                noSpeechTimeoutTask = nil
                 liveTranscript = extracted
-                scheduleSilenceEndpoint()
+                scheduleSilenceEndpoint(for: extracted)
                 scheduleStateReport(immediate: false)
             }
 
@@ -937,12 +981,26 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func scheduleSilenceEndpoint() {
+    private func scheduleSilenceEndpoint(for text: String) {
         silenceEndpointTask?.cancel()
+        let cleaned = VoiceTextCleaner.clean(text)
+        let waitSeconds = cleaned.count <= 2
+            ? VoiceEndpointTimings.shortFragmentSubmitSeconds
+            : VoiceEndpointTimings.silenceSubmitSeconds
         silenceEndpointTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(VoiceEndpointTimings.silenceSubmitSeconds))
+            try? await Task.sleep(for: .seconds(waitSeconds))
             guard !Task.isCancelled, let self, !self.isShutDown else { return }
             self.finishListening(timedOut: false)
+        }
+    }
+
+    private func scheduleNoSpeechTimeout(seconds: TimeInterval) {
+        noSpeechTimeoutTask?.cancel()
+        noSpeechTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self, !self.isShutDown else { return }
+            guard self.state == .listening, (self.liveTranscript ?? "").isEmpty else { return }
+            self.finishListening(timedOut: true)
         }
     }
 

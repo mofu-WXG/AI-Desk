@@ -616,3 +616,73 @@ test("loopback Ollama endpoint works without API key and concurrent voice turns 
   equal(capturedUrl, "http://127.0.0.1:11434/v1/chat/completions");
   equal(capturedHeaders.Authorization, undefined);
 });
+
+test("voice get_weather and get_current_time tools return sanitized live weather without leaking IP", async (t) => {
+  const fixture = setup(t);
+  const bridgeTokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(bridgeTokenPath);
+  const fakeIp = "203.0.113.42";
+  let llmRound = 0;
+
+  const app = await fixture.start({
+    adminToken: "synthetic-admin-weather",
+    voiceBridgeTokenPath: bridgeTokenPath,
+    voiceLlmCredentialProvider: {
+      async read() {
+        return {
+          apiKey: "sk-synthetic-weather-test-key",
+          baseUrl: "https://api.deepseek.com/v1",
+          model: "deepseek-chat",
+        };
+      },
+    },
+    voiceFetch: async (url) => {
+      const target = String(url);
+      if (target.includes("whois.pconline.com.cn")) {
+        return new Response(JSON.stringify({ ip: fakeIp, pro: "上海市", city: "上海市" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (target.includes("wis.qq.com/weather/common")) {
+        return new Response(JSON.stringify({
+          status: 200,
+          data: {
+            observe: { degree: "16", weather: "多云", humidity: "70", wind_direction_name: "北风", wind_power: "2" },
+            air: { aqi: 42, aqi_name: "优" },
+            forecast_24h: {
+              "1": { time: "2026-12-03", day_weather: "多云", night_weather: "晴", min_degree: "12", max_degree: "19" },
+              "2": { time: "2026-12-04", day_weather: "晴", night_weather: "晴", min_degree: "14", max_degree: "21" },
+            },
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (target.includes("/chat/completions")) {
+        llmRound++;
+        if (llmRound === 1) {
+          return makeChatResponse({
+            content: null,
+            tool_calls: [{ id: "call-w1", type: "function", function: { name: "get_weather", arguments: "{}" } }],
+          });
+        }
+        return makeChatResponse({ content: "上海现在多云 16 度，空气质量优，今天最高 19 度。" });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  const res = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/turn",
+    headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text: "今天天气怎么样", source: "wake_word" },
+  });
+  equal(res.statusCode, 200);
+  const body = res.json();
+  equal(body.ok, true);
+  equal(body.turn.mode, "llm");
+  equal(body.turn.toolCalls[0].name, "get_weather");
+  equal(body.turn.toolCalls[0].ok, true);
+  match(body.turn.toolCalls[0].summary, /上海当前多云/);
+  ok(!JSON.stringify(body).includes(fakeIp), "must never leak public IP address");
+});

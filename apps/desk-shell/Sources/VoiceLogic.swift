@@ -28,14 +28,39 @@ struct VoiceWakeMatch: Equatable, Sendable {
 }
 
 enum VoiceEndpointTimings {
-    static let silenceSubmitSeconds: TimeInterval = 1.4
-    static let maxListeningSeconds: TimeInterval = 15.0
+    static let silenceSubmitSeconds: TimeInterval = 2.4
+    static let shortFragmentSubmitSeconds: TimeInterval = 3.2
+    static let noSpeechTimeoutSeconds: TimeInterval = 8.0
+    static let followUpListeningSeconds: TimeInterval = 6.5
+    static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
     static let postSpeechEchoGuardMilliseconds: Int = 350
     static let transcriptThrottleMilliseconds: Int = 250
 }
 
 enum VoiceTextCleaner {
+    private static let noiseSingleChars: Set<String> = [
+        "小", "桌", "卓", "猪", "左", "作", "嗯", "啊", "哦", "呃", "哈", "喂", "额", "唉", "诶",
+    ]
+
+    private static let dismissalPhrases: [String] = [
+        "再见", "拜拜", "退下", "没事了", "好了没事", "不用了", "闭嘴", "停止对话", "先这样", "谢谢没事",
+    ]
+
+    static func isNoiseFragment(_ text: String) -> Bool {
+        let cleaned = clean(text, maxLength: 64)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "，。！？、；：,.!? "))
+        if cleaned.isEmpty { return true }
+        return cleaned.count == 1 && noiseSingleChars.contains(cleaned)
+    }
+
+    static func isDismissalPhrase(_ text: String) -> Bool {
+        let cleaned = clean(text, maxLength: 64)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "，。！？、；：,.!? "))
+        guard !cleaned.isEmpty, cleaned.count <= 12 else { return false }
+        return dismissalPhrases.contains(where: { cleaned.contains($0) })
+    }
+
     static func clean(_ raw: String, maxLength: Int = 500) -> String {
         var normalized = String()
         normalized.reserveCapacity(raw.count)
@@ -74,10 +99,24 @@ enum VoiceWakeMatcher {
         "嘿小桌",
         "你好小卓",
         "小卓小卓",
+        "嘿小卓",
+        "你好小猪",
+        "小猪小猪",
+        "嘿小猪",
         "你好小左",
         "小左小左",
+        "你好小作",
+        "小作小作",
         "AI Desk",
         "嘿 AI Desk",
+    ]
+
+    private static let repeatedAddressPrefixes: [String] = [
+        "你好小桌", "小桌小桌", "嘿小桌", "小桌",
+        "你好小卓", "小卓小卓", "嘿小卓", "小卓",
+        "你好小猪", "小猪小猪", "嘿小猪", "小猪",
+        "你好小左", "小左小左", "小左",
+        "你好小作", "小作小作", "小作",
     ]
 
     private static let ignoredPunctuation: Set<Unicode.Scalar> = Set("，。！？、；：,.!?".unicodeScalars)
@@ -175,7 +214,19 @@ enum VoiceWakeMatcher {
 
         guard let bestMatch else { return nil }
         let rawRemainder = String(transcript[bestMatch.originalEnd...])
-        let remainder = stripLeadingPunctuationAndWhitespace(rawRemainder)
+        var remainder = stripLeadingPunctuationAndWhitespace(rawRemainder)
+        // Strip repeated wake/homophone address prefixes (e.g. "你好小桌，小猪今天天气" -> "今天天气").
+        var strippedPrefix = true
+        while strippedPrefix && !remainder.isEmpty {
+            strippedPrefix = false
+            for prefix in repeatedAddressPrefixes {
+                if remainder.hasPrefix(prefix) {
+                    remainder = stripLeadingPunctuationAndWhitespace(String(remainder.dropFirst(prefix.count)))
+                    strippedPrefix = true
+                    break
+                }
+            }
+        }
         return VoiceWakeMatch(matchedWord: bestMatch.word, remainder: remainder)
     }
 
