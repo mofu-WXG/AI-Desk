@@ -49,8 +49,90 @@ enum VoiceEndpointTimings {
     static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
     static let postWakeAckEchoGuardMilliseconds: Int = 250
+    static let postReminderEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
     static let transcriptThrottleMilliseconds: Int = 250
+}
+
+enum VoiceReminderKind: String, Codable, Equatable, Sendable {
+    case alarm
+    case reminder
+}
+
+struct VoiceReminderItem: Codable, Equatable, Sendable {
+    let id: String
+    let kind: VoiceReminderKind
+    let label: String
+    let fireAt: String
+    let status: String
+    let ringCount: Int
+    let maxRepeats: Int
+    let repeatIntervalSec: Int
+    let nextRingAt: String?
+}
+
+struct VoiceReminderListResponse: Decodable, Sendable {
+    let reminders: [VoiceReminderItem]
+    let ringing: [VoiceReminderItem]
+    let scheduledCount: Int
+}
+
+enum VoiceReminderSpeech {
+    static func speechText(for item: VoiceReminderItem) -> String {
+        switch item.kind {
+        case .alarm:
+            let announcement = "闹钟时间到了，\(item.label)。"
+            return item.ringCount > 1 ? "第\(item.ringCount)次提醒，\(announcement)" : announcement
+        case .reminder:
+            if item.ringCount > 1 {
+                return "第\(item.ringCount)次提醒，\(item.label)。"
+            }
+            return "时间到了，提醒你：\(item.label)。"
+        }
+    }
+}
+
+enum VoiceReminderAckMatcher {
+    private static let phrases = [
+        "知道了", "我知道了", "好的", "好吧", "好滴", "收到", "停下", "停止", "别响了", "别叫了",
+        "不要响了", "关掉", "关闭", "取消", "闭嘴", "我醒了", "醒了", "起来了", "行了", "嗯嗯",
+    ]
+    private static let shortReplies = ["停", "好", "嗯", "行"]
+    private static let separators = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+
+    static func isAcknowledge(transcript: String) -> Bool {
+        let lowercase = transcript.lowercased()
+        let cleaned = lowercase.components(separatedBy: separators).joined()
+        if phrases.contains(where: { cleaned.contains($0) }) {
+            return true
+        }
+        // Keep English word boundaries while allowing punctuation between "got" and "it".
+        if lowercase.range(of: #"(?<![\p{Latin}\p{N}_])(?:okay|stop|dismiss|got[\p{P}\s]+it)(?![\p{Latin}\p{N}_])"#,
+                           options: .regularExpression) != nil {
+            return true
+        }
+        return cleaned.count <= 3 && (
+            shortReplies.contains(where: { cleaned.contains($0) }) ||
+            lowercase.range(of: #"(?<![\p{Latin}\p{N}_])ok(?![\p{Latin}\p{N}_])"#, options: .regularExpression) != nil
+        )
+    }
+}
+
+struct VoiceReminderDeduplicator: Sendable {
+    private(set) var lastPlayedKey: String?
+    private var playedKeys: Set<String> = []
+
+    mutating func shouldPlay(id: String, ringCount: Int) -> Bool {
+        let key = "\(id):\(ringCount)"
+        guard playedKeys.insert(key).inserted else { return false }
+        lastPlayedKey = key
+        return true
+    }
+
+    mutating func reset() {
+        lastPlayedKey = nil
+        playedKeys.removeAll()
+    }
 }
 
 enum VoiceTextCleaner {
@@ -614,6 +696,26 @@ enum VoiceAPIRequestBuilder {
             queryItems: nil,
             timeout: 5,
             accept: "application/json"
+        )
+    }
+
+    static func buildReminderListRequest(origin: LoopbackOrigin) throws -> URLRequest {
+        try makeGetRequest(
+            origin: origin,
+            path: "/api/v1/voice/reminders",
+            queryItems: nil,
+            timeout: 1,
+            accept: "application/json"
+        )
+    }
+
+    static func buildReminderAckRequest(origin: LoopbackOrigin, reason: String, token: String) throws -> URLRequest {
+        try makePostRequest(
+            origin: origin,
+            path: "/api/v1/voice/reminders/ack-all",
+            token: token,
+            timeout: 5,
+            body: JSONEncoder().encode(["reason": reason])
         )
     }
 

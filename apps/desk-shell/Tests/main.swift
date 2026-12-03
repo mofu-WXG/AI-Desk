@@ -612,4 +612,96 @@ expect(snapshotReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin hea
 expect(snapshotReq.value(forHTTPHeaderField: "Authorization") == nil, "omits Authorization on GET voice snapshot request")
 expect(VoiceEndpointTimings.postWakeAckEchoGuardMilliseconds == 250, "uses 250ms echo guard after wake ack")
 
+let reminderList = try JSONDecoder().decode(VoiceReminderListResponse.self, from: Data("""
+    {
+      "reminders": [{"id":"reminder-1","kind":"reminder","label":"喝水",
+        "fireAt":"2026-12-03T09:30:00.000Z","status":"scheduled","ringCount":0,"maxRepeats":10,
+        "repeatIntervalSec":15,"nextRingAt":null,"createdAt":"2026-12-03T09:00:00.000Z"}],
+      "ringing": [{"id":"alarm-1","kind":"alarm","label":"起床",
+        "fireAt":"2026-12-03T09:00:00.000Z","status":"ringing","ringCount":2,"maxRepeats":10,
+        "repeatIntervalSec":15,"nextRingAt":"2026-12-03T09:00:30.000Z","ackReason":null},
+        {"id":"reminder-2","kind":"reminder","label":"开会","fireAt":"2026-12-03T09:00:15.000Z",
+        "status":"ringing","ringCount":1,"maxRepeats":1,"repeatIntervalSec":5,
+        "nextRingAt":"2026-12-03T09:00:20.000Z"}],
+      "scheduledCount": 1
+    }
+    """.utf8))
+expect(reminderList.scheduledCount == 1, "decodes the server scheduled count")
+expect(reminderList.reminders.count == 1 && reminderList.reminders.first?.nextRingAt == nil, "decodes null next ring time and ignores full-record metadata")
+expect(reminderList.ringing.map(\.id) == ["alarm-1", "reminder-2"], "preserves the server ringing order")
+let alarmRoundTwo = VoiceReminderItem(
+    id: "alarm-1", kind: .alarm, label: "起床", fireAt: "2026-12-03T09:00:00.000Z", status: "ringing",
+    ringCount: 2, maxRepeats: 10, repeatIntervalSec: 15, nextRingAt: "2026-12-03T09:00:30.000Z"
+)
+expect(reminderList.ringing.first == alarmRoundTwo, "decodes all reminder item fields")
+let encodedAlarm = try JSONEncoder().encode(alarmRoundTwo)
+let decodedAlarm = try JSONDecoder().decode(VoiceReminderItem.self, from: encodedAlarm)
+expect(decodedAlarm == alarmRoundTwo, "round trips reminder items")
+let emptyReminders = try JSONDecoder().decode(
+    VoiceReminderListResponse.self,
+    from: Data(#"{"reminders":[],"ringing":[],"scheduledCount":0}"#.utf8)
+)
+expect(emptyReminders.ringing.isEmpty && emptyReminders.scheduledCount == 0, "decodes an explicitly empty reminder snapshot")
+
+let alarmRoundOne = VoiceReminderItem(
+    id: "alarm-1", kind: .alarm, label: "起床", fireAt: alarmRoundTwo.fireAt, status: "ringing",
+    ringCount: 1, maxRepeats: 10, repeatIntervalSec: 15, nextRingAt: "2026-12-03T09:00:15.000Z"
+)
+let reminderRoundTwo = VoiceReminderItem(
+    id: "reminder-2", kind: .reminder, label: "开会", fireAt: "2026-12-03T09:00:15.000Z", status: "ringing",
+    ringCount: 2, maxRepeats: 10, repeatIntervalSec: 15, nextRingAt: "2026-12-03T09:00:45.000Z"
+)
+expect(VoiceReminderSpeech.speechText(for: alarmRoundOne) == "闹钟时间到了，起床。", "announces an alarm's first round")
+expect(VoiceReminderSpeech.speechText(for: alarmRoundTwo) == "第2次提醒，闹钟时间到了，起床。", "announces a repeated alarm")
+expect(reminderList.ringing.last.map(VoiceReminderSpeech.speechText(for:)) == "时间到了，提醒你：开会。", "announces a reminder's first round")
+expect(VoiceReminderSpeech.speechText(for: reminderRoundTwo) == "第2次提醒，开会。", "announces a repeated reminder")
+
+for transcript in [
+    "知道了", "我知道了，马上来", "好 的！", "好吧", "好滴", "我收、到啦", "停下", "停止", "别响了", "别叫了",
+    "不要响了", "关掉", "关闭", "取消", "闭嘴", "我醒了", "醒了", "起来了", "行了", "嗯嗯", "嗯。", "停一下",
+    "好呀！", "行", "… OK! ", "Okay, I'm up.", "please STOP now", "Dismiss this", "GOT IT!", "Got，it", "请 stop 一下",
+] {
+    expect(VoiceReminderAckMatcher.isAcknowledge(transcript: transcript), "acknowledges \(transcript)")
+}
+for transcript in [
+    "", " ？！ ", "今天天气真好", "停在门口等我", "你最近还行吗", "嗯今天早上还下雨", "OK sure", "ok2", "_ok",
+    "book", "smoke", "okapi", "stopped", "unstoppable", "nonstop", "stop2", "_stop", "dismissing", "okayish", "forgot it", "got item",
+] {
+    expect(!VoiceReminderAckMatcher.isAcknowledge(transcript: transcript), "ignores background speech \(transcript)")
+}
+
+var reminderDeduplicator = VoiceReminderDeduplicator()
+expect(reminderDeduplicator.shouldPlay(id: "alarm-1", ringCount: 1), "allows an alarm's first round")
+expect(reminderDeduplicator.lastPlayedKey == "alarm-1:1", "records the reminder id and round")
+expect(!reminderDeduplicator.shouldPlay(id: "alarm-1", ringCount: 1), "blocks the same reminder round")
+expect(reminderDeduplicator.shouldPlay(id: "alarm-1", ringCount: 2), "allows the next round immediately")
+expect(reminderDeduplicator.shouldPlay(id: "reminder-2", ringCount: 1), "allows another reminder's first round")
+expect(!reminderDeduplicator.shouldPlay(id: "alarm-1", ringCount: 2), "blocks a played round after switching reminders")
+expect(!reminderDeduplicator.shouldPlay(id: "alarm-1", ringCount: 1), "blocks a replayed older round")
+expect(reminderDeduplicator.lastPlayedKey == "reminder-2:1", "duplicates do not change the last played key")
+reminderDeduplicator.reset()
+expect(reminderDeduplicator.lastPlayedKey == nil, "clears the last played key on reset")
+expect(reminderDeduplicator.shouldPlay(id: "alarm-1", ringCount: 1), "allows the first round again after reset")
+expect(VoiceEndpointTimings.postReminderEchoGuardMilliseconds == 250, "uses a 250ms echo guard after a reminder")
+
+let reminderPoll = try VoiceAPIRequestBuilder.buildReminderListRequest(origin: envConfig.origin)
+expect(reminderPoll.url?.absoluteString == "http://localhost:4171/api/v1/voice/reminders", "polls reminders at the configured loopback origin")
+expect(reminderPoll.httpMethod == "GET" && reminderPoll.timeoutInterval == 1, "uses bounded GET requests to poll reminders")
+expect(reminderPoll.value(forHTTPHeaderField: "Authorization") == nil && reminderPoll.value(forHTTPHeaderField: "Origin") == nil, "omits write headers from reminder polling")
+for reason in ["wake_word", "voice_ack", "menu"] {
+    let ack = try VoiceAPIRequestBuilder.buildReminderAckRequest(origin: defaults.origin, reason: reason, token: validHexToken)
+    expect(ack.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/reminders/ack-all", "acknowledges all current reminders over loopback")
+    expect(ack.httpMethod == "POST" && ack.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)", "authenticates native reminder acknowledgement")
+    expect(ack.value(forHTTPHeaderField: "Origin") == nil, "omits Origin for native reminder acknowledgement")
+    let body = try JSONDecoder().decode([String: String].self, from: ack.httpBody ?? Data())
+    expect(body == ["reason": reason], "sends the reminder acknowledgement reason \(reason)")
+}
+var rejectedBadReminderToken = false
+do {
+    _ = try VoiceAPIRequestBuilder.buildReminderAckRequest(origin: defaults.origin, reason: "menu", token: "short")
+} catch VoiceAPIError.invalidToken {
+    rejectedBadReminderToken = true
+}
+expect(rejectedBadReminderToken, "rejects an invalid reminder bridge token")
+
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")
