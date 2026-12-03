@@ -32,6 +32,10 @@ import type {
   VoiceTurnRecord,
   VoiceTurnRequest,
   VoiceTurnResponse,
+  homeInventoryDomains,
+  homeInventoryMeasurements,
+  homeInventoryStates,
+  homeInventoryUnits,
 } from "@ai-desk/shared";
 
 export interface ApiErrorResult {
@@ -46,9 +50,11 @@ export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotRespo
   const res = await fetch("/api/v1/desk", { cache: "no-store", signal });
   if (!res.ok) throw new Error(`desk_http_${res.status}`);
   const snapshot = (await res.json()) as DeskSnapshotResponse;
+  if (snapshot.home !== undefined && !isSmartHomeSnapshot(snapshot.home)) {
+    delete snapshot.home;
+  }
   if (snapshot.voice !== undefined && !isVoiceSnapshot(snapshot.voice)) {
-    const { voice: _invalidVoice, ...desk } = snapshot;
-    return desk;
+    delete snapshot.voice;
   }
   return snapshot;
 }
@@ -138,6 +144,22 @@ export async function sendTestNotification(
 const VALID_HOME_STATUSES = new Set(["healthy", "degraded", "offline", "unconfigured"]);
 const VALID_HOME_CATEGORIES = new Set(["light", "climate", "cover"]);
 const VALID_HOME_READBACKS = new Set(["confirmed", "unconfirmed_ir"]);
+// The shared entry point uses Node APIs. Keep these browser values tied to its tuple types.
+const VALID_HOME_INVENTORY_DOMAINS = new Set<unknown>([
+  "light", "climate", "cover", "switch", "fan", "humidifier", "media_player", "vacuum", "sensor", "binary_sensor",
+] satisfies typeof homeInventoryDomains);
+const VALID_HOME_INVENTORY_STATES = new Set<unknown>([
+  "on", "off", "open", "opening", "closed", "closing", "heat", "cool", "heat_cool", "auto", "dry", "fan_only",
+  "idle", "playing", "paused", "standby", "buffering", "cleaning", "docked", "returning", "error", "measured",
+  "unknown", "unavailable",
+] satisfies typeof homeInventoryStates);
+const VALID_HOME_INVENTORY_MEASUREMENTS = new Set<unknown>([
+  "reading", "brightness", "temperature", "target_temperature", "position", "humidity", "battery", "power", "volume", "speed",
+] satisfies typeof homeInventoryMeasurements);
+const VALID_HOME_INVENTORY_UNITS = new Set<unknown>([
+  "", "%", "°C", "°F", "W", "kW", "kWh", "Wh", "V", "A", "mA", "mV", "ppm", "µg/m³", "μg/m³", "hPa", "Pa",
+  "lx", "dB", "s", "min", "h", "L", "m³", "°", "mm", "cm", "m", "km", "g", "kg", "Hz", "kHz", "m/s", "km/h",
+] satisfies typeof homeInventoryUnits);
 const VALID_HOME_OUTCOMES = new Set<HomeActionOutcome>([
   "confirmed",
   "accepted_unconfirmed",
@@ -198,6 +220,43 @@ function isSmartHomeDevice(value: unknown): value is SmartHomeDevice {
   return true;
 }
 
+function isHomeInventoryMeasurement(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const { kind, value: reading, unit } = value as Record<string, unknown>;
+  return (
+    VALID_HOME_INVENTORY_MEASUREMENTS.has(kind) &&
+    typeof reading === "number" &&
+    Number.isFinite(reading) &&
+    VALID_HOME_INVENTORY_UNITS.has(unit)
+  );
+}
+
+function isHomeInventoryEntity(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const entity = value as Record<string, unknown>;
+  return (
+    typeof entity.entityId === "string" &&
+    typeof entity.alias === "string" &&
+    isStringOrNull(entity.area) &&
+    VALID_HOME_INVENTORY_DOMAINS.has(entity.domain) &&
+    typeof entity.available === "boolean" &&
+    VALID_HOME_INVENTORY_STATES.has(entity.state) &&
+    Array.isArray(entity.measurements) &&
+    entity.measurements.every(isHomeInventoryMeasurement)
+  );
+}
+
+function isHomeInventory(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const { areas, entities } = value as Record<string, unknown>;
+  return (
+    Array.isArray(areas) &&
+    areas.every((area) => typeof area === "string") &&
+    Array.isArray(entities) &&
+    entities.every(isHomeInventoryEntity)
+  );
+}
+
 export function isSmartHomeSnapshot(value: unknown): value is SmartHomeSnapshot {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
@@ -218,6 +277,7 @@ export function isSmartHomeSnapshot(value: unknown): value is SmartHomeSnapshot 
     return false;
   }
   if (!Array.isArray(obj.devices) || !obj.devices.every(isSmartHomeDevice)) return false;
+  if (obj.inventory !== undefined && !isHomeInventory(obj.inventory)) return false;
   if (obj.reason !== undefined && typeof obj.reason !== "string") return false;
   return true;
 }

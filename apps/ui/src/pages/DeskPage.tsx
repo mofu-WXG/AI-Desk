@@ -366,6 +366,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             cpuHistory={state.cpuHistory}
             modelUsage={snapshot?.modelUsage}
             home={snapshot?.home}
+            connectionStatus={state.connectionStatus}
             panelCommand={state.latestPanelCommand}
             nowMs={nowMs}
           />
