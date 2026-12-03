@@ -120,12 +120,13 @@
   - `V1.0-W6-01`（Gemini 4 Neon，`acb5434`）：正式启用 `/desk` 右侧第 3 面板 `smart_home`（「智能家居」）并新增 `/console`「智能家居中枢（L0～L2 受控面板）」；经 **Grok 4.7** 独立审查无 P0，修复 P1（空调 `[max(16,minTemp), min(30,maxTemp)]` 倒置禁用与 0.1℃ 向内取整）及 P2（畸形 2xx 不默认 `confirmed`、全局在途锁）。
   - `V1.0-W6-02`（Codex 6.2，`7f8c6d8`）：`AI Desk.app` 菜单栏「右侧面板」新增「锁定：智能家居」与 3 面板循环步进；经 **Grok 4.7** 独立审查无 P0，修复 P1（保持所有面板模式可预选一致）。
   - **硬件实机验收状态**：软件全量验证通过（`231/231` 项自动化测试 + 实机热重载 `self-check` 11/11 PASS，未接入 HA 时诚实展示「未配置」）；**真实 Home Assistant 与实体硬件联动验收（`H02`）待本机家居硬件部署后独立补测，不以模拟数据计入硬件验收**。接入指引见 [apps/server/adapters/ha-client/README.md](apps/server/adapters/ha-client/README.md)。
-- **当前优先阶段 · V1.1 语音交互、唤醒词与大模型对话中枢（2026-12-03 计划调整，优先于 HA 实体部署与摄像头 Phase B）**：
+- **V1.1 语音交互、唤醒词与大模型对话中枢（已完成并上线 · 2026-12-03，优先于 HA 实体部署与摄像头 Phase B）**：
   - 实机音频勘验已确认：`UGREEN USB MIC-CM769`（默认输入，48kHz）+ `Mac mini扬声器`（默认输出）+ macOS `SFSpeechRecognizer(zh-CN)` 本地离线识别（`onDevice: true`）+ `AVSpeechSynthesizer` 中文语音（`Tingting`）。
-  - `V1.1-01`（主控端）：锁定 [SPEC.md](SPEC.md) §9、[packages/shared/src/index.ts](packages/shared/src/index.ts) 与 `self-check.sh` 语音契约。
-  - `V1.1-02`（服务端 `apps/server/**`）：`com.ai-desk.voice-llm` Keychain CLI + OpenAI/DeepSeek 兼容多轮对话与白名单工具调用引擎 + 离线确定性降级 + `voice-bridge.token` 鉴权与 `/api/v1/voice/*` 接口。
-  - `V1.1-03`（原生壳 `apps/desk-shell/**`）：`AVAudioEngine` + 离线 `SFSpeechRecognizer` 唤醒词（「你好小桌」等）+ 快捷键（`⌘⇧Space` / `⌘⇧M`）+ `AVSpeechSynthesizer` 防回声播报 + 菜单栏语音控制。
-  - `V1.1-04`（前端 `apps/ui/**`）：`/desk` 实时语音状态胶囊与转写/回复字幕浮层 + WS 面板切换联动 + `/console` 语音对话中枢与文本联调入口。
+  - `V1.1-01`（主控端，`a7d06dd`）：锁定 [SPEC.md](SPEC.md) §9、[packages/shared/src/index.ts](packages/shared/src/index.ts) 与 `self-check.sh` 语音契约。
+  - `V1.1-02`（Gemini 4 Neon，`b1d9bdd`）：服务端 `com.ai-desk.voice-llm` Keychain CLI + OpenAI/DeepSeek 兼容多轮对话与白名单工具调用引擎（查研发/T3 Code/主机/模型用量/切面板/L1-L2 家居，L3/L4 硬禁止）+ 离线确定性降级 + `0600` 本地桥接令牌与 `/api/v1/voice/*` 路由；经 **Grok 4.6** 独立审查 `APPROVE` 并补齐语音家居审计失败 fail-closed 修复（服务端 51/51 通过）。
+  - `V1.1-03`（Gemini 4 Neon，`a144379`）：原生壳 `AI Desk.app` 集成 `AVAudioEngine` + 强制本地离线 `SFSpeechRecognizer(zh-CN)` 45s 无缝滚转唤醒词（「你好小桌」等 + 一步直达）+ 快捷键（`⌘⇧Space` / `⌘⇧M`）+ `AVSpeechSynthesizer`（Tingting）防回声播报与菜单栏「语音助手」；经 **Grok 4.6** 两轮审查修复 P0（播报休眠唤醒恢复）与 P1（强制离线 ASR、静音立即取消、非 `ok` 不切面板、打断 350ms 尾音窗）后 `APPROVE`（137 项断言通过）。
+  - `V1.1-04`（Gemini 4 Neon，`fd140c1`）：`/desk` 顶部实时语音胶囊、活跃态字幕条与 WS 面板联动 + `/console`「语音交互与大模型对话中枢」；经 **Grok 4.6** 独立审查无 P0，修复 P1（`clearVoiceHistory` 畸形 2xx 不假造成功）与聆听态权限校验（前端 19/19 通过）。
+  - **实机验证状态**：全仓 **317/317** 自动化校验通过且本机已热重载上线；待负责人点击菜单栏「语音助手 → 请求麦克风与语音权限」完成 macOS TCC 授权，并按需写入 DeepSeek / OpenAI 兼容 API Key 后开展真人开口唤醒与多轮对话验收。
 - **延后 / 后续迭代 Backlog**：
   1. **Home Assistant 实体部署验收（`H02`）与 V1.0 Phase B（摄像头预览 + Windows WOL / L3 受控关机）**：按负责人要求顺延至语音交互闭环完成后再推进；
   2. **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口；
