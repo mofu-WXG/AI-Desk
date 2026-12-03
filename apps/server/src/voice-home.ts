@@ -15,9 +15,10 @@ const measurementNames: Record<HomeInventoryEntity["measurements"][number]["kind
   humidity: "湿度", battery: "电量", power: "功率", volume: "音量", speed: "速度",
 };
 const domainTerms: Array<[(typeof homeInventoryQueryDomains)[number], RegExp]> = [
-  ["light", /^(?:灯光|灯具|灯)$/], ["climate", /^空调$/], ["cover", /^(?:窗帘|百叶)$/], ["switch", /^(?:开关|插座)$/],
-  ["fan", /^风扇$/], ["humidifier", /^加湿器$/], ["media_player", /^(?:音箱|电视|播放器)$/], ["vacuum", /^扫地机$/],
-  ["sensors", /^传感器$/],
+  ["light", /^(?:灯光|灯具|灯)$/], ["climate", /^(?:空调|温控设备)$/], ["cover", /^(?:窗帘|百叶|开合设备)$/],
+  ["switch", /^(?:开关|插座)$/], ["fan", /^风扇$/], ["humidifier", /^加湿器$/],
+  ["media_player", /^(?:音箱|电视|播放器)$/], ["vacuum", /^(?:扫地机|清扫设备)$/],
+  ["sensors", /^传感器$/], ["binary_sensor", /^二值传感器$/],
 ];
 const areaQuestion = /^(?:家里|家中|智能家居|家居|homeassistant|ha)(?:有)?(?:哪些|几个)?(?:区域|房间)(?:列表|有哪些|有几个)?$/;
 const homeOverview = /^(?:家里|家中|智能家居|家居|homeassistant|ha)(?:的)?(?:设备|传感器)?(?:状态(?:怎么样|如何)?|有(?:哪些|什么)(?:在线|离线|可用|不可用)?(?:设备|传感器)?(?:在线|离线|可用|不可用)?|(?:在线|离线|可用|不可用)(?:设备|传感器)有哪些)$/;
@@ -35,6 +36,10 @@ function matchingAreas(areas: string[], term: string): string[] {
   if (!term) return areas;
   const exact = areas.filter((area) => normalize(area) === term);
   return exact.length ? exact : areas.filter((area) => normalize(area).includes(term));
+}
+
+function matchDomain(term: string) {
+  return domainTerms.find(([, pattern]) => pattern.test(term))?.[0];
 }
 
 function listAvailability(question: string): { availability?: "available" | "unavailable" } {
@@ -55,14 +60,17 @@ export function matchHomeInventoryQuestion(text: string, inventory: Inventory | 
   const suffix = questionSuffix.exec(normalized);
   if (!inventory || !suffix || !suffix.index) return;
   const target = normalized.slice(0, suffix.index).replace(/^家[里中]的?/u, "").replace(/的$/u, "");
+  const availability = listAvailability(suffix[0]);
   const entityName = (entities: Inventory["entities"], term: string): string | undefined => {
     if (term.length < 2 || genericAlias.test(term)) return;
     const id = entities.find(({ entityId }) => normalize(entityId) === term)?.entityId;
     return id ?? entities.find(({ alias }) => normalize(alias) === term)?.alias;
   };
   if (!inventory.areas.some((area) => normalize(area) === target)) {
+    const domain = matchDomain(target);
+    if (domain) return { domain, ...availability };
     const exactName = entityName(inventory.entities, target);
-    if (exactName) return { name: exactName, exactName: true };
+    if (exactName) return { name: exactName, exactName: true, ...availability };
   }
 
   const areaTerms = inventory.areas.flatMap((area) => [area, ...area.split(/\s+/u)])
@@ -70,19 +78,18 @@ export function matchHomeInventoryQuestion(text: string, inventory: Inventory | 
   const area = areaTerms.sort((a, b) => b.length - a.length)[0];
   if (!area) return;
   const subject = target.slice(area.length).replace(/^(?:里)?的?/u, "");
-  const availability = listAvailability(suffix[0]);
   if (!subject && /度$/.test(suffix[0])) return { area, reading: "temperature" };
   if (!subject && /瓦$/.test(suffix[0])) return { area, reading: "power" };
   if (!subject && suffix[0].includes("传感器")) return { area, domain: "sensors", ...availability };
   if (subject === "" || subject === "设备") return { area, ...availability };
+  const domain = matchDomain(subject);
+  if (domain) return { area, domain, ...availability };
   const matchedAreas = matchingAreas(inventory.areas, area);
   const areaEntities = inventory.entities.filter((entity) => entity.area && matchedAreas.includes(entity.area));
   const name = entityName(areaEntities, subject);
-  if (name) return { area, name, exactName: true };
+  if (name) return { area, name, exactName: true, ...availability };
   const reading = readings[readingTerms.findIndex((pattern) => pattern.test(subject))];
   if (reading) return { area, reading };
-  const domain = domainTerms.find(([, pattern]) => pattern.test(subject))?.[0];
-  if (domain) return { area, domain, ...availability };
 }
 
 function hasReading(entity: HomeInventoryEntity, reading: (typeof readings)[number]): boolean {

@@ -500,7 +500,7 @@ test("local home shortcuts accept exact status questions and preserve other inte
         measurements: [{ kind: "brightness", value: 0, unit: "%" }] },
       { ...inventory.entities[0], entityId: "media_player.living", alias: "客厅", domain: "media_player", available: true },
       { ...inventory.entities[0], entityId: "binary_sensor.living_contact", alias: "窗户传感器", domain: "binary_sensor", available: true },
-      { ...inventory.entities[0], entityId: "light.other_living", area: "另一处 客厅", available: true },
+      { ...inventory.entities[0], entityId: "light.other_living", alias: "另一处主灯", domain: "light", area: "另一处 客厅", available: true },
     ],
   };
   const online = queryHomeInventory(areaInventory, matchHomeInventoryQuestion("客厅有哪些设备在线？", areaInventory));
@@ -516,6 +516,26 @@ test("local home shortcuts accept exact status questions and preserve other inte
   }
   deepEqual(matchHomeInventoryQuestion("客厅几度", areaInventory), { area: "客厅", reading: "temperature" });
   deepEqual(matchHomeInventoryQuestion("客厅多少瓦", areaInventory), { area: "客厅", reading: "power" });
+
+  const withFallbackNames = { ...areaInventory, entities: [
+    ...areaInventory.entities,
+    { ...inventory.entities[0], entityId: "sensor.fallback", alias: "传感器", available: false },
+    { ...inventory.entities[0], entityId: "sensor.window_temperature", alias: "窗边温度计", available: true },
+    { ...inventory.entities[0], entityId: "light.fallback", domain: "light", alias: "灯光", available: false },
+    { ...inventory.entities[0], entityId: "light.other_named", domain: "light", alias: "客厅主灯", available: false },
+  ] };
+  for (const question of ["客厅传感器有哪些在线", "传感器有哪些在线"]) {
+    const filters = matchHomeInventoryQuestion(question, withFallbackNames);
+    equal(filters.domain, "sensors");
+    equal(filters.availability, "available");
+    deepEqual(queryHomeInventory(withFallbackNames, filters).results.map(({ alias }) => alias), ["窗户传感器", "窗边温度计"]);
+  }
+  deepEqual(matchHomeInventoryQuestion("客厅传感器有哪些", withFallbackNames), { area: "客厅", domain: "sensors" });
+  for (const question of ["客厅灯光有哪些在线", "客厅主灯有哪些在线"]) {
+    const filters = matchHomeInventoryQuestion(question, withFallbackNames);
+    equal(queryHomeInventory(withFallbackNames, filters).total, 1);
+    equal(queryHomeInventory(withFallbackNames, filters).results[0].alias, "客厅主灯");
+  }
 });
 
 test("unconfigured local fallback handles desk status, host metrics, model usage, panel switching, time, and honest chat; health satisfies self-check without degrading overall", async (t) => {
