@@ -1,7 +1,7 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
-> 当前阶段：**V0.6 研发副屏增强包（已验收上线 ✅ · 下一步待定 V1.0 家居中枢或飞书双向对话）**
-> 阶段状态：**V0.5 + V0.6 全部目标已交付并上线运行（全仓 205/205 绿：Node 116 + Swift 原生壳 61 + launchd 部署 28）**
+> 当前阶段：**V1.1 语音交互与长期记忆升级（Edge Neural 语音 + 0ms 唤醒应答 + 三层长期记忆已上线 ✅）**
+> 阶段状态：**全仓 387/387 绿（Node 160 + Swift 原生壳 199 + launchd 部署 28）；DeepSeek 与 Edge 晓晓/云希神经语音及 SQLite 长期记忆实机验证通过**
 > 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)，V0.5 实机验收报告见 [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md)。
 
 ---
@@ -126,7 +126,12 @@
   - `V1.1-02`（Gemini 4 Neon，`b1d9bdd`）：服务端 `com.ai-desk.voice-llm` Keychain CLI + OpenAI/DeepSeek 兼容多轮对话与白名单工具调用引擎（查研发/T3 Code/主机/模型用量/切面板/L1-L2 家居，L3/L4 硬禁止）+ 离线确定性降级 + `0600` 本地桥接令牌与 `/api/v1/voice/*` 路由；经 **Grok 4.6** 独立审查 `APPROVE` 并补齐语音家居审计失败 fail-closed 修复（服务端 51/51 通过）。
   - `V1.1-03`（Gemini 4 Neon，`a144379`）：原生壳 `AI Desk.app` 集成 `AVAudioEngine` + 强制本地离线 `SFSpeechRecognizer(zh-CN)` 45s 无缝滚转唤醒词（「你好小桌」等 + 一步直达）+ 快捷键（`⌘⇧Space` / `⌘⇧M`）+ `AVSpeechSynthesizer`（Tingting）防回声播报与菜单栏「语音助手」；经 **Grok 4.6** 两轮审查修复 P0（播报休眠唤醒恢复）与 P1（强制离线 ASR、静音立即取消、非 `ok` 不切面板、打断 350ms 尾音窗）后 `APPROVE`（137 项断言通过）。
   - `V1.1-04`（Gemini 4 Neon，`fd140c1`）：`/desk` 顶部实时语音胶囊、活跃态字幕条与 WS 面板联动 + `/console`「语音交互与大模型对话中枢」；经 **Grok 4.6** 独立审查无 P0，修复 P1（`clearVoiceHistory` 畸形 2xx 不假造成功）与聆听态权限校验（前端 19/19 通过）。
-  - **实机验证状态**：全仓 **317/317** 自动化校验通过且本机已热重载上线；待负责人点击菜单栏「语音助手 → 请求麦克风与语音权限」完成 macOS TCC 授权，并按需写入 DeepSeek / OpenAI 兼容 API Key 后开展真人开口唤醒与多轮对话验收。
+  - **V1.1 体验与记忆深度升级（2026-12-03 · 已合入并上线）**：
+    - 契约锁定（主控端，`f6f48c7`）：扩展 [SPEC.md](SPEC.md) §9.4 与 [packages/shared/src/index.ts](packages/shared/src/index.ts)（Edge 音色枚举、SQLite 长期记忆记录/API 与工具白名单）。
+    - `V1.1-05`（Gemini 4 Neon，`94a6606` + `4b37a8c`）：纯 TypeScript 移植 Microsoft Edge `Sec-MS-GEC v2` 预热长连接 `EdgeTtsService`（晓晓/云希神经语音 + 启动自动预缓存 3 句唤醒应答 MP3 至 `~/.ai-desk/tts-cache` `0600`）+ SQLite `voice_memories` / `voice_settings` 持久化（上限 100 条、敏感密钥/路径硬拦截）+ DeepSeek 4 个长期记忆/换声工具（`remember_memory` / `forget_memory` / `list_memories` / `set_voice_persona`）与每轮 System Prompt 自动注入 + 补全 `safe-data.ts` 12 项工具白名单；经 **Grok 4.6** 独立审查无 P0，修复 P1（`POST /api/v1/voice/memories` 响应字段 `memory` → `record` 对齐前端，服务端 57/57 通过）。
+    - `V1.1-06`（Gemini 4 Neon，`a3fe848` + `cdab58f`）：`AI Desk.app` 补齐 `小周`/`小酌`/`小洲` 同音唤醒词、接入 Edge Neural MP3 播放（失败自动无感回落本地 `AVSpeechSynthesizer`）、启动预载 0ms 唤醒语音应答（「我在呢」/「嗯，请说」/「来啦」）与 250ms 防回声后重开干净识别会话、菜单栏音色切换；经 **Grok 4.6** 独立审查无 P0，修复 P1（纯唤醒空尾词 280ms 稳定窗保护一步直达、`localVoiceSelectionEpoch` 防止旧快照覆盖本地音色切换）与 P2（校验 `Content-Type: audio/` 与先赋 `audioPlayer` 后播放，Swift 199/199 通过）。
+    - `V1.1-07`（Gemini 4 Neon，`2b52dc7`）：`/console` 新增晓晓/云希音色切换器与长期记忆可视化管理面板（新增/分类/删除/刷新 + 12 项工具中文徽章）；**Grok 4.6** 一次审查 **`APPROVE`**（0 P0 / 0 P1，前端 21/21 通过）。
+  - **实机验证状态**：全仓 **387/387** 自动化校验通过且本机已热重载上线；DeepSeek API Key 已写入 Keychain 并完成实机 Edge TTS 语音合成、唤醒缓存与跨会话长期记忆实测；重签后的 `AI Desk.app` 需点击菜单栏「语音助手 → 请求麦克风与语音权限」一次恢复 macOS TCC 授权即可真人唤醒体验。
 - **延后 / 后续迭代 Backlog**：
   1. **Home Assistant 实体部署验收（`H02`）与 V1.0 Phase B（摄像头预览 + Windows WOL / L3 受控关机）**：按负责人要求顺延至语音交互闭环完成后再推进；
   2. **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口；
