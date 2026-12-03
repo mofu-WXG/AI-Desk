@@ -29,6 +29,7 @@ function normalize(text: string): string {
 
 export function matchHomeInventoryQuestion(text: string, inventory: Inventory | undefined): Record<string, unknown> | undefined {
   if (!inventory || otherIntent.test(text)) return;
+  if (/区域列表|房间列表|(?:哪些|几个)(?:区域|房间)/.test(text)) return { listAreas: true };
   const normalized = normalize(text);
   const direct = text.toLowerCase().match(/[a-z0-9_]+\.[a-z0-9_]+/g)
     ?.find((entityId) => inventory.entities.some((entity) => entity.entityId === entityId));
@@ -59,25 +60,34 @@ function hasReading(entity: HomeInventoryEntity, reading: (typeof readings)[numb
 export function queryHomeInventory(inventory: Inventory | undefined, args: Record<string, unknown>) {
   if (!inventory) return;
   const area = typeof args.area === "string" ? normalize(args.area.slice(0, 80)) : "";
-  const name = typeof args.name === "string" ? normalize(args.name.slice(0, 128)) : "";
+  const nameArg = typeof args.name === "string" ? args.name.trim().toLowerCase().slice(0, 128) : "";
+  const entityId = /^[a-z0-9_]+\.[a-z0-9_]+$/.test(nameArg) ? nameArg : undefined;
+  const name = normalize(nameArg);
   const domain = homeInventoryDomains.find((value) => value === args.domain);
   const reading = readings.find((value) => value === args.reading);
   const offset = typeof args.offset === "number" && Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0;
   const areas = inventory.areas.filter((candidate) => !area || normalize(candidate).includes(area));
   const matches = inventory.entities.filter((entity) => (!area || (entity.area !== null && areas.includes(entity.area)))
-    && (!name || normalize(entity.alias).includes(name) || normalize(entity.entityId).includes(name))
+    && (entityId ? entity.entityId === entityId : !name || normalize(entity.alias).includes(name) || normalize(entity.entityId).includes(name))
     && (!domain || entity.domain === domain) && (!reading || hasReading(entity, reading)));
   const results = matches.slice(offset, offset + 20).map(({ alias, area, domain, available, state, measurements }) => ({
     alias, area, domain, available, state, measurements,
   }));
   return {
-    areas: areas.slice(0, 100), total: matches.length, online: matches.filter(({ available }) => available).length,
+    areas: areas.slice(0, 100), areaCount: areas.length, listAreas: args.listAreas === true,
+    total: matches.length, online: matches.filter(({ available }) => available).length,
     filtered: Boolean(area || name || domain || reading), results,
     nextOffset: offset + results.length < matches.length ? offset + results.length : null,
   };
 }
 
 export function summarizeHomeInventory(result: NonNullable<ReturnType<typeof queryHomeInventory>>): string {
+  if (result.listAreas) {
+    if (!result.areaCount) return "目前没有读到 Home Assistant 的区域。";
+    const shown = result.areas.slice(0, 12);
+    const more = result.areaCount > shown.length ? `等${result.areaCount}个区域` : "";
+    return `Home Assistant 有 ${result.areaCount} 个区域，${shown.join("、")}${more}。`;
+  }
   if (!result.total) return result.filtered ? "这个查询范围没有匹配的家居设备或传感器。" : "已连接 Home Assistant，暂未发现可查询的家居设备。";
   const count = `找到 ${result.total} 个实体，当前可用 ${result.online} 个`;
   if (!result.filtered || result.results.length === 0) return `${count}。`;
