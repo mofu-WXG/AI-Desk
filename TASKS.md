@@ -1,7 +1,7 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
-> 当前阶段：**V1.1 语音交互与长期记忆升级（Edge Neural 语音 + 0ms 唤醒应答 + 三层长期记忆已上线 ✅）**
-> 阶段状态：**全仓 387/387 绿（Node 160 + Swift 原生壳 199 + launchd 部署 28）；DeepSeek 与 Edge 晓晓/云希神经语音及 SQLite 长期记忆实机验证通过**
+> 当前阶段：**V1.1 语音闹钟/时间提醒与持久化代码签名（已验收上线 ✅）**
+> 阶段状态：**全仓 560/560 绿（Node 173 + Swift 原生壳 358 + launchd 部署 29）；闹钟 10 次间隔循环播报/免唤醒应答与持久化代码签名实机验证通过**
 > 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)，V0.5 实机验收报告见 [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md)。
 
 ---
@@ -131,7 +131,12 @@
     - `V1.1-05`（Gemini 4 Neon，`94a6606` + `4b37a8c`）：纯 TypeScript 移植 Microsoft Edge `Sec-MS-GEC v2` 预热长连接 `EdgeTtsService`（晓晓/云希神经语音 + 启动自动预缓存 3 句唤醒应答 MP3 至 `~/.ai-desk/tts-cache` `0600`）+ SQLite `voice_memories` / `voice_settings` 持久化（上限 100 条、敏感密钥/路径硬拦截）+ DeepSeek 4 个长期记忆/换声工具（`remember_memory` / `forget_memory` / `list_memories` / `set_voice_persona`）与每轮 System Prompt 自动注入 + 补全 `safe-data.ts` 12 项工具白名单；经 **Grok 4.6** 独立审查无 P0，修复 P1（`POST /api/v1/voice/memories` 响应字段 `memory` → `record` 对齐前端，服务端 57/57 通过）。
     - `V1.1-06`（Gemini 4 Neon，`a3fe848` + `cdab58f`）：`AI Desk.app` 补齐 `小周`/`小酌`/`小洲` 同音唤醒词、接入 Edge Neural MP3 播放（失败自动无感回落本地 `AVSpeechSynthesizer`）、启动预载 0ms 唤醒语音应答（「我在呢」/「嗯，请说」/「来啦」）与 250ms 防回声后重开干净识别会话、菜单栏音色切换；经 **Grok 4.6** 独立审查无 P0，修复 P1（纯唤醒空尾词 280ms 稳定窗保护一步直达、`localVoiceSelectionEpoch` 防止旧快照覆盖本地音色切换）与 P2（校验 `Content-Type: audio/` 与先赋 `audioPlayer` 后播放，Swift 199/199 通过）。
     - `V1.1-07`（Gemini 4 Neon，`2b52dc7`）：`/console` 新增晓晓/云希音色切换器与长期记忆可视化管理面板（新增/分类/删除/刷新 + 12 项工具中文徽章）；**Grok 4.6** 一次审查 **`APPROVE`**（0 P0 / 0 P1，前端 21/21 通过）。
-  - **实机验证状态**：全仓 **387/387** 自动化校验通过且本机已热重载上线；DeepSeek API Key 已写入 Keychain 并完成实机 Edge TTS 语音合成、唤醒缓存与跨会话长期记忆实测；重签后的 `AI Desk.app` 需点击菜单栏「语音助手 → 请求麦克风与语音权限」一次恢复 macOS TCC 授权即可真人唤醒体验。
+  - **V1.1 闹钟/时间提醒与持久化代码签名（2026-12-03 · 反重力设计 → Codex 开发 → 反重力审查与实机验证）**：
+    - 契约锁定（Antigravity，`d7f5c34`）：扩展 [SPEC.md](SPEC.md) §9.5～§9.6 与 [packages/shared/src/index.ts](packages/shared/src/index.ts)（闹钟/提醒 SQLite 状态机、10 次间隔循环、免唤醒应答与持久化代码签名规范）。
+    - `V1.1-08`（Codex 6.2 Sol，`a6c9c4e`）：服务端 SQLite `voice_reminders` 表、1s 单飞调度器（默认 15s 间隔循环 10 次 + 第 10 次后留 15s 应答窗再自动 `expired`，停机超 10 分钟 `missed_offline` 防补响）、4 个 DeepSeek 工具（`set_reminder` / `list_reminders` / `cancel_reminder` / `ack_reminder`，工具白名单扩展至 16 项）+ 北京时间注入 + 离线中文解析 + 5 个回环路由与 WS 同步（服务端 67/67 通过）；经 Antigravity 审查补齐 `ack` / `ack-all` `reason` 透传与离线 `后天`/顺延次日解析。
+    - `V1.1-09`（Codex 6.2 Sol，`4ba61f3`）：原生壳 `AI Desk.app` 1s 提醒轮询与同轮去重播报、250ms 防回声后自动免唤醒应答监听、菜单栏「停止响铃」与 `⌘⇧X`，以及持久化代码签名脚本 [setup-signing.sh](apps/desk-shell/setup-signing.sh) 与 [build.sh](apps/desk-shell/build.sh)（固定证书 SHA-1 指纹 Designated Requirement 消除 `cdhash` 变动）；经 **Antigravity（Gemini 4 Neon `xhigh`）** 独立只读审查修复 P0（精确短应答白名单 + 280ms 稳定窗，防止流式 `"你好"`/`"你好小"` 截断唤醒一步直达）、P1（`triggerTalkNow` 不在播报期间覆写状态、`stopSpeaking` 不误停未出声后台响铃）与 P2（多条响铃不饿死、纯唤醒 `reason: "wake_word"`、菜单标题截断、`-warnings-as-errors`，Swift 358/358 通过）。
+    - `V1.1-10`（Codex 6.2 Sol，`6eacce0`）：`/desk` 顶部响铃脉冲横幅与下条提醒轻提示、`/console`「闹钟与时间提醒」管理面板与 `self-check.sh` 持久化签名检查；经 **Antigravity（Gemini 4 Neon `xhigh`）** 独立只读审查修复 P1（放宽入站 `isVoiceReminderSummary` 过约束、合并实时 `voice.ringingReminder` 防止缓存遮蔽并监听 `nextReminder` 变更）与 P2（写后触发 `onTurnComplete`、`self-check.sh` 先 `--verify --strict` 再判 `cdhash`，前端 24/24 + 部署 29/29 通过）。
+  - **实机验证状态**：全仓 **560/560** 自动化校验通过；本机一次性签发并验证 `AI Desk Local Code Signer` 固定代码签名（两次重编译 Designated Requirement 完全一致且无 `cdhash`），`com.ai-desk.server` 与 `com.ai-desk.shell` 已热重载上线并完成实机 DeepSeek 设闹钟/响铃循环/应答停止联调。
 - **审查流程决策（2026-12-03）**。后续审查与复审按 [AGENTS.md §7](AGENTS.md#7-已确认基线约定) 由 Codex 和 Antigravity 交叉只读完成。Grok 因额度用尽退出审查排班。
 - **延后 / 后续迭代 Backlog**：
   1. **Home Assistant 实体部署验收（`H02`）与 V1.0 Phase B（摄像头预览 + Windows WOL / L3 受控关机）**：按负责人要求顺延至语音交互闭环完成后再推进；
