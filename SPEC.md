@@ -158,3 +158,36 @@
   - `POST /api/v1/home/action`：执行经 L0～L4 策略与能力校验的 `L1`/`L2` 动作，写入脱敏 `home.action` 审计事件并通过 WS 广播；
   - `GET /api/v1/desk` 新增可选 `home?: SmartHomeSnapshot`；`WS /api/v1/stream` 新增 `{ kind: "home", home }`；
   - `/desk` 右侧多面板注册表启用第 3 面板 `smart_home`（「智能家居」），`AI Desk.app` 菜单栏同步支持锁定/切换。
+
+---
+
+## 9. V1.1（优先阶段 · 语音交互、唤醒词与大模型对话中枢契约）
+
+> 计划调整（2026-12-03）：Home Assistant 实体部署与摄像头 Phase B 顺延，优先接入本机外接 USB 麦克风（实机已确认 `UGREEN USB MIC-CM769` + `Mac mini扬声器`）与 Apple Silicon 原生离线语音引擎，打通「免手唤醒 / 快捷键说话 → 本地离线中文识别 → 大模型多轮对话与本地工具调用 → 原生 TTS 播报」。
+
+### 9.1 端侧采集、唤醒与防回声（`apps/desk-shell`）
+- **双触发模式**：
+  - **免手语音唤醒**：常驻使用 `AVAudioEngine` + `SFSpeechRecognizer(locale: "zh-CN")`（`requiresOnDeviceRecognition = true`，~45s 无缝滚转规避 60s 限制），默认主唤醒词「你好小桌」（兼容「小桌小桌」「嘿小桌」「你好小卓」「小卓小卓」「你好小左」「AI Desk」，支持 `AI_DESK_WAKE_WORDS` 覆盖），支持一步直达（如「你好小桌，现在有什么任务」自动剥离唤醒词前缀）。
+  - **快捷键说话与静音**：支持快捷键立即说话（`⌘⇧Space`）与一键静音开关（`⌘⇧M`，关闭后立即释放 `AVAudioEngine` 音频采集并上报 `muted`）。
+- **静默端点与防自听回声**：
+  - 进入 `listening` 后在用户停顿 `1.4s`（或最长 `15s`）时自动提交转写；
+  - 播报前必须暂停麦克风识别，经 `AVSpeechSynthesizer`（优先 `zh-CN` `Tingting`）播报，播报结束后延迟 `350ms` 再恢复待命，防止扬声器回声误唤醒；支持快捷键/菜单立即打断播报。
+- **权限诚实态**：`micPermission` 与 `speechPermission` 如实上报 `granted` / `denied` / `not_determined` / `unavailable`，未授权时严禁伪装成正常监听。
+
+### 9.2 对话大脑、凭据安全与工具边界（`apps/server`）
+- **凭据隔离**：LLM 凭据仅存 macOS Keychain（service `com.ai-desk.voice-llm`，accounts `api-key`、`base-url`、`model`；默认推荐 DeepSeek `https://api.deepseek.com/v1` + `deepseek-chat`，支持任意 OpenAI 兼容 HTTPS 端点或本机回环 `http://127.0.0.1` / `localhost` 端点如 Ollama，拒绝公网明文 HTTP 与重定向 `redirect: "error"`）；提供 `pnpm --filter @ai-desk/server voice:keychain`（stdin `security -i` 写入，零明文命令行参数）。
+- **回环写鉴权**：
+  - 浏览器 `/console` 调用 `POST /api/v1/voice/turn`、`POST /api/v1/voice/clear` 必须校验同源 `Origin` + Bearer `adminToken` + 限流；
+  - 原生 `AI Desk.app`（无 `Origin` 头）使用服务端自动生成的 `0600` 本地桥接令牌文件 `~/.ai-desk/voice-bridge.token`（`Authorization: Bearer <token>`，`timingSafeEqual` 校验，严禁暴露给浏览器、SQLite 或 plist）。
+- **多轮对话与严格工具白名单**：
+  - 保留最近 20 轮内存多轮上下文（支持 `/api/v1/voice/clear` 清空）；
+  - 仅暴露脱敏安全的本地工具：`get_desk_status`（研发任务与 T3 Code 进程状态）、`get_host_metrics`、`get_model_usage`、`get_smart_home_status`、`switch_desk_panel`（`host_metrics` / `model_usage` / `smart_home` / `next` / `auto`）与 `control_smart_home`（强制经由同一套 L0～L4 策略引擎，**语音严禁暴露或执行 L3 关机与 L4 门锁/安防/燃气/电热**）；
+  - 发送给外部 LLM 的工具输出必须已脱敏（不含 `workspace_root`、原始提示词、源码、凭据与原始命令输出）；
+  - **离线/未配置降级**：未配置 LLM Key 或远端不可达时，高频本地确定性语音指令（查任务/状态、T3 Code 开关、主机资源、模型用量、切换副屏面板、当前时间）仍可离线零延迟作答，其余自由对话诚实提示配置模型凭据。
+
+### 9.3 接口与实时流扩展
+- `GET /api/v1/voice`：返回脱敏 `VoiceSnapshot`（绝不含 API Key、Base URL、bridge token 或本地路径）；
+- `POST /api/v1/voice/state`：接收 `AI Desk.app` 上报的语音状态、权限、麦克风名称与实时转写字幕；
+- `POST /api/v1/voice/turn`：处理一次语音/控制台对话，执行 LLM 对话或本地降级并写入脱敏 `voice.turn` 审计事件后广播，返回 `{ ok, turn, replyText, speechText, panelCommand? }`；
+- `POST /api/v1/voice/clear`：清空多轮对话上下文；
+- `GET /api/v1/desk` 新增可选 `voice?: VoiceSnapshot`；`GET /api/v1/health` 可选新增 `components.voice`（不拉低核心研发 `overall`）；`WS /api/v1/stream` 新增 `{ kind: "voice", voice }` 与 `{ kind: "panel_command", command }`。

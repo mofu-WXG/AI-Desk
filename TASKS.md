@@ -120,16 +120,18 @@
   - `V1.0-W6-01`（Gemini 4 Neon，`acb5434`）：正式启用 `/desk` 右侧第 3 面板 `smart_home`（「智能家居」）并新增 `/console`「智能家居中枢（L0～L2 受控面板）」；经 **Grok 4.7** 独立审查无 P0，修复 P1（空调 `[max(16,minTemp), min(30,maxTemp)]` 倒置禁用与 0.1℃ 向内取整）及 P2（畸形 2xx 不默认 `confirmed`、全局在途锁）。
   - `V1.0-W6-02`（Codex 6.2，`7f8c6d8`）：`AI Desk.app` 菜单栏「右侧面板」新增「锁定：智能家居」与 3 面板循环步进；经 **Grok 4.7** 独立审查无 P0，修复 P1（保持所有面板模式可预选一致）。
   - **硬件实机验收状态**：软件全量验证通过（`231/231` 项自动化测试 + 实机热重载 `self-check` 11/11 PASS，未接入 HA 时诚实展示「未配置」）；**真实 Home Assistant 与实体硬件联动验收（`H02`）待本机家居硬件部署后独立补测，不以模拟数据计入硬件验收**。接入指引见 [apps/server/adapters/ha-client/README.md](apps/server/adapters/ha-client/README.md)。
-- **后续迭代 Backlog（进行中 / 待排期）**：
-  1. **V1.0 Phase B · 本地摄像头预览与 Windows 电源管理（W7～W8 · 下一步）**：
-     - 本地 RTSP/ONVIF/go2rtc 摄像头代理预览与本机抓拍（仅 `/console` 鉴权访问，严禁外发图像）；
-     - Windows WOL 唤醒 + 受控正常关机代理（`L3` 逐次人工确认 + 活动任务/本地会话/新鲜度联锁）；
-     - 故障/隐私/恢复全量测试集 + Grok 4.7 独立审查。
+- **当前优先阶段 · V1.1 语音交互、唤醒词与大模型对话中枢（2026-12-03 计划调整，优先于 HA 实体部署与摄像头 Phase B）**：
+  - 实机音频勘验已确认：`UGREEN USB MIC-CM769`（默认输入，48kHz）+ `Mac mini扬声器`（默认输出）+ macOS `SFSpeechRecognizer(zh-CN)` 本地离线识别（`onDevice: true`）+ `AVSpeechSynthesizer` 中文语音（`Tingting`）。
+  - `V1.1-01`（主控端）：锁定 [SPEC.md](SPEC.md) §9、[packages/shared/src/index.ts](packages/shared/src/index.ts) 与 `self-check.sh` 语音契约。
+  - `V1.1-02`（服务端 `apps/server/**`）：`com.ai-desk.voice-llm` Keychain CLI + OpenAI/DeepSeek 兼容多轮对话与白名单工具调用引擎 + 离线确定性降级 + `voice-bridge.token` 鉴权与 `/api/v1/voice/*` 接口。
+  - `V1.1-03`（原生壳 `apps/desk-shell/**`）：`AVAudioEngine` + 离线 `SFSpeechRecognizer` 唤醒词（「你好小桌」等）+ 快捷键（`⌘⇧Space` / `⌘⇧M`）+ `AVSpeechSynthesizer` 防回声播报 + 菜单栏语音控制。
+  - `V1.1-04`（前端 `apps/ui/**`）：`/desk` 实时语音状态胶囊与转写/回复字幕浮层 + WS 面板切换联动 + `/console` 语音对话中枢与文本联调入口。
+- **延后 / 后续迭代 Backlog**：
+  1. **Home Assistant 实体部署验收（`H02`）与 V1.0 Phase B（摄像头预览 + Windows WOL / L3 受控关机）**：按负责人要求顺延至语音交互闭环完成后再推进；
   2. **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口；
   3. **独立专项 · 飞书自建应用长连接（WebSocket）双向对话**：
      - 支持在飞书群/私聊直接回复任务通知续推对应 T3 Code 线程或下发查询指令（无需公网 IP，强制发送者 `open_id` 白名单与高风险二次确认）。
-  4. **V1.2 · 语音与个人备忘（W9～W12）**：
-     - 外接麦克风补测 + 按键录音 + ASR + 确定性工具 + macOS TTS + Obsidian 指定目录写入。
+  4. **V1.2 · 个人备忘（Obsidian 指定目录写入与语音口述归档）**。
 
 ### 模型升级日志（按 `AGENTS.md` 4.2 登记）
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |

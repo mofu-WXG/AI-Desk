@@ -6,7 +6,14 @@ export const source = "agent-primary";
 export type TerminalState = "completed" | "failed" | "interrupted";
 export type RunState = "pending" | "running" | TerminalState;
 export type TaskEventType = "task.started" | "task.updated" | "task.completed" | "task.failed";
-export type EventType = TaskEventType | "source.health" | "notify.delivery" | "home.state" | "home.action" | "home.health";
+export type EventType =
+  | TaskEventType
+  | "source.health"
+  | "notify.delivery"
+  | "home.state"
+  | "home.action"
+  | "home.health"
+  | "voice.turn";
 export type ModelBrand = "gemini" | "claude" | "codex" | "grok" | "deepseek" | "unknown";
 export type ModelQuotaStatus = "ok" | "stale" | "unavailable";
 export type DeskRightPanelId = "host_metrics" | "model_usage" | "smart_home";
@@ -235,6 +242,75 @@ export interface NotifierHealthDetail extends ComponentStatusDetail {
   uncertainCount: number;
 }
 
+export type VoiceLifecycleState = "idle" | "listening" | "thinking" | "speaking" | "muted" | "unavailable";
+export type VoicePermissionState = "granted" | "denied" | "not_determined" | "unavailable";
+export type VoiceTriggerSource = "wake_word" | "hotkey" | "console";
+export type VoiceLlmStatus = "configured" | "unconfigured" | "auth_failed" | "error";
+
+export interface VoiceToolCallRecord {
+  name: string;
+  ok: boolean;
+  summary: string;
+}
+
+export interface VoiceTurnRecord {
+  id: string;
+  source: VoiceTriggerSource;
+  userText: string;
+  replyText: string;
+  mode: "llm" | "local_fallback";
+  toolCalls: VoiceToolCallRecord[];
+  createdAt: string;
+  latencyMs: number;
+}
+
+export interface DeskPanelCommandEvent {
+  id: string;
+  mode: "auto" | "lock" | "next";
+  panelId?: DeskRightPanelId;
+  issuedAt: string;
+}
+
+export interface VoiceSnapshot {
+  state: VoiceLifecycleState;
+  wakeWordEnabled: boolean;
+  wakeWord: string;
+  micPermission: VoicePermissionState;
+  speechPermission: VoicePermissionState;
+  inputDeviceName: string | null;
+  llmStatus: VoiceLlmStatus;
+  llmModel: string | null;
+  liveTranscript: string | null;
+  lastUpdatedAt: string | null;
+  turns: VoiceTurnRecord[];
+  reason?: string;
+}
+
+export interface VoiceStateUpdateRequest {
+  state: VoiceLifecycleState;
+  wakeWordEnabled?: boolean;
+  wakeWord?: string;
+  micPermission?: VoicePermissionState;
+  speechPermission?: VoicePermissionState;
+  inputDeviceName?: string | null;
+  liveTranscript?: string | null;
+  reason?: string;
+}
+
+export interface VoiceTurnRequest {
+  text: string;
+  source: VoiceTriggerSource;
+}
+
+export interface VoiceTurnResponse {
+  ok: boolean;
+  turn?: VoiceTurnRecord;
+  replyText: string;
+  speechText: string;
+  panelCommand?: DeskPanelCommandEvent;
+  reason?: string;
+}
+
 export interface DeskHealthSummary {
   overall: ComponentHealth;
   server: ComponentStatusDetail;
@@ -243,6 +319,7 @@ export interface DeskHealthSummary {
   notifier: NotifierHealthDetail;
   home?: ComponentStatusDetail;
   sourceApp?: ComponentStatusDetail;
+  voice?: ComponentStatusDetail;
 }
 
 export interface DeskFreshness {
@@ -289,6 +366,7 @@ export interface DeskSnapshotResponse {
   metrics: HostMetricsSnapshot;
   modelUsage?: ModelUsageSnapshot;
   home?: SmartHomeSnapshot;
+  voice?: VoiceSnapshot;
   health: DeskHealthSummary;
   freshness: DeskFreshness;
 }
@@ -320,6 +398,8 @@ export type StreamServerMessage =
   | { kind: "metrics"; metrics: HostMetricsSnapshot }
   | { kind: "model_usage"; modelUsage: ModelUsageSnapshot }
   | { kind: "home"; home: SmartHomeSnapshot }
+  | { kind: "voice"; voice: VoiceSnapshot }
+  | { kind: "panel_command"; command: DeskPanelCommandEvent }
   | { kind: "health"; health: DeskHealthSummary; freshness: DeskFreshness; checkedAt: string }
   | { kind: "resync"; reason: string; seq: number }
   | { kind: "heartbeat"; seq: number; sentAt: string };
