@@ -2,7 +2,7 @@ import { homeInventoryDomains, homeInventoryUnits } from "@ai-desk/shared";
 import type { HomeInventoryEntity, SmartHomeSnapshot } from "@ai-desk/shared";
 import { asRecord, cleanHomeLabel } from "./device.js";
 import type { TemperatureUnit } from "./device.js";
-import { isForbiddenHomeDevice, isHomeEntityId } from "./policy.js";
+import { isForbiddenHomeDevice, isHomeEntityId, normalizeHomeDeviceText } from "./policy.js";
 
 type Inventory = NonNullable<SmartHomeSnapshot["inventory"]>;
 type Domain = HomeInventoryEntity["domain"];
@@ -33,8 +33,13 @@ const domainLabels: Record<Domain, string> = {
 };
 
 export function isPrivateHomeInventoryEntity(...identifiers: unknown[]): boolean {
-  const credential = /(?:^|[^a-z0-9])(?:password|passphrase|passcode|pin(?:[ _-]?(?:code|number))?|token|api[ _-]?key|access[ _-]?key|secret|credentials?|verification[ _-]?code)(?:$|[^a-z0-9])|密码|口令|令牌|密钥|验证码|凭据/iu;
-  return identifiers.some((value) => typeof value === "string" && credential.test(value.normalize("NFKC")));
+  const ascii = /(?:^|[^a-z0-9])(?:password|passphrase|passcode|pin(?:[ _-]?(?:code|number))?|token|api[ _-]?key|access[ _-]?key|secret|credentials?|verification[ _-]?code)(?:$|[^a-z0-9])/i;
+  const cjk = /密码|口令|令牌|密钥|验证码|凭据/u;
+  return identifiers.some((value) => {
+    if (typeof value !== "string") return false;
+    const normalized = normalizeHomeDeviceText(value);
+    return ascii.test(normalized) || cjk.test(normalized.replace(/[\s\p{P}]+/gu, ""));
+  });
 }
 
 function cleanInventoryLabel(value: unknown, max: number, accessToken: string): string | undefined {

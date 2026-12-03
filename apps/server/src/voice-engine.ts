@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { cleanDisplayText, cleanModelToken, homeInventoryDomains } from "@ai-desk/shared";
+import { cleanDisplayText, cleanModelToken } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail,
   DeskFreshness,
@@ -28,7 +28,7 @@ import type {
 } from "@ai-desk/shared";
 import { isSensitiveReminderContent, redactReminderUtterance } from "./safe-data.js";
 import type { DeskStore } from "./store.js";
-import { matchHomeInventoryQuestion, queryHomeInventory, summarizeHomeInventory } from "./voice-home.js";
+import { homeInventoryQueryDomains, matchHomeInventoryQuestion, queryHomeInventory, summarizeHomeInventory } from "./voice-home.js";
 import {
   isLoopbackLlmUrl,
   validateVoiceLlmApiKey,
@@ -115,7 +115,7 @@ const voiceToolDefinitions = [
       parameters: { type: "object", properties: {
         area: { type: "string", description: "Home Assistant 区域名，可传部分名称" },
         name: { type: "string", description: "设备或传感器名称，可传部分名称" },
-        domain: { type: "string", enum: homeInventoryDomains },
+        domain: { type: "string", enum: homeInventoryQueryDomains, description: "sensors 同时包含数值和二值传感器" },
         reading: { type: "string", enum: ["temperature", "humidity", "power", "battery"], description: "用户询问的测量类型" },
         availability: { type: "string", enum: ["available", "unavailable"], description: "列举在线或不可用设备时使用" },
         listAreas: { type: "boolean", description: "用户询问 Home Assistant 的区域列表时传 true" },

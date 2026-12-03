@@ -7,7 +7,7 @@ import WebSocket from "ws";
 import { addRun, secretPath } from "../adapters/agent-watcher/test/fixture.mjs";
 import { entity, mockHa, state } from "../adapters/ha-client/test/mock-ha.mjs";
 import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
-import { matchHomeInventoryQuestion, queryHomeInventory } from "../dist/voice-home.js";
+import { matchHomeInventoryQuestion, queryHomeInventory, summarizeHomeInventory } from "../dist/voice-home.js";
 import {
   isLoopbackLlmUrl,
   validateVoiceLlmApiKey,
@@ -496,13 +496,26 @@ test("local home shortcuts accept exact status questions and preserve other inte
     areas: ["客厅", "另一处 客厅"],
     entities: [
       { ...inventory.entities[0], available: false },
-      { ...inventory.entities[0], entityId: "light.living", alias: "客厅主灯", available: true },
+      { ...inventory.entities[0], entityId: "light.living", alias: "客厅主灯", domain: "light", available: true, state: "off",
+        measurements: [{ kind: "brightness", value: 0, unit: "%" }] },
+      { ...inventory.entities[0], entityId: "media_player.living", alias: "客厅", domain: "media_player", available: true },
+      { ...inventory.entities[0], entityId: "binary_sensor.living_contact", alias: "窗户传感器", domain: "binary_sensor", available: true },
       { ...inventory.entities[0], entityId: "light.other_living", area: "另一处 客厅", available: true },
     ],
   };
   const online = queryHomeInventory(areaInventory, matchHomeInventoryQuestion("客厅有哪些设备在线？", areaInventory));
-  equal(online.total, 1);
+  equal(online.total, 3);
   equal(online.results[0].alias, "客厅主灯");
+  ok(!summarizeHomeInventory(online).includes("亮度0%"));
+  for (const question of ["客厅有哪些传感器", "客厅传感器有哪些", "客厅有哪些在线传感器"]) {
+    const parameters = matchHomeInventoryQuestion(question, areaInventory);
+    equal(parameters.area, "客厅");
+    equal(parameters.domain, "sensors");
+    const sensors = queryHomeInventory(areaInventory, parameters);
+    deepEqual(sensors.results.map(({ domain }) => domain), question.includes("在线") ? ["binary_sensor"] : ["sensor", "binary_sensor"]);
+  }
+  deepEqual(matchHomeInventoryQuestion("客厅几度", areaInventory), { area: "客厅", reading: "temperature" });
+  deepEqual(matchHomeInventoryQuestion("客厅多少瓦", areaInventory), { area: "客厅", reading: "power" });
 });
 
 test("unconfigured local fallback handles desk status, host metrics, model usage, panel switching, time, and honest chat; health satisfies self-check without degrading overall", async (t) => {
