@@ -32,6 +32,7 @@ import {
   healthStatusLabel,
   isQuotaWindowExpired,
   modelUsageCoverageLabel,
+  resolveSourceAppPresentation,
   runStateLabel,
 } from "../lib/format";
 import { formatModelShortName, hasModelMetadata } from "../lib/model-brand";
@@ -251,6 +252,33 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
               </span>
               {statusPill(health?.watcher.status)}
             </div>
+            {(() => {
+              const sourceApp = resolveSourceAppPresentation(
+                health?.sourceApp,
+                state.connectionStatus === "live",
+              );
+              const pillCls =
+                sourceApp.state === "running"
+                  ? "bg-[#eaf1e6] text-[#29492f] border-[#c6d1c3]"
+                  : sourceApp.state === "stopped"
+                    ? "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]"
+                    : "bg-[#f3f3ea] text-[#556157] border-[#d6dbd3]";
+              const dotCls =
+                sourceApp.state === "running"
+                  ? "bg-[#4f8652]"
+                  : sourceApp.state === "stopped"
+                    ? "bg-[#d47539]"
+                    : "bg-[#8a968e]";
+              return (
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-[#5b6864]">T3 Code 进程</span>
+                  <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${pillCls}`}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${dotCls}`} />
+                    {sourceApp.consoleLabel}
+                  </span>
+                </div>
+              );
+            })()}
             <p className="text-xs font-mono-tabular text-[#5b6864]">
               上次观测：{formatTimeWithSeconds(freshness?.lastObservedAt)}
             </p>

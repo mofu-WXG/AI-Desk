@@ -8,6 +8,7 @@ import {
   formatDuration,
   formatTimeWithSeconds,
   pixelFaceForDesk,
+  resolveSourceAppPresentation,
   stateTitleForDesk,
 } from "../lib/format";
 import { hasModelMetadata } from "../lib/model-brand";
@@ -65,12 +66,18 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
       ? "当前任务"
       : "最近任务";
 
+  const health = snapshot?.health;
+  const sourceApp = resolveSourceAppPresentation(health?.sourceApp, connected);
   const taskSummary = focusRun
     ? (focusRun.taskTitle ?? focusRun.summary)
-    : "当前无活动任务 · 等待下一个研发任务";
+    : sourceApp.state === "stopped"
+      ? "T3 Code 当前未开启 · 启动后将自动观测研发任务"
+      : "当前无活动任务 · 等待下一个研发任务";
   const projectChip = focusRun
     ? `T3 Code / ${focusRun.projectName ?? `项目 ${focusRun.projectId.slice(0, 12)}`}`
-    : "T3 Code / 实时观测";
+    : sourceApp.state === "stopped"
+      ? "T3 Code / 未运行"
+      : "T3 Code / 实时观测";
 
   const bandText =
     state.connectionStatus === "connecting"
@@ -79,10 +86,12 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
         ? state.connectionReason ?? "实时流连接已中断，已冻结计时并保留上次状态"
         : freshness.status !== "fresh"
           ? "数据新鲜度异常，保留上次状态且不推断任务终态"
-          : snapshot?.latestEvent?.summary ??
-            (effectiveVisual === "idle"
-              ? "采集正常，当前没有活动研发任务"
-              : "已同步本机最新任务状态");
+          : sourceApp.state === "stopped" && effectiveVisual === "idle"
+            ? "T3 Code 当前未开启（已保留最近观测记录）"
+            : snapshot?.latestEvent?.summary ??
+              (effectiveVisual === "idle"
+                ? "采集正常，当前没有活动研发任务"
+                : "已同步本机最新任务状态");
 
   const metrics = snapshot?.metrics;
   const focusHasModel = Boolean(focusRun && hasModelMetadata(focusRun.modelId, focusRun.modelProvider));
@@ -91,7 +100,6 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
     latestEvent && hasModelMetadata(latestEvent.modelId, latestEvent.modelProvider),
   );
 
-  const health = snapshot?.health;
   const serverOk = connected && health?.server.status === "healthy" && health?.storage.status === "healthy";
   const watcherOk = connected && health?.watcher.status === "healthy";
   const notifierPending = health?.notifier.pendingCount ?? 0;
@@ -120,8 +128,26 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             <span className="font-bold tracking-[-0.05em] text-[#f3f6ed] text-[3.4cqw] leading-none">
               AI Desk
             </span>
-            <span className="border border-[#58675b] rounded-[0.65cqw] px-[0.9cqw] py-[0.35cqw] text-[#d0dbca] text-[1.65cqw] tracking-[0.03em]">
-              T3 Code
+            <span
+              aria-label="T3 Code 运行状态"
+              className={`inline-flex items-center gap-[0.65cqw] rounded-[0.65cqw] border px-[0.95cqw] py-[0.35cqw] text-[1.65cqw] tracking-[0.02em] font-medium ${
+                sourceApp.state === "running"
+                  ? "border-[#54725a] bg-[#1c2b21] text-[#d6f2bd]"
+                  : sourceApp.state === "stopped"
+                    ? "border-[#87613d] bg-[#2c2119] text-[#f7cfa0]"
+                    : "border-[#58675b] bg-[#1e2722] text-[#c2cec0]"
+              }`}
+            >
+              <i
+                className={`inline-block w-[0.8cqw] h-[0.8cqw] rounded-full shrink-0 ${
+                  sourceApp.state === "running"
+                    ? "bg-[#a9e47c]"
+                    : sourceApp.state === "stopped"
+                      ? "bg-[#f4a55a]"
+                      : "bg-[#88988c]"
+                }`}
+              />
+              <span>{sourceApp.deskBadgeText}</span>
             </span>
             {activeCount > 0 && (
               <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.9cqw] py-[0.35cqw] text-[#c7ee99] text-[1.65cqw] font-mono-tabular font-semibold">

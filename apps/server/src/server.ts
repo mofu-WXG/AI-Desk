@@ -11,7 +11,8 @@ import {
 import { schemaVersion } from "@ai-desk/shared";
 import type {
   DeskHealthSummary, DeskSnapshotResponse, EventsPageResponse, HealthResponse, HomeActionResponse, HostMetricsProvider,
-  ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse, SmartHomeProvider, SmartHomeSnapshot, StreamServerMessage,
+  ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse, SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider,
+  StreamServerMessage,
 } from "@ai-desk/shared";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
@@ -25,6 +26,7 @@ import type { FeishuCredentialProvider } from "./keychain.js";
 import { FeishuNotifier } from "./notifier.js";
 import {
   emptyMetrics, emptyModelUsage, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot, safeMetrics, safeModelUsage,
+  safeSourceAppStatus,
 } from "./safe-data.js";
 import { streamEvents } from "./stream.js";
 import { DeskStore } from "./store.js";
@@ -45,6 +47,7 @@ export interface ServerOptions {
   metricsProvider?: HostMetricsProvider;
   modelUsageProvider?: ModelUsageProvider;
   homeProvider?: SmartHomeProvider;
+  sourceAppProvider?: SourceAppProvider;
   adminToken?: string;
   uiDistDir?: string;
   timing?: Partial<DeskTiming>;
@@ -128,6 +131,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let modelUsageRevision = 0;
   let detachModelUsage: (() => void) | undefined;
   const homeProvider = options.homeProvider;
+  const sourceAppProvider = options.sourceAppProvider;
   let home = emptyHomeSnapshot;
   let homeRevision = 0;
   let detachHome: (() => void) | undefined;
@@ -159,6 +163,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       home: home.status === "unconfigured"
         ? { status: "unknown", lastOkAt: null, reason: "home_not_configured" }
         : { status: home.status, lastOkAt: home.lastOkAt, ...(home.reason && { reason: home.reason }) },
+      ...(sourceAppProvider ? { sourceApp: safeSourceAppStatus(sourceAppProvider.getStatus()) } : {}),
     };
     // Home connectivity is independent of the core development observation service.
     health.overall = worstHealth(
@@ -247,6 +252,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         updateHome(emptyHomeSnapshot);
       }
     }
+    if (sourceAppProvider) {
+      try {
+        sourceAppProvider.start();
+      } catch {
+        // Source app status probe is advisory and must not block core startup.
+      }
+    }
     collector.start();
     await notifier.start();
   });
@@ -262,8 +274,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           detachModelUsage?.();
           usageProvider?.stop();
         } finally {
-          detachHome?.();
-          homeProvider?.stop();
+          try {
+            detachHome?.();
+            homeProvider?.stop();
+          } finally {
+            sourceAppProvider?.stop();
+          }
         }
       }
       for (const result of stopped) {

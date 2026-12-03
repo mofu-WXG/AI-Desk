@@ -29,6 +29,7 @@ import {
   formatQuotaWindowLabel,
   isQuotaWindowExpired,
   pixelFaceForDesk,
+  resolveSourceAppPresentation,
   stateTitleForDesk,
 } from "../dist-test/src/lib/format.js";
 import {
@@ -1011,6 +1012,45 @@ test("smart home climate bounds, device reading formatters, sorting, and labels 
   assert.equal(sorted[0].room, "客厅");
   assert.equal(sorted[1].entityId, "light.study_main");
   assert.equal(sorted[2].entityId, "light.study_desk");
+});
+
+test("resolveSourceAppPresentation maps T3 Code running/stopped/unknown states honestly", () => {
+  assert.deepEqual(
+    resolveSourceAppPresentation({ status: "healthy", lastOkAt: "2026-12-03T03:00:00.000Z" }, true),
+    {
+      state: "running",
+      deskBadgeText: "T3 Code 已开启",
+      consoleLabel: "已开启",
+      lastRunningAt: "2026-12-03T03:00:00.000Z",
+    },
+  );
+  assert.deepEqual(
+    resolveSourceAppPresentation(
+      { status: "offline", lastOkAt: "2026-12-03T03:00:00.000Z", reason: "t3_not_running" },
+      true,
+    ),
+    {
+      state: "stopped",
+      deskBadgeText: "T3 Code 未开启",
+      consoleLabel: "未开启",
+      lastRunningAt: "2026-12-03T03:00:00.000Z",
+    },
+  );
+  assert.deepEqual(
+    resolveSourceAppPresentation({ status: "healthy", lastOkAt: "2026-12-03T03:00:00.000Z" }, false),
+    {
+      state: "unknown",
+      deskBadgeText: "T3 Code 状态未知",
+      consoleLabel: "未知",
+      lastRunningAt: "2026-12-03T03:00:00.000Z",
+    },
+  );
+  assert.deepEqual(resolveSourceAppPresentation(undefined, true), {
+    state: "unknown",
+    deskBadgeText: "T3 Code 状态未知",
+    consoleLabel: "未知",
+    lastRunningAt: null,
+  });
 });
 
 test("apps/ui only uses type-only imports from @ai-desk/shared and build bundle excludes node:crypto", () => {

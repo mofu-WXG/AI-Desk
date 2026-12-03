@@ -7,6 +7,7 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>__SHELL_BIN__</string>
+		<string>--fullscreen</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { createT3ModelUsageProvider } from "./model-usage.js";
+import { createT3CodeAppProvider } from "./source-app.js";
 import { startServer } from "./server.js";
 
 const defaultUiDist = fileURLToPath(new URL("../../ui/dist", import.meta.url));
@@ -18,6 +19,7 @@ try {
     metricsProvider: createMacHostMetricsProvider(),
     modelUsageProvider: createT3ModelUsageProvider(),
     homeProvider: createHomeAssistantProvider(),
+    sourceAppProvider: createT3CodeAppProvider(),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN,
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });

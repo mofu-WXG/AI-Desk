@@ -1,5 +1,6 @@
 import type {
   ComponentHealth,
+  ComponentStatusDetail,
   DeskFreshness,
   DeskVisualState,
   EventType,
@@ -8,6 +9,15 @@ import type {
   RunIdentity,
   RunState,
 } from "@ai-desk/shared";
+
+export type SourceAppState = "running" | "stopped" | "unknown";
+
+export interface SourceAppPresentation {
+  state: SourceAppState;
+  deskBadgeText: string;
+  consoleLabel: string;
+  lastRunningAt: string | null;
+}
 
 export type PixelFace = "running" | "idle" | "alert";
 
@@ -249,4 +259,41 @@ export function modelUsageCoverageLabel(coverage: ModelUsageSnapshot["coverage"]
     case "unavailable":
       return "暂不可读";
   }
+}
+
+export function resolveSourceAppPresentation(
+  sourceApp: ComponentStatusDetail | undefined,
+  connected: boolean,
+): SourceAppPresentation {
+  const lastRunningAt = sourceApp?.lastOkAt ?? null;
+  if (!connected || !sourceApp) {
+    return {
+      state: "unknown",
+      deskBadgeText: "T3 Code 状态未知",
+      consoleLabel: "未知",
+      lastRunningAt,
+    };
+  }
+  if (sourceApp.status === "healthy") {
+    return {
+      state: "running",
+      deskBadgeText: "T3 Code 已开启",
+      consoleLabel: "已开启",
+      lastRunningAt,
+    };
+  }
+  if (sourceApp.status === "offline") {
+    return {
+      state: "stopped",
+      deskBadgeText: "T3 Code 未开启",
+      consoleLabel: "未开启",
+      lastRunningAt,
+    };
+  }
+  return {
+    state: "unknown",
+    deskBadgeText: "T3 Code 状态未知",
+    consoleLabel: "未知",
+    lastRunningAt,
+  };
 }

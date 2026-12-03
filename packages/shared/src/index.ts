@@ -223,6 +223,12 @@ export interface ComponentStatusDetail {
   reason?: string;
 }
 
+export interface SourceAppProvider {
+  start(): void;
+  stop(): void;
+  getStatus(): ComponentStatusDetail;
+}
+
 export interface NotifierHealthDetail extends ComponentStatusDetail {
   channel: NotifyChannel;
   pendingCount: number;
@@ -236,6 +242,7 @@ export interface DeskHealthSummary {
   watcher: ComponentStatusDetail;
   notifier: NotifierHealthDetail;
   home?: ComponentStatusDetail;
+  sourceApp?: ComponentStatusDetail;
 }
 
 export interface DeskFreshness {

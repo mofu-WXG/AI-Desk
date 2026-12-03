@@ -182,6 +182,7 @@ test("install-launchagent.sh --dry-run --with-shell 生成含空格路径与 Aqu
       "MacOS",
       "AI Desk",
     ),
+    "--fullscreen",
   ]);
   assert.match(shell.ProgramArguments[0], /AI Desk\.app\/Contents\/MacOS\/AI Desk$/);
   assert.equal(shell.EnvironmentVariables.AI_DESK_URL, "http://127.0.0.1:4199/desk");

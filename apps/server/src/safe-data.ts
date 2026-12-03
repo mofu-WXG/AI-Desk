@@ -5,8 +5,8 @@ import {
 } from "@ai-desk/ha-client";
 import { cleanDisplayText, failureReasons, resolveModelBrand, safeSummary, source } from "@ai-desk/shared";
 import type {
-  HomeActionResponse, HostMetricsSnapshot, ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary,
-  RunObservation, RunState, SmartHomeDevice, SmartHomeSnapshot,
+  ComponentStatusDetail, HomeActionResponse, HostMetricsSnapshot, ModelQuotaWindow, ModelUsageEntry,
+  ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState, SmartHomeDevice, SmartHomeSnapshot,
 } from "@ai-desk/shared";
 
 const digest = /^[0-9a-f]{64}$/;
@@ -255,6 +255,22 @@ export function safeHomeSnapshot(snapshot: SmartHomeSnapshot): SmartHomeSnapshot
     configuredCount: devices.length, onlineCount: devices.filter(({ available }) => available).length,
     ...(reason && { reason }),
   };
+}
+
+const sourceAppReasons = new Set(["t3_not_running", "t3_probe_unavailable"]);
+
+export function safeSourceAppStatus(detail: ComponentStatusDetail | undefined): ComponentStatusDetail {
+  const lastOkAt = metricTime(detail?.lastOkAt ?? null);
+  if (detail?.status === "healthy" && lastOkAt) {
+    return { status: "healthy", lastOkAt };
+  }
+  if (detail?.status === "offline") {
+    return { status: "offline", lastOkAt, reason: "t3_not_running" };
+  }
+  const reason = typeof detail?.reason === "string" && sourceAppReasons.has(detail.reason)
+    ? detail.reason
+    : "t3_probe_unavailable";
+  return { status: "unknown", lastOkAt, reason };
 }
 
 export function safeHomeActionResponse(response: HomeActionResponse): HomeActionResponse {
