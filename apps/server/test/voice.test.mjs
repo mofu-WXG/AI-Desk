@@ -406,6 +406,56 @@ test("voice control_smart_home enforces server L4 hard block and executes allowe
   match(homeAudit[1].summary, /状态已确认/);
 });
 
+test("voice answers area and sensor questions from the sanitized read-only inventory", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  const when = dateAt(Date.now());
+  const temperature = {
+    entityId: "sensor.living_room_temperature", alias: "客厅温度计", area: "客厅", domain: "sensor",
+    available: true, state: "measured", measurements: [{ kind: "reading", value: 23.25, unit: "°C" }],
+    credentials: fakeLlmApiKey,
+  };
+  const snapshot = {
+    status: "healthy", lastOkAt: when, sampledAt: when, devices: [], configuredCount: 0, onlineCount: 0,
+    inventory: { areas: ["客厅", "厨房"], entities: [temperature, {
+      ...temperature, entityId: "sensor.gas", alias: "燃气探头", area: "厨房",
+    }] },
+  };
+  let emit;
+  const app = await fixture.start({
+    homeProvider: {
+      start() {}, stop() {}, getSnapshot: () => snapshot, onUpdate(listener) { emit = listener; return () => {}; },
+      executeAction() { throw new Error("read-only question cannot control a device"); },
+    },
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: { async read() { return { apiKey: fakeLlmApiKey, baseUrl: fakeLlmBaseUrl, model: "deepseek-chat" }; } },
+    voiceFetch: async () => { throw new Error("known home inventory queries are answered locally"); },
+  });
+  const home = await json(app, "/api/v1/home");
+  equal(home.devices.length, 0);
+  deepEqual(home.inventory.areas, ["客厅", "厨房"]);
+  const { credentials: _credentials, ...publicTemperature } = temperature;
+  deepEqual(home.inventory.entities, [publicTemperature]);
+  const query = async (text) => (await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text, source: "wake_word" },
+  })).json();
+  const response = await query("客厅温度多少");
+  equal(response.ok, true);
+  match(response.replyText, /客厅温度计23\.25°C/);
+  match((await query("厨房有哪些设备")).replyText, /没有匹配/);
+
+  emit({ ...snapshot, status: "offline", reason: "ha_unreachable" });
+  const offline = await json(app, "/api/v1/home");
+  equal(offline.inventory.entities[0].available, false);
+  deepEqual(offline.inventory.entities[0].measurements, []);
+  const stale = await query("客厅温度多少");
+  match(stale.replyText, /离线/);
+  ok(!stale.replyText.includes("23.25"));
+});
+
 test("unconfigured local fallback handles desk status, host metrics, model usage, panel switching, time, and honest chat; health satisfies self-check without degrading overall", async (t) => {
   const fixture = setup(t);
   const when = dateAt(Date.now());
