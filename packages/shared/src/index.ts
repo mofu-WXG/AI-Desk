@@ -249,6 +249,69 @@ export type VoiceLlmStatus = "configured" | "unconfigured" | "auth_failed" | "er
 export type VoiceTtsVoiceId = "zh-CN-XiaoxiaoNeural" | "zh-CN-YunxiNeural";
 export type VoiceMemoryCategory = "preference" | "fact" | "note";
 
+export type VoiceReminderKind = "alarm" | "reminder";
+
+export type VoiceReminderStatus =
+  | "scheduled"
+  | "ringing"
+  | "acknowledged"
+  | "expired"
+  | "cancelled";
+
+export interface VoiceReminderRecord {
+  id: string;
+  kind: VoiceReminderKind;
+  label: string;
+  fireAt: string;
+  status: VoiceReminderStatus;
+  repeatIntervalSec: number;
+  maxRepeats: number;
+  ringCount: number;
+  nextRingAt: string | null;
+  lastRingAt: string | null;
+  acknowledgedAt: string | null;
+  ackReason: string | null;
+  source: "voice" | "console";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VoiceReminderSummary {
+  id: string;
+  kind: VoiceReminderKind;
+  label: string;
+  fireAt: string;
+  status: VoiceReminderStatus;
+  ringCount: number;
+  maxRepeats: number;
+  repeatIntervalSec: number;
+  nextRingAt: string | null;
+}
+
+export interface VoiceReminderCreateRequest {
+  kind?: VoiceReminderKind;
+  label: string;
+  fireAt?: string;
+  delaySeconds?: number;
+  repeatIntervalSec?: number;
+  maxRepeats?: number;
+  source?: "voice" | "console";
+}
+
+export interface VoiceReminderListResponse {
+  reminders: VoiceReminderRecord[];
+  ringing: VoiceReminderRecord[];
+  scheduledCount: number;
+}
+
+export interface VoiceReminderMutationResponse {
+  ok: boolean;
+  record?: VoiceReminderRecord;
+  id?: string;
+  count?: number;
+  reason?: string;
+}
+
 export interface VoiceMemoryRecord {
   id: string;
   category: VoiceMemoryCategory;
@@ -305,6 +368,9 @@ export interface VoiceSnapshot {
   turns: VoiceTurnRecord[];
   ttsVoice?: VoiceTtsVoiceId;
   memoryCount?: number;
+  activeRemindersCount?: number;
+  nextReminder?: VoiceReminderSummary | null;
+  ringingReminder?: VoiceReminderSummary | null;
   reason?: string;
 }
 

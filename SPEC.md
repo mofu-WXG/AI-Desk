@@ -201,3 +201,19 @@
   - 在 `desk.sqlite` 增设 `voice_memories` 表（`preference` / `fact` / `note`，最多 100 条，严格拒绝写入密钥/Token/原始路径）与 `voice_settings` 表（持久化 `ttsVoice`）；
   - 为大模型新增白名单工具：`remember_memory`、`forget_memory`、`list_memories` 与 `set_voice_persona`；每轮对话自动将已保存的长期记忆注入系统提示词；
   - 暴露 `GET /api/v1/voice/memories`、`POST /api/v1/voice/memories`、`DELETE /api/v1/voice/memories/:id` 与 `POST /api/v1/voice/settings`，在 `/console` 提供可视化音色切换与记忆增删管理。
+
+### 9.5 语音闹钟与时间提醒（V1.1-08～V1.1-10）
+- **持久化存储与精确调度（`apps/server`）**：
+  - 在 `desk.sqlite` 增设 `voice_reminders` 表（`id`、`kind: "alarm" | "reminder"`、`label`、`fireAt`、`status: "scheduled" | "ringing" | "acknowledged" | "expired" | "cancelled"`、`repeatIntervalSec`、`maxRepeats`、`ringCount`、`nextRingAt`、`lastRingAt`、`acknowledgedAt`、`ackReason`、`source`、`createdAt`、`updatedAt`），有效待响/响铃上限 50 条；
+  - 服务端 1s 单飞调度器按 UTC 时间戳触发提醒：首次到点置为 `ringing`、`ringCount = 1`、`nextRingAt = now + repeatIntervalSec`；之后在未收到应答前每隔 `repeatIntervalSec`（默认 **15 秒**，范围 `5..120`）递进 `ringCount`，直至第 `maxRepeats`（默认 **10 次**，范围 `1..20`）播报后经过最后一个间隔仍无应答，自动置为 `expired`（`ackReason = "max_repeats_reached"`）停止；
+  - 停机错过保护：重启时对已过期超过 10 分钟的 `scheduled`/`ringing` 条目直接标为 `expired`（`ackReason = "missed_offline"`），避免隔夜误响；
+  - 新增 4 个白名单工具（总计 16 项）：`set_reminder`、`list_reminders`、`cancel_reminder`、`ack_reminder`，并在系统提示词中注入精确的当前北京时间（`Asia/Shanghai` + 星期几），同时保留离线中文自然语言解析兜底；
+  - 暴露回环路由：`GET /api/v1/voice/reminders`、`POST /api/v1/voice/reminders`、`POST /api/v1/voice/reminders/:id/ack`、`POST /api/v1/voice/reminders/ack-all`、`DELETE /api/v1/voice/reminders/:id`（写入口全部走 `voiceWriteAccess` + 限流），并通过 `VoiceSnapshot`（`activeRemindersCount`、`nextReminder`、`ringingReminder`）经 `WS /api/v1/stream` 实时同步。
+- **循环播报与免唤醒应答（`apps/desk-shell` + `/desk` + `/console`）**：
+  - `AI Desk.app` 监听活跃响铃，按 `(id, ringCount)` 严格去重，每轮停麦 → 播放轻提示音 + 当前 Edge Neural 音色播报提醒内容（失败无缝回落本地语音）→ 等待 250ms 防回声后自动开启**免唤醒应答监听窗**；
+  - 响铃期间用户直接说出应答词（如「知道了」「好的」「收到」「停」「停止」「关闭」「取消」「别响了」「我醒了」「OK」等）、喊唤醒词、点击菜单栏「停止当前闹钟/提醒」或点击 `/console` 停止按钮，均立即停播并调用 `ack-all` 结束提醒；
+  - `/desk` 响铃时顶部呈现醒目脉冲提醒横幅（显示第 `N/10` 次与标题），平时轻量提示下一条提醒时间；`/console` 提供新建闹钟/倒计时、响铃一键停止与待响/历史列表管理。
+
+### 9.6 `AI Desk.app` 持久化本机代码签名（免重复麦克风/语音授权）
+- `apps/desk-shell/setup-signing.sh` 在用户登录钥匙串一次性生成并信任 10 年期本机自签名 Code Signing 证书（默认 CN：`AI Desk Local Code Signer`），私钥仅存 macOS Keychain，严禁写入仓库或日志；
+- `apps/desk-shell/build.sh` 自动检测该证书并使用固定证书指纹的 Designated Requirement 签名（`designated => identifier "com.mofu-wxg.ai-desk.shell" and certificate leaf = H"<sha1>"`），彻底消除每次重编译因 `cdhash` 变化导致的 macOS TCC 麦克风与语音识别权限重置；未初始化证书时平滑降级 ad-hoc 并给出提示。
