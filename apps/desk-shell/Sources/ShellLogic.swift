@@ -1,6 +1,6 @@
 import Foundation
 
-enum DeskRightPanel: String, CaseIterable {
+enum DeskRightPanel: String, CaseIterable, Sendable {
     case hostMetrics = "host_metrics"
     case modelUsage = "model_usage"
     case smartHome = "smart_home"
@@ -12,7 +12,7 @@ enum DeskRightPanel: String, CaseIterable {
     }
 }
 
-enum DeskPanelMode: Equatable {
+enum DeskPanelMode: Equatable, Sendable {
     case automatic
     case locked(DeskRightPanel)
 
@@ -26,7 +26,7 @@ enum DeskPanelMode: Equatable {
     }
 }
 
-enum DeskPanelCommand {
+enum DeskPanelCommand: Equatable, Sendable {
     case setMode(DeskPanelMode)
     case next
 
@@ -55,7 +55,7 @@ enum DeskPanelCommand {
     }
 }
 
-struct LoopbackOrigin: Equatable {
+struct LoopbackOrigin: Equatable, Sendable {
     let host: String
     let port: Int
 

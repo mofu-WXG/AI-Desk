@@ -5,7 +5,9 @@ shell_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 test_dir="$(mktemp -d "$shell_dir/.test-XXXXXX")"
 trap 'rm -rf "$test_dir"' EXIT
 
-xcrun swiftc -swift-version 6 "$shell_dir/Sources/ShellLogic.swift" "$shell_dir/Tests/main.swift" \
+xcrun swiftc -swift-version 6 \
+    -framework AVFoundation -framework Speech -framework CoreAudio \
+    "$shell_dir/Sources/ShellLogic.swift" "$shell_dir/Sources/VoiceLogic.swift" "$shell_dir/Tests/main.swift" \
     -o "$test_dir/shell-logic-tests"
 "$test_dir/shell-logic-tests"
 
@@ -15,6 +17,8 @@ plutil -lint "$bundle/Contents/Info.plist"
 codesign --verify --deep --strict "$bundle"
 test -d "$bundle/Contents/Resources"
 test "$(plutil -extract LSUIElement raw "$bundle/Contents/Info.plist")" = true
+test -n "$(plutil -extract NSMicrophoneUsageDescription raw "$bundle/Contents/Info.plist")"
+test -n "$(plutil -extract NSSpeechRecognitionUsageDescription raw "$bundle/Contents/Info.plist")"
 executable="$bundle/Contents/MacOS/AI Desk"
 env -u AI_DESK_URL -u AI_DESK_DISPLAY_NAME "$executable" --check-config
 

@@ -15,6 +15,7 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var selectedPanelMode: DeskPanelMode?
     private var panelModeTask: Task<Void, Never>?
 
+    var onPageReady: (() -> Void)?
     var panelMode: DeskPanelMode { selectedPanelMode ?? .automatic }
     var canSwitchPanel: Bool {
         navigation == nil && !webView.isHidden && configuration.origin.allowsNavigation(to: webView.url)
@@ -80,6 +81,15 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
         guard canSwitchPanel else { return }
         webView.evaluateJavaScript(DeskPanelCommand.next.javaScript, completionHandler: nil)
+    }
+
+    func applyPanelCommand(_ command: DeskPanelCommand) {
+        switch command {
+        case .setMode(let mode):
+            setPanelMode(mode)
+        case .next:
+            switchToNextPanel()
+        }
     }
 
     private func applyPanelMode() {
@@ -193,6 +203,7 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
         webView.isHidden = false
         placeholder.isHidden = true
         applyPanelMode()
+        onPageReady?()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

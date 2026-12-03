@@ -46,14 +46,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private let configuration: ShellConfiguration
     private let page: DeskPage
+    private let voice: VoiceController
     private let window: DeskWindow
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusMenu = NSMenu()
     private let displayMenu = NSMenu()
     private let panelMenu = NSMenu()
+    private let voiceMenu = NSMenu()
     private let visibilityItem = NSMenuItem()
     private let fullScreenItem = NSMenuItem()
     private let preventSleepItem = NSMenuItem()
+    private let voiceStatusItem = NSMenuItem()
+    private let voiceTalkItem = NSMenuItem()
+    private let voiceStopSpeakingItem = NSMenuItem()
+    private let voiceWakeToggleItem = NSMenuItem()
+    private let voicePermissionSeparator = NSMenuItem.separator()
+    private let voiceRequestPermissionItem = NSMenuItem()
+    private let voiceOpenPrivacyItem = NSMenuItem()
     private var keyMonitor: Any?
 
     private var preferredDisplayID: UInt32?
@@ -66,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     init(configuration: ShellConfiguration) {
         self.configuration = configuration
         page = DeskPage(configuration: configuration)
+        voice = VoiceController(origin: configuration.origin)
         window = DeskWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
             styleMask: Self.windowStyle,
@@ -85,6 +95,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         configureZoomButton()
 
         installMenu()
+        voice.onStateChanged = { [weak self] in
+            self?.refreshVoiceMenu()
+        }
+        voice.onPanelCommand = { [weak self] command in
+            guard let self else { return }
+            self.page.applyPanelCommand(command)
+            self.refreshPanelMenu()
+        }
+        page.onPageReady = { [weak self] in
+            self?.voice.reportCurrentStateNow()
+        }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
@@ -92,6 +113,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self.windowPreference = .windowed
                 self.placeWindow()
                 return nil
+            }
+            if modifiers == [.command, .shift] {
+                if event.keyCode == 49 {
+                    self.triggerVoiceTalk()
+                    return nil
+                }
+                if event.charactersIgnoringModifiers?.lowercased() == "m" {
+                    self.toggleVoiceWakeWord()
+                    return nil
+                }
             }
             if modifiers == .command {
                 switch event.charactersIgnoringModifiers?.lowercased() {
@@ -115,14 +146,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
         NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(willSleep),
+            name: NSWorkspace.willSleepNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(woke),
             name: NSWorkspace.didWakeNotification, object: nil
         )
         placeWindow()
         page.reload()
+        voice.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        voice.shutdown()
         if let sleepAssertion {
             IOPMAssertionRelease(sleepAssertion)
         }
@@ -226,9 +263,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         statusMenu.delegate = self
         displayMenu.delegate = self
         panelMenu.delegate = self
+        voiceMenu.delegate = self
         statusMenu.autoenablesItems = false
         displayMenu.autoenablesItems = false
         panelMenu.autoenablesItems = false
+        voiceMenu.autoenablesItems = false
 
         configure(visibilityItem, title: "显示 / 隐藏副屏", action: #selector(toggleVisibility))
         configure(fullScreenItem, title: "切换无边框全屏", action: #selector(toggleFullScreen))
@@ -237,6 +276,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         displayItem.submenu = displayMenu
         let panelItem = NSMenuItem(title: "右侧面板", action: nil, keyEquivalent: "")
         panelItem.submenu = panelMenu
+        let voiceItem = NSMenuItem(title: "语音助手", action: nil, keyEquivalent: "")
+        voiceItem.submenu = voiceMenu
         addPanelModeItem("自动轮播（默认）", mode: .automatic)
         addPanelModeItem("锁定：主机资源", mode: .locked(.hostMetrics))
         addPanelModeItem("锁定：模型用量与期限", mode: .locked(.modelUsage))
@@ -245,10 +286,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panelMenu.addItem(menuItem("切换下一个面板", action: #selector(switchToNextPanel)))
         refreshPanelMenu()
 
+        voiceStatusItem.isEnabled = false
+        configure(voiceTalkItem, title: "立即说话", action: #selector(triggerVoiceTalk))
+        voiceTalkItem.keyEquivalent = " "
+        voiceTalkItem.keyEquivalentModifierMask = [.command, .shift]
+        configure(voiceStopSpeakingItem, title: "停止播报", action: #selector(stopVoiceSpeaking))
+        configure(
+            voiceWakeToggleItem,
+            title: "免手语音唤醒（\(voice.primaryWakeWord)）",
+            action: #selector(toggleVoiceWakeWord)
+        )
+        voiceWakeToggleItem.keyEquivalent = "m"
+        voiceWakeToggleItem.keyEquivalentModifierMask = [.command, .shift]
+        configure(
+            voiceRequestPermissionItem,
+            title: "开启语音监听（授权麦克风）",
+            action: #selector(requestVoicePermissions)
+        )
+        configure(
+            voiceOpenPrivacyItem,
+            title: "打开系统隐私设置",
+            action: #selector(openVoicePrivacySettings)
+        )
+        voiceMenu.addItem(voiceStatusItem)
+        voiceMenu.addItem(.separator())
+        voiceMenu.addItem(voiceTalkItem)
+        voiceMenu.addItem(voiceStopSpeakingItem)
+        voiceMenu.addItem(voiceWakeToggleItem)
+        voiceMenu.addItem(voicePermissionSeparator)
+        voiceMenu.addItem(voiceRequestPermissionItem)
+        voiceMenu.addItem(voiceOpenPrivacyItem)
+        refreshVoiceMenu()
+
         statusMenu.addItem(visibilityItem)
         statusMenu.addItem(fullScreenItem)
         statusMenu.addItem(displayItem)
         statusMenu.addItem(panelItem)
+        statusMenu.addItem(voiceItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(menuItem("重新加载 (/desk)", action: #selector(reloadPage), key: "r"))
         statusMenu.addItem(menuItem("在浏览器打开控制台 (/console)", action: #selector(openConsole)))
@@ -277,6 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         fullScreenItem.isEnabled = selectedDisplayID != nil
         preventSleepItem.state = sleepAssertion == nil ? .off : .on
         refreshDisplayMenu()
+        refreshVoiceMenu()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -284,6 +359,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             refreshDisplayMenu()
         } else if menu === panelMenu {
             refreshPanelMenu()
+        } else if menu === voiceMenu {
+            refreshVoiceMenu()
         }
     }
 
@@ -313,13 +390,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    private func refreshVoiceMenu() {
+        voiceStatusItem.title = voice.statusMenuTitle
+        voiceTalkItem.isEnabled = voice.state != .thinking
+        voiceStopSpeakingItem.isEnabled = voice.state == .speaking
+        voiceWakeToggleItem.title = "免手语音唤醒（\(voice.primaryWakeWord)）"
+        voiceWakeToggleItem.state = voice.wakeWordEnabled ? .on : .off
+
+        let needsRequest = voice.needsPermissionRequest
+        let needsPrivacy = voice.needsPrivacySettings || needsRequest
+        voicePermissionSeparator.isHidden = !needsPrivacy
+        voiceRequestPermissionItem.isHidden = !needsRequest
+        voiceRequestPermissionItem.isEnabled = needsRequest
+        voiceOpenPrivacyItem.isHidden = !needsPrivacy
+        voiceOpenPrivacyItem.isEnabled = needsPrivacy
+    }
+
     @objc private func screensChanged() {
         placeWindow()
+    }
+
+    @objc private func willSleep() {
+        voice.prepareForSleep()
     }
 
     @objc private func woke() {
         placeWindow()
         page.resumeAfterWake()
+        voice.resumeAfterWake()
     }
 
     @objc private func toggleVisibility() {
@@ -366,6 +464,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func switchToNextPanel() {
         page.switchToNextPanel()
         refreshPanelMenu()
+    }
+
+    @objc private func triggerVoiceTalk() {
+        voice.triggerTalkNow()
+        refreshVoiceMenu()
+    }
+
+    @objc private func stopVoiceSpeaking() {
+        voice.stopSpeaking()
+        refreshVoiceMenu()
+    }
+
+    @objc private func toggleVoiceWakeWord() {
+        voice.toggleWakeWordEnabled()
+        refreshVoiceMenu()
+    }
+
+    @objc private func requestVoicePermissions() {
+        voice.requestPermissions(startListeningAfterGrant: false)
+        refreshVoiceMenu()
+    }
+
+    @objc private func openVoicePrivacySettings() {
+        voice.openPrivacySettings()
     }
 
     @objc private func openConsole() {
