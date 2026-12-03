@@ -54,7 +54,7 @@ test("read-only discovery works without a control file and projects only allowed
       state("light.desk", "on", { friendly_name: "桌 灯", brightness: 128, privateText }),
       state("climate.ac", "cool", { current_temperature: 77, temperature: 75 }),
       state("cover.office", "opening", { current_position: 42 }),
-      state("switch.plug", "on"),
+      state("switch.plug", "on", { current_power_w: 12.5 }),
       state("fan.office", "off", { percentage: 101 }),
       state("humidifier.office", "on", { current_humidity: 35.5 }),
       state("media_player.office", "playing", { volume_level: 0.42, media_title: privateText }),
@@ -104,6 +104,7 @@ test("read-only discovery works without a control file and projects only allowed
     ["vacuum.office", "battery", 80], ["sensor.zero", "reading", 0],
   ]) deepEqual(directory.get(id).measurements, [{ kind, value, unit: "%" }]);
   deepEqual(directory.get("sensor.no_unit").measurements, [{ kind: "reading", value: 206879, unit: "" }]);
+  deepEqual(directory.get("switch.plug").measurements, [{ kind: "power", value: 12.5, unit: "W" }]);
   for (const id of ["sensor.invalid_unit", "sensor.infinity", "sensor.free_text", "binary_sensor.incorrect"]) {
     const item = directory.get(id);
     equal(item.state, "unknown");
@@ -311,6 +312,8 @@ test("L1 lights use mapped HA services, expose capabilities and enforce brightne
   equal(result.outcome, "confirmed");
   equal(result.ok, true);
   equal(result.device.brightnessPercent, 51);
+  deepEqual(provider.getSnapshot().inventory.entities.find(({ entityId }) => entityId === "light.desk")?.measurements,
+    [{ kind: "brightness", value: 51, unit: "%" }]);
   ok(result.requestedAt <= result.haAcceptedAt && result.haAcceptedAt <= result.confirmedAt);
   equal((await execute(provider, "light.desk", "turn_off")).outcome, "confirmed");
   equal((await execute(provider, "light.desk", "set_brightness", { brightnessPercent: 0 })).outcome, "confirmed");

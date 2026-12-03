@@ -850,19 +850,19 @@ test("desk directory includes all available inventory entities with their real a
       measurements: [],
     },
     { ...inventorySensor, entityId: "sensor.offline", available: false },
+    { ...inventorySensor, entityId: "sensor.unavailable", state: "unavailable" },
   ];
   const home = makeHomeSnapshot({ inventory: { areas: ["客厅", "书房"], entities } });
   assert.deepEqual(getDeskHomeDirectory(home), {
-    totalCount: 6,
+    totalCount: 7,
     entities: [
       { entityId: "sensor.living_temperature", alias: "温度", area: "客厅", reading: "23.4°C" },
       { entityId: "light.living", alias: "主灯", area: "客厅", reading: "开 · 50%" },
       { entityId: "sensor.study_temperature", alias: "温度", area: "书房", reading: "23.4°C" },
       { entityId: "sensor.unassigned", alias: "温度", area: null, reading: "0%" },
-      { entityId: "sensor.unknown", alias: "温度", area: null, reading: "状态未知" },
     ],
   });
-  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 6, entities: [] });
+  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 7, entities: [] });
 });
 
 test("desk directory falls back to available allowlisted devices only when inventory is absent", () => {

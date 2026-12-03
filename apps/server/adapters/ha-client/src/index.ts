@@ -286,7 +286,8 @@ class HomeAssistantProvider implements SmartHomeProvider {
   }
 
   #setDevice(entity: HomeEntity, value: unknown, session: Session): SmartHomeDevice | undefined {
-    const device = parseDevice(entity, value, session.unit, session.connection!.accessToken);
+    const accessToken = session.connection!.accessToken;
+    const device = parseDevice(entity, value, session.unit, accessToken);
     if (device === "forbidden") this.#restricted.add(entity.entityId);
     if (device === "forbidden" || this.#isForbidden(entity.entityId)) {
       this.#devices.delete(entity.entityId);
@@ -294,6 +295,17 @@ class HomeAssistantProvider implements SmartHomeProvider {
     }
     if (this.#devices.get(entity.entityId)?.unconfirmed) device.unconfirmed = true;
     this.#devices.set(entity.entityId, device);
+    if (session.actionPending && session.inventory) {
+      const refreshed = projectHomeInventory([value], undefined, session.unit, accessToken, (id) => this.#isForbidden(id)).entities[0];
+      session.inventory = {
+        ...session.inventory,
+        entities: session.inventory.entities.flatMap((observed) => {
+          if (observed.entityId !== entity.entityId) return [observed];
+          if (refreshed?.entityId === observed.entityId) return [{ ...refreshed, area: observed.area }];
+          return device.available ? [] : [{ ...observed, state: "unavailable", available: false, measurements: [] }];
+        }),
+      };
+    }
     return device;
   }
 

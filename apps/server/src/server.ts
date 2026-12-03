@@ -450,7 +450,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   function updateHome(snapshot: SmartHomeSnapshot) {
     let safe = emptyHomeSnapshot;
     try {
-      for (const device of snapshot.devices) {
+      for (const device of [...snapshot.devices, ...(snapshot.inventory?.entities ?? [])]) {
         if (isHomeEntityId(device.entityId) && isForbiddenHomeDevice(device.entityId, device.alias)) {
           restrictedHomeIds.add(device.entityId);
         }

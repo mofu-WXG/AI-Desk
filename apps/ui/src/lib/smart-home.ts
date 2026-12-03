@@ -384,7 +384,7 @@ export function getDeskHomeDirectory(home?: SmartHomeSnapshot): {
   }
 
   const entities = inventory
-    .filter((entity) => entity.available)
+    .filter((entity) => !isDeviceUnavailable(entity))
     .sort((a, b) =>
       Number(a.area === null) - Number(b.area === null) ||
       (a.area ?? "").localeCompare(b.area ?? "", "zh-CN") ||

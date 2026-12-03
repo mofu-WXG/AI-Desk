@@ -458,6 +458,7 @@ interface ModelUsagePayload {
 interface SmartHomePayload {
   configured: boolean;
   status: SmartHomeSnapshot["status"];
+  connectionIssue?: string;
   configuredCount: number;
   onlineCount: number;
   inventory?: ReturnType<typeof queryHomeInventory>;
@@ -1605,16 +1606,17 @@ export class VoiceEngine {
 
   #buildSmartHomePayload(args: Record<string, unknown>): SmartHomePayload {
     const home = this.#context.getSmartHomeStatus();
-    const inventory = queryHomeInventory(home.inventory, args);
-    if (!inventory && (home.status === "unconfigured" || home.devices.length === 0)) {
+    const connectionIssue = home.status === "offline" ? "ha_unreachable" : home.reason;
+    const cannotRead = connectionIssue === "ha_auth_failed" || connectionIssue === "ha_request_failed"
+      || connectionIssue === "ha_invalid_response" || connectionIssue === "ha_unreachable"
+      || connectionIssue === "ha_invalid_credentials" || connectionIssue === "ha_keychain_unavailable";
+    if (home.status === "unconfigured" || cannotRead) {
       return {
-        configured: false,
-        status: home.status,
-        configuredCount: 0,
-        onlineCount: 0,
-        devices: [],
+        configured: home.status !== "unconfigured", status: home.status, configuredCount: 0, onlineCount: 0, devices: [],
+        ...(cannotRead && { connectionIssue }),
       };
     }
+    const inventory = queryHomeInventory(home.inventory, args);
     return {
       configured: true,
       status: home.status,
@@ -1642,7 +1644,9 @@ export class VoiceEngine {
   #summarizeSmartHome(home: SmartHomePayload): string {
     if (!home.configured) return "当前尚未接入智能家居设备。";
     if (home.status === "offline") return "Home Assistant 当前离线，暂时无法确认实时设备状态。";
+    if (home.connectionIssue) return "Home Assistant 当前连接异常，暂时无法确认实时设备状态。";
     if (home.inventory) return summarizeHomeInventory(home.inventory);
+    if (!home.devices.length) return "已连接 Home Assistant，暂未发现可查询的家居设备。";
     const summary = home.devices
       .slice(0, 4)
       .map((d) => `${d.alias}${d.available ? `（${d.state}）` : "（离线）"}`)
