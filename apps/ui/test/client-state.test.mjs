@@ -4,12 +4,17 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
   clearVoiceHistory,
+  createVoiceMemory,
+  deleteVoiceMemory,
   executeHomeAction,
+  fetchVoiceMemories,
   isDeskPanelCommandEvent,
   isSmartHomeSnapshot,
+  isVoiceMemoryRecord,
   isVoiceSnapshot,
   parseStreamMessage,
   sendVoiceTurn,
+  updateVoiceSettings,
 } from "../dist-test/src/lib/api.js";
 import {
   DEFAULT_TIMELINE_LIMIT,
@@ -75,9 +80,12 @@ import {
   resolveDeskVoiceCapsule,
   resolveDeskVoiceSubtitle,
   voiceLlmStatusLabel,
+  voiceMemoryCategoryLabel,
   voicePermissionLabel,
   voiceStateLabel,
+  voiceToolLabel,
   voiceTriggerSourceLabel,
+  voiceTtsVoiceLabel,
   voiceTurnModeLabel,
 } from "../dist-test/src/lib/voice.js";
 
@@ -1106,6 +1114,42 @@ test("parseStreamMessage validates voice and panel_command messages, and applySt
   assert.ok(parsedVoice && parsedVoice.kind === "voice");
   assert.equal(parsedVoice.voice.inputDeviceName, "UGREEN USB MIC-CM769");
   assert.equal(isVoiceSnapshot(validVoice), true);
+  assert.equal(
+    isVoiceSnapshot(makeVoiceSnapshot({ ttsVoice: "zh-CN-XiaoxiaoNeural", memoryCount: 0 })),
+    true,
+  );
+  assert.equal(
+    isVoiceSnapshot(makeVoiceSnapshot({ ttsVoice: "zh-CN-YunxiNeural", memoryCount: 12 })),
+    true,
+  );
+  assert.equal(
+    isVoiceSnapshot(makeVoiceSnapshot({ ttsVoice: "zh-CN-InvalidNeural" })),
+    false,
+  );
+  assert.equal(isVoiceSnapshot(makeVoiceSnapshot({ ttsVoice: null })), false);
+  assert.equal(isVoiceSnapshot(makeVoiceSnapshot({ memoryCount: -1 })), false);
+  assert.equal(isVoiceSnapshot(makeVoiceSnapshot({ memoryCount: Number.NaN })), false);
+  assert.equal(isVoiceSnapshot(makeVoiceSnapshot({ memoryCount: Number.POSITIVE_INFINITY })), false);
+  assert.equal(isVoiceSnapshot(makeVoiceSnapshot({ memoryCount: "3" })), false);
+  assert.equal(isVoiceSnapshot(makeVoiceSnapshot({ memoryCount: null })), false);
+  assert.equal(
+    parseStreamMessage(
+      JSON.stringify({
+        kind: "voice",
+        voice: makeVoiceSnapshot({ ttsVoice: "zh-CN-BadVoice" }),
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    parseStreamMessage(
+      JSON.stringify({
+        kind: "voice",
+        voice: makeVoiceSnapshot({ memoryCount: -5 }),
+      }),
+    ),
+    null,
+  );
 
   const validCommand = {
     id: "cmd-1",
@@ -1490,6 +1534,242 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
     mergeVoiceTurns([turnA, turnB], turnNew, 2).map((t) => t.id),
     ["t-new", "t-a"],
   );
+});
+
+test("voiceTtsVoiceLabel, voiceMemoryCategoryLabel, and voiceToolLabel map all V1.1-07 labels accurately", () => {
+  assert.equal(voiceTtsVoiceLabel("zh-CN-XiaoxiaoNeural"), "晓晓 · 自然女声");
+  assert.equal(voiceTtsVoiceLabel("zh-CN-YunxiNeural"), "云希 · 温暖男声");
+  assert.equal(voiceTtsVoiceLabel(undefined), "晓晓 · 自然女声");
+  assert.equal(voiceTtsVoiceLabel(null), "晓晓 · 自然女声");
+
+  assert.equal(voiceMemoryCategoryLabel("preference"), "习惯偏好");
+  assert.equal(voiceMemoryCategoryLabel("fact"), "个人事实");
+  assert.equal(voiceMemoryCategoryLabel("note"), "主动备忘");
+
+  assert.equal(voiceToolLabel("get_desk_status"), "研发状态");
+  assert.equal(voiceToolLabel("get_host_metrics"), "主机资源");
+  assert.equal(voiceToolLabel("get_model_usage"), "模型用量");
+  assert.equal(voiceToolLabel("get_smart_home_status"), "家居状态");
+  assert.equal(voiceToolLabel("switch_desk_panel"), "切换面板");
+  assert.equal(voiceToolLabel("control_smart_home"), "家居控制");
+  assert.equal(voiceToolLabel("get_weather"), "实时天气");
+  assert.equal(voiceToolLabel("get_current_time"), "当前时间");
+  assert.equal(voiceToolLabel("remember_memory"), "写入记忆");
+  assert.equal(voiceToolLabel("forget_memory"), "遗忘记忆");
+  assert.equal(voiceToolLabel("list_memories"), "读取记忆");
+  assert.equal(voiceToolLabel("set_voice_persona"), "切换音色");
+  assert.equal(voiceToolLabel("custom_tool"), "custom_tool");
+  assert.equal(voiceToolLabel("toString"), "toString");
+  assert.equal(voiceToolLabel("   "), "未知工具");
+});
+
+test("fetchVoiceMemories, createVoiceMemory, deleteVoiceMemory, and updateVoiceSettings enforce strict response validation", async () => {
+  const originalFetch = globalThis.fetch;
+  const validRecord = {
+    id: "mem-1",
+    category: "preference",
+    content: "回复简洁直接，优先说结论",
+    source: "console",
+    createdAt: T0,
+    updatedAt: T1,
+  };
+  const voiceRecord = {
+    id: "mem-2",
+    category: "fact",
+    content: "常用 Mac mini M4 做 TypeScript 开发",
+    source: "voice",
+    createdAt: T1,
+    updatedAt: T2,
+  };
+
+  assert.equal(isVoiceMemoryRecord(validRecord), true);
+  assert.equal(isVoiceMemoryRecord({ ...validRecord, category: "secret" }), false);
+  assert.equal(isVoiceMemoryRecord({ ...validRecord, source: "unknown" }), false);
+  assert.equal(isVoiceMemoryRecord({ ...validRecord, content: "   " }), false);
+
+  try {
+    // 1. fetchVoiceMemories filters out malformed entries strictly
+    globalThis.fetch = async (url) => {
+      assert.equal(url, "/api/v1/voice/memories");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          memories: [
+            validRecord,
+            { id: "bad-1", category: "invalid", content: "x", source: "voice", createdAt: T0, updatedAt: T0 },
+            { id: "", category: "note", content: "missing id", source: "console", createdAt: T0, updatedAt: T0 },
+            null,
+            voiceRecord,
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+    const fetched = await fetchVoiceMemories();
+    assert.deepEqual(fetched, [validRecord, voiceRecord]);
+
+    // fetchVoiceMemories non-2xx throws explicit error
+    globalThis.fetch = async () => new Response("server error", { status: 503 });
+    await assert.rejects(() => fetchVoiceMemories(), /voice_memories_http_503/);
+
+    // 2. createVoiceMemory 200 success
+    let capturedHeaders = null;
+    let capturedBody = null;
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, "/api/v1/voice/memories");
+      assert.equal(init?.method, "POST");
+      capturedHeaders = init?.headers;
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(JSON.stringify({ ok: true, record: validRecord }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const createdOk = await createVoiceMemory(
+      { category: "preference", content: "回复简洁直接，优先说结论" },
+      "admin-tok",
+    );
+    assert.equal(createdOk.ok, true);
+    assert.deepEqual(createdOk.record, validRecord);
+    assert.equal(capturedHeaders.Authorization, "Bearer admin-tok");
+    assert.deepEqual(capturedBody, { category: "preference", content: "回复简洁直接，优先说结论" });
+
+    // 3. createVoiceMemory 400 sensitive_memory_rejected gives explicit safety rejection copy
+    for (const errPayload of [
+      { ok: false, reason: "sensitive_memory_rejected" },
+      { ok: false, error: "sensitive_memory_rejected", message: "raw backend hint" },
+    ]) {
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify(errPayload), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      const rejected = await createVoiceMemory(
+        { category: "note", content: "sk-1234567890" },
+        "admin-tok",
+      );
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.reason, "sensitive_memory_rejected");
+      assert.equal(rejected.message, "记忆内容包含疑似密钥或本地路径，已被安全策略拦截");
+    }
+
+    // 4. createVoiceMemory malformed 2xx must NEVER fabricate ok: true
+    for (const payload of [
+      "not json",
+      JSON.stringify({}),
+      JSON.stringify({ ok: true }),
+      JSON.stringify({ ok: true, record: { id: "mem-broken" } }),
+      JSON.stringify({ ok: false, record: validRecord }),
+    ]) {
+      globalThis.fetch = async () =>
+        new Response(payload, { status: 200, headers: { "Content-Type": "application/json" } });
+      const malformedCreate = await createVoiceMemory(
+        { category: "preference", content: "测试" },
+        "admin-tok",
+      );
+      assert.equal(malformedCreate.ok, false);
+      assert.equal(malformedCreate.reason, "invalid_response");
+      assert.equal(malformedCreate.record, undefined);
+    }
+
+    // 5. createVoiceMemory 429 rate-limit honors Retry-After
+    globalThis.fetch = async () =>
+      new Response("rate limited", { status: 429, headers: { "Retry-After": "15" } });
+    const rateLimitedCreate = await createVoiceMemory(
+      { category: "note", content: "测试限流" },
+      "admin-tok",
+    );
+    assert.equal(rateLimitedCreate.ok, false);
+    assert.equal(rateLimitedCreate.reason, "http_429");
+    assert.match(rateLimitedCreate.message, /15/);
+
+    // 6. deleteVoiceMemory 200 success & URL encoding
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, "/api/v1/voice/memories/mem%2F1");
+      assert.equal(init?.method, "DELETE");
+      assert.equal(init?.headers?.Authorization, "Bearer admin-tok");
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const deletedOk = await deleteVoiceMemory("mem/1", "admin-tok");
+    assert.equal(deletedOk.ok, true);
+
+    // deleteVoiceMemory empty id rejected cleanly
+    const invalidDelete = await deleteVoiceMemory("   ", "admin-tok");
+    assert.equal(invalidDelete.ok, false);
+    assert.equal(invalidDelete.reason, "invalid_id");
+
+    // deleteVoiceMemory 404 & malformed 2xx
+    globalThis.fetch = async () => new Response("", { status: 404 });
+    const missingDelete = await deleteVoiceMemory("mem-missing", "admin-tok");
+    assert.equal(missingDelete.ok, false);
+    assert.equal(missingDelete.reason, "http_404");
+    assert.match(missingDelete.message, /未找到/);
+
+    for (const payload of ["not json", JSON.stringify({}), JSON.stringify({ ok: false })]) {
+      globalThis.fetch = async () =>
+        new Response(payload, { status: 200, headers: { "Content-Type": "application/json" } });
+      const malformedDelete = await deleteVoiceMemory("mem-1", "admin-tok");
+      assert.equal(malformedDelete.ok, false);
+      assert.equal(malformedDelete.reason, "invalid_response");
+    }
+
+    // 7. updateVoiceSettings 200 success (with and without echoed ttsVoice)
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, "/api/v1/voice/settings");
+      assert.equal(init?.method, "POST");
+      assert.equal(init?.headers?.Authorization, "Bearer admin-tok");
+      assert.deepEqual(JSON.parse(String(init?.body ?? "{}")), {
+        ttsVoice: "zh-CN-YunxiNeural",
+      });
+      return new Response(JSON.stringify({ ok: true, ttsVoice: "zh-CN-YunxiNeural" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const updatedYunxi = await updateVoiceSettings({ ttsVoice: "zh-CN-YunxiNeural" }, "admin-tok");
+    assert.equal(updatedYunxi.ok, true);
+    assert.equal(updatedYunxi.ttsVoice, "zh-CN-YunxiNeural");
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    const updatedXiaoxiao = await updateVoiceSettings(
+      { ttsVoice: "zh-CN-XiaoxiaoNeural" },
+      "admin-tok",
+    );
+    assert.equal(updatedXiaoxiao.ok, true);
+    assert.equal(updatedXiaoxiao.ttsVoice, "zh-CN-XiaoxiaoNeural");
+
+    // updateVoiceSettings 401 & malformed 2xx
+    globalThis.fetch = async () => new Response("", { status: 401 });
+    const unauthSettings = await updateVoiceSettings({ ttsVoice: "zh-CN-YunxiNeural" }, "");
+    assert.equal(unauthSettings.ok, false);
+    assert.equal(unauthSettings.reason, "http_401");
+    assert.match(unauthSettings.message, /令牌/);
+
+    for (const payload of [
+      "not json",
+      JSON.stringify({}),
+      JSON.stringify({ ok: false }),
+      JSON.stringify({ ok: true, ttsVoice: "zh-CN-UnknownNeural" }),
+    ]) {
+      globalThis.fetch = async () =>
+        new Response(payload, { status: 200, headers: { "Content-Type": "application/json" } });
+      const malformedSettings = await updateVoiceSettings(
+        { ttsVoice: "zh-CN-YunxiNeural" },
+        "admin-tok",
+      );
+      assert.equal(malformedSettings.ok, false);
+      assert.equal(malformedSettings.reason, "invalid_response");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("apps/ui only uses type-only imports from @ai-desk/shared and build bundle excludes node:crypto", () => {

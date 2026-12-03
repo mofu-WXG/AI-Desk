@@ -14,10 +14,15 @@ import type {
   StreamServerMessage,
   VoiceLifecycleState,
   VoiceLlmStatus,
+  VoiceMemoryCategory,
+  VoiceMemoryCreateRequest,
+  VoiceMemoryRecord,
   VoicePermissionState,
+  VoiceSettingsUpdateRequest,
   VoiceSnapshot,
   VoiceToolCallRecord,
   VoiceTriggerSource,
+  VoiceTtsVoiceId,
   VoiceTurnRecord,
   VoiceTurnRequest,
   VoiceTurnResponse,
@@ -360,8 +365,37 @@ const VALID_VOICE_LLM_STATUSES = new Set<VoiceLlmStatus>([
   "error",
 ]);
 const VALID_VOICE_TURN_MODES = new Set<VoiceTurnRecord["mode"]>(["llm", "local_fallback"]);
+const VALID_VOICE_TTS_VOICES = new Set<VoiceTtsVoiceId>([
+  "zh-CN-XiaoxiaoNeural",
+  "zh-CN-YunxiNeural",
+]);
+const VALID_VOICE_MEMORY_CATEGORIES = new Set<VoiceMemoryCategory>(["preference", "fact", "note"]);
+const VALID_VOICE_MEMORY_SOURCES = new Set<VoiceMemoryRecord["source"]>(["voice", "console"]);
 const VALID_PANEL_COMMAND_MODES = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
 const VALID_PANEL_IDS = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
+
+function isVoiceTtsVoiceId(value: unknown): value is VoiceTtsVoiceId {
+  return typeof value === "string" && VALID_VOICE_TTS_VOICES.has(value as VoiceTtsVoiceId);
+}
+
+export function isVoiceMemoryRecord(value: unknown): value is VoiceMemoryRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.id === "string" &&
+    obj.id.trim().length > 0 &&
+    typeof obj.category === "string" &&
+    VALID_VOICE_MEMORY_CATEGORIES.has(obj.category as VoiceMemoryCategory) &&
+    typeof obj.content === "string" &&
+    obj.content.trim().length > 0 &&
+    typeof obj.source === "string" &&
+    VALID_VOICE_MEMORY_SOURCES.has(obj.source as VoiceMemoryRecord["source"]) &&
+    typeof obj.createdAt === "string" &&
+    obj.createdAt.trim().length > 0 &&
+    typeof obj.updatedAt === "string" &&
+    obj.updatedAt.trim().length > 0
+  );
+}
 
 function isVoiceToolCallRecord(value: unknown): value is VoiceToolCallRecord {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -430,6 +464,15 @@ export function isVoiceSnapshot(value: unknown): value is VoiceSnapshot {
     return false;
   }
   if (!Array.isArray(obj.turns) || !obj.turns.every(isVoiceTurnRecord)) return false;
+  if (obj.ttsVoice !== undefined && !isVoiceTtsVoiceId(obj.ttsVoice)) return false;
+  if (
+    obj.memoryCount !== undefined &&
+    (typeof obj.memoryCount !== "number" ||
+      !Number.isFinite(obj.memoryCount) ||
+      obj.memoryCount < 0)
+  ) {
+    return false;
+  }
   if (obj.reason !== undefined && typeof obj.reason !== "string") return false;
   return true;
 }
@@ -607,6 +650,274 @@ export async function clearVoiceHistory(
     message:
       rawMessage ??
       (res.ok ? "服务端返回异常响应，未确认已清空上下文" : fallbackVoiceClearMessage(res.status, retryAfterSec)),
+    reason: safeReason ?? (res.ok ? "invalid_response" : `http_${res.status}`),
+  };
+}
+
+export interface VoiceMemoryCreateResult {
+  ok: boolean;
+  record?: VoiceMemoryRecord;
+  message: string;
+  reason?: string;
+}
+
+export interface VoiceSettingsUpdateResult {
+  ok: boolean;
+  ttsVoice?: VoiceTtsVoiceId;
+  message: string;
+  reason?: string;
+}
+
+function fallbackVoiceMemoryCreateMessage(
+  status: number,
+  retryAfterSec?: number,
+  reason?: string,
+): string {
+  if (reason === "sensitive_memory_rejected") {
+    return "记忆内容包含疑似密钥或本地路径，已被安全策略拦截";
+  }
+  if (reason === "memory_limit_reached") {
+    return "长期记忆库已达上限（最多 100 条），请先清理旧记忆";
+  }
+  if (status === 401) return "需要输入正确的本地管理员会话令牌";
+  if (status === 403) return "请求来源未通过同源校验";
+  if (status === 400) return "记忆内容无效或超过长度限制，请检查后重试";
+  if (status === 409) return "长期记忆库已达上限或条目冲突，请稍后重试";
+  if (status === 429) {
+    return retryAfterSec !== undefined
+      ? `操作过于频繁，请 ${retryAfterSec} 秒后再试`
+      : "操作过于频繁，请稍后再试";
+  }
+  if (status === 503) return "长期记忆服务暂不可用，请稍后重试";
+  return "保存长期记忆失败，请稍后重试";
+}
+
+function fallbackVoiceMemoryDeleteMessage(status: number, retryAfterSec?: number): string {
+  if (status === 401) return "需要输入正确的本地管理员会话令牌";
+  if (status === 403) return "请求来源未通过同源校验";
+  if (status === 404) return "未找到该条长期记忆，可能已被删除";
+  if (status === 429) {
+    return retryAfterSec !== undefined
+      ? `操作过于频繁，请 ${retryAfterSec} 秒后再试`
+      : "操作过于频繁，请稍后再试";
+  }
+  if (status === 503) return "长期记忆服务暂不可用，请稍后重试";
+  return "删除长期记忆失败，请稍后重试";
+}
+
+function fallbackVoiceSettingsMessage(status: number, retryAfterSec?: number): string {
+  if (status === 400) return "不支持的语音音色选项";
+  if (status === 401) return "需要输入正确的本地管理员会话令牌";
+  if (status === 403) return "请求来源未通过同源校验";
+  if (status === 429) {
+    return retryAfterSec !== undefined
+      ? `操作过于频繁，请 ${retryAfterSec} 秒后再试`
+      : "操作过于频繁，请稍后再试";
+  }
+  if (status === 503) return "语音设置服务暂不可用，请稍后重试";
+  return "切换语音音色失败，请稍后重试";
+}
+
+export async function fetchVoiceMemories(signal?: AbortSignal): Promise<VoiceMemoryRecord[]> {
+  const res = await fetch("/api/v1/voice/memories", { cache: "no-store", signal });
+  if (!res.ok) throw new Error(`voice_memories_http_${res.status}`);
+  const json: unknown = await res.json();
+  if (Array.isArray(json)) {
+    return json.filter(isVoiceMemoryRecord);
+  }
+  if (typeof json === "object" && json !== null) {
+    const obj = json as Record<string, unknown>;
+    if (Array.isArray(obj.memories)) {
+      return obj.memories.filter(isVoiceMemoryRecord);
+    }
+    if (Array.isArray(obj.records)) {
+      return obj.records.filter(isVoiceMemoryRecord);
+    }
+  }
+  return [];
+}
+
+export async function createVoiceMemory(
+  request: VoiceMemoryCreateRequest,
+  adminToken: string,
+): Promise<VoiceMemoryCreateResult> {
+  let res: Response;
+  try {
+    res = await fetch("/api/v1/voice/memories", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(request),
+    });
+  } catch {
+    return {
+      ok: false,
+      message: "无法连接本机 AI Desk 服务，请检查服务状态",
+      reason: "network_error",
+    };
+  }
+
+  const retryAfterSec = parseRetryAfterSeconds(res);
+  let body: Record<string, unknown> = {};
+  try {
+    const json: unknown = await res.json();
+    if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+      body = json as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to status-based message below.
+  }
+
+  const safeReason = extractSafeReason(body);
+  const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+
+  if (res.ok && body.ok === true && isVoiceMemoryRecord(body.record)) {
+    return {
+      ok: true,
+      record: body.record,
+      message: rawMessage ?? "已保存到长期记忆库",
+    };
+  }
+
+  if (safeReason === "sensitive_memory_rejected") {
+    return {
+      ok: false,
+      message: "记忆内容包含疑似密钥或本地路径，已被安全策略拦截",
+      reason: "sensitive_memory_rejected",
+    };
+  }
+
+  return {
+    ok: false,
+    message:
+      rawMessage ??
+      (res.ok
+        ? "服务端返回异常响应，未确认记忆已保存"
+        : fallbackVoiceMemoryCreateMessage(res.status, retryAfterSec, safeReason)),
+    reason: safeReason ?? (res.ok ? "invalid_response" : `http_${res.status}`),
+  };
+}
+
+export async function deleteVoiceMemory(
+  id: string,
+  adminToken: string,
+): Promise<{ ok: boolean; message: string; reason?: string }> {
+  const trimmedId = id.trim();
+  if (!trimmedId) {
+    return {
+      ok: false,
+      message: "无效的记忆标识",
+      reason: "invalid_id",
+    };
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`/api/v1/voice/memories/${encodeURIComponent(trimmedId)}`, {
+      method: "DELETE",
+      headers: {
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+    });
+  } catch {
+    return {
+      ok: false,
+      message: "无法连接本机 AI Desk 服务，请检查服务状态",
+      reason: "network_error",
+    };
+  }
+
+  const retryAfterSec = parseRetryAfterSeconds(res);
+  let body: Record<string, unknown> = {};
+  try {
+    const json: unknown = await res.json();
+    if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+      body = json as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to status-based message below.
+  }
+
+  const safeReason = extractSafeReason(body);
+  const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+
+  if (res.ok && body.ok === true) {
+    return {
+      ok: true,
+      message: rawMessage ?? "已删除该条长期记忆",
+    };
+  }
+
+  return {
+    ok: false,
+    message:
+      rawMessage ??
+      (res.ok
+        ? "服务端返回异常响应，未确认记忆已删除"
+        : fallbackVoiceMemoryDeleteMessage(res.status, retryAfterSec)),
+    reason: safeReason ?? (res.ok ? "invalid_response" : `http_${res.status}`),
+  };
+}
+
+export async function updateVoiceSettings(
+  request: VoiceSettingsUpdateRequest,
+  adminToken: string,
+): Promise<VoiceSettingsUpdateResult> {
+  let res: Response;
+  try {
+    res = await fetch("/api/v1/voice/settings", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(request),
+    });
+  } catch {
+    return {
+      ok: false,
+      message: "无法连接本机 AI Desk 服务，请检查服务状态",
+      reason: "network_error",
+    };
+  }
+
+  const retryAfterSec = parseRetryAfterSeconds(res);
+  let body: Record<string, unknown> = {};
+  try {
+    const json: unknown = await res.json();
+    if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+      body = json as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to status-based message below.
+  }
+
+  const safeReason = extractSafeReason(body);
+  const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+  const returnedVoice =
+    body.ttsVoice === undefined
+      ? request.ttsVoice
+      : isVoiceTtsVoiceId(body.ttsVoice)
+        ? body.ttsVoice
+        : undefined;
+
+  if (res.ok && body.ok === true && returnedVoice !== undefined) {
+    return {
+      ok: true,
+      ttsVoice: returnedVoice,
+      message: rawMessage ?? "已切换语音播报音色",
+    };
+  }
+
+  return {
+    ok: false,
+    message:
+      rawMessage ??
+      (res.ok
+        ? "服务端返回异常响应，未确认音色已切换"
+        : fallbackVoiceSettingsMessage(res.status, retryAfterSec)),
     reason: safeReason ?? (res.ok ? "invalid_response" : `http_${res.status}`),
   };
 }
