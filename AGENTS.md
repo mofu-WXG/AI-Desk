@@ -72,25 +72,25 @@
 
 | 角色 | 默认模型（T3 Code 配置） | 备选模型 | 核心职责 | 写代码权限 |
 | --- | --- | --- | --- | --- |
-| **主控端（PM / 项目经理 / Orchestrator）** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`，项目默认主控） | **Codex 6.2**（`codex / gpt-6.2-sol`, `reasoningEffort: high`）<br>`antigravity / gemini-pro-orchestrator-neon` | 需求拆解、维护 `SPEC.md`/`TASKS.md`、拆分任务契约、通过 `delegate_task` 调度并行子任务、仲裁审查意见、组织集成与向项目负责人汇报阻塞 | 协调文档与小修；大块功能优先派发专业角色 |
-| **主力架构与核心开发 / 系统集成** | **Codex 6.2**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`） | `codex / gpt-6.2-astra`（复杂架构与疑难排障） | 工程骨架搭建、`apps/server` 核心服务、SQLite schema 与事务状态机、`agent-watcher` 勘验与实现、主机指标、outbox 推送投递器、多分支集成与回归 | 完整写权限（独立 worktree） |
-| **图形交互与 UI 验收** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`） | `antigravity / gemini-4-carbon` | `/desk` 副屏（800×480、三态像素形象、远距可读性、断线/过期态）与 `/console` 前端实现；使用 T3 Code `preview_*` / `html_preview` 做视觉验收、交互检查与截图留证 | 前端 `apps/ui` 写权限 + 视觉验收签收 |
+| **主控端（PM / 项目经理 / Orchestrator）** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`，项目原定主控） | **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high`）<br>`antigravity / gemini-pro-orchestrator-neon` | 需求拆解、协调 `SPEC.md`/`TASKS.md`、通过 `delegate_task` 调度并行子任务、仲裁审查意见、组织集成与向项目负责人汇报阻塞 | 协作文档与派发。代码实现和技术架构按 §7 分派 |
+| **主力架构与核心开发 / 系统集成** | **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`） | 适合任务的更低档模型。特殊要求或明确指定按 §7 执行 | 工程骨架搭建、`apps/server` 核心服务、SQLite schema 与事务状态机、`agent-watcher` 勘验与实现、主机指标、outbox 推送投递器、多分支集成与回归 | 完整写权限（独立 worktree） |
+| **前端开发与 UI 验收** | 开发由 **Codex 6.2 Sol** 或更低档模型负责。**Antigravity · Gemini 4 Neon** 负责原计划明确交给它的任务与 UI 验收 | 特殊要求或明确指定按 §7 执行 | 实现 `/desk` 与 `/console`，使用 T3 Code `preview_*` / `html_preview` 做视觉验收、交互检查与截图留证 | 实现者拥有 `apps/ui` 写权限，验收者签收 |
 | **独立审查（只读 Reviewer）** | **Codex 6.2 Astra 与 Antigravity · Gemini 4 Neon**（按 §7 根据实现方分派） | 按 §4.2 升级复审 | 独立审查代码质量、状态机边界（重复终态/乱序/重启/日志轮转）、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
-| **规格清晰的独立子任务** | **OpenCode · DeepSeek V4.1 Flash**（`opencode / deepseek/deepseek-flash`, `variant: high`） | `opencode / opencode/deepseek-v4.1-flash-free`<br>`opencode / deepseek/deepseek-v4-pro` | 契约已锁定的独立模块：纯函数工具、Schema 校验、单测/边界测试、合成日志 fixture、脚本与文档整理 | 限定在任务明确指定的目录/文件内（独立 worktree） |
+| **规格清晰的独立子任务** | **OpenCode · DeepSeek V4.1 Flash**（`opencode / deepseek/deepseek-flash`, `variant: high`） | `opencode / opencode/deepseek-v4.1-flash-free` | 契约已锁定的独立模块：纯函数工具、Schema 校验、单测/边界测试、合成日志 fixture、脚本与文档整理 | 限定在任务明确指定的目录/文件内（独立 worktree） |
 
 ### 4.1 并行多线程开发规则
 
 1. **契约先行，再并行派发**：
-   - 先由主控端与 Codex 6.2 锁定 `SPEC.md` 中的数据结构、API 协议与共享类型，再并行拆分后端、前端与测试任务。
+   - 由主控端协调，按 §7 指派架构负责人锁定 `SPEC.md` 中的数据结构、API 协议与共享类型，再并行拆分后端、前端与测试任务。
 2. **Worktree 隔离**：
    - 所有**修改代码**的并行子任务，一律使用 `delegate_task` 且设置 `isolation: "worktree"`，保证各线程在独立工作树与分支中开发，互不污染。
    - **调研与独立审查**使用 `isolation: "shared"`。
-   - 同时进行的写代码子任务建议不超过 **2～3 个**，且必须在任务说明中写明**文件所有权边界**（例如：Codex 负责 `apps/server/**`，Neon 负责 `apps/ui/**`，DeepSeek Flash 负责 `packages/shared/**` 或 `tests/fixtures/**`），严禁两个并发任务同时修改同一核心契约文件。
+   - 同时进行的写代码子任务建议不超过 **2～3 个**，且必须在任务说明中写明**文件所有权边界**（如 `apps/server/**`、`apps/ui/**` 或 `tests/fixtures/**`），严禁两个并发任务同时修改同一核心契约文件。
 3. **标准任务交付闭环**：
    ```text
    主控拆解任务 & 锁定契约
         ↓
-   并行开发（Codex 6.2 后端 / Neon 前端 / DeepSeek Flash 独立模块，各占独立 worktree）
+   按 §7 分派后端、前端与独立模块（各占独立 worktree）
         ↓
    自测通过（typecheck + build + unit test）
         ↓
@@ -125,10 +125,9 @@
 
 | 原执行模型 / 场景 | 触发条件 | 升级目标模型（T3 Code 配置） | 说明 |
 | --- | --- | --- | --- |
-| **OpenCode · DeepSeek V4.1 Flash**（后端/逻辑/单测/修 Bug） | 需求理解偏差或修复失败 **≥ 3 次** | **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: xhigh`）<br>或 **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`） | 核心逻辑、并发与疑难排障优先升 **Codex 6.2 Astra**；跨模块需求理解与方案重梳可升 **Gemini 4 Neon** |
-| **OpenCode · DeepSeek V4.1 Flash**（前端/样式/交互问题） | 理解偏差或修复失败 **≥ 3 次** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`） | 结合 `preview_*` 在 `800×480` 视口实测收口 |
+| **OpenCode · DeepSeek V4.1 Flash**（实现与修复） | 需求理解偏差或修复失败 **≥ 3 次** | **Codex 6.2 Sol**（`codex / gpt-6.2-sol`），特殊要求或明确指定按 §7 执行 | 前端问题按相关视口复核 |
 | **Codex / Antigravity**（独立审查） | 无法理解复杂需求或审查结论 **≥ 3 轮** 无法收敛 | 按 §7 选定审查方，优先提高该侧模型的推理档位。最高档位仍无法收敛时，由主控端仲裁。 | 主控端与实现方属于同一提供方时，由项目负责人仲裁 |
-| **Codex 6.2 Sol**（常规主力开发） | 顽固架构/系统 Bug 修复失败 **≥ 3 次** | **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: xhigh`）+ **Gemini 4 Neon** 交叉诊断 | 若最高档位模型连续 2 次仍无法收敛，暂停自动迭代并上报项目负责人 |
+| **Codex 6.2 Sol**（架构与实现） | 顽固架构或系统问题修复失败 **≥ 3 次** | 提高 **Codex 6.2 Sol** 的推理档位。特殊要求或明确指定按 §7 执行 | 最高档位连续 2 次仍无法收敛时，暂停自动迭代并向项目负责人报告阻塞与升级理由 |
 
 3. **升级交接规范（Handoff Packet）**：
    - 升级时须**新开一个 `delegate_task`**（不复用已陷入死循环的旧会话；如旧任务仍在跑先 `task_cancel`）。
@@ -210,6 +209,7 @@ Reviewed-by: <Codex-6.2-Astra / Gemini-4-Neon / Human（如适用）>
 
 - **规范文件命名**：固定采用 `AGENTS.md`（Codex / OpenCode / Antigravity / T3 Code 自动加载）。
 - **项目默认主控**：`Antigravity · Gemini 4 Neon`（`thought_level: high`），新建线程默认启用 `worktree` 隔离；环境后台调度为 `performance`，Source Control 风格为 `conventional_commits`。
+- **架构与代码实现的默认选型**适用于新需求和原开发计划。常规任务使用 **Codex 6.2 Sol**（`codex / gpt-6.2-sol`）或适合任务的更低档模型。存在明确的特殊要求或项目负责人指定模型时，按该任务的要求执行。**Gemini 4 Neon** 负责交叉审查及原计划已明确交给它的工作，含既定的主控协调和 UI 验收职责。
 - **GitHub 提交流程**：仓库绑定 `https://github.com/mofu-WXG/AI-Desk.git`，提交身份 `mofu-WXG <144998571+mofu-WXG@users.noreply.github.com>`；功能开发采用短生命周期分支 + PR（推荐 Squash Merge），合入前通过自动验证与独立审查。
 - **OpenCode DeepSeek 渠道**：优先 `deepseek/deepseek-flash`，额度受限时降级 `opencode/deepseek-v4.1-flash-free`；连续失败 ≥ 3 次严格触发 4.2 升级机制。
 - **独立审查基线**采用 **Codex 与 Antigravity 交叉只读审查**。审查者须独立于实现者，Grok 退出审查排班。
