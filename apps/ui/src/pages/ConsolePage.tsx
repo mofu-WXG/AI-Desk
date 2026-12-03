@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { ConsoleSmartHomeSection } from "../components/ConsoleSmartHomeSection";
+import { ConsoleVoiceSection } from "../components/ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../components/ModelBrandIcon";
 import { acknowledgeRun, sendTestNotification } from "../lib/api";
 import {
@@ -180,7 +181,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
               <div className="flex items-center gap-2">
                 <span className="font-bold tracking-tight text-lg">AI Desk</span>
                 <span className="text-xs font-mono-tabular text-[#5b6864] border border-[#d6dbd3] rounded px-1.5 py-0.5">
-                  V1.0 · 桌面控制台
+                  V1.1 · 桌面控制台
                 </span>
               </div>
             </div>
@@ -621,7 +622,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                 本地管理会话
               </h2>
               <p className="text-xs text-[#5b6864] leading-relaxed">
-                触发测试通知、标记告警已读或执行家居控制需要同源校验与本机启动时配置的 <code>AI_DESK_ADMIN_TOKEN</code>。令牌仅保存在当前标签页 <code>sessionStorage</code>。
+                触发测试通知、标记告警已读、语音对话联调或执行家居控制需要同源校验与本机启动时配置的 <code>AI_DESK_ADMIN_TOKEN</code>。令牌仅保存在当前标签页 <code>sessionStorage</code>。
               </p>
               <input
                 type="password"
@@ -681,6 +682,13 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           </aside>
         </div>
 
+        {/* Voice Interaction & LLM Dialogue Hub */}
+        <ConsoleVoiceSection
+          voice={snapshot?.voice}
+          adminToken={adminToken}
+          onTurnComplete={refreshSnapshot}
+        />
+
         {/* Smart Home Hub (L0-L2 Controlled Panel) */}
         <ConsoleSmartHomeSection
           home={snapshot?.home}
@@ -736,7 +744,9 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                   className={`font-mono-tabular text-[11px] ${
                     event.type.startsWith("home.")
                       ? "rounded border border-[#c6d6c3] bg-[#eef5ec] px-1.5 py-0.5 text-[#2c4f34]"
-                      : "text-[#536b5b]"
+                      : event.type === "voice.turn"
+                        ? "rounded border border-[#b9d9d1] bg-[#ebf7f4] px-1.5 py-0.5 text-[#1d5449]"
+                        : "text-[#536b5b]"
                   }`}
                 >
                   {eventTypeLabel(event.type)}

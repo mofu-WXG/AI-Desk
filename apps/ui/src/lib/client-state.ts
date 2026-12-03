@@ -1,4 +1,5 @@
 import type {
+  DeskPanelCommandEvent,
   DeskRunCard,
   DeskSnapshotResponse,
   DeskVisualState,
@@ -27,6 +28,7 @@ export interface DeskClientState {
   frozenPresentation: FrozenDeskPresentation | null;
   lastClientSyncAt: number | null;
   needsResync: boolean;
+  latestPanelCommand: DeskPanelCommandEvent | null;
 }
 
 export const MAX_CPU_HISTORY = 24;
@@ -46,6 +48,7 @@ export function createInitialDeskClientState(): DeskClientState {
     frozenPresentation: null,
     lastClientSyncAt: null,
     needsResync: false,
+    latestPanelCommand: null,
   };
 }
 
@@ -156,6 +159,9 @@ export function applyDeskSnapshot(
       : {}),
     ...(snapshot.home === undefined && state.snapshot?.home !== undefined
       ? { home: state.snapshot.home }
+      : {}),
+    ...(snapshot.voice === undefined && state.snapshot?.voice !== undefined
+      ? { voice: state.snapshot.voice }
       : {}),
   };
   if (
@@ -289,6 +295,9 @@ export function applyStreamMessage(
     if (message.kind === "resync") {
       return { ...state, needsResync: true };
     }
+    if (message.kind === "panel_command") {
+      return { ...state, latestPanelCommand: message.command };
+    }
     return state;
   }
 
@@ -335,6 +344,23 @@ export function applyStreamMessage(
         ...state.snapshot,
         home: message.home,
       },
+    };
+  }
+
+  if (message.kind === "voice") {
+    return {
+      ...state,
+      snapshot: {
+        ...state.snapshot,
+        voice: message.voice,
+      },
+    };
+  }
+
+  if (message.kind === "panel_command") {
+    return {
+      ...state,
+      latestPanelCommand: message.command,
     };
   }
 

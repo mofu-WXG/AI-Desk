@@ -1,4 +1,14 @@
-import { Activity, AlertTriangle, CheckCircle2, Folder, SlidersHorizontal } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Folder,
+  Mic,
+  MicOff,
+  SlidersHorizontal,
+  Sparkles,
+  Volume2,
+} from "lucide-react";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { PixelAvatar } from "../components/PixelAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
@@ -13,6 +23,57 @@ import {
 } from "../lib/format";
 import { hasModelMetadata } from "../lib/model-brand";
 import { useDeskStream } from "../lib/useDeskStream";
+import {
+  resolveDeskVoiceCapsule,
+  resolveDeskVoiceSubtitle,
+  type VoiceTone,
+} from "../lib/voice";
+
+function voiceCapsuleStyleForTone(tone: VoiceTone): {
+  pill: string;
+  dot: string;
+  icon: string;
+} {
+  switch (tone) {
+    case "idle":
+      return {
+        pill: "border-[#3c6964] bg-[#192b2a] text-[#b9f3ea]",
+        dot: "bg-[#60e6cf]",
+        icon: "text-[#80ecda]",
+      };
+    case "listening":
+      return {
+        pill: "border-[#4ab09c] bg-[#173934] text-[#d6fff5]",
+        dot: "bg-[#6ff7d0]",
+        icon: "text-[#79f7d5]",
+      };
+    case "thinking":
+      return {
+        pill: "border-[#8e6d3d] bg-[#2d2519] text-[#fde1ad]",
+        dot: "bg-[#fbbf67]",
+        icon: "text-[#fbca7a]",
+      };
+    case "speaking":
+      return {
+        pill: "border-[#59885b] bg-[#1c3221] text-[#d8f7be]",
+        dot: "bg-[#a9e47c]",
+        icon: "text-[#b6ea8c]",
+      };
+    case "muted":
+      return {
+        pill: "border-[#435048] bg-[#1c2320] text-[#9eb0a4]",
+        dot: "bg-[#748279]",
+        icon: "text-[#8d9e93]",
+      };
+    case "unavailable":
+    default:
+      return {
+        pill: "border-[#3c4841] bg-[#1a211e] text-[#8d9f93]",
+        dot: "bg-[#65736a]",
+        icon: "text-[#7f9085]",
+      };
+  }
+}
 
 interface DeskPageProps {
   onNavigate: (path: string) => void;
@@ -116,6 +177,38 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
   const BandIcon =
     face === "alert" ? AlertTriangle : effectiveVisual === "completed" ? CheckCircle2 : Activity;
 
+  const voiceCapsule = resolveDeskVoiceCapsule(snapshot?.voice, connected);
+  const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
+  const voiceSubtitle = resolveDeskVoiceSubtitle(snapshot?.voice, connected);
+
+  const voiceSubtitleStyle =
+    voiceSubtitle?.state === "listening"
+      ? {
+          bg: "#17332e",
+          border: "#5eead4",
+          tagClass: "text-[#8ffbe2]",
+          iconClass: "text-[#6ff7d0] animate-pulse",
+          textClass: "text-[#ecfff9]",
+          Icon: Mic,
+        }
+      : voiceSubtitle?.state === "thinking"
+        ? {
+            bg: "#2d2519",
+            border: "#fbbf67",
+            tagClass: "text-[#fde1ad]",
+            iconClass: "text-[#fbbf67] animate-pulse",
+            textClass: "text-[#fdf4e3]",
+            Icon: Sparkles,
+          }
+        : {
+            bg: "#1d3022",
+            border: "#a9e47c",
+            tagClass: "text-[#cff5a8]",
+            iconClass: "text-[#a9e47c]",
+            textClass: "text-[#eef9e4]",
+            Icon: Volume2,
+          };
+
   return (
     <div className="desk-viewport select-none">
       <div
@@ -124,13 +217,13 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
       >
         {/* Top Bar */}
         <header className="flex items-center justify-between border-b border-[#415046] pb-[1.3cqw] gap-[1.2cqw] shrink-0">
-          <div className="flex items-center gap-[1.2cqw] min-w-0">
-            <span className="font-bold tracking-[-0.05em] text-[#f3f6ed] text-[3.4cqw] leading-none">
+          <div className="flex items-center gap-[1.05cqw] min-w-0">
+            <span className="font-bold tracking-[-0.05em] text-[#f3f6ed] text-[3.4cqw] leading-none shrink-0">
               AI Desk
             </span>
             <span
               aria-label="T3 Code 运行状态"
-              className={`inline-flex items-center gap-[0.65cqw] rounded-[0.65cqw] border px-[0.95cqw] py-[0.35cqw] text-[1.65cqw] tracking-[0.02em] font-medium ${
+              className={`inline-flex items-center gap-[0.6cqw] rounded-[0.65cqw] border px-[0.9cqw] py-[0.35cqw] text-[1.6cqw] tracking-[0.02em] font-medium whitespace-nowrap shrink-0 ${
                 sourceApp.state === "running"
                   ? "border-[#54725a] bg-[#1c2b21] text-[#d6f2bd]"
                   : sourceApp.state === "stopped"
@@ -139,7 +232,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
               }`}
             >
               <i
-                className={`inline-block w-[0.8cqw] h-[0.8cqw] rounded-full shrink-0 ${
+                className={`inline-block w-[0.75cqw] h-[0.75cqw] rounded-full shrink-0 ${
                   sourceApp.state === "running"
                     ? "bg-[#a9e47c]"
                     : sourceApp.state === "stopped"
@@ -149,8 +242,25 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
               />
               <span>{sourceApp.deskBadgeText}</span>
             </span>
+            <span
+              aria-label="语音状态"
+              data-voice-state={voiceCapsule.tone}
+              className={`inline-flex items-center gap-[0.55cqw] rounded-[0.65cqw] border px-[0.88cqw] py-[0.35cqw] text-[1.6cqw] tracking-[0.02em] font-medium whitespace-nowrap shrink-0 transition-colors duration-200 ${voiceCapsuleStyle.pill}`}
+            >
+              <i
+                className={`inline-block w-[0.75cqw] h-[0.75cqw] rounded-full shrink-0 ${voiceCapsuleStyle.dot} ${
+                  voiceCapsule.pulse ? "animate-pulse" : ""
+                }`}
+              />
+              {voiceCapsule.micActive ? (
+                <Mic className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
+              ) : (
+                <MicOff className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
+              )}
+              <span>{voiceCapsule.label}</span>
+            </span>
             {activeCount > 0 && (
-              <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.9cqw] py-[0.35cqw] text-[#c7ee99] text-[1.65cqw] font-mono-tabular font-semibold">
+              <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.88cqw] py-[0.35cqw] text-[#c7ee99] text-[1.6cqw] font-mono-tabular font-semibold whitespace-nowrap shrink-0">
                 运行 {activeCount}
               </span>
             )}
@@ -220,31 +330,62 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             cpuHistory={state.cpuHistory}
             modelUsage={snapshot?.modelUsage}
             home={snapshot?.home}
+            panelCommand={state.latestPanelCommand}
             nowMs={nowMs}
           />
         </main>
 
-        {/* Event Highlight Band */}
-        <div
-          role="status"
-          aria-live="polite"
-          className="flex items-center gap-[1.2cqw] px-[1.6cqw] py-[1.15cqw] rounded-[0.5cqw] min-w-0 shrink-0"
-          style={{
-            backgroundColor: "var(--status-soft)",
-            borderLeft: "0.48cqw solid var(--status)",
-          }}
-        >
-          <BandIcon className="w-[2.2cqw] h-[2.2cqw] shrink-0" style={{ color: "var(--status)" }} />
-          {latestEventHasModel && latestEvent && (
-            <ModelBrandBadge
-              modelId={latestEvent.modelId}
-              modelProvider={latestEvent.modelProvider}
-              size="desk-band"
-              showName={false}
+        {/* Event Highlight Band / Active Voice Live Subtitle Band */}
+        {voiceSubtitle ? (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-label="语音实时字幕"
+            data-voice-subtitle={voiceSubtitle.state}
+            className="flex items-center gap-[1.1cqw] px-[1.6cqw] py-[1.1cqw] rounded-[0.5cqw] min-w-0 shrink-0 transition-colors duration-200"
+            style={{
+              backgroundColor: voiceSubtitleStyle.bg,
+              borderLeft: `0.48cqw solid ${voiceSubtitleStyle.border}`,
+            }}
+          >
+            <voiceSubtitleStyle.Icon
+              className={`w-[2.2cqw] h-[2.2cqw] shrink-0 ${voiceSubtitleStyle.iconClass}`}
             />
-          )}
-          <span className="text-[2.1cqw] text-[#e6eee2] leading-snug truncate">{bandText}</span>
-        </div>
+            <span
+              className={`text-[2.05cqw] font-semibold leading-snug shrink-0 ${voiceSubtitleStyle.tagClass}`}
+            >
+              {voiceSubtitle.tag}
+            </span>
+            <span
+              className={`text-[2.05cqw] leading-snug min-w-0 ${voiceSubtitleStyle.textClass} ${
+                voiceSubtitle.allowTwoLines ? "line-clamp-2 break-words" : "truncate"
+              }`}
+            >
+              {voiceSubtitle.text}
+            </span>
+          </div>
+        ) : (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-[1.2cqw] px-[1.6cqw] py-[1.15cqw] rounded-[0.5cqw] min-w-0 shrink-0 transition-colors duration-200"
+            style={{
+              backgroundColor: "var(--status-soft)",
+              borderLeft: "0.48cqw solid var(--status)",
+            }}
+          >
+            <BandIcon className="w-[2.2cqw] h-[2.2cqw] shrink-0" style={{ color: "var(--status)" }} />
+            {latestEventHasModel && latestEvent && (
+              <ModelBrandBadge
+                modelId={latestEvent.modelId}
+                modelProvider={latestEvent.modelProvider}
+                size="desk-band"
+                showName={false}
+              />
+            )}
+            <span className="text-[2.1cqw] text-[#e6eee2] leading-snug truncate">{bandText}</span>
+          </div>
+        )}
 
         {/* Footer Health Strip */}
         <footer className="flex items-center justify-between gap-[1.2cqw] text-[#a7b9ac] text-[1.75cqw] shrink-0">

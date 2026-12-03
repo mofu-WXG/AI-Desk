@@ -1,4 +1,5 @@
 import type {
+  DeskPanelCommandEvent,
   DeskRightPanelId,
   HostMetricsSnapshot,
   ModelUsageEntry,
@@ -22,6 +23,7 @@ import { formatModelShortName } from "../lib/model-brand";
 import {
   DEFAULT_ROTATE_INTERVAL_MS,
   RIGHT_PANELS,
+  applyPanelCommand,
   createInitialPanelDeckState,
   getEnabledPanels,
   selectPanel,
@@ -54,6 +56,7 @@ export interface RightPanelDeckProps {
   cpuHistory: readonly number[];
   modelUsage?: ModelUsageSnapshot;
   home?: SmartHomeSnapshot;
+  panelCommand?: DeskPanelCommandEvent | null;
   nowMs: number;
   rotateIntervalMs?: number;
 }
@@ -477,6 +480,7 @@ export function RightPanelDeck({
   cpuHistory,
   modelUsage,
   home,
+  panelCommand,
   nowMs,
   rotateIntervalMs = DEFAULT_ROTATE_INTERVAL_MS,
 }: RightPanelDeckProps) {
@@ -488,6 +492,7 @@ export function RightPanelDeck({
   );
   const deckStateRef = useRef(deckState);
   deckStateRef.current = deckState;
+  const lastAppliedCommandIdRef = useRef<string | null>(null);
 
   const commitState = useCallback(
     (updater: (prev: PanelDeckState) => PanelDeckState) => {
@@ -597,6 +602,15 @@ export function RightPanelDeck({
     handleSetAutoRotate,
     rotateIntervalMs,
   ]);
+
+  // Apply voice/server-issued panel_command events (auto / lock / next) once per command id
+  useEffect(() => {
+    if (!panelCommand || panelCommand.id === lastAppliedCommandIdRef.current) {
+      return;
+    }
+    lastAppliedCommandIdRef.current = panelCommand.id;
+    commitState((prev) => applyPanelCommand(prev, panelCommand, enabledPanelIds));
+  }, [panelCommand, commitState, enabledPanelIds]);
 
   const activePanelId = deckState.activePanelId;
   const headerTitle =
