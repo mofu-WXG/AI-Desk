@@ -143,6 +143,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var wakeAudioCacheVoice: VoiceTtsVoice?
     private var wakeAckNextIndex = 0
     private var wakeAudioSyncGeneration: UInt64 = 0
+    private var localVoiceSelectionEpoch: UInt64 = 0
 
     private var speechGeneration: UInt64 = 0
     private var activeSpeechGeneration: UInt64?
@@ -151,6 +152,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var activeUtteranceID: ObjectIdentifier?
 
     private var rolloverTask: Task<Void, Never>?
+    private var pendingWakeAckTask: Task<Void, Never>?
     private var silenceEndpointTask: Task<Void, Never>?
     private var noSpeechTimeoutTask: Task<Void, Never>?
     private var maxListeningTask: Task<Void, Never>?
@@ -264,13 +266,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         guard !isShutDown else { return }
         refreshSystemStatus()
         scheduleStateReport(immediate: true)
-        if wakeAudioCache.count < 3 && wakeAudioSyncTask == nil {
+        if wakeAudioCache.count < 3 && wakeAudioSyncTask == nil && voiceSettingsTask == nil {
             syncVoiceSettingsAndWakeAudio(fetchRemoteVoice: true)
         }
     }
 
     func selectTtsVoice(_ voice: VoiceTtsVoice) {
         guard !isShutDown else { return }
+        localVoiceSelectionEpoch &+= 1
+        let epoch = localVoiceSelectionEpoch
         let voiceChanged = currentTtsVoice != voice
         currentTtsVoice = voice
         if voiceChanged || wakeAudioCacheVoice != voice {
@@ -285,6 +289,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         voiceSettingsTask?.cancel()
         voiceSettingsTask = Task { [weak self] in
             guard let self, !self.isShutDown else { return }
+            defer {
+                if self.localVoiceSelectionEpoch == epoch {
+                    self.voiceSettingsTask = nil
+                }
+            }
             if let token = VoiceBridgeToken.load(from: self.tokenURL),
                let request = try? VoiceAPIRequestBuilder.buildVoiceSettingsRequest(
                    origin: self.origin,
@@ -293,8 +302,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                ) {
                 _ = try? await self.session.data(for: request)
             }
-            guard !Task.isCancelled, !self.isShutDown, self.currentTtsVoice == voice else { return }
-            self.voiceSettingsTask = nil
+            guard !Task.isCancelled, !self.isShutDown, self.localVoiceSelectionEpoch == epoch, self.currentTtsVoice == voice else {
+                return
+            }
             self.syncVoiceSettingsAndWakeAudio(fetchRemoteVoice: false)
         }
     }
@@ -480,6 +490,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         postSpeechResumeTask = nil
         rolloverTask?.cancel()
         rolloverTask = nil
+        pendingWakeAckTask?.cancel()
+        pendingWakeAckTask = nil
         restartRetryTask?.cancel()
         restartRetryTask = nil
 
@@ -526,6 +538,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         guard !isShutDown else { return }
         rolloverTask?.cancel()
         rolloverTask = nil
+        pendingWakeAckTask?.cancel()
+        pendingWakeAckTask = nil
         restartRetryTask?.cancel()
         restartRetryTask = nil
         postSpeechResumeTask?.cancel()
@@ -771,7 +785,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func nextCachedWakeAudioData() -> Data? {
-        guard !wakeAudioCache.isEmpty else { return nil }
+        guard wakeAudioCacheVoice == currentTtsVoice, !wakeAudioCache.isEmpty else { return nil }
         for offset in 0..<3 {
             let candidateIndex = (wakeAckNextIndex + offset) % 3
             if let data = wakeAudioCache[candidateIndex], !data.isEmpty {
@@ -790,12 +804,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         do {
             let player = try AVAudioPlayer(data: data)
             player.delegate = self
-            guard player.prepareToPlay(), player.play() else {
+            guard player.prepareToPlay() else {
                 player.delegate = nil
                 return false
             }
+            // Assign before play() so synchronous didFinish callbacks on very short buffers always match.
             audioPlayer = player
             activeFallbackSpeechText = fallbackText
+            guard player.play() else {
+                stopAudioPlayer()
+                return false
+            }
             return true
         } catch {
             return false
@@ -1027,6 +1046,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         recognitionGeneration &+= 1
         rolloverTask?.cancel()
         rolloverTask = nil
+        pendingWakeAckTask?.cancel()
+        pendingWakeAckTask = nil
         silenceEndpointTask?.cancel()
         silenceEndpointTask = nil
         noSpeechTimeoutTask?.cancel()
@@ -1073,11 +1094,22 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             if !transcript.isEmpty,
                let match = VoiceWakeMatcher.match(transcript: transcript, wakeWords: wakeWords) {
                 if match.remainder.isEmpty {
-                    // Pure wake word: play 0ms cached ack ("我在呢" / "嗯，请说" / "来啦") first,
-                    // then open a fresh listening session after 250ms echo guard for zero dropped words.
-                    beginWakeAckPlayback()
+                    // Brief 280ms settle window prevents cutting off one-shot commands whose
+                    // remainder arrives in the next partial callback right after the wake word.
+                    if pendingWakeAckTask == nil {
+                        let expectedGeneration = generation
+                        pendingWakeAckTask = Task { [weak self] in
+                            try? await Task.sleep(for: .milliseconds(280))
+                            guard !Task.isCancelled, let self, !self.isShutDown else { return }
+                            self.pendingWakeAckTask = nil
+                            guard self.state == .idle, self.recognitionGeneration == expectedGeneration else { return }
+                            self.beginWakeAckPlayback()
+                        }
+                    }
                 } else {
-                    // One-shot command: keep active session and strip wake prefix without interrupting user.
+                    // One-shot command: cancel any pending pure-wake ack and keep active session.
+                    pendingWakeAckTask?.cancel()
+                    pendingWakeAckTask = nil
                     NSSound(named: "Glass")?.play()
                     enterListening(
                         source: .wakeWord,
@@ -1394,6 +1426,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         guard !isShutDown else { return }
         wakeAudioSyncGeneration &+= 1
         let syncGen = wakeAudioSyncGeneration
+        let localEpoch = localVoiceSelectionEpoch
+        let allowRemoteVoiceSync = fetchRemoteVoice && voiceSettingsTask == nil
         wakeAudioSyncTask?.cancel()
         wakeAudioSyncTask = Task { [weak self] in
             guard let self else { return }
@@ -1403,11 +1437,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 }
             }
 
-            if fetchRemoteVoice, let remoteVoice = await self.fetchRemoteTtsVoice() {
+            if allowRemoteVoiceSync, let remoteVoice = await self.fetchRemoteTtsVoice() {
                 guard !Task.isCancelled, !self.isShutDown, self.wakeAudioSyncGeneration == syncGen else {
                     return
                 }
-                if remoteVoice != self.currentTtsVoice {
+                if self.voiceSettingsTask == nil && self.localVoiceSelectionEpoch == localEpoch && remoteVoice != self.currentTtsVoice {
                     self.currentTtsVoice = remoteVoice
                     self.wakeAudioCache.removeAll()
                     self.wakeAudioCacheVoice = remoteVoice
@@ -1512,7 +1546,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 return .notReady204
             }
             if (200..<300).contains(http.statusCode), !data.isEmpty {
-                return .audio(data)
+                let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                if contentType.contains("audio/") || contentType.contains("application/octet-stream") {
+                    return .audio(data)
+                }
+                return .transientFailure
             }
             if (400..<500).contains(http.statusCode) {
                 return .permanentFailure
