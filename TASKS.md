@@ -132,6 +132,7 @@
     - `V1.1-06`（Gemini 4 Neon，`a3fe848` + `cdab58f`）：`AI Desk.app` 补齐 `小周`/`小酌`/`小洲` 同音唤醒词、接入 Edge Neural MP3 播放（失败自动无感回落本地 `AVSpeechSynthesizer`）、启动预载 0ms 唤醒语音应答（「我在呢」/「嗯，请说」/「来啦」）与 250ms 防回声后重开干净识别会话、菜单栏音色切换；经 **Grok 4.6** 独立审查无 P0，修复 P1（纯唤醒空尾词 280ms 稳定窗保护一步直达、`localVoiceSelectionEpoch` 防止旧快照覆盖本地音色切换）与 P2（校验 `Content-Type: audio/` 与先赋 `audioPlayer` 后播放，Swift 199/199 通过）。
     - `V1.1-07`（Gemini 4 Neon，`2b52dc7`）：`/console` 新增晓晓/云希音色切换器与长期记忆可视化管理面板（新增/分类/删除/刷新 + 12 项工具中文徽章）；**Grok 4.6** 一次审查 **`APPROVE`**（0 P0 / 0 P1，前端 21/21 通过）。
   - **实机验证状态**：全仓 **387/387** 自动化校验通过且本机已热重载上线；DeepSeek API Key 已写入 Keychain 并完成实机 Edge TTS 语音合成、唤醒缓存与跨会话长期记忆实测；重签后的 `AI Desk.app` 需点击菜单栏「语音助手 → 请求麦克风与语音权限」一次恢复 macOS TCC 授权即可真人唤醒体验。
+- **审查流程决策（2026-12-03）**。后续审查与复审按 [AGENTS.md §7](AGENTS.md#7-已确认基线约定) 由 Codex 和 Antigravity 交叉只读完成。Grok 因额度用尽退出审查排班。
 - **延后 / 后续迭代 Backlog**：
   1. **Home Assistant 实体部署验收（`H02`）与 V1.0 Phase B（摄像头预览 + Windows WOL / L3 受控关机）**：按负责人要求顺延至语音交互闭环完成后再推进；
   2. **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口；

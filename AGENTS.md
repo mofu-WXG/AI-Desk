@@ -75,7 +75,7 @@
 | **主控端（PM / 项目经理 / Orchestrator）** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`，项目默认主控） | **Codex 6.2**（`codex / gpt-6.2-sol`, `reasoningEffort: high`）<br>`antigravity / gemini-pro-orchestrator-neon` | 需求拆解、维护 `SPEC.md`/`TASKS.md`、拆分任务契约、通过 `delegate_task` 调度并行子任务、仲裁审查意见、组织集成与向项目负责人汇报阻塞 | 协调文档与小修；大块功能优先派发专业角色 |
 | **主力架构与核心开发 / 系统集成** | **Codex 6.2**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`） | `codex / gpt-6.2-astra`（复杂架构与疑难排障） | 工程骨架搭建、`apps/server` 核心服务、SQLite schema 与事务状态机、`agent-watcher` 勘验与实现、主机指标、outbox 推送投递器、多分支集成与回归 | 完整写权限（独立 worktree） |
 | **图形交互与 UI 验收** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`） | `antigravity / gemini-4-carbon` | `/desk` 副屏（800×480、三态像素形象、远距可读性、断线/过期态）与 `/console` 前端实现；使用 T3 Code `preview_*` / `html_preview` 做视觉验收、交互检查与截图留证 | 前端 `apps/ui` 写权限 + 视觉验收签收 |
-| **独立审查（只读 Reviewer）** | **Grok 4.7**（`grok / grok-4.7`, `reasoningEffort: high`） | `grok / grok-4.7-build-fast`（小改动快速复审） | 独立审查代码质量、状态机边界（重复终态/乱序/重启/日志轮转）、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
+| **独立审查（只读 Reviewer）** | **Codex 6.2 Astra 与 Antigravity · Gemini 4 Neon**（按 §7 根据实现方分派） | 按 §4.2 升级复审 | 独立审查代码质量、状态机边界（重复终态/乱序/重启/日志轮转）、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
 | **规格清晰的独立子任务** | **OpenCode · DeepSeek V4.1 Flash**（`opencode / deepseek/deepseek-flash`, `variant: high`） | `opencode / opencode/deepseek-v4.1-flash-free`<br>`opencode / deepseek/deepseek-v4-pro` | 契约已锁定的独立模块：纯函数工具、Schema 校验、单测/边界测试、合成日志 fixture、脚本与文档整理 | 限定在任务明确指定的目录/文件内（独立 worktree） |
 
 ### 4.1 并行多线程开发规则
@@ -84,7 +84,7 @@
    - 先由主控端与 Codex 6.2 锁定 `SPEC.md` 中的数据结构、API 协议与共享类型，再并行拆分后端、前端与测试任务。
 2. **Worktree 隔离**：
    - 所有**修改代码**的并行子任务，一律使用 `delegate_task` 且设置 `isolation: "worktree"`，保证各线程在独立工作树与分支中开发，互不污染。
-   - **调研与 Grok 独立审查**使用 `isolation: "shared"`，零拷贝快速执行。
+   - **调研与独立审查**使用 `isolation: "shared"`。
    - 同时进行的写代码子任务建议不超过 **2～3 个**，且必须在任务说明中写明**文件所有权边界**（例如：Codex 负责 `apps/server/**`，Neon 负责 `apps/ui/**`，DeepSeek Flash 负责 `packages/shared/**` 或 `tests/fixtures/**`），严禁两个并发任务同时修改同一核心契约文件。
 3. **标准任务交付闭环**：
    ```text
@@ -94,9 +94,9 @@
         ↓
    自测通过（typecheck + build + unit test）
         ↓
-   Grok 4.7 独立审查（只读）+ Neon 800×480 UI 验收（前端变更）
+   Codex 与 Antigravity 按 §7 交叉只读审查 + Neon 800×480 UI 验收（前端变更）
         ↓
-   修复 P0/P1 问题（小改动直接修；重大变更重新开 delegate_task 请 Grok 复审）
+   修复 P0/P1 问题（小改动直接修；重大变更按 §7 重新开 delegate_task 复审）
         ↓
    主控 / Codex 6.2 集成合并 -> 提交 Git & 推送 GitHub
    ```
@@ -115,7 +115,7 @@
 为避免低成本或特定擅长方向的模型在复杂问题上陷入死循环，建立**“3 次失败强制升级”**机制：
 
 1. **触发条件（满足任一项即升级，禁止原地空转）**：
-   - **Grok** 或 **OpenCode（DeepSeek）** 在同一任务/缺陷上连续 **≥ 3 次** 出现：
+   - **OpenCode（DeepSeek）** 实现任务或 **Codex / Antigravity** 执行独立审查时，在同一任务或缺陷上连续 **≥ 3 次** 出现：
      - 无法准确理解需求、反复偏离 `SPEC.md` 契约或遗漏约束；
      - Bug 修复失败、测试/构建未通过，或修复后引入同类回归；
      - 审查意见连续 3 轮出现明显误判、脱离架构上下文或无法收敛。
@@ -127,7 +127,7 @@
 | --- | --- | --- | --- |
 | **OpenCode · DeepSeek V4.1 Flash**（后端/逻辑/单测/修 Bug） | 需求理解偏差或修复失败 **≥ 3 次** | **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: xhigh`）<br>或 **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`） | 核心逻辑、并发与疑难排障优先升 **Codex 6.2 Astra**；跨模块需求理解与方案重梳可升 **Gemini 4 Neon** |
 | **OpenCode · DeepSeek V4.1 Flash**（前端/样式/交互问题） | 理解偏差或修复失败 **≥ 3 次** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`） | 结合 `preview_*` 在 `800×480` 视口实测收口 |
-| **Grok 4.7**（独立审查） | 无法理解复杂需求或审查结论 **≥ 3 轮** 无法收敛 | **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: xhigh`）<br>或 **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`） | **保持独立性**：选择与代码实现者不同的强模型做高阶交叉审查与仲裁 |
+| **Codex / Antigravity**（独立审查） | 无法理解复杂需求或审查结论 **≥ 3 轮** 无法收敛 | 按 §7 选定审查方，优先提高该侧模型的推理档位。最高档位仍无法收敛时，由主控端仲裁。 | 主控端与实现方属于同一提供方时，由项目负责人仲裁 |
 | **Codex 6.2 Sol**（常规主力开发） | 顽固架构/系统 Bug 修复失败 **≥ 3 次** | **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: xhigh`）+ **Gemini 4 Neon** 交叉诊断 | 若最高档位模型连续 2 次仍无法收敛，暂停自动迭代并上报项目负责人 |
 
 3. **升级交接规范（Handoff Packet）**：
@@ -153,7 +153,7 @@
   - `test/<scope>-<short-desc>`：测试与合成样例
   - `chore/<short-desc>`：脚手架、依赖、CI 与工具配置
   - `exp/w1-<short-desc>`：W1 探索性只读探针（结论沉淀后再合入或归档）
-- 合并方式：推荐 **PR + Squash Merge**（单个功能分支合入 `main` 保持清晰单提交），或由主控端在本地完成集成测试与 Grok 审查后 Fast-Forward / 普通合并并保留清晰 commit 历史。
+- 合并方式：推荐 **PR + Squash Merge**（单个功能分支合入 `main` 保持清晰单提交），或由主控端在本地完成集成测试与 §7 规定的独立审查后 Fast-Forward / 普通合并并保留清晰 commit 历史。
 - **严禁**：对 `main` 执行 `git push --force` 或重写已推送的共享历史。
 
 ### 5.2 Commit Message 规范（Conventional Commits）
@@ -165,7 +165,7 @@
 [可选正文：说明变更原因、关键设计取舍、测试与审查结果]
 
 Refs: <P1-xx / W1-xx>
-Reviewed-by: <Grok-4.7 / Neon / Human（如适用）>
+Reviewed-by: <Codex-6.2-Astra / Gemini-4-Neon / Human（如适用）>
 ```
 
 - **允许的 `<type>`**：
@@ -187,7 +187,7 @@ Reviewed-by: <Grok-4.7 / Neon / Human（如适用）>
    - 前端与后端构建通过
    - 状态机、去重、游标恢复与脱敏单元测试通过
 3. **独立审查闭环**：
-   - 涉及核心状态机、SQLite 事务、采集器、通知投递或安全边界的变更，合入 `main` 前须经过 **Grok 4.7** 独立审查无未关闭的 P0 问题；
+   - 涉及核心状态机、SQLite 事务、采集器、通知投递或安全边界的变更，合入 `main` 前须按 §7 完成独立审查并关闭所有 P0 问题；
    - 涉及 `/desk` 或 `/console` 的视觉与交互改动，须经过 **Neon** 在 `800×480` 及桌面视口下验收。
 
 ---
@@ -212,8 +212,7 @@ Reviewed-by: <Grok-4.7 / Neon / Human（如适用）>
 - **项目默认主控**：`Antigravity · Gemini 4 Neon`（`thought_level: high`），新建线程默认启用 `worktree` 隔离；环境后台调度为 `performance`，Source Control 风格为 `conventional_commits`。
 - **GitHub 提交流程**：仓库绑定 `https://github.com/mofu-WXG/AI-Desk.git`，提交身份 `mofu-WXG <144998571+mofu-WXG@users.noreply.github.com>`；功能开发采用短生命周期分支 + PR（推荐 Squash Merge），合入前通过自动验证与独立审查。
 - **OpenCode DeepSeek 渠道**：优先 `deepseek/deepseek-flash`，额度受限时降级 `opencode/deepseek-v4.1-flash-free`；连续失败 ≥ 3 次严格触发 4.2 升级机制。
-- **独立审查暂行基线（在 Grok 重新登录并恢复可用额度前默认生效，无需重复询问）**：严格采用**“审查者 ≠ 实现者”跨模型交叉只读审查**：
-  - **Codex 6.2 实现的任务** → 由 **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`）只读审查；
-  - **Antigravity · Gemini 4 Neon 实现的任务** → 由 **OpenCode · DeepSeek V4 Pro**（`opencode / deepseek/deepseek-v4-pro`, `variant: high`）或 **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: high`）只读审查；
-  - **OpenCode · DeepSeek 实现的任务** → 由 **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: high`）或 **Antigravity · Gemini 4 Neon**（`thought_level: xhigh`）只读审查；
-  - 待 Grok 恢复登录与额度后再切回默认 **Grok 4.7** 独立审查。
+- **独立审查基线**采用 **Codex 与 Antigravity 交叉只读审查**。审查者须独立于实现者，Grok 退出审查排班。
+  - **Codex 实现** → **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`）。
+  - **Antigravity 实现** → **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: high`）。
+  - **OpenCode · DeepSeek 实现** → 由主控端按变更范围从上述两位审查者中指派一位。
