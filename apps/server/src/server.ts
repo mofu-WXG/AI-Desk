@@ -764,7 +764,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       voiceEngine.syncMetadata();
       return reply.code(200).send({
         ok: true,
-        memory: saved.record,
+        record: saved.record,
         deduplicated: saved.deduplicated,
         count: store.countVoiceMemories(),
       });

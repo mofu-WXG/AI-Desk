@@ -637,7 +637,7 @@ test("HTTP TTS, wake-audio, memories, settings routes enforce auth, loopback, ra
     payload: { category: "note", content: "周五三点产品评审" },
   });
   equal(addMem.statusCode, 200);
-  const createdId = addMem.json().memory.id;
+  const createdId = addMem.json().record.id;
   equal(addMem.json().count, 1);
 
   const listMem = await json(app, "/api/v1/voice/memories");
