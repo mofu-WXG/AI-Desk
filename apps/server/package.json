@@ -11,10 +11,11 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc && chmod +x dist/keychain-cli.js",
+    "build": "tsc && chmod +x dist/keychain-cli.js dist/voice-keychain-cli.js",
     "test": "pnpm --filter '@ai-desk/server...' build && node --test test/*.test.mjs",
     "start": "node dist/cli.js",
-    "ha:keychain": "node dist/ha-keychain-cli.js"
+    "ha:keychain": "node dist/ha-keychain-cli.js",
+    "voice:keychain": "node dist/voice-keychain-cli.js"
   },
   "dependencies": {
     "@ai-desk/shared": "workspace:*",

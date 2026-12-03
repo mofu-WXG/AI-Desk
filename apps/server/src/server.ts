@@ -1,4 +1,5 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
@@ -10,9 +11,10 @@ import {
 } from "@ai-desk/ha-client";
 import { schemaVersion } from "@ai-desk/shared";
 import type {
-  DeskHealthSummary, DeskSnapshotResponse, EventsPageResponse, HealthResponse, HomeActionResponse, HostMetricsProvider,
-  ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse, SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider,
-  StreamServerMessage,
+  DeskHealthSummary, DeskPanelCommandEvent, DeskSnapshotResponse, EventsPageResponse, HealthResponse,
+  HomeActionResponse, HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
+  SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
+  VoicePermissionState, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource, VoiceTurnResponse,
 } from "@ai-desk/shared";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
@@ -25,12 +27,16 @@ import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
 import { FeishuNotifier } from "./notifier.js";
 import {
-  emptyMetrics, emptyModelUsage, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot, safeMetrics, safeModelUsage,
-  safeSourceAppStatus,
+  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
+  safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
 import { streamEvents } from "./stream.js";
 import { DeskStore } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
+import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bridge.js";
+import { VoiceEngine } from "./voice-engine.js";
+import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
+import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
 
 const loopback = "127.0.0.1";
 const defaultPort = 4170;
@@ -39,7 +45,17 @@ const notifyIntervalMs = 10_000;
 const homeActionWindowMs = 1_000;
 const homeActionWindowLimit = 6;
 const homeActionPath = "/api/v1/home/action";
+const voiceTurnPath = "/api/v1/voice/turn";
+const voiceTurnWindowMs = 10_000;
+const voiceTurnWindowLimit = 6;
 const allowedHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/;
+const voiceLifecycleStates = new Set<VoiceLifecycleState>([
+  "idle", "listening", "thinking", "speaking", "muted", "unavailable",
+]);
+const voicePermissionStates = new Set<VoicePermissionState>([
+  "granted", "denied", "not_determined", "unavailable",
+]);
+const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console"]);
 
 export interface ServerOptions {
   storePath?: string;
@@ -57,6 +73,11 @@ export interface ServerOptions {
   feishuFetch?: FeishuFetch;
   feishuAllowLoopback?: boolean;
   feishuTimeoutMs?: number;
+  voiceEnabled?: boolean;
+  voiceBridgeTokenPath?: string;
+  voiceLlmCredentialProvider?: VoiceLlmCredentialProvider;
+  voiceFetch?: typeof fetch;
+  voiceTimeoutMs?: number;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -105,6 +126,47 @@ function homeActionStatus(result: HomeActionResponse): number {
   }
 }
 
+function parseVoiceStateUpdate(body: unknown): VoiceStateUpdateRequest | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return;
+  const input = body as Record<string, unknown>;
+  if (typeof input.state !== "string" || !voiceLifecycleStates.has(input.state as VoiceLifecycleState)) return;
+  const update: VoiceStateUpdateRequest = { state: input.state as VoiceLifecycleState };
+  if (input.wakeWordEnabled !== undefined) {
+    if (typeof input.wakeWordEnabled !== "boolean") return;
+    update.wakeWordEnabled = input.wakeWordEnabled;
+  }
+  if (input.wakeWord !== undefined) {
+    if (typeof input.wakeWord !== "string" || input.wakeWord.length > 64) return;
+    update.wakeWord = input.wakeWord;
+  }
+  if (input.micPermission !== undefined) {
+    if (typeof input.micPermission !== "string" || !voicePermissionStates.has(input.micPermission as VoicePermissionState)) return;
+    update.micPermission = input.micPermission as VoicePermissionState;
+  }
+  if (input.speechPermission !== undefined) {
+    if (typeof input.speechPermission !== "string" || !voicePermissionStates.has(input.speechPermission as VoicePermissionState)) return;
+    update.speechPermission = input.speechPermission as VoicePermissionState;
+  }
+  if (input.inputDeviceName !== undefined) {
+    if (input.inputDeviceName !== null && (typeof input.inputDeviceName !== "string" || input.inputDeviceName.length > 128)) return;
+    update.inputDeviceName = input.inputDeviceName;
+  }
+  if (input.liveTranscript !== undefined) {
+    if (input.liveTranscript !== null && (typeof input.liveTranscript !== "string" || input.liveTranscript.length > 500)) return;
+    update.liveTranscript = input.liveTranscript;
+  }
+  if (input.reason !== undefined) {
+    if (typeof input.reason !== "string" || input.reason.length > 64) return;
+    update.reason = input.reason;
+  }
+  return update;
+}
+
+function rejectedVoiceTurn(reply: FastifyReply, code: number, reason: string, message: string): FastifyReply {
+  const response: VoiceTurnResponse = { ok: false, replyText: message, speechText: message, reason };
+  return reply.code(code).send(response);
+}
+
 export function createServer(options: ServerOptions = {}): FastifyInstance {
   const now = options.now ?? Date.now;
   const timing = timingOptions(options.timing);
@@ -122,6 +184,15 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     fetch: options.feishuFetch, allowLoopback: options.feishuAllowLoopback, timeoutMs: options.feishuTimeoutMs, now,
   });
   const adminDigest = options.adminToken ? tokenDigest(options.adminToken) : undefined;
+  const voiceHealthEnabled = Boolean(
+    options.voiceEnabled || options.voiceLlmCredentialProvider || options.voiceBridgeTokenPath || options.voiceFetch,
+  );
+  const voiceBridgeToken = options.voiceBridgeTokenPath
+    ? ensureVoiceBridgeToken(options.voiceBridgeTokenPath)
+    : options.voiceEnabled
+      ? ensureVoiceBridgeToken(defaultVoiceBridgeTokenPath)
+      : randomBytes(32).toString("hex");
+  const voiceBridgeDigest = tokenDigest(voiceBridgeToken);
   let lastNotifyAt = -Infinity;
   let metrics = emptyMetrics;
   let metricsRevision = 0;
@@ -138,7 +209,98 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const restrictedHomeIds = new Set<string>();
   let homeActionWindowStart = -Infinity;
   let homeActionCount = 0;
+  let voiceTurnWindowStart = -Infinity;
+  let voiceTurnCount = 0;
+  let voice: VoiceSnapshot = emptyVoiceSnapshot;
+  let voiceRevision = 0;
+  let detachVoice: (() => void) | undefined;
+  const voiceBus = new EventEmitter<{
+    voice: [number, Extract<StreamServerMessage, { kind: "voice" }>];
+    panel_command: [Extract<StreamServerMessage, { kind: "panel_command" }>];
+  }>().setMaxListeners(0);
   let lastKnownSeq = 0;
+
+  async function executeHomeAction(input: unknown): Promise<{
+    result: HomeActionResponse;
+    invalid?: boolean;
+    auditFailed?: boolean;
+  }> {
+    const body = input && typeof input === "object" ? input as { entityId?: unknown; action?: unknown } : undefined;
+    const checkedAt = now();
+    const fallback = newHomeActionResponse(body?.entityId, new Date(checkedAt).toISOString());
+    const action = parseHomeActionRequest(body);
+    let result: HomeActionResponse;
+    if (isForbiddenHomeDevice(body?.entityId) || restrictedHomeIds.has(fallback.entityId)) {
+      result = rejectHomeAction(fallback, "forbidden_l4_device", "L4");
+    } else if (!action) {
+      return { result: rejectHomeAction(fallback, "invalid_home_action"), invalid: true };
+    } else if (!homeProvider) {
+      result = rejectHomeAction(fallback, "home_unavailable");
+    } else {
+      try {
+        const executed = await homeProvider.executeAction(action);
+        result = safeHomeActionResponse({ ...executed, entityId: action.entityId });
+      } catch {
+        result = { ...fallback, outcome: "failed", reason: "ha_request_failed", message: homeOutcomeMessages.failed };
+      }
+    }
+    try {
+      store.recordHomeAction(isHomeActionName(body?.action) ? body.action : "invalid", result);
+    } catch {
+      return { result, auditFailed: true };
+    }
+    return { result };
+  }
+
+  const voiceEngine = new VoiceEngine({
+    credentialProvider: options.voiceLlmCredentialProvider
+      ?? (options.voiceEnabled ? createMacKeychainVoiceLlmCredentialProvider() : undefined),
+    fetch: options.voiceFetch,
+    timeoutMs: options.voiceTimeoutMs,
+    now,
+    extraSecrets: [voiceBridgeToken, ...(options.adminToken ? [options.adminToken] : [])],
+    context: {
+      getDeskStatus() {
+        const checkedAt = now();
+        const freshness = deskFreshness(checkedAt, collector.lastObservedAt, collector.sourceKnown, timing);
+        const sourceApp = sourceAppProvider ? safeSourceAppStatus(sourceAppProvider.getStatus()) : undefined;
+        try {
+          const { runs } = store.readDesk();
+          return {
+            ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
+            runs,
+            freshness,
+            sourceApp,
+          };
+        } catch {
+          return {
+            visualState: "source_issue",
+            activeCount: 0,
+            focusRun: null,
+            runs: [],
+            freshness,
+            sourceApp,
+          };
+        }
+      },
+      getHostMetrics: () => metrics,
+      getModelUsage: () => modelUsage,
+      getSmartHomeStatus: () => home,
+      executeSmartHomeAction: async (input) => {
+        const { result, auditFailed } = await executeHomeAction(input);
+        if (auditFailed) {
+          return {
+            ...result,
+            ok: false,
+            outcome: "failed",
+            reason: "audit_unavailable",
+            message: "审计记录写入失败，状态未确认",
+          };
+        }
+        return result;
+      },
+    },
+  });
   const app = Fastify({
     bodyLimit: 4_096,
     logger: false,
@@ -164,6 +326,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         ? { status: "unknown", lastOkAt: null, reason: "home_not_configured" }
         : { status: home.status, lastOkAt: home.lastOkAt, ...(home.reason && { reason: home.reason }) },
       ...(sourceAppProvider ? { sourceApp: safeSourceAppStatus(sourceAppProvider.getStatus()) } : {}),
+      ...(voiceHealthEnabled ? { voice: safeVoiceHealth(voiceEngine.getHealth()) } : {}),
     };
     // Home connectivity is independent of the core development observation service.
     health.overall = worstHealth(
@@ -184,6 +347,36 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     const authorization = request.headers.authorization;
     const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined;
     if (!adminDigest || !token || !timingSafeEqual(adminDigest, tokenDigest(token))) return 401;
+  }
+
+  function voiceWriteAccess(request: FastifyRequest): 403 | 401 | undefined {
+    const origin = localOrigin(request);
+    if (!origin) return 403;
+    const authorization = request.headers.authorization;
+    const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined;
+    const digest = token ? tokenDigest(token) : undefined;
+    if (request.headers.origin !== undefined) {
+      if (request.headers.origin !== origin) return 403;
+      if (!adminDigest || !digest || !timingSafeEqual(adminDigest, digest)) return 401;
+      return;
+    }
+    if (!digest) return 401;
+    const bridgeMatch = timingSafeEqual(voiceBridgeDigest, digest);
+    const adminMatch = adminDigest ? timingSafeEqual(adminDigest, digest) : false;
+    if (!bridgeMatch && !adminMatch) return 401;
+  }
+
+  function updateVoice(snapshot: VoiceSnapshot) {
+    let safe = emptyVoiceSnapshot;
+    try {
+      safe = safeVoiceSnapshot(snapshot);
+    } catch {
+      // An invalid voice snapshot must never disturb core desk streaming.
+    }
+    if (JSON.stringify(voice) === JSON.stringify(safe)) return;
+    voice = safe;
+    voiceRevision++;
+    voiceBus.emit("voice", voiceRevision, { kind: "voice", voice });
   }
 
   function updateModelUsage(snapshot: ModelUsageSnapshot) {
@@ -259,6 +452,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         // Source app status probe is advisory and must not block core startup.
       }
     }
+    detachVoice = voiceEngine.onUpdate(updateVoice);
+    await voiceEngine.refreshCredentials();
+    updateVoice(voiceEngine.getSnapshot());
     collector.start();
     await notifier.start();
   });
@@ -278,7 +474,11 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
             detachHome?.();
             homeProvider?.stop();
           } finally {
-            sourceAppProvider?.stop();
+            try {
+              detachVoice?.();
+            } finally {
+              sourceAppProvider?.stop();
+            }
           }
         }
       }
@@ -301,6 +501,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         return reply.code(code).send(rejectHomeAction(
           newHomeActionResponse(undefined, new Date(now()).toISOString()), "invalid_home_action",
         ));
+      }
+      if (request.routeOptions.url === voiceTurnPath) {
+        return rejectedVoiceTurn(reply, code, "invalid_voice_turn", "语音请求格式无效。");
       }
       return reply.code(code).send({ error: "invalid_request" });
     }
@@ -329,7 +532,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         lastKnownSeq = seq;
         const { health, freshness } = getHealth(checkedAt, outbox);
         return {
-          schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, modelUsage, home, health, freshness,
+          schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, modelUsage,
+          home, voice, health, freshness,
           ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
         };
       } catch {
@@ -346,6 +550,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           metrics,
           modelUsage,
           home,
+          voice,
           health,
           freshness,
         };
@@ -362,6 +567,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     );
 
     routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
+
+    routes.get("/api/v1/voice", (): VoiceSnapshot => voice);
 
     routes.get("/api/v1/health", (): HealthResponse => {
       const { health, checkedAt } = statusMessage();
@@ -388,7 +595,102 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         modelUsage: () => modelUsage && {
           revision: modelUsageRevision, message: { kind: "model_usage", modelUsage },
         },
+        voice: () => ({ revision: voiceRevision, message: { kind: "voice", voice } }),
+        onVoiceUpdate: (listener) => {
+          voiceBus.on("voice", listener);
+          return () => voiceBus.off("voice", listener);
+        },
+        onPanelCommand: (listener) => {
+          voiceBus.on("panel_command", listener);
+          return () => voiceBus.off("panel_command", listener);
+        },
       });
+    });
+
+    routes.post<{ Body: unknown }>("/api/v1/voice/state", {
+      onRequest: async (request, reply) => {
+        const denied = voiceWriteAccess(request);
+        if (denied) return reply.code(denied).send({ error: denied === 403 ? "origin_rejected" : "session_required" });
+      },
+    }, (request, reply) => {
+      const update = parseVoiceStateUpdate(request.body);
+      if (!update) return reply.code(400).send({ error: "invalid_voice_state" });
+      voiceEngine.updateState(update);
+      return { ok: true, voice };
+    });
+
+    routes.post<{ Body: unknown }>(voiceTurnPath, {
+      onRequest: async (request, reply) => {
+        const denied = voiceWriteAccess(request);
+        if (!denied) return;
+        return rejectedVoiceTurn(
+          reply, denied, denied === 403 ? "origin_rejected" : "session_required",
+          denied === 403 ? "请求来源不符。" : "需要本地语音或管理会话令牌。",
+        );
+      },
+    }, async (request, reply) => {
+      const checkedAt = now();
+      if (checkedAt - voiceTurnWindowStart >= voiceTurnWindowMs || checkedAt < voiceTurnWindowStart) {
+        voiceTurnWindowStart = checkedAt;
+        voiceTurnCount = 0;
+      }
+      if (voiceTurnCount >= voiceTurnWindowLimit) {
+        reply.header("Retry-After", String(Math.ceil((voiceTurnWindowStart + voiceTurnWindowMs - checkedAt) / 1_000)));
+        return rejectedVoiceTurn(reply, 429, "rate_limited", "语音请求过于频繁，请稍后再试。");
+      }
+      if (voiceEngine.isBusy()) {
+        return rejectedVoiceTurn(reply, 409, "voice_busy", "正在处理上一条语音指令，请稍候。");
+      }
+
+      const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+        ? request.body as Record<string, unknown>
+        : undefined;
+      const text = typeof body?.text === "string" ? body.text : undefined;
+      const triggerSource = typeof body?.source === "string" && voiceTriggerSources.has(body.source as VoiceTriggerSource)
+        ? body.source as VoiceTriggerSource
+        : undefined;
+      if (!text || !text.trim() || text.length > 1_000 || !triggerSource) {
+        return rejectedVoiceTurn(reply, 400, "invalid_voice_turn", "语音请求格式无效。");
+      }
+
+      voiceTurnCount++;
+      const result = await voiceEngine.handleTurn({ text, source: triggerSource });
+      if (!result.ok) {
+        const statusCode = result.reason === "voice_busy" ? 409 : 400;
+        return reply.code(statusCode).send(result);
+      }
+      if (result.turn) {
+        try {
+          store.recordVoiceTurnEvent(result.turn);
+        } catch {
+          // Audit write failure degrades storage health without breaking voice reply.
+        }
+      }
+      let safeCommand: DeskPanelCommandEvent | undefined;
+      if (result.panelCommand) {
+        safeCommand = safePanelCommand(result.panelCommand);
+        if (safeCommand) {
+          voiceBus.emit("panel_command", { kind: "panel_command", command: safeCommand });
+        }
+      }
+      const response: VoiceTurnResponse = {
+        ok: true,
+        ...(result.turn ? { turn: result.turn } : {}),
+        replyText: result.replyText,
+        speechText: result.speechText,
+        ...(safeCommand ? { panelCommand: safeCommand } : {}),
+      };
+      return reply.code(200).send(response);
+    });
+
+    routes.post("/api/v1/voice/clear", {
+      onRequest: async (request, reply) => {
+        const denied = voiceWriteAccess(request);
+        if (denied) return reply.code(denied).send({ error: denied === 403 ? "origin_rejected" : "session_required" });
+      },
+    }, () => {
+      voiceEngine.clearHistory();
+      return { ok: true, voice };
     });
 
     routes.post<{ Body: unknown }>(homeActionPath, {
@@ -412,28 +714,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
       homeActionCount++;
 
-      const action = parseHomeActionRequest(input);
-      let result: HomeActionResponse;
-      if (isForbiddenHomeDevice(input?.entityId) || restrictedHomeIds.has(fallback.entityId)) {
-        result = rejectHomeAction(fallback, "forbidden_l4_device", "L4");
-      } else if (!action) {
-        return reply.code(400).send(rejectHomeAction(fallback, "invalid_home_action"));
-      } else if (!homeProvider) {
-        result = rejectHomeAction(fallback, "home_unavailable");
-      } else {
-        try {
-          const executed = await homeProvider.executeAction(action);
-          result = safeHomeActionResponse({ ...executed, entityId: action.entityId });
-        } catch {
-          result = { ...fallback, outcome: "failed", reason: "ha_request_failed", message: homeOutcomeMessages.failed };
-        }
-      }
-      try {
-        store.recordHomeAction(isHomeActionName(input?.action) ? input.action : "invalid", result);
-      } catch {
-        // HA may already have accepted the write. Preserve the outcome and report the audit failure.
-        return reply.code(503).send({ ...result, reason: "audit_unavailable" });
-      }
+      const { result, invalid, auditFailed } = await executeHomeAction(input);
+      if (invalid) return reply.code(400).send(result);
+      if (auditFailed) return reply.code(503).send({ ...result, reason: "audit_unavailable" });
       return reply.code(homeActionStatus(result)).send(result);
     });
 

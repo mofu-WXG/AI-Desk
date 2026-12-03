@@ -1,0 +1,1150 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { cleanDisplayText, cleanModelToken } from "@ai-desk/shared";
+import type {
+  ComponentStatusDetail,
+  DeskFreshness,
+  DeskPanelCommandEvent,
+  DeskRightPanelId,
+  DeskRunCard,
+  DeskVisualState,
+  HomeActionResponse,
+  HostMetricsSnapshot,
+  ModelUsageSnapshot,
+  SmartHomeSnapshot,
+  VoiceLifecycleState,
+  VoiceLlmStatus,
+  VoicePermissionState,
+  VoiceSnapshot,
+  VoiceStateUpdateRequest,
+  VoiceToolCallRecord,
+  VoiceTriggerSource,
+  VoiceTurnRecord,
+  VoiceTurnRequest,
+  VoiceTurnResponse,
+} from "@ai-desk/shared";
+import {
+  isLoopbackLlmUrl,
+  validateVoiceLlmApiKey,
+  validateVoiceLlmBaseUrl,
+  validateVoiceLlmModel,
+  VoiceLlmCredentialError,
+} from "./voice-keychain.js";
+import type { VoiceLlmCredentialProvider, VoiceLlmCredentials } from "./voice-keychain.js";
+
+const maxHistoryTurns = 20;
+const maxToolRounds = 3;
+const maxToolCallsPerRound = 4;
+const defaultTimeoutMs = 20_000;
+const defaultWakeWord = "你好小桌";
+
+const validLifecycleStates = new Set<VoiceLifecycleState>([
+  "idle", "listening", "thinking", "speaking", "muted", "unavailable",
+]);
+const validPermissionStates = new Set<VoicePermissionState>([
+  "granted", "denied", "not_determined", "unavailable",
+]);
+const validPanelIds = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
+const validPanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
+const panelLabels: Record<DeskRightPanelId, string> = {
+  host_metrics: "主机资源",
+  model_usage: "模型用量",
+  smart_home: "智能家居",
+};
+
+const systemPrompt = [
+  "你是运行在 Mac mini 桌面副屏上的中文语音助手「小桌」（AI Desk）。",
+  "回答必须简洁、口语化、自然，适合直接语音播报，避免使用 Markdown 标题、表格、代码块或冗长列表。",
+  "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造或猜测数字。",
+  "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
+  "如果工具返回权限拦截或未配置，请如实、简洁地向用户说明原因。",
+].join("\n");
+
+const voiceToolDefinitions = [
+  {
+    type: "function",
+    function: {
+      name: "get_desk_status",
+      description: "查询当前研发感知副屏状态，包括 T3 Code 应用是否运行、活动任务数、重点任务项目名/标题/状态和数据新鲜度。",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_host_metrics",
+      description: "查询本机 Mac mini 当前 CPU、内存和磁盘占用指标。",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_model_usage",
+      description: "查询今日与近 7 天本地已观测模型 Token 用量、费用估算及 Codex 配额窗口。",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_smart_home_status",
+      description: "查询已接入白名单智能家居设备（灯光/空调/窗帘）的在线状态与当前参数。",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "switch_desk_panel",
+      description: "切换或锁定副屏右侧信息面板，或恢复自动轮播。",
+      parameters: {
+        type: "object",
+        properties: {
+          mode: {
+            type: "string",
+            enum: ["auto", "lock", "next"],
+            description: "auto 恢复自动轮播，next 切到下一个面板，lock 锁定到指定 panelId。",
+          },
+          panelId: {
+            type: "string",
+            enum: ["host_metrics", "model_usage", "smart_home"],
+            description: "当 mode 为 lock 时必填：host_metrics（主机资源）、model_usage（模型用量）、smart_home（智能家居）。",
+          },
+        },
+        required: ["mode"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "control_smart_home",
+      description: "控制已授权白名单内的 L1 灯光（light.*）或 L2 空调（climate.*）/窗帘（cover.*）设备。严禁控制门锁、安防、燃气阀或电热设备。",
+      parameters: {
+        type: "object",
+        properties: {
+          entityId: { type: "string", description: "白名单设备实体 ID，如 light.desk、climate.study、cover.office" },
+          action: {
+            type: "string",
+            enum: [
+              "turn_on", "turn_off", "set_brightness",
+              "set_hvac_mode", "set_temperature",
+              "open", "close", "stop", "set_position",
+            ],
+          },
+          brightnessPercent: { type: "number", description: "灯光亮度 0-100（仅 set_brightness）" },
+          hvacMode: { type: "string", description: "空调模式如 cool/heat/dry/fan_only/auto/off（仅 set_hvac_mode）" },
+          temperature: { type: "number", description: "空调目标温度摄氏度（仅 set_temperature）" },
+          positionPercent: { type: "number", description: "窗帘开合位置 0-100（仅 set_position）" },
+        },
+        required: ["entityId", "action"],
+        additionalProperties: false,
+      },
+    },
+  },
+] as const;
+
+type AllowedToolName = (typeof voiceToolDefinitions)[number]["function"]["name"];
+const allowedToolNames = new Set<string>(voiceToolDefinitions.map((tool) => tool.function.name));
+
+export interface VoiceDeskStatusInput {
+  visualState: DeskVisualState;
+  activeCount: number;
+  focusRun: DeskRunCard | null;
+  runs: DeskRunCard[];
+  freshness: DeskFreshness;
+  sourceApp?: ComponentStatusDetail;
+}
+
+export interface VoiceEngineContext {
+  getDeskStatus: () => VoiceDeskStatusInput;
+  getHostMetrics: () => HostMetricsSnapshot;
+  getModelUsage: () => ModelUsageSnapshot | undefined;
+  getSmartHomeStatus: () => SmartHomeSnapshot;
+  executeSmartHomeAction: (input: unknown) => Promise<HomeActionResponse>;
+}
+
+export interface VoiceEngineOptions {
+  context: VoiceEngineContext;
+  credentialProvider?: VoiceLlmCredentialProvider;
+  fetch?: typeof fetch;
+  now?: () => number;
+  timeoutMs?: number;
+  extraSecrets?: readonly string[];
+}
+
+interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null;
+  tool_calls?: LlmToolCall[];
+  tool_call_id?: string;
+}
+
+interface LlmToolCall {
+  id: string;
+  type?: string;
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+interface ChatCompletionPayload {
+  choices?: Array<{
+    message?: {
+      content?: string | null;
+      tool_calls?: LlmToolCall[];
+    };
+  }>;
+}
+
+interface DeskRunSummary {
+  projectName: string;
+  taskTitle: string;
+  state: DeskRunCard["state"];
+  summary: string;
+  modelProvider: string | null;
+  modelId: string | null;
+  sourceTime: string;
+}
+
+interface DeskStatusPayload {
+  t3CodeRunning: boolean | null;
+  t3CodeStatus: ComponentStatusDetail["status"];
+  freshness: DeskFreshness["status"];
+  visualState: DeskVisualState;
+  activeCount: number;
+  focusRun: DeskRunSummary | null;
+  recentRuns: DeskRunSummary[];
+}
+
+interface HostMetricsPayload {
+  hostLabel: string;
+  cpuPercent: number | null;
+  memoryUsedPercent: number | null;
+  memoryUsedGiB: number | null;
+  memoryTotalGiB: number | null;
+  diskVolume: string;
+  diskUsedPercent: number | null;
+  diskUsedGiB: number | null;
+  diskTotalGiB: number | null;
+}
+
+interface ModelUsagePayload {
+  available: boolean;
+  coverage: string;
+  timezone?: string;
+  todayTotalTokens: number;
+  weekTotalTokens: number;
+  weekEstimatedCostUsd: number | null;
+  usage: Array<{
+    provider: string;
+    modelId: string;
+    todayTokens: number;
+    weekTokens: number;
+    weekCostUsd: number | null;
+    costKind: string;
+  }>;
+  quotas: Array<{
+    displayName: string;
+    status: string;
+    windows: Array<{
+      label: string;
+      usedPercent: number;
+      remainingPercent: number;
+      resetAt: string | null;
+      expired: boolean;
+    }>;
+  }>;
+}
+
+interface SmartHomePayload {
+  configured: boolean;
+  status: SmartHomeSnapshot["status"];
+  configuredCount: number;
+  onlineCount: number;
+  devices: Array<{
+    entityId: string;
+    alias: string;
+    room: string;
+    category: string;
+    permissionLevel: string;
+    available: boolean;
+    state: string;
+    brightnessPercent: number | null;
+    currentTemperature: number | null;
+    targetTemperature: number | null;
+    hvacMode: string | null;
+    positionPercent: number | null;
+    readback: string;
+  }>;
+}
+
+function bytesToGiB(bytes: number | null): number | null {
+  if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return null;
+  return Number((bytes / (1024 ** 3)).toFixed(1));
+}
+
+function formatTokenCount(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return String(tokens);
+}
+
+function redactSecrets(text: string, secrets: readonly string[]): string {
+  let result = text;
+  for (const secret of secrets) {
+    if (secret && secret.length >= 4) {
+      result = result.split(secret).join("[已脱敏]");
+    }
+  }
+  result = result
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [已脱敏]")
+    .replace(/(?<=^|[\s"'`（(：:])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g, "[本地路径]");
+  return result;
+}
+
+export function formatSpeechText(replyText: string): string {
+  const cleaned = replyText
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/^\s*\d+\.\s+/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/[|]/g, " ")
+    .replace(/\r?\n+/g, "，")
+    .replace(/，{2,}/g, "，")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleanDisplayText(cleaned, 240) ?? "已处理完成。";
+}
+
+function safeDeviceName(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") return undefined;
+  const cleaned = cleanDisplayText(value, 64);
+  if (!cleaned) return null;
+  if (/^(\/|~\/|[A-Za-z]:\\)/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function parseToolArgs(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return asRecord(parsed) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+export class VoiceEngine {
+  readonly #events = new EventEmitter<{ update: [VoiceSnapshot] }>();
+  readonly #context: VoiceEngineContext;
+  readonly #credentialProvider?: VoiceLlmCredentialProvider;
+  readonly #fetch: typeof fetch;
+  readonly #now: () => number;
+  readonly #timeoutMs: number;
+  readonly #extraSecrets: readonly string[];
+
+  #state: VoiceLifecycleState = "idle";
+  #wakeWordEnabled = false;
+  #wakeWord = defaultWakeWord;
+  #micPermission: VoicePermissionState = "not_determined";
+  #speechPermission: VoicePermissionState = "not_determined";
+  #inputDeviceName: string | null = null;
+  #llmStatus: VoiceLlmStatus = "unconfigured";
+  #llmModel: string | null = null;
+  #liveTranscript: string | null = null;
+  #lastUpdatedAt: string | null = null;
+  #lastOkAt: string | null = null;
+  #reason: string | undefined;
+  #turns: VoiceTurnRecord[] = [];
+  #turnInFlight = false;
+
+  constructor(options: VoiceEngineOptions) {
+    this.#context = options.context;
+    this.#credentialProvider = options.credentialProvider;
+    this.#fetch = options.fetch ?? globalThis.fetch;
+    this.#now = options.now ?? Date.now;
+    this.#timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
+    this.#extraSecrets = options.extraSecrets ?? [];
+  }
+
+  onUpdate(listener: (snapshot: VoiceSnapshot) => void): () => void {
+    this.#events.on("update", listener);
+    return () => this.#events.off("update", listener);
+  }
+
+  isBusy(): boolean {
+    return this.#turnInFlight;
+  }
+
+  getSnapshot(): VoiceSnapshot {
+    return {
+      state: this.#state,
+      wakeWordEnabled: this.#wakeWordEnabled,
+      wakeWord: this.#wakeWord,
+      micPermission: this.#micPermission,
+      speechPermission: this.#speechPermission,
+      inputDeviceName: this.#inputDeviceName,
+      llmStatus: this.#llmStatus,
+      llmModel: this.#llmModel,
+      liveTranscript: this.#liveTranscript,
+      lastUpdatedAt: this.#lastUpdatedAt,
+      turns: this.#turns.map((turn) => ({
+        ...turn,
+        toolCalls: turn.toolCalls.map((call) => ({ ...call })),
+      })),
+      ...(this.#reason ? { reason: this.#reason } : {}),
+    };
+  }
+
+  getHealth(): ComponentStatusDetail {
+    if (this.#micPermission === "denied") {
+      return { status: "degraded", lastOkAt: this.#lastOkAt, reason: "voice_mic_denied" };
+    }
+    if (this.#speechPermission === "denied") {
+      return { status: "degraded", lastOkAt: this.#lastOkAt, reason: "voice_speech_denied" };
+    }
+    if (this.#state === "unavailable") {
+      return { status: "degraded", lastOkAt: this.#lastOkAt, reason: "voice_unavailable" };
+    }
+    if (this.#llmStatus === "auth_failed") {
+      return { status: "degraded", lastOkAt: this.#lastOkAt, reason: "voice_llm_auth_failed" };
+    }
+    if (this.#llmStatus === "error") {
+      return {
+        status: "degraded",
+        lastOkAt: this.#lastOkAt,
+        reason: this.#reason ?? "voice_llm_error",
+      };
+    }
+    if (this.#llmStatus === "unconfigured") {
+      return { status: "unknown", lastOkAt: this.#lastOkAt, reason: "voice_llm_unconfigured" };
+    }
+    return { status: "healthy", lastOkAt: this.#lastOkAt ?? this.#lastUpdatedAt };
+  }
+
+  async refreshCredentials(): Promise<VoiceLlmCredentials | null> {
+    if (!this.#credentialProvider) {
+      this.#setLlmStatus("unconfigured", null, "voice_llm_unconfigured");
+      return null;
+    }
+    try {
+      const creds = await this.#credentialProvider.read();
+      if (!creds) {
+        this.#setLlmStatus("unconfigured", null, "voice_llm_unconfigured");
+        return null;
+      }
+      try {
+        validateVoiceLlmBaseUrl(creds.baseUrl);
+      } catch {
+        this.#setLlmStatus("error", null, "voice_llm_invalid_credentials");
+        return null;
+      }
+      if (!validateVoiceLlmModel(creds.model)) {
+        this.#setLlmStatus("error", null, "voice_llm_invalid_credentials");
+        return null;
+      }
+      const hasKey = typeof creds.apiKey === "string" && creds.apiKey.length > 0;
+      if (hasKey && !validateVoiceLlmApiKey(creds.apiKey)) {
+        this.#setLlmStatus("error", null, "voice_llm_invalid_credentials");
+        return null;
+      }
+      if (!hasKey && !isLoopbackLlmUrl(creds.baseUrl)) {
+        this.#setLlmStatus("unconfigured", null, "voice_llm_unconfigured");
+        return null;
+      }
+      const safeModel = cleanModelToken(creds.model, 128) ?? null;
+      const prevStatus = this.#llmStatus;
+      const prevModel = this.#llmModel;
+      const prevReason = this.#reason;
+      if (this.#llmStatus !== "auth_failed") {
+        this.#llmStatus = "configured";
+        if (this.#reason?.startsWith("voice_llm_") || this.#reason === "voice_keychain_unavailable") {
+          this.#reason = undefined;
+        }
+      }
+      this.#llmModel = safeModel;
+      if (!this.#lastOkAt) this.#lastOkAt = this.#isoNow();
+      if (prevStatus !== this.#llmStatus || prevModel !== this.#llmModel || prevReason !== this.#reason) {
+        this.#lastUpdatedAt = this.#isoNow();
+        this.#emitUpdate();
+      }
+      return creds;
+    } catch (error) {
+      if (error instanceof VoiceLlmCredentialError && error.reason === "invalid_credentials") {
+        this.#setLlmStatus("error", null, "voice_llm_invalid_credentials");
+      } else {
+        this.#setLlmStatus("error", null, "voice_keychain_unavailable");
+      }
+      return null;
+    }
+  }
+
+  updateState(request: VoiceStateUpdateRequest): VoiceSnapshot {
+    if (!validLifecycleStates.has(request.state)) {
+      throw new TypeError("invalid_voice_state");
+    }
+    this.#state = request.state;
+    if (typeof request.wakeWordEnabled === "boolean") {
+      this.#wakeWordEnabled = request.wakeWordEnabled;
+    }
+    if (request.wakeWord !== undefined) {
+      this.#wakeWord = cleanDisplayText(request.wakeWord, 32) ?? defaultWakeWord;
+    }
+    if (request.micPermission !== undefined && validPermissionStates.has(request.micPermission)) {
+      this.#micPermission = request.micPermission;
+    }
+    if (request.speechPermission !== undefined && validPermissionStates.has(request.speechPermission)) {
+      this.#speechPermission = request.speechPermission;
+    }
+    const device = safeDeviceName(request.inputDeviceName);
+    if (device !== undefined) {
+      this.#inputDeviceName = device;
+    }
+    if (request.liveTranscript !== undefined) {
+      this.#liveTranscript = request.liveTranscript === null
+        ? null
+        : cleanDisplayText(request.liveTranscript, 200) ?? null;
+    }
+    if (request.reason !== undefined) {
+      this.#reason = /^[a-z0-9_.-]{1,64}$/.test(request.reason) ? request.reason : undefined;
+    } else if (request.state === "idle" || request.state === "listening" || request.state === "speaking") {
+      if (this.#reason === "voice_unavailable" || this.#reason === "voice_muted") {
+        this.#reason = undefined;
+      }
+    }
+    this.#lastUpdatedAt = this.#isoNow();
+    if (this.#state !== "unavailable" && this.#micPermission !== "denied" && this.#speechPermission !== "denied") {
+      this.#lastOkAt = this.#lastUpdatedAt;
+    }
+    return this.#emitUpdate();
+  }
+
+  clearHistory(): VoiceSnapshot {
+    this.#turns = [];
+    this.#lastUpdatedAt = this.#isoNow();
+    return this.#emitUpdate();
+  }
+
+  async handleTurn(request: VoiceTurnRequest): Promise<VoiceTurnResponse> {
+    if (this.#turnInFlight) {
+      const busyText = "正在处理上一条语音指令，请稍候。";
+      return { ok: false, replyText: busyText, speechText: busyText, reason: "voice_busy" };
+    }
+    const userText = cleanDisplayText(request.text, 300);
+    if (!userText) {
+      const invalidText = "没有听清有效内容，请再说一次。";
+      return { ok: false, replyText: invalidText, speechText: invalidText, reason: "invalid_voice_turn" };
+    }
+
+    const startedAt = this.#now();
+    this.#turnInFlight = true;
+    const previousState = this.#state;
+    this.#state = "thinking";
+    this.#liveTranscript = userText;
+    this.#lastUpdatedAt = this.#isoNow();
+    this.#emitUpdate();
+
+    const toolCalls: VoiceToolCallRecord[] = [];
+    let panelCommand: DeskPanelCommandEvent | undefined;
+    const secretsToRedact: string[] = [...this.#extraSecrets];
+
+    try {
+      const creds = await this.refreshCredentials();
+      let mode: "llm" | "local_fallback" = "local_fallback";
+      let replyText = "";
+
+      if (creds) {
+        if (creds.apiKey) secretsToRedact.push(creds.apiKey);
+        secretsToRedact.push(creds.baseUrl);
+        const llmResult = await this.#runLlmTurn(creds, userText, toolCalls, (cmd) => {
+          panelCommand = cmd;
+        });
+        if (llmResult !== null) {
+          mode = "llm";
+          replyText = llmResult;
+        }
+      }
+
+      if (mode === "local_fallback") {
+        const fallback = await this.#runLocalFallback(userText, toolCalls, (cmd) => {
+          panelCommand = cmd;
+        });
+        replyText = fallback;
+      }
+
+      const safeReply = cleanDisplayText(redactSecrets(replyText, secretsToRedact), 800) ?? "已处理完成。";
+      const safeUser = cleanDisplayText(redactSecrets(userText, secretsToRedact), 300) ?? "语音指令";
+      const speechText = formatSpeechText(safeReply);
+      const createdAt = this.#isoNow();
+      const latencyMs = Math.max(0, Math.round(this.#now() - startedAt));
+
+      const turn: VoiceTurnRecord = {
+        id: randomUUID(),
+        source: request.source,
+        userText: safeUser,
+        replyText: safeReply,
+        mode,
+        toolCalls: toolCalls.slice(0, 12).map((call) => ({
+          name: call.name,
+          ok: call.ok,
+          summary: cleanDisplayText(redactSecrets(call.summary, secretsToRedact), 160) ?? "已完成",
+        })),
+        createdAt,
+        latencyMs,
+      };
+
+      this.#turns = [...this.#turns, turn].slice(-maxHistoryTurns);
+      this.#lastUpdatedAt = createdAt;
+      if (this.#state === "thinking") {
+        this.#state = previousState === "muted" || previousState === "unavailable" ? previousState : "idle";
+      }
+      this.#liveTranscript = null;
+      this.#emitUpdate();
+
+      return {
+        ok: true,
+        turn,
+        replyText: safeReply,
+        speechText,
+        ...(panelCommand ? { panelCommand } : {}),
+      };
+    } finally {
+      this.#turnInFlight = false;
+      if (this.#state === "thinking") {
+        this.#state = previousState === "muted" || previousState === "unavailable" ? previousState : "idle";
+        this.#lastUpdatedAt = this.#isoNow();
+        this.#emitUpdate();
+      }
+    }
+  }
+
+  async #runLlmTurn(
+    creds: VoiceLlmCredentials,
+    userText: string,
+    toolCalls: VoiceToolCallRecord[],
+    onPanelCommand: (command: DeskPanelCommandEvent) => void,
+  ): Promise<string | null> {
+    let baseUrl: URL;
+    try {
+      baseUrl = validateVoiceLlmBaseUrl(creds.baseUrl);
+    } catch {
+      this.#setLlmStatus("error", null, "voice_llm_invalid_credentials");
+      return null;
+    }
+
+    const endpoint = `${baseUrl.href.replace(/\/+$/, "")}/chat/completions`;
+    const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }];
+    for (const past of this.#turns.slice(-maxHistoryTurns)) {
+      messages.push({ role: "user", content: past.userText });
+      messages.push({ role: "assistant", content: past.replyText });
+    }
+    messages.push({ role: "user", content: userText });
+
+    for (let step = 0; step <= maxToolRounds; step++) {
+      const body: Record<string, unknown> = {
+        model: creds.model,
+        messages,
+        temperature: 0.4,
+      };
+      if (step < maxToolRounds) {
+        body.tools = voiceToolDefinitions;
+        body.tool_choice = "auto";
+      }
+
+      let response: Response;
+      try {
+        response = await this.#fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(creds.apiKey ? { Authorization: `Bearer ${creds.apiKey}` } : {}),
+          },
+          body: JSON.stringify(body),
+          redirect: "error",
+          signal: AbortSignal.timeout(this.#timeoutMs),
+        });
+      } catch {
+        this.#setLlmStatus("error", cleanModelToken(creds.model, 128) ?? null, "voice_llm_error");
+        return null;
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        this.#setLlmStatus("auth_failed", cleanModelToken(creds.model, 128) ?? null, "voice_llm_auth_failed");
+        return null;
+      }
+      if (!response.ok) {
+        this.#setLlmStatus("error", cleanModelToken(creds.model, 128) ?? null, "voice_llm_error");
+        return null;
+      }
+
+      let payload: ChatCompletionPayload;
+      try {
+        payload = await response.json() as ChatCompletionPayload;
+      } catch {
+        this.#setLlmStatus("error", cleanModelToken(creds.model, 128) ?? null, "voice_llm_error");
+        return null;
+      }
+
+      const message = payload?.choices?.[0]?.message;
+      if (!message) {
+        this.#setLlmStatus("error", cleanModelToken(creds.model, 128) ?? null, "voice_llm_error");
+        return null;
+      }
+
+      const requestedCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+      if (requestedCalls.length > 0 && step < maxToolRounds) {
+        const boundedCalls = requestedCalls.slice(0, maxToolCallsPerRound);
+        messages.push({
+          role: "assistant",
+          content: typeof message.content === "string" ? message.content : null,
+          tool_calls: boundedCalls,
+        });
+        for (const call of boundedCalls) {
+          const toolName = typeof call.function?.name === "string" ? call.function.name : "";
+          const callId = typeof call.id === "string" && call.id ? call.id : randomUUID();
+          const args = parseToolArgs(call.function?.arguments);
+          const result = await this.#executeTool(toolName, args, toolCalls, onPanelCommand);
+          messages.push({
+            role: "tool",
+            tool_call_id: callId,
+            content: JSON.stringify(result),
+          });
+        }
+        continue;
+      }
+
+      const content = typeof message.content === "string" ? message.content.trim() : "";
+      this.#llmStatus = "configured";
+      this.#llmModel = cleanModelToken(creds.model, 128) ?? null;
+      this.#lastOkAt = this.#isoNow();
+      if (this.#reason?.startsWith("voice_llm_") || this.#reason === "voice_keychain_unavailable") {
+        this.#reason = undefined;
+      }
+      return content || (toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "好的，已收到。");
+    }
+
+    return toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "已完成处理。";
+  }
+
+  async #executeTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    toolCalls: VoiceToolCallRecord[],
+    onPanelCommand: (command: DeskPanelCommandEvent) => void,
+  ): Promise<Record<string, unknown>> {
+    if (!allowedToolNames.has(toolName)) {
+      toolCalls.push({ name: "unknown_tool", ok: false, summary: "已拒绝非白名单工具调用" });
+      return { ok: false, error: "tool_not_allowed" };
+    }
+
+    switch (toolName as AllowedToolName) {
+      case "get_desk_status": {
+        const status = this.#buildDeskStatusPayload();
+        const summary = this.#summarizeDeskStatus(status);
+        toolCalls.push({ name: "get_desk_status", ok: true, summary });
+        return { ok: true, ...status };
+      }
+      case "get_host_metrics": {
+        const metrics = this.#buildHostMetricsPayload();
+        const summary = this.#summarizeHostMetrics(metrics);
+        toolCalls.push({ name: "get_host_metrics", ok: true, summary });
+        return { ok: true, ...metrics };
+      }
+      case "get_model_usage": {
+        const usage = this.#buildModelUsagePayload();
+        const summary = this.#summarizeModelUsage(usage);
+        toolCalls.push({ name: "get_model_usage", ok: true, summary });
+        return { ok: true, ...usage };
+      }
+      case "get_smart_home_status": {
+        const home = this.#buildSmartHomePayload();
+        const summary = this.#summarizeSmartHome(home);
+        toolCalls.push({ name: "get_smart_home_status", ok: true, summary });
+        return { ok: true, ...home };
+      }
+      case "switch_desk_panel": {
+        const mode = typeof args.mode === "string" && validPanelModes.has(args.mode as DeskPanelCommandEvent["mode"])
+          ? args.mode as DeskPanelCommandEvent["mode"]
+          : undefined;
+        const panelId = typeof args.panelId === "string" && validPanelIds.has(args.panelId as DeskRightPanelId)
+          ? args.panelId as DeskRightPanelId
+          : undefined;
+        if (!mode || (mode === "lock" && !panelId)) {
+          toolCalls.push({ name: "switch_desk_panel", ok: false, summary: "面板切换参数无效" });
+          return { ok: false, error: "invalid_panel_command" };
+        }
+        const command: DeskPanelCommandEvent = {
+          id: randomUUID(),
+          mode,
+          ...(mode === "lock" && panelId ? { panelId } : {}),
+          issuedAt: this.#isoNow(),
+        };
+        onPanelCommand(command);
+        const summary = mode === "auto"
+          ? "已恢复右侧面板自动轮播"
+          : mode === "next"
+            ? "已切换到下一个右侧面板"
+            : `已将右侧面板锁定为${panelLabels[panelId!]}`;
+        toolCalls.push({ name: "switch_desk_panel", ok: true, summary });
+        return { ok: true, command, summary };
+      }
+      case "control_smart_home": {
+        // Strictly forward only whitelisted fields to the server's authoritative L0-L4 engine.
+        const payload: Record<string, unknown> = {
+          entityId: args.entityId,
+          action: args.action,
+        };
+        if (args.brightnessPercent !== undefined) payload.brightnessPercent = args.brightnessPercent;
+        if (args.hvacMode !== undefined) payload.hvacMode = args.hvacMode;
+        if (args.temperature !== undefined) payload.temperature = args.temperature;
+        if (args.positionPercent !== undefined) payload.positionPercent = args.positionPercent;
+
+        const result = await this.#context.executeSmartHomeAction(payload);
+        const summary = result.ok
+          ? `${result.device?.alias ?? "家居设备"}：${result.message}`
+          : `家居控制已拦截或失败（${result.reason ?? result.outcome}）`;
+        toolCalls.push({ name: "control_smart_home", ok: result.ok, summary });
+        return {
+          ok: result.ok,
+          outcome: result.outcome,
+          permissionLevel: result.permissionLevel,
+          message: result.message,
+          ...(result.reason ? { reason: result.reason } : {}),
+          ...(result.device ? {
+            device: {
+              entityId: result.device.entityId,
+              alias: result.device.alias,
+              room: result.device.room,
+              category: result.device.category,
+              state: result.device.state,
+              available: result.device.available,
+              brightnessPercent: result.device.brightnessPercent ?? null,
+              currentTemperature: result.device.currentTemperature ?? null,
+              targetTemperature: result.device.targetTemperature ?? null,
+              hvacMode: result.device.hvacMode ?? null,
+              positionPercent: result.device.positionPercent ?? null,
+              unconfirmed: result.device.unconfirmed === true,
+            },
+          } : {}),
+        };
+      }
+    }
+  }
+
+  async #runLocalFallback(
+    userText: string,
+    toolCalls: VoiceToolCallRecord[],
+    onPanelCommand: (command: DeskPanelCommandEvent) => void,
+  ): Promise<string> {
+    const text = userText.trim();
+
+    // 1. Panel switching commands
+    if (/自动轮播|恢复轮播|取消锁定/.test(text)) {
+      const result = await this.#executeTool("switch_desk_panel", { mode: "auto" }, toolCalls, onPanelCommand);
+      return String(result.summary ?? "已恢复副屏面板自动轮播。");
+    }
+    if (/切换面板|下一个面板|换个面板|下一张面板|换一下面板/.test(text)) {
+      const result = await this.#executeTool("switch_desk_panel", { mode: "next" }, toolCalls, onPanelCommand);
+      return String(result.summary ?? "已切换到下一个副屏面板。");
+    }
+    if (/(?:切到|切换到|换到|锁定|显示|打开).*(?:主机|资源|CPU|内存|磁盘)|^(?:主机资源|主机面板|看\s*CPU|看内存|看主机)$/i.test(text)) {
+      const result = await this.#executeTool(
+        "switch_desk_panel", { mode: "lock", panelId: "host_metrics" }, toolCalls, onPanelCommand,
+      );
+      return String(result.summary ?? "已锁定到主机资源面板。");
+    }
+    if (/(?:切到|切换到|换到|锁定|显示|打开).*(?:模型用量|配额|token)|^(?:模型用量|用量面板|看配额|看\s*token)$/i.test(text)) {
+      const result = await this.#executeTool(
+        "switch_desk_panel", { mode: "lock", panelId: "model_usage" }, toolCalls, onPanelCommand,
+      );
+      return String(result.summary ?? "已锁定到模型用量面板。");
+    }
+    if (/(?:切到|切换到|换到|锁定|显示|打开).*(?:智能家居|家居)|^(?:智能家居|家居面板|看家居)$/.test(text)) {
+      const result = await this.#executeTool(
+        "switch_desk_panel", { mode: "lock", panelId: "smart_home" }, toolCalls, onPanelCommand,
+      );
+      return String(result.summary ?? "已锁定到智能家居面板。");
+    }
+
+    // 2. Desk / T3 Code status
+    if (/(?:什么状态|当前状态|有任务|任务状态|跑什么|在跑什么|运行什么|T3\s*Code|研发状态|任务进展)/i.test(text)) {
+      const result = await this.#executeTool("get_desk_status", {}, toolCalls, onPanelCommand);
+      return this.#summarizeDeskStatus(result as unknown as DeskStatusPayload);
+    }
+
+    // 3. Host metrics
+    if (/(?:CPU|内存|磁盘|硬盘|负载|电脑状态|主机状态|主机指标|资源占用)/i.test(text)) {
+      const result = await this.#executeTool("get_host_metrics", {}, toolCalls, onPanelCommand);
+      return this.#summarizeHostMetrics(result as unknown as HostMetricsPayload);
+    }
+
+    // 4. Model usage & quota
+    if (/(?:token|配额|用量|花了多少|费用|花费|额度|codex)/i.test(text)) {
+      const result = await this.#executeTool("get_model_usage", {}, toolCalls, onPanelCommand);
+      return this.#summarizeModelUsage(result as unknown as ModelUsagePayload);
+    }
+
+    // 5. Smart home status
+    if (/(?:家居状态|家里设备|灯光状态|空调状态|窗帘状态)/.test(text)) {
+      const result = await this.#executeTool("get_smart_home_status", {}, toolCalls, onPanelCommand);
+      return this.#summarizeSmartHome(result as unknown as SmartHomePayload);
+    }
+
+    // 6. Current local time
+    if (/(?:几点|现在时间|当前时间|今天几号|星期几|周几)/.test(text)) {
+      const current = new Date(this.#now());
+      const formatted = new Intl.DateTimeFormat("zh-CN", {
+        timeZone: "Asia/Shanghai",
+        month: "numeric",
+        day: "numeric",
+        weekday: "long",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).format(current);
+      return `现在是北京时间 ${formatted}。`;
+    }
+
+    // 7. Honest unconfigured / error reply for general chat
+    if (this.#llmStatus === "unconfigured") {
+      return "尚未配置语音对话大模型密钥，请通过 voice:keychain 配置 DeepSeek 或 OpenAI 兼容 API；本地查状态、看主机指标和切面板仍可直接使用。";
+    }
+    if (this.#llmStatus === "auth_failed") {
+      return "语音对话大模型鉴权失败，请检查 Keychain 中的 API 密钥配置；本地查状态、看主机指标和切面板仍可直接使用。";
+    }
+    return "语音对话大模型暂时不可达，已切换为本地模式；你可以继续查询任务状态、主机资源、模型用量或切换副屏面板。";
+  }
+
+  #buildDeskStatusPayload(): DeskStatusPayload {
+    const desk = this.#context.getDeskStatus();
+    const t3Status = desk.sourceApp?.status ?? "unknown";
+    const t3Running = t3Status === "healthy" ? true : t3Status === "offline" ? false : null;
+    const formatRun = (run: DeskRunCard): DeskRunSummary => ({
+      projectName: run.projectName ?? `项目 ${run.projectId.slice(0, 8)}`,
+      taskTitle: run.taskTitle ?? `任务 #${run.runId.slice(0, 8)}`,
+      state: run.state,
+      summary: run.summary,
+      modelProvider: run.modelProvider ?? null,
+      modelId: run.modelId ?? null,
+      sourceTime: run.sourceTime,
+    });
+    return {
+      t3CodeRunning: t3Running,
+      t3CodeStatus: t3Status,
+      freshness: desk.freshness.status,
+      visualState: desk.visualState,
+      activeCount: desk.activeCount,
+      focusRun: desk.focusRun ? formatRun(desk.focusRun) : null,
+      recentRuns: desk.runs.slice(0, 5).map(formatRun),
+    };
+  }
+
+  #summarizeDeskStatus(status: DeskStatusPayload): string {
+    const parts: string[] = [];
+    if (status.t3CodeRunning === true) parts.push("T3 Code 正在运行");
+    else if (status.t3CodeRunning === false) parts.push("T3 Code 当前未打开");
+
+    if (status.freshness !== "fresh") {
+      parts.push(`研发数据源当前处于${status.freshness === "stale" ? "过期" : status.freshness === "offline" ? "离线" : "未知"}状态`);
+    }
+    if (status.activeCount > 0) {
+      const focus = status.focusRun;
+      if (focus) {
+        parts.push(`当前有 ${status.activeCount} 个活动任务，重点任务是「${focus.projectName}」的「${focus.taskTitle}」`);
+      } else {
+        parts.push(`当前有 ${status.activeCount} 个活动任务正在运行`);
+      }
+    } else if (status.visualState === "alert" && status.focusRun) {
+      parts.push(`当前没有运行中的任务，但有最近失败告警：${status.focusRun.summary}`);
+    } else if (status.visualState === "completed" && status.focusRun) {
+      parts.push(`当前无活动任务，最近刚完成：${status.focusRun.summary}`);
+    } else {
+      parts.push("当前没有正在运行的研发任务，处于待机状态");
+    }
+    return `${parts.join("；")}。`;
+  }
+
+  #buildHostMetricsPayload(): HostMetricsPayload {
+    const m = this.#context.getHostMetrics();
+    return {
+      hostLabel: m.hostLabel,
+      cpuPercent: m.cpu.percent,
+      memoryUsedPercent: m.memory.usedPercent,
+      memoryUsedGiB: bytesToGiB(m.memory.usedBytes),
+      memoryTotalGiB: bytesToGiB(m.memory.totalBytes),
+      diskVolume: m.disk.volume,
+      diskUsedPercent: m.disk.usedPercent,
+      diskUsedGiB: bytesToGiB(m.disk.usedBytes),
+      diskTotalGiB: bytesToGiB(m.disk.totalBytes),
+    };
+  }
+
+  #summarizeHostMetrics(m: HostMetricsPayload): string {
+    const parts: string[] = [];
+    if (m.cpuPercent !== null) parts.push(`CPU 占用 ${Math.round(m.cpuPercent)}%`);
+    if (m.memoryUsedPercent !== null) {
+      const detail = m.memoryUsedGiB !== null && m.memoryTotalGiB !== null
+        ? `（${m.memoryUsedGiB}/${m.memoryTotalGiB} GiB）`
+        : "";
+      parts.push(`内存占用 ${Math.round(m.memoryUsedPercent)}%${detail}`);
+    }
+    if (m.diskUsedPercent !== null) {
+      const detail = m.diskUsedGiB !== null && m.diskTotalGiB !== null
+        ? `（${m.diskUsedGiB}/${m.diskTotalGiB} GiB）`
+        : "";
+      parts.push(`磁盘已用 ${Math.round(m.diskUsedPercent)}%${detail}`);
+    }
+    if (parts.length === 0) return `${m.hostLabel}当前暂无可用的主机指标采样。`;
+    return `${m.hostLabel}当前${parts.join("，")}。`;
+  }
+
+  #buildModelUsagePayload(): ModelUsagePayload {
+    const snapshot = this.#context.getModelUsage();
+    if (!snapshot || snapshot.coverage === "unavailable") {
+      return {
+        available: false,
+        coverage: "unavailable",
+        todayTotalTokens: 0,
+        weekTotalTokens: 0,
+        weekEstimatedCostUsd: null,
+        usage: [],
+        quotas: [],
+      };
+    }
+    const todayTotalTokens = snapshot.usage.reduce((sum, item) => sum + item.todayTokens, 0);
+    const weekTotalTokens = snapshot.usage.reduce((sum, item) => sum + item.weekTokens, 0);
+    const knownCosts = snapshot.usage
+      .map((item) => item.weekCostUsd)
+      .filter((cost): cost is number => cost !== null);
+    const weekEstimatedCostUsd = knownCosts.length > 0
+      ? Number(knownCosts.reduce((sum, cost) => sum + cost, 0).toFixed(2))
+      : null;
+    return {
+      available: true,
+      coverage: snapshot.coverage,
+      timezone: snapshot.timezone,
+      todayTotalTokens,
+      weekTotalTokens,
+      weekEstimatedCostUsd,
+      usage: snapshot.usage.slice(0, 6).map((item) => ({
+        provider: item.provider,
+        modelId: item.modelId,
+        todayTokens: item.todayTokens,
+        weekTokens: item.weekTokens,
+        weekCostUsd: item.weekCostUsd,
+        costKind: item.costKind,
+      })),
+      quotas: snapshot.quotas.slice(0, 6).map((q) => ({
+        displayName: q.displayName,
+        status: q.status,
+        windows: q.windows.map((w) => ({
+          label: w.label,
+          usedPercent: w.usedPercent,
+          remainingPercent: w.remainingPercent,
+          resetAt: w.resetAt,
+          expired: w.expired,
+        })),
+      })),
+    };
+  }
+
+  #summarizeModelUsage(usage: ModelUsagePayload): string {
+    if (!usage.available) return "当前暂无本地模型用量和配额缓存数据。";
+    const parts = [
+      `今日已观测用量 ${formatTokenCount(usage.todayTotalTokens)} Token`,
+      `近 7 天累计 ${formatTokenCount(usage.weekTotalTokens)} Token`,
+    ];
+    if (usage.weekEstimatedCostUsd !== null) {
+      parts.push(`近 7 天估算费用约 ${usage.weekEstimatedCostUsd} 美元`);
+    }
+    const activeQuota = usage.quotas.find((q) => q.status === "ok" && q.windows.length > 0);
+    if (activeQuota && activeQuota.windows[0]) {
+      const w = activeQuota.windows[0];
+      parts.push(`${activeQuota.displayName} ${w.label}剩余 ${w.remainingPercent}%`);
+    }
+    return `${parts.join("，")}。`;
+  }
+
+  #buildSmartHomePayload(): SmartHomePayload {
+    const home = this.#context.getSmartHomeStatus();
+    if (home.status === "unconfigured" || home.devices.length === 0) {
+      return {
+        configured: false,
+        status: home.status,
+        configuredCount: 0,
+        onlineCount: 0,
+        devices: [],
+      };
+    }
+    return {
+      configured: true,
+      status: home.status,
+      configuredCount: home.configuredCount,
+      onlineCount: home.onlineCount,
+      devices: home.devices.map((d) => ({
+        entityId: d.entityId,
+        alias: d.alias,
+        room: d.room,
+        category: d.category,
+        permissionLevel: d.permissionLevel,
+        available: d.available,
+        state: d.state,
+        brightnessPercent: d.brightnessPercent ?? null,
+        currentTemperature: d.currentTemperature ?? null,
+        targetTemperature: d.targetTemperature ?? null,
+        hvacMode: d.hvacMode ?? null,
+        positionPercent: d.positionPercent ?? null,
+        readback: d.readback,
+      })),
+    };
+  }
+
+  #summarizeSmartHome(home: SmartHomePayload): string {
+    if (!home.configured) return "当前尚未接入智能家居设备。";
+    const summary = home.devices
+      .slice(0, 4)
+      .map((d) => `${d.alias}${d.available ? `（${d.state}）` : "（离线）"}`)
+      .join("、");
+    return `智能家居已接入 ${home.configuredCount} 台设备，当前在线 ${home.onlineCount} 台：${summary}。`;
+  }
+
+  #setLlmStatus(status: VoiceLlmStatus, model: string | null, reason?: string): void {
+    const changed = this.#llmStatus !== status || this.#llmModel !== model || this.#reason !== reason;
+    this.#llmStatus = status;
+    this.#llmModel = model;
+    this.#reason = reason;
+    if (changed) {
+      this.#lastUpdatedAt = this.#isoNow();
+      this.#emitUpdate();
+    }
+  }
+
+  #isoNow(): string {
+    return new Date(this.#now()).toISOString();
+  }
+
+  #emitUpdate(): VoiceSnapshot {
+    const snapshot = this.getSnapshot();
+    this.#events.emit("update", snapshot);
+    return snapshot;
+  }
+}
