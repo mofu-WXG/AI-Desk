@@ -129,3 +129,273 @@ for (command, guardExpr, action) in panelScripts {
 }
 
 print("ShellLogic: \(checks) checks passed")
+
+// MARK: - VoiceLogic Tests
+
+let voiceChecksStart = checks
+
+// 1. Default wake words & AI_DESK_WAKE_WORDS parsing
+expect(
+    VoiceWakeMatcher.defaultWakeWords == [
+        "你好小桌", "小桌小桌", "嘿小桌",
+        "你好小卓", "小卓小卓",
+        "你好小左", "小左小左",
+        "AI Desk", "嘿 AI Desk",
+    ],
+    "default wake words match SPEC"
+)
+expect(VoiceWakeMatcher.resolveWakeWords(environment: [:]) == VoiceWakeMatcher.defaultWakeWords, "falls back to defaults when unset")
+expect(VoiceWakeMatcher.resolveWakeWords(environment: ["AI_DESK_WAKE_WORDS": " , , ， "]) == VoiceWakeMatcher.defaultWakeWords, "falls back to defaults when blank")
+let customWakeWords = VoiceWakeMatcher.resolveWakeWords(environment: [
+    "AI_DESK_WAKE_WORDS": " 小桌同学 , Hey Desk ，小桌同学,  HEY DESK , 小助手 "
+])
+expect(customWakeWords == ["小桌同学", "Hey Desk", "小助手"], "parses, trims, and deduplicates AI_DESK_WAKE_WORDS")
+
+// 2. Wake word matching: primary, variants, punctuation/case, one-shot stripping, false-positive guard
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小桌") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: ""),
+    "matches pure primary wake word"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "  你好，小桌！？ ") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: ""),
+    "ignores whitespace and Chinese punctuation around wake word"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小桌，现在有什么任务？") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "现在有什么任务？"),
+    "strips wake word and leading punctuation for one-shot command"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小卓, 看看主机状态") == VoiceWakeMatch(matchedWord: "你好小卓", remainder: "看看主机状态"),
+    "matches homophone variant 你好小卓"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "小桌小桌！切换到智能家居") == VoiceWakeMatch(matchedWord: "小桌小桌", remainder: "切换到智能家居"),
+    "matches 小桌小桌 variant"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "嘿小桌：今天用了多少费用") == VoiceWakeMatch(matchedWord: "嘿小桌", remainder: "今天用了多少费用"),
+    "matches 嘿小桌 variant"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "小左小左，模型用量") == VoiceWakeMatch(matchedWord: "小左小左", remainder: "模型用量"),
+    "matches homophone variant 小左小左"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "  ai desk, check active runs  ") == VoiceWakeMatch(matchedWord: "AI Desk", remainder: "check active runs"),
+    "matches English wake word case-insensitively"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "嘿，AI Desk！现在几点了？") == VoiceWakeMatch(matchedWord: "嘿 AI Desk", remainder: "现在几点了？"),
+    "prefers full 嘿 AI Desk wake word over inner AI Desk"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "嗯刚才说，你好小桌，现在有什么任务") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "现在有什么任务"),
+    "finds wake word mid-buffer during continuous standby recognition"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小桌，。！？") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: ""),
+    "treats punctuation-only tail as pure wake"
+)
+expect(VoiceWakeMatcher.match(transcript: "") == nil, "does not match empty transcript")
+expect(VoiceWakeMatcher.match(transcript: "今天天气不错，准备写代码") == nil, "does not falsely trigger on normal speech")
+expect(VoiceWakeMatcher.match(transcript: "我想买一张小桌子") == nil, "does not falsely trigger on partial word 小桌")
+expect(VoiceWakeMatcher.match(transcript: "AI desktop app is running") == nil, "enforces trailing ASCII word boundary on AI Desk")
+expect(VoiceWakeMatcher.match(transcript: "myAI Desk test") == nil, "enforces leading ASCII word boundary on AI Desk")
+expect(
+    VoiceWakeMatcher.match(transcript: "小桌同学，查一下状态", wakeWords: customWakeWords)
+        == VoiceWakeMatch(matchedWord: "小桌同学", remainder: "查一下状态"),
+    "matches custom wake words"
+)
+
+// 3. Protocol payload JSON encode/decode & panelCommand mapping
+let statePayloadWithNulls = VoiceStateUpdateRequest(
+    state: .idle,
+    wakeWordEnabled: true,
+    wakeWord: "你好小桌",
+    micPermission: .granted,
+    speechPermission: .granted,
+    inputDeviceName: nil,
+    liveTranscript: nil,
+    reason: nil
+)
+let stateData = try JSONEncoder().encode(statePayloadWithNulls)
+let stateJSON = try JSONSerialization.jsonObject(with: stateData) as? [String: Any]
+expect(stateJSON?["state"] as? String == "idle", "encodes VoiceStateUpdateRequest.state")
+expect(stateJSON?["wakeWordEnabled"] as? Bool == true, "encodes wakeWordEnabled")
+expect(stateJSON?["wakeWord"] as? String == "你好小桌", "encodes wakeWord")
+expect(stateJSON?["micPermission"] as? String == "granted", "encodes micPermission")
+expect(stateJSON?["speechPermission"] as? String == "granted", "encodes speechPermission")
+expect(stateJSON?["inputDeviceName"] is NSNull, "encodes explicit null for nil inputDeviceName")
+expect(stateJSON?["liveTranscript"] is NSNull, "encodes explicit null for nil liveTranscript")
+expect(stateJSON?["reason"] == nil, "omits optional reason when nil")
+
+let statePayloadActive = VoiceStateUpdateRequest(
+    state: .listening,
+    wakeWordEnabled: true,
+    wakeWord: "你好小桌",
+    micPermission: .granted,
+    speechPermission: .granted,
+    inputDeviceName: "UGREEN USB MIC-CM769",
+    liveTranscript: "现在有什么任务",
+    reason: "测试原因"
+)
+let activeStateData = try JSONEncoder().encode(statePayloadActive)
+let decodedActiveState = try JSONDecoder().decode(VoiceStateUpdateRequest.self, from: activeStateData)
+expect(decodedActiveState == statePayloadActive, "round-trips VoiceStateUpdateRequest with all fields")
+
+let turnReq = VoiceTurnRequest(text: "现在有什么任务", source: .wakeWord)
+let turnReqData = try JSONEncoder().encode(turnReq)
+let turnReqJSON = try JSONSerialization.jsonObject(with: turnReqData) as? [String: Any]
+expect(turnReqJSON?["text"] as? String == "现在有什么任务", "encodes VoiceTurnRequest.text")
+expect(turnReqJSON?["source"] as? String == "wake_word", "encodes VoiceTurnRequest.source wake_word")
+
+let hotkeyTurnData = try JSONEncoder().encode(VoiceTurnRequest(text: "切面板", source: .hotkey))
+let hotkeyTurnJSON = try JSONSerialization.jsonObject(with: hotkeyTurnData) as? [String: Any]
+expect(hotkeyTurnJSON?["source"] as? String == "hotkey", "encodes VoiceTurnRequest.source hotkey")
+
+let lockResponseJSON = """
+{
+  "ok": true,
+  "replyText": "已切换到智能家居面板。",
+  "speechText": "已切换到智能家居面板",
+  "panelCommand": {
+    "id": "cmd-1",
+    "mode": "lock",
+    "panelId": "smart_home",
+    "issuedAt": "2026-12-03T08:00:00.000Z"
+  }
+}
+""".data(using: .utf8)!
+let lockResponse = try JSONDecoder().decode(VoiceTurnResponse.self, from: lockResponseJSON)
+expect(lockResponse.ok && lockResponse.speechText == "已切换到智能家居面板", "decodes VoiceTurnResponse")
+expect(lockResponse.panelCommand?.deskPanelCommand == .setMode(.locked(.smartHome)), "maps lock smart_home panelCommand")
+
+expect(VoicePanelCommand(mode: "auto").deskPanelCommand == .setMode(.automatic), "maps auto panelCommand")
+expect(VoicePanelCommand(mode: "next").deskPanelCommand == .next, "maps next panelCommand")
+expect(VoicePanelCommand(mode: "lock", panelId: "host_metrics").deskPanelCommand == .setMode(.locked(.hostMetrics)), "maps lock host_metrics")
+expect(VoicePanelCommand(mode: "lock", panelId: "model_usage").deskPanelCommand == .setMode(.locked(.modelUsage)), "maps lock model_usage")
+expect(VoicePanelCommand(mode: "lock", panelId: "evil_panel").deskPanelCommand == nil, "rejects unknown panelId in panelCommand")
+expect(VoicePanelCommand(mode: "lock", panelId: nil).deskPanelCommand == nil, "rejects lock panelCommand without panelId")
+expect(VoicePanelCommand(mode: "reboot").deskPanelCommand == nil, "rejects unknown panelCommand mode")
+
+// 4. Bridge token validation & secure file loading (0600 regular file, no symlinks)
+let validHexToken = "0123456789abcdefABCDEF01234567890123456789abcdef0123456789abcdef"
+expect(VoiceBridgeToken.validate(validHexToken) == validHexToken, "accepts valid 64-char hex token")
+expect(VoiceBridgeToken.validate("  \(validHexToken)\n") == validHexToken, "trims whitespace around valid token")
+expect(VoiceBridgeToken.validate("") == nil, "rejects empty token")
+expect(VoiceBridgeToken.validate(String(validHexToken.dropLast())) == nil, "rejects 63-char token")
+expect(VoiceBridgeToken.validate(validHexToken + "a") == nil, "rejects 65-char token")
+expect(VoiceBridgeToken.validate(String(repeating: "g", count: 64)) == nil, "rejects non-hex token")
+
+let tmpTokenDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("ai-desk-voice-token-test-\(UUID().uuidString)", isDirectory: true)
+try FileManager.default.createDirectory(at: tmpTokenDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tmpTokenDir) }
+
+let goodTokenFile = tmpTokenDir.appendingPathComponent("good.token")
+try Data("\(validHexToken)\n".utf8).write(to: goodTokenFile)
+try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: goodTokenFile.path)
+expect(VoiceBridgeToken.load(from: goodTokenFile) == validHexToken, "loads valid 0600 regular token file")
+
+let loosePermFile = tmpTokenDir.appendingPathComponent("loose.token")
+try Data(validHexToken.utf8).write(to: loosePermFile)
+try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: loosePermFile.path)
+expect(VoiceBridgeToken.load(from: loosePermFile) == nil, "rejects token file with 0644 permissions")
+
+let symlinkTokenFile = tmpTokenDir.appendingPathComponent("link.token")
+try FileManager.default.createSymbolicLink(at: symlinkTokenFile, withDestinationURL: goodTokenFile)
+expect(VoiceBridgeToken.load(from: symlinkTokenFile) == nil, "rejects symlink token file")
+
+let badContentFile = tmpTokenDir.appendingPathComponent("bad.token")
+try Data("not-a-valid-hex-token\n".utf8).write(to: badContentFile)
+try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: badContentFile.path)
+expect(VoiceBridgeToken.load(from: badContentFile) == nil, "rejects 0600 file with non-hex content")
+
+expect(VoiceBridgeToken.load(from: tmpTokenDir) == nil, "rejects directory as token file")
+expect(VoiceBridgeToken.load(from: tmpTokenDir.appendingPathComponent("missing.token")) == nil, "rejects missing token file")
+
+// 5. Loopback request builder (Authorization Bearer, no Origin header)
+let stateReq = try VoiceAPIRequestBuilder.stateRequest(
+    origin: defaults.origin,
+    token: validHexToken,
+    payload: statePayloadActive
+)
+expect(stateReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/state", "builds loopback voice state URL")
+expect(stateReq.httpMethod == "POST", "uses POST for voice state")
+expect(stateReq.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)", "sets Bearer bridge token")
+expect(stateReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header for native bridge request")
+
+let turnURLReq = try VoiceAPIRequestBuilder.turnRequest(
+    origin: defaults.origin,
+    token: validHexToken,
+    payload: VoiceTurnRequest(text: "  你好\n世界  ", source: .hotkey)
+)
+expect(turnURLReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/turn", "builds loopback voice turn URL")
+expect(turnURLReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header for voice turn")
+var rejectedBadToken = false
+do {
+    _ = try VoiceAPIRequestBuilder.turnRequest(
+        origin: defaults.origin,
+        token: "bad",
+        payload: VoiceTurnRequest(text: "你好", source: .hotkey)
+    )
+} catch VoiceAPIError.invalidToken {
+    rejectedBadToken = true
+}
+expect(rejectedBadToken, "rejects invalid token in VoiceAPIRequestBuilder")
+
+// 6. Text cleaning, deduplication, and honest standby status resolution
+expect(VoiceTextCleaner.clean("  你好\u{0000}\t世界 \n ") == "你好 世界", "cleans control characters and collapses whitespace")
+
+var deduper = VoiceTranscriptDeduplicator(windowSeconds: 3.0)
+let t0 = Date(timeIntervalSince1970: 1_000)
+expect(deduper.shouldSubmit("现在有什么任务？", at: t0), "allows first submission")
+expect(!deduper.shouldSubmit("现在有什么任务", at: t0.addingTimeInterval(1.0)), "blocks duplicate normalized transcript within window")
+expect(deduper.shouldSubmit("现在有什么任务", at: t0.addingTimeInterval(3.5)), "allows same transcript after window expires")
+expect(deduper.shouldSubmit("切换面板", at: t0.addingTimeInterval(3.6)), "allows distinct transcript immediately")
+expect(!deduper.shouldSubmit("   ", at: t0.addingTimeInterval(4.0)), "rejects empty transcript")
+
+let notDeterminedStatus = VoiceStatusResolver.resolveStandby(
+    wakeWordEnabled: true,
+    micPermission: .notDetermined,
+    speechPermission: .notDetermined,
+    recognizerAvailable: true
+)
+expect(notDeterminedStatus.state == .unavailable, "does not pretend idle when permission is not_determined")
+expect(
+    VoiceStatusResolver.menuStatusTitle(
+        state: notDeterminedStatus.state,
+        wakeWord: "你好小桌",
+        micPermission: .notDetermined,
+        speechPermission: .notDetermined,
+        reason: notDeterminedStatus.reason
+    ) == "状态：等待麦克风授权",
+    "shows honest waiting-for-permission status title"
+)
+
+let deniedStatus = VoiceStatusResolver.resolveStandby(
+    wakeWordEnabled: true,
+    micPermission: .denied,
+    speechPermission: .granted,
+    recognizerAvailable: true
+)
+expect(deniedStatus.state == .unavailable && deniedStatus.reason == "麦克风权限被拒绝", "reports denied mic permission honestly")
+
+let mutedStatus = VoiceStatusResolver.resolveStandby(
+    wakeWordEnabled: false,
+    micPermission: .granted,
+    speechPermission: .granted,
+    recognizerAvailable: true
+)
+expect(mutedStatus.state == .muted, "resolves muted when wakeWordEnabled is false")
+
+let readyStatus = VoiceStatusResolver.resolveStandby(
+    wakeWordEnabled: true,
+    micPermission: .granted,
+    speechPermission: .granted,
+    recognizerAvailable: true,
+    hasInputDevice: true
+)
+expect(readyStatus.state == .idle && readyStatus.reason == nil, "resolves idle when permissions, recognizer, and input device are ready")
+
+print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")

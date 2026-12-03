@@ -1,0 +1,589 @@
+import Darwin
+import Foundation
+
+enum VoiceLifecycleState: String, Codable, Equatable, Sendable {
+    case idle
+    case listening
+    case thinking
+    case speaking
+    case muted
+    case unavailable
+}
+
+enum VoicePermissionState: String, Codable, Equatable, Sendable {
+    case granted
+    case denied
+    case notDetermined = "not_determined"
+    case unavailable
+}
+
+enum VoiceTriggerSource: String, Codable, Equatable, Sendable {
+    case wakeWord = "wake_word"
+    case hotkey = "hotkey"
+}
+
+struct VoiceWakeMatch: Equatable, Sendable {
+    let matchedWord: String
+    let remainder: String
+}
+
+enum VoiceEndpointTimings {
+    static let silenceSubmitSeconds: TimeInterval = 1.4
+    static let maxListeningSeconds: TimeInterval = 15.0
+    static let wakeRolloverSeconds: TimeInterval = 45.0
+    static let postSpeechEchoGuardMilliseconds: Int = 350
+    static let transcriptThrottleMilliseconds: Int = 250
+}
+
+enum VoiceTextCleaner {
+    static func clean(_ raw: String, maxLength: Int = 500) -> String {
+        var normalized = String()
+        normalized.reserveCapacity(raw.count)
+        var lastWasSpace = true
+
+        for scalar in raw.unicodeScalars {
+            let value = scalar.value
+            let isControl = value <= 0x1F || value == 0x7F
+            let isWhitespace = CharacterSet.whitespacesAndNewlines.contains(scalar)
+            if isControl || isWhitespace {
+                if !lastWasSpace {
+                    normalized.append(" ")
+                    lastWasSpace = true
+                }
+            } else {
+                normalized.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            }
+        }
+
+        while normalized.last == " " {
+            normalized.removeLast()
+        }
+
+        if normalized.count <= maxLength {
+            return normalized
+        }
+        return String(normalized.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+enum VoiceWakeMatcher {
+    static let defaultWakeWords: [String] = [
+        "你好小桌",
+        "小桌小桌",
+        "嘿小桌",
+        "你好小卓",
+        "小卓小卓",
+        "你好小左",
+        "小左小左",
+        "AI Desk",
+        "嘿 AI Desk",
+    ]
+
+    private static let ignoredPunctuation: Set<Unicode.Scalar> = Set("，。！？、；：,.!?".unicodeScalars)
+
+    static func resolveWakeWords(environment: [String: String]) -> [String] {
+        guard let raw = environment["AI_DESK_WAKE_WORDS"] else {
+            return defaultWakeWords
+        }
+        let separators = CharacterSet(charactersIn: ",，")
+        var seen = Set<String>()
+        var resolved: [String] = []
+        for piece in raw.components(separatedBy: separators) {
+            let cleaned = VoiceTextCleaner.clean(piece, maxLength: 64)
+            guard !cleaned.isEmpty else { continue }
+            let dedupeKey = cleaned.lowercased()
+            if seen.insert(dedupeKey).inserted {
+                resolved.append(cleaned)
+            }
+        }
+        return resolved.isEmpty ? defaultWakeWords : resolved
+    }
+
+    static func match(transcript: String, wakeWords: [String] = defaultWakeWords) -> VoiceWakeMatch? {
+        let normalizedTranscript = normalizeWithIndices(transcript)
+        guard !normalizedTranscript.isEmpty else { return nil }
+
+        struct Candidate {
+            let original: String
+            let order: Int
+            let normalized: [Character]
+            let startsWithASCIIAlnum: Bool
+            let endsWithASCIIAlnum: Bool
+        }
+
+        let candidates: [Candidate] = wakeWords.enumerated().compactMap { index, word in
+            let trimmed = VoiceTextCleaner.clean(word, maxLength: 64)
+            guard !trimmed.isEmpty else { return nil }
+            let chars = normalizeWithIndices(trimmed).map(\.char)
+            guard !chars.isEmpty else { return nil }
+            return Candidate(
+                original: trimmed,
+                order: index,
+                normalized: chars,
+                startsWithASCIIAlnum: isASCIIAlnum(chars.first!),
+                endsWithASCIIAlnum: isASCIIAlnum(chars.last!)
+            )
+        }
+
+        guard !candidates.isEmpty else { return nil }
+
+        var bestMatch: (startOffset: Int, length: Int, order: Int, word: String, originalEnd: String.Index)?
+
+        let transcriptChars = normalizedTranscript.map(\.char)
+        for candidate in candidates {
+            let needle = candidate.normalized
+            let needleLen = needle.count
+            guard needleLen <= transcriptChars.count else { continue }
+
+            var start = 0
+            while start + needleLen <= transcriptChars.count {
+                var matched = true
+                for i in 0..<needleLen where transcriptChars[start + i] != needle[i] {
+                    matched = false
+                    break
+                }
+                if matched {
+                    let originalStart = normalizedTranscript[start].range.lowerBound
+                    let originalEnd = normalizedTranscript[start + needleLen - 1].range.upperBound
+
+                    let leadingBoundaryOK = !candidate.startsWithASCIIAlnum || !hasPrecedingASCIIAlnum(in: transcript, before: originalStart)
+                    let trailingBoundaryOK = !candidate.endsWithASCIIAlnum || !hasFollowingASCIIAlnum(in: transcript, at: originalEnd)
+
+                    if leadingBoundaryOK && trailingBoundaryOK {
+                        let isBetter: Bool
+                        if let current = bestMatch {
+                            if start != current.startOffset {
+                                isBetter = start < current.startOffset
+                            } else if needleLen != current.length {
+                                isBetter = needleLen > current.length
+                            } else {
+                                isBetter = candidate.order < current.order
+                            }
+                        } else {
+                            isBetter = true
+                        }
+                        if isBetter {
+                            bestMatch = (start, needleLen, candidate.order, candidate.original, originalEnd)
+                        }
+                        break
+                    }
+                }
+                start += 1
+            }
+        }
+
+        guard let bestMatch else { return nil }
+        let rawRemainder = String(transcript[bestMatch.originalEnd...])
+        let remainder = stripLeadingPunctuationAndWhitespace(rawRemainder)
+        return VoiceWakeMatch(matchedWord: bestMatch.word, remainder: remainder)
+    }
+
+    private struct NormalizedEntry {
+        let char: Character
+        let range: Range<String.Index>
+    }
+
+    private static func normalizeWithIndices(_ text: String) -> [NormalizedEntry] {
+        var entries: [NormalizedEntry] = []
+        entries.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let nextIndex = text.index(after: index)
+            let char = text[index]
+            let isIgnored = char.unicodeScalars.allSatisfy { scalar in
+                CharacterSet.whitespacesAndNewlines.contains(scalar)
+                    || ignoredPunctuation.contains(scalar)
+                    || scalar.value <= 0x1F
+                    || scalar.value == 0x7F
+            }
+            if !isIgnored {
+                for lowerChar in String(char).lowercased() {
+                    entries.append(NormalizedEntry(char: lowerChar, range: index..<nextIndex))
+                }
+            }
+            index = nextIndex
+        }
+        return entries
+    }
+
+    private static func stripLeadingPunctuationAndWhitespace(_ text: String) -> String {
+        var start = text.startIndex
+        while start < text.endIndex {
+            let char = text[start]
+            let shouldStrip = char.unicodeScalars.allSatisfy { scalar in
+                CharacterSet.whitespacesAndNewlines.contains(scalar)
+                    || ignoredPunctuation.contains(scalar)
+                    || scalar.value <= 0x1F
+                    || scalar.value == 0x7F
+            }
+            if shouldStrip {
+                start = text.index(after: start)
+            } else {
+                break
+            }
+        }
+        return VoiceTextCleaner.clean(String(text[start...]))
+    }
+
+    private static func isASCIIAlnum(_ char: Character) -> Bool {
+        guard char.unicodeScalars.count == 1, let scalar = char.unicodeScalars.first else {
+            return false
+        }
+        let v = scalar.value
+        return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+    }
+
+    private static func hasPrecedingASCIIAlnum(in text: String, before index: String.Index) -> Bool {
+        guard index > text.startIndex else { return false }
+        let prev = text.index(before: index)
+        return isASCIIAlnum(text[prev])
+    }
+
+    private static func hasFollowingASCIIAlnum(in text: String, at index: String.Index) -> Bool {
+        guard index < text.endIndex else { return false }
+        return isASCIIAlnum(text[index])
+    }
+}
+
+struct VoiceStateUpdateRequest: Codable, Equatable, Sendable {
+    let state: VoiceLifecycleState
+    let wakeWordEnabled: Bool
+    let wakeWord: String
+    let micPermission: VoicePermissionState
+    let speechPermission: VoicePermissionState
+    let inputDeviceName: String?
+    let liveTranscript: String?
+    let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state
+        case wakeWordEnabled
+        case wakeWord
+        case micPermission
+        case speechPermission
+        case inputDeviceName
+        case liveTranscript
+        case reason
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(state, forKey: .state)
+        try container.encode(wakeWordEnabled, forKey: .wakeWordEnabled)
+        try container.encode(wakeWord, forKey: .wakeWord)
+        try container.encode(micPermission, forKey: .micPermission)
+        try container.encode(speechPermission, forKey: .speechPermission)
+        // Encode explicit null when nil so the server clears stale values.
+        try container.encode(inputDeviceName, forKey: .inputDeviceName)
+        try container.encode(liveTranscript, forKey: .liveTranscript)
+        try container.encodeIfPresent(reason, forKey: .reason)
+    }
+}
+
+struct VoiceTurnRequest: Codable, Equatable, Sendable {
+    let text: String
+    let source: VoiceTriggerSource
+}
+
+struct VoicePanelCommand: Codable, Equatable, Sendable {
+    let id: String?
+    let mode: String
+    let panelId: String?
+    let issuedAt: String?
+
+    init(id: String? = nil, mode: String, panelId: String? = nil, issuedAt: String? = nil) {
+        self.id = id
+        self.mode = mode
+        self.panelId = panelId
+        self.issuedAt = issuedAt
+    }
+
+    var deskPanelCommand: DeskPanelCommand? {
+        switch mode {
+        case "auto":
+            return .setMode(.automatic)
+        case "lock":
+            guard let panelId, let panel = DeskRightPanel(rawValue: panelId) else {
+                return nil
+            }
+            return .setMode(.locked(panel))
+        case "next":
+            return .next
+        default:
+            return nil
+        }
+    }
+}
+
+struct VoiceTurnResponse: Codable, Equatable, Sendable {
+    let ok: Bool
+    let replyText: String
+    let speechText: String
+    let panelCommand: VoicePanelCommand?
+    let reason: String?
+}
+
+enum VoiceBridgeToken {
+    static var defaultURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ai-desk", isDirectory: true)
+            .appendingPathComponent("voice-bridge.token", isDirectory: false)
+    }
+
+    static func validate(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 64 else { return nil }
+        let isHex = trimmed.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 48 && v <= 57) || (v >= 65 && v <= 70) || (v >= 97 && v <= 102)
+        }
+        return isHex ? trimmed : nil
+    }
+
+    static func load(from url: URL = defaultURL) -> String? {
+        guard url.isFileURL else { return nil }
+        let path = url.path
+        guard !path.isEmpty, !path.contains("\0") else { return nil }
+
+        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard (st.st_mode & 0o777) == 0o600 else { return nil }
+        guard st.st_uid == getuid() else { return nil }
+        guard st.st_size > 0 && st.st_size <= 1024 else { return nil }
+
+        let expectedLength = Int(st.st_size)
+        var buffer = [UInt8](repeating: 0, count: expectedLength)
+        var totalRead = 0
+        while totalRead < expectedLength {
+            let remaining = expectedLength - totalRead
+            let count = buffer.withUnsafeMutableBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return -1 }
+                return read(fd, base.advanced(by: totalRead), remaining)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if count == 0 { break }
+            totalRead += count
+        }
+
+        guard let text = String(bytes: buffer.prefix(totalRead), encoding: .utf8) else {
+            return nil
+        }
+        return validate(text)
+    }
+}
+
+enum VoiceAPIError: Error, Equatable, Sendable {
+    case invalidEndpoint
+    case invalidToken
+    case emptyText
+}
+
+enum VoiceAPIRequestBuilder {
+    static func endpointURL(origin: LoopbackOrigin, path: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = origin.host
+        components.port = origin.port
+        components.path = path
+        guard let url = components.url, origin.allowsNavigation(to: url) else {
+            return nil
+        }
+        return url
+    }
+
+    static func stateRequest(
+        origin: LoopbackOrigin,
+        token: String,
+        payload: VoiceStateUpdateRequest
+    ) throws -> URLRequest {
+        try makePostRequest(
+            origin: origin,
+            path: "/api/v1/voice/state",
+            token: token,
+            timeout: 5,
+            body: JSONEncoder().encode(payload)
+        )
+    }
+
+    static func turnRequest(
+        origin: LoopbackOrigin,
+        token: String,
+        payload: VoiceTurnRequest
+    ) throws -> URLRequest {
+        let cleaned = VoiceTextCleaner.clean(payload.text)
+        guard !cleaned.isEmpty else {
+            throw VoiceAPIError.emptyText
+        }
+        let sanitized = VoiceTurnRequest(text: cleaned, source: payload.source)
+        return try makePostRequest(
+            origin: origin,
+            path: "/api/v1/voice/turn",
+            token: token,
+            timeout: 35,
+            body: JSONEncoder().encode(sanitized)
+        )
+    }
+
+    private static func makePostRequest(
+        origin: LoopbackOrigin,
+        path: String,
+        token: String,
+        timeout: TimeInterval,
+        body: Data
+    ) throws -> URLRequest {
+        guard let validToken = VoiceBridgeToken.validate(token) else {
+            throw VoiceAPIError.invalidToken
+        }
+        guard let url = endpointURL(origin: origin, path: path) else {
+            throw VoiceAPIError.invalidEndpoint
+        }
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: timeout
+        )
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(validToken)", forHTTPHeaderField: "Authorization")
+        // Explicitly ensure no Origin header is sent by native desk-shell.
+        request.setValue(nil, forHTTPHeaderField: "Origin")
+        return request
+    }
+}
+
+struct VoiceTranscriptDeduplicator: Sendable {
+    private let windowSeconds: TimeInterval
+    private var lastNormalizedText: String?
+    private var lastSubmittedAt: Date?
+
+    init(windowSeconds: TimeInterval = 3.0) {
+        self.windowSeconds = windowSeconds
+    }
+
+    mutating func shouldSubmit(_ rawText: String, at now: Date) -> Bool {
+        let cleaned = VoiceTextCleaner.clean(rawText)
+        guard !cleaned.isEmpty else { return false }
+        let normalized = Self.canonicalKey(cleaned)
+        guard !normalized.isEmpty else { return false }
+
+        if let lastNormalizedText,
+           let lastSubmittedAt,
+           lastNormalizedText == normalized,
+           now.timeIntervalSince(lastSubmittedAt) >= 0,
+           now.timeIntervalSince(lastSubmittedAt) < windowSeconds {
+            return false
+        }
+
+        self.lastNormalizedText = normalized
+        self.lastSubmittedAt = now
+        return true
+    }
+
+    mutating func reset() {
+        lastNormalizedText = nil
+        lastSubmittedAt = nil
+    }
+
+    private static func canonicalKey(_ text: String) -> String {
+        let ignored = Set("，。！？、；：,.!? ".unicodeScalars)
+        return String(
+            text.lowercased().unicodeScalars.filter { !ignored.contains($0) }
+        )
+    }
+}
+
+struct VoiceStandbyResolution: Equatable, Sendable {
+    let state: VoiceLifecycleState
+    let reason: String?
+}
+
+enum VoiceStatusResolver {
+    static func canCapture(
+        micPermission: VoicePermissionState,
+        speechPermission: VoicePermissionState,
+        recognizerAvailable: Bool
+    ) -> Bool {
+        micPermission == .granted && speechPermission == .granted && recognizerAvailable
+    }
+
+    static func resolveStandby(
+        wakeWordEnabled: Bool,
+        micPermission: VoicePermissionState,
+        speechPermission: VoicePermissionState,
+        recognizerAvailable: Bool,
+        hasInputDevice: Bool = true
+    ) -> VoiceStandbyResolution {
+        if micPermission == .denied || speechPermission == .denied {
+            let reason: String
+            if micPermission == .denied && speechPermission == .denied {
+                reason = "麦克风与语音识别权限被拒绝"
+            } else if micPermission == .denied {
+                reason = "麦克风权限被拒绝"
+            } else {
+                reason = "语音识别权限被拒绝"
+            }
+            return VoiceStandbyResolution(state: .unavailable, reason: reason)
+        }
+        if micPermission == .unavailable || speechPermission == .unavailable {
+            return VoiceStandbyResolution(state: .unavailable, reason: "系统音频或语音权限不可用")
+        }
+        if micPermission == .notDetermined || speechPermission == .notDetermined {
+            if !wakeWordEnabled {
+                return VoiceStandbyResolution(state: .muted, reason: "已静音（尚未授权麦克风/语音识别）")
+            }
+            return VoiceStandbyResolution(state: .unavailable, reason: "等待麦克风与语音识别授权")
+        }
+        if !recognizerAvailable {
+            return VoiceStandbyResolution(state: .unavailable, reason: "本地中文语音识别暂不可用")
+        }
+        if !wakeWordEnabled {
+            return VoiceStandbyResolution(state: .muted, reason: nil)
+        }
+        if !hasInputDevice {
+            return VoiceStandbyResolution(state: .unavailable, reason: "未检测到可用麦克风输入")
+        }
+        return VoiceStandbyResolution(state: .idle, reason: nil)
+    }
+
+    static func menuStatusTitle(
+        state: VoiceLifecycleState,
+        wakeWord: String,
+        micPermission: VoicePermissionState,
+        speechPermission: VoicePermissionState,
+        reason: String?
+    ) -> String {
+        switch state {
+        case .idle:
+            return "状态：待命监听（\(wakeWord)）"
+        case .listening:
+            return "状态：正在聆听…"
+        case .thinking:
+            return "状态：思考中…"
+        case .speaking:
+            return "状态：正在播报…"
+        case .muted:
+            return "状态：已静音"
+        case .unavailable:
+            if micPermission == .notDetermined || speechPermission == .notDetermined {
+                return "状态：等待麦克风授权"
+            }
+            if micPermission == .denied || speechPermission == .denied {
+                return "状态：权限被拒绝"
+            }
+            if let reason, !reason.isEmpty {
+                return "状态：不可用（\(reason)）"
+            }
+            return "状态：不可用"
+        }
+    }
+}

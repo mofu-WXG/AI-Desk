@@ -27,6 +27,10 @@
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>AI Desk 需要访问麦克风以实现本地唤醒词与语音对话（仅本机离线识别）。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>AI Desk 使用 macOS 本地离线语音识别将语音转写为指令与对话文本。</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>
