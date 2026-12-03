@@ -22,6 +22,20 @@ enum VoiceTriggerSource: String, Codable, Equatable, Sendable {
     case hotkey = "hotkey"
 }
 
+enum VoiceTtsVoice: String, CaseIterable, Codable, Equatable, Sendable {
+    case xiaoxiao = "zh-CN-XiaoxiaoNeural"
+    case yunxi = "zh-CN-YunxiNeural"
+
+    var displayName: String {
+        switch self {
+        case .xiaoxiao:
+            return "晓晓（自然女声）"
+        case .yunxi:
+            return "云希（温暖男声）"
+        }
+    }
+}
+
 struct VoiceWakeMatch: Equatable, Sendable {
     let matchedWord: String
     let remainder: String
@@ -34,13 +48,14 @@ enum VoiceEndpointTimings {
     static let followUpListeningSeconds: TimeInterval = 6.5
     static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
+    static let postWakeAckEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
     static let transcriptThrottleMilliseconds: Int = 250
 }
 
 enum VoiceTextCleaner {
     private static let noiseSingleChars: Set<String> = [
-        "小", "桌", "卓", "猪", "左", "作", "嗯", "啊", "哦", "呃", "哈", "喂", "额", "唉", "诶",
+        "小", "桌", "卓", "周", "酌", "洲", "猪", "左", "作", "嗯", "啊", "哦", "呃", "哈", "喂", "额", "唉", "诶",
     ]
 
     private static let dismissalPhrases: [String] = [
@@ -100,6 +115,13 @@ enum VoiceWakeMatcher {
         "你好小卓",
         "小卓小卓",
         "嘿小卓",
+        "你好小周",
+        "小周小周",
+        "嘿小周",
+        "你好小酌",
+        "小酌小酌",
+        "你好小洲",
+        "小洲小洲",
         "你好小猪",
         "小猪小猪",
         "嘿小猪",
@@ -114,6 +136,9 @@ enum VoiceWakeMatcher {
     private static let repeatedAddressPrefixes: [String] = [
         "你好小桌", "小桌小桌", "嘿小桌", "小桌",
         "你好小卓", "小卓小卓", "嘿小卓", "小卓",
+        "你好小周", "小周小周", "嘿小周", "小周",
+        "你好小酌", "小酌小酌", "小酌",
+        "你好小洲", "小洲小洲", "小洲",
         "你好小猪", "小猪小猪", "嘿小猪", "小猪",
         "你好小左", "小左小左", "小左",
         "你好小作", "小作小作", "小作",
@@ -375,6 +400,36 @@ struct VoiceTurnResponse: Codable, Equatable, Sendable {
     let reason: String?
 }
 
+struct VoiceTtsRequest: Codable, Equatable, Sendable {
+    let text: String
+    let voice: VoiceTtsVoice?
+}
+
+struct VoiceSettingsUpdateRequest: Codable, Equatable, Sendable {
+    let ttsVoice: VoiceTtsVoice
+}
+
+struct VoiceSnapshotSummary: Decodable, Equatable, Sendable {
+    let ttsVoice: VoiceTtsVoice?
+
+    private enum CodingKeys: String, CodingKey {
+        case ttsVoice
+    }
+
+    init(ttsVoice: VoiceTtsVoice?) {
+        self.ttsVoice = ttsVoice
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let raw = try container.decodeIfPresent(String.self, forKey: .ttsVoice) {
+            self.ttsVoice = VoiceTtsVoice(rawValue: raw)
+        } else {
+            self.ttsVoice = nil
+        }
+    }
+}
+
 enum VoiceBridgeToken {
     static var defaultURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -436,15 +491,23 @@ enum VoiceAPIError: Error, Equatable, Sendable {
     case invalidEndpoint
     case invalidToken
     case emptyText
+    case invalidWakeAudioIndex
 }
 
 enum VoiceAPIRequestBuilder {
-    static func endpointURL(origin: LoopbackOrigin, path: String) -> URL? {
+    static func endpointURL(
+        origin: LoopbackOrigin,
+        path: String,
+        queryItems: [URLQueryItem]? = nil
+    ) -> URL? {
         var components = URLComponents()
         components.scheme = "http"
         components.host = origin.host
         components.port = origin.port
         components.path = path
+        if let queryItems, !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
         guard let url = components.url, origin.allowsNavigation(to: url) else {
             return nil
         }
@@ -482,6 +545,98 @@ enum VoiceAPIRequestBuilder {
             timeout: 35,
             body: JSONEncoder().encode(sanitized)
         )
+    }
+
+    static func buildTtsRequest(
+        origin: LoopbackOrigin,
+        text: String,
+        voice: VoiceTtsVoice? = nil,
+        token: String
+    ) throws -> URLRequest {
+        let cleaned = VoiceTextCleaner.clean(text, maxLength: 600)
+        guard !cleaned.isEmpty else {
+            throw VoiceAPIError.emptyText
+        }
+        let payload = VoiceTtsRequest(text: cleaned, voice: voice)
+        var request = try makePostRequest(
+            origin: origin,
+            path: "/api/v1/voice/tts",
+            token: token,
+            timeout: 7.5,
+            body: JSONEncoder().encode(payload)
+        )
+        request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    static func buildWakeAudioRequest(
+        origin: LoopbackOrigin,
+        index: Int,
+        voice: VoiceTtsVoice? = nil
+    ) throws -> URLRequest {
+        guard (0...2).contains(index) else {
+            throw VoiceAPIError.invalidWakeAudioIndex
+        }
+        var queryItems = [URLQueryItem(name: "index", value: String(index))]
+        if let voice {
+            queryItems.append(URLQueryItem(name: "voice", value: voice.rawValue))
+        }
+        return try makeGetRequest(
+            origin: origin,
+            path: "/api/v1/voice/wake-audio",
+            queryItems: queryItems,
+            timeout: 5,
+            accept: "audio/mpeg"
+        )
+    }
+
+    static func buildVoiceSettingsRequest(
+        origin: LoopbackOrigin,
+        voice: VoiceTtsVoice,
+        token: String
+    ) throws -> URLRequest {
+        let payload = VoiceSettingsUpdateRequest(ttsVoice: voice)
+        return try makePostRequest(
+            origin: origin,
+            path: "/api/v1/voice/settings",
+            token: token,
+            timeout: 5,
+            body: JSONEncoder().encode(payload)
+        )
+    }
+
+    static func buildVoiceSnapshotRequest(
+        origin: LoopbackOrigin
+    ) throws -> URLRequest {
+        try makeGetRequest(
+            origin: origin,
+            path: "/api/v1/voice",
+            queryItems: nil,
+            timeout: 5,
+            accept: "application/json"
+        )
+    }
+
+    private static func makeGetRequest(
+        origin: LoopbackOrigin,
+        path: String,
+        queryItems: [URLQueryItem]?,
+        timeout: TimeInterval,
+        accept: String
+    ) throws -> URLRequest {
+        guard let url = endpointURL(origin: origin, path: path, queryItems: queryItems) else {
+            throw VoiceAPIError.invalidEndpoint
+        }
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: timeout
+        )
+        request.httpMethod = "GET"
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        // Explicitly ensure no Origin header is sent by native desk-shell.
+        request.setValue(nil, forHTTPHeaderField: "Origin")
+        return request
     }
 
     private static func makePostRequest(

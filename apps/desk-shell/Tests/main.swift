@@ -139,6 +139,9 @@ expect(
     VoiceWakeMatcher.defaultWakeWords == [
         "你好小桌", "小桌小桌", "嘿小桌",
         "你好小卓", "小卓小卓", "嘿小卓",
+        "你好小周", "小周小周", "嘿小周",
+        "你好小酌", "小酌小酌",
+        "你好小洲", "小洲小洲",
         "你好小猪", "小猪小猪", "嘿小猪",
         "你好小左", "小左小左",
         "你好小作", "小作小作",
@@ -422,5 +425,191 @@ expect(!VoiceTextCleaner.isNoiseFragment("开灯"), "two-char command is not noi
 expect(VoiceTextCleaner.isDismissalPhrase("再见"), "dismissal phrase ends follow-up window")
 expect(VoiceTextCleaner.isDismissalPhrase("好了没事了"), "没事了 ends follow-up window")
 expect(!VoiceTextCleaner.isDismissalPhrase("今天上海天气怎么样"), "normal question keeps follow-up window")
+
+// 7. V1.1-06 homophone wake words (小周/小酌/小洲), VoiceTtsVoice, and Edge TTS/wake-audio request builders
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小周") == VoiceWakeMatch(matchedWord: "你好小周", remainder: ""),
+    "matches homophone wake word 你好小周"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "小周小周，今天天气怎么样") == VoiceWakeMatch(matchedWord: "小周小周", remainder: "今天天气怎么样"),
+    "matches homophone wake word 小周小周 with remainder"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "嘿小周，帮我看下状态") == VoiceWakeMatch(matchedWord: "嘿小周", remainder: "帮我看下状态"),
+    "matches homophone wake word 嘿小周 with remainder"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小酌，查一下任务") == VoiceWakeMatch(matchedWord: "你好小酌", remainder: "查一下任务"),
+    "matches homophone wake word 你好小酌"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "小酌小酌") == VoiceWakeMatch(matchedWord: "小酌小酌", remainder: ""),
+    "matches homophone wake word 小酌小酌"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小洲，现在几点了") == VoiceWakeMatch(matchedWord: "你好小洲", remainder: "现在几点了"),
+    "matches homophone wake word 你好小洲"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "小洲小洲") == VoiceWakeMatch(matchedWord: "小洲小洲", remainder: ""),
+    "matches homophone wake word 小洲小洲"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小桌，小周今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
+    "strips repeated homophone prefix 小周 from remainder"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小桌，小周小周，今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
+    "strips repeated homophone prefix 小周小周 from remainder"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小桌，小酌今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
+    "strips repeated homophone prefix 小酌 from remainder"
+)
+expect(
+    VoiceWakeMatcher.match(transcript: "你好小桌，小洲今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
+    "strips repeated homophone prefix 小洲 from remainder"
+)
+expect(VoiceTextCleaner.isNoiseFragment("周"), "single char 周 is treated as noise fragment")
+expect(VoiceTextCleaner.isNoiseFragment("酌"), "single char 酌 is treated as noise fragment")
+expect(VoiceTextCleaner.isNoiseFragment("洲"), "single char 洲 is treated as noise fragment")
+
+expect(VoiceTtsVoice.allCases == [.xiaoxiao, .yunxi], "VoiceTtsVoice lists xiaoxiao then yunxi")
+expect(VoiceTtsVoice.xiaoxiao.rawValue == "zh-CN-XiaoxiaoNeural", "xiaoxiao rawValue matches Edge Neural voice ID")
+expect(VoiceTtsVoice.xiaoxiao.displayName == "晓晓（自然女声）", "xiaoxiao displayName matches spec")
+expect(VoiceTtsVoice.yunxi.rawValue == "zh-CN-YunxiNeural", "yunxi rawValue matches Edge Neural voice ID")
+expect(VoiceTtsVoice.yunxi.displayName == "云希（温暖男声）", "yunxi displayName matches spec")
+
+let snapshotWithYunxi = try JSONDecoder().decode(
+    VoiceSnapshotSummary.self,
+    from: Data(#"{"state":"idle","ttsVoice":"zh-CN-YunxiNeural","memoryCount":3}"#.utf8)
+)
+expect(snapshotWithYunxi.ttsVoice == .yunxi, "decodes ttsVoice from VoiceSnapshot JSON")
+let snapshotWithUnknownVoice = try JSONDecoder().decode(
+    VoiceSnapshotSummary.self,
+    from: Data(#"{"state":"idle","ttsVoice":"zh-CN-UnknownNeural"}"#.utf8)
+)
+expect(snapshotWithUnknownVoice.ttsVoice == nil, "ignores unknown ttsVoice without failing decode")
+
+let ttsReq = try VoiceAPIRequestBuilder.buildTtsRequest(
+    origin: defaults.origin,
+    text: "  你好，今天天气晴朗\n  ",
+    voice: .yunxi,
+    token: validHexToken
+)
+expect(ttsReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/tts", "builds loopback TTS URL")
+expect(ttsReq.httpMethod == "POST", "uses POST for TTS request")
+expect(ttsReq.timeoutInterval == 7.5, "sets 7.5s timeout for TTS request")
+expect(ttsReq.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)", "sets Bearer token on TTS request")
+expect(ttsReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header on TTS request")
+expect(ttsReq.value(forHTTPHeaderField: "Accept") == "audio/mpeg", "sets audio/mpeg Accept on TTS request")
+let ttsBody = try JSONSerialization.jsonObject(with: ttsReq.httpBody ?? Data()) as? [String: Any]
+expect(ttsBody?["text"] as? String == "你好，今天天气晴朗", "cleans TTS text payload")
+expect(ttsBody?["voice"] as? String == "zh-CN-YunxiNeural", "encodes explicit voice in TTS payload")
+
+let ttsDefaultVoiceReq = try VoiceAPIRequestBuilder.buildTtsRequest(
+    origin: envConfig.origin,
+    text: "测试默认音色",
+    voice: nil,
+    token: validHexToken
+)
+expect(ttsDefaultVoiceReq.url?.absoluteString == "http://localhost:4171/api/v1/voice/tts", "uses configured loopback origin for TTS")
+let ttsDefaultBody = try JSONSerialization.jsonObject(with: ttsDefaultVoiceReq.httpBody ?? Data()) as? [String: Any]
+expect(ttsDefaultBody?["voice"] == nil, "omits voice field when nil in TTS payload")
+
+var rejectedEmptyTts = false
+do {
+    _ = try VoiceAPIRequestBuilder.buildTtsRequest(
+        origin: defaults.origin,
+        text: "   \n\t ",
+        voice: .xiaoxiao,
+        token: validHexToken
+    )
+} catch VoiceAPIError.emptyText {
+    rejectedEmptyTts = true
+}
+expect(rejectedEmptyTts, "rejects empty text in buildTtsRequest")
+
+var rejectedBadTtsToken = false
+do {
+    _ = try VoiceAPIRequestBuilder.buildTtsRequest(
+        origin: defaults.origin,
+        text: "你好",
+        voice: .xiaoxiao,
+        token: "invalid-token"
+    )
+} catch VoiceAPIError.invalidToken {
+    rejectedBadTtsToken = true
+}
+expect(rejectedBadTtsToken, "rejects invalid token in buildTtsRequest")
+
+let wakeAudioReqWithVoice = try VoiceAPIRequestBuilder.buildWakeAudioRequest(
+    origin: defaults.origin,
+    index: 2,
+    voice: .yunxi
+)
+expect(
+    wakeAudioReqWithVoice.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/wake-audio?index=2&voice=zh-CN-YunxiNeural",
+    "builds loopback wake-audio URL with index and voice"
+)
+expect(wakeAudioReqWithVoice.httpMethod == "GET", "uses GET for wake-audio request")
+expect(wakeAudioReqWithVoice.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header on wake-audio request")
+expect(wakeAudioReqWithVoice.value(forHTTPHeaderField: "Authorization") == nil, "omits Authorization on GET wake-audio request")
+
+let wakeAudioReqNoVoice = try VoiceAPIRequestBuilder.buildWakeAudioRequest(
+    origin: envConfig.origin,
+    index: 0,
+    voice: nil
+)
+expect(
+    wakeAudioReqNoVoice.url?.absoluteString == "http://localhost:4171/api/v1/voice/wake-audio?index=0",
+    "builds loopback wake-audio URL without voice query when nil"
+)
+
+for badIndex in [-1, 3] {
+    var rejectedWakeIndex = false
+    do {
+        _ = try VoiceAPIRequestBuilder.buildWakeAudioRequest(
+            origin: defaults.origin,
+            index: badIndex,
+            voice: .xiaoxiao
+        )
+    } catch VoiceAPIError.invalidWakeAudioIndex {
+        rejectedWakeIndex = true
+    }
+    expect(rejectedWakeIndex, "rejects out-of-range wake-audio index \(badIndex)")
+}
+
+let settingsReq = try VoiceAPIRequestBuilder.buildVoiceSettingsRequest(
+    origin: defaults.origin,
+    voice: .yunxi,
+    token: validHexToken
+)
+expect(settingsReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/settings", "builds loopback voice settings URL")
+expect(settingsReq.httpMethod == "POST", "uses POST for voice settings request")
+expect(settingsReq.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)", "sets Bearer token on voice settings request")
+expect(settingsReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header on voice settings request")
+let settingsBody = try JSONSerialization.jsonObject(with: settingsReq.httpBody ?? Data()) as? [String: Any]
+expect(settingsBody?["ttsVoice"] as? String == "zh-CN-YunxiNeural", "encodes ttsVoice in settings payload")
+
+var rejectedBadSettingsToken = false
+do {
+    _ = try VoiceAPIRequestBuilder.buildVoiceSettingsRequest(
+        origin: defaults.origin,
+        voice: .xiaoxiao,
+        token: "short"
+    )
+} catch VoiceAPIError.invalidToken {
+    rejectedBadSettingsToken = true
+}
+expect(rejectedBadSettingsToken, "rejects invalid token in buildVoiceSettingsRequest")
+
+let snapshotReq = try VoiceAPIRequestBuilder.buildVoiceSnapshotRequest(origin: defaults.origin)
+expect(snapshotReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice", "builds loopback voice snapshot URL")
+expect(snapshotReq.httpMethod == "GET", "uses GET for voice snapshot request")
+expect(snapshotReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header on voice snapshot request")
+expect(snapshotReq.value(forHTTPHeaderField: "Authorization") == nil, "omits Authorization on GET voice snapshot request")
+expect(VoiceEndpointTimings.postWakeAckEchoGuardMilliseconds == 250, "uses 250ms echo guard after wake ack")
 
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")

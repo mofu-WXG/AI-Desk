@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let voiceTalkItem = NSMenuItem()
     private let voiceStopSpeakingItem = NSMenuItem()
     private let voiceWakeToggleItem = NSMenuItem()
+    private var voiceTtsItems: [(voice: VoiceTtsVoice, item: NSMenuItem)] = []
     private let voicePermissionSeparator = NSMenuItem.separator()
     private let voiceRequestPermissionItem = NSMenuItem()
     private let voiceOpenPrivacyItem = NSMenuItem()
@@ -313,6 +314,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceMenu.addItem(voiceTalkItem)
         voiceMenu.addItem(voiceStopSpeakingItem)
         voiceMenu.addItem(voiceWakeToggleItem)
+        voiceMenu.addItem(.separator())
+        for ttsVoice in VoiceTtsVoice.allCases {
+            let item = menuItem("音色：\(ttsVoice.displayName)", action: #selector(selectVoiceTts(_:)))
+            item.representedObject = ttsVoice
+            voiceTtsItems.append((ttsVoice, item))
+            voiceMenu.addItem(item)
+        }
         voiceMenu.addItem(voicePermissionSeparator)
         voiceMenu.addItem(voiceRequestPermissionItem)
         voiceMenu.addItem(voiceOpenPrivacyItem)
@@ -396,6 +404,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceStopSpeakingItem.isEnabled = voice.state == .speaking
         voiceWakeToggleItem.title = "免手语音唤醒（\(voice.primaryWakeWord)）"
         voiceWakeToggleItem.state = voice.wakeWordEnabled ? .on : .off
+        for entry in voiceTtsItems {
+            entry.item.state = voice.currentTtsVoice == entry.voice ? .on : .off
+        }
 
         let needsRequest = voice.needsPermissionRequest
         let needsPrivacy = voice.needsPrivacySettings || needsRequest
@@ -478,6 +489,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func toggleVoiceWakeWord() {
         voice.toggleWakeWordEnabled()
+        refreshVoiceMenu()
+    }
+
+    @objc private func selectVoiceTts(_ item: NSMenuItem) {
+        guard let ttsVoice = item.representedObject as? VoiceTtsVoice else { return }
+        voice.selectTtsVoice(ttsVoice)
         refreshVoiceMenu()
     }
 
