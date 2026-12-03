@@ -412,7 +412,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceDismissReminderItem.isHidden = reminder == nil
         voiceDismissReminderItem.isEnabled = reminder != nil
         if let reminder {
-            voiceDismissReminderItem.title = "⏰ 停止响铃：\(reminder.label) (第 \(reminder.ringCount)/\(reminder.maxRepeats) 次)"
+            let safeLabel = VoiceTextCleaner.clean(reminder.label, maxLength: 40)
+            voiceDismissReminderItem.title = "⏰ 停止响铃：\(safeLabel) (第 \(reminder.ringCount)/\(reminder.maxRepeats) 次)"
         }
         voiceStatusItem.title = voice.statusMenuTitle
         voiceTalkItem.isEnabled = voice.state != .thinking

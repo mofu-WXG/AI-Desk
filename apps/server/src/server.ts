@@ -787,19 +787,23 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       return result;
     });
 
-    routes.post<{ Params: { id: string } }>(`${voiceRemindersPath}/:id/ack`, {
+    routes.post<{ Params: { id: string }; Body: { reason?: unknown } | undefined }>(`${voiceRemindersPath}/:id/ack`, {
       onRequest: guardVoiceReminderWrite,
     }, (request, reply) => {
       const { id } = request.params;
+      const reason = typeof request.body?.reason === "string" ? request.body.reason : "console_ack";
       const wasRinging = store.getVoiceReminderById(id)?.status === "ringing";
-      const record = store.acknowledgeVoiceReminder(id, "console_ack");
+      const record = store.acknowledgeVoiceReminder(id, reason);
       if (!record) return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
       if (wasRinging && record.status === "acknowledged") voiceEngine.syncMetadata(true);
       return { ok: true, record };
     });
 
-    routes.post(`${voiceRemindersPath}/ack-all`, { onRequest: guardVoiceReminderWrite }, () => {
-      const count = store.acknowledgeAllRingingReminders("console_ack").length;
+    routes.post<{ Body: { reason?: unknown } | undefined }>(`${voiceRemindersPath}/ack-all`, {
+      onRequest: guardVoiceReminderWrite,
+    }, (request) => {
+      const reason = typeof request.body?.reason === "string" ? request.body.reason : "console_ack";
+      const count = store.acknowledgeAllRingingReminders(reason).length;
       if (count > 0) voiceEngine.syncMetadata(true);
       return { ok: true, count };
     });

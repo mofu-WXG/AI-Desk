@@ -1628,16 +1628,17 @@ test("voice reminder summaries and records are validated in snapshots and stream
   for (const invalid of [-1, 1.5, 51, NaN, Infinity, "2", null]) {
     assert.equal(isVoiceSnapshot({ ...voice, activeRemindersCount: invalid }), false);
   }
+  assert.equal(isVoiceReminderSummary({ ...ringingVoiceReminder, label: "响".repeat(81) }), true);
+  assert.equal(isVoiceReminderSummary({ ...ringingVoiceReminder, nextRingAt: null }), true);
   for (const invalid of [
     {},
     { ...ringingVoiceReminder, kind: "timer" },
     { ...ringingVoiceReminder, label: " " },
-    { ...ringingVoiceReminder, label: "响".repeat(81) },
     { ...ringingVoiceReminder, status: "unknown" },
     { ...ringingVoiceReminder, fireAt: "tomorrow" },
     { ...ringingVoiceReminder, fireAt: "2026-02-30T10:00:00Z" },
     { ...ringingVoiceReminder, nextRingAt: undefined },
-    { ...ringingVoiceReminder, nextRingAt: null },
+    { ...ringingVoiceReminder, nextRingAt: "not-a-timestamp" },
     { ...ringingVoiceReminder, ringCount: 11 },
     { ...ringingVoiceReminder, ringCount: -1 },
     { ...ringingVoiceReminder, ringCount: 0 },

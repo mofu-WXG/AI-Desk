@@ -163,6 +163,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private var rolloverTask: Task<Void, Never>?
     private var pendingWakeAckTask: Task<Void, Never>?
+    private var pendingReminderShortAckTask: Task<Void, Never>?
     private var silenceEndpointTask: Task<Void, Never>?
     private var noSpeechTimeoutTask: Task<Void, Never>?
     private var maxListeningTask: Task<Void, Never>?
@@ -332,13 +333,25 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             return
         }
         if needsPrivacySettings {
-            enterStandby(reportImmediately: true)
-            NSSound.beep()
+            if state == .speaking {
+                NSSound.beep()
+                onStateChanged?()
+                scheduleStateReport(immediate: true)
+            } else {
+                enterStandby(reportImmediately: true)
+                NSSound.beep()
+            }
             return
         }
         guard isRecognizerAvailable else {
-            enterStandby(reportImmediately: true)
-            NSSound.beep()
+            if state == .speaking {
+                NSSound.beep()
+                onStateChanged?()
+                scheduleStateReport(immediate: true)
+            } else {
+                enterStandby(reportImmediately: true)
+                NSSound.beep()
+            }
             return
         }
         if state == .thinking || state == .listening {
@@ -363,16 +376,19 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     func stopSpeaking() {
-        guard !isShutDown else { return }
-        let wasSpeakingReminder = speakingReminderID != nil
-        dismissActiveReminders(reason: "menu")
-        guard state == .speaking, !wasSpeakingReminder else { return }
+        guard !isShutDown, state == .speaking else { return }
+        if speakingReminderID != nil {
+            dismissActiveReminders(reason: "menu", playConfirmSound: true)
+            return
+        }
         interruptSpeechWithoutResume()
         schedulePostSpeechResume(generation: speechGeneration)
     }
 
     func dismissActiveReminders(reason: String, playConfirmSound: Bool = true) {
         guard !isShutDown, hasRingingReminder else { return }
+        pendingReminderShortAckTask?.cancel()
+        pendingReminderShortAckTask = nil
         let previousRounds = reminderDeduplicator
         activeRingingReminders.removeAll()
         reminderDeduplicator.reset()
@@ -543,6 +559,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         rolloverTask = nil
         pendingWakeAckTask?.cancel()
         pendingWakeAckTask = nil
+        pendingReminderShortAckTask?.cancel()
+        pendingReminderShortAckTask = nil
         restartRetryTask?.cancel()
         restartRetryTask = nil
 
@@ -591,6 +609,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         rolloverTask = nil
         pendingWakeAckTask?.cancel()
         pendingWakeAckTask = nil
+        pendingReminderShortAckTask?.cancel()
+        pendingReminderShortAckTask = nil
         restartRetryTask?.cancel()
         restartRetryTask = nil
         postSpeechResumeTask?.cancel()
@@ -1130,6 +1150,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         rolloverTask = nil
         pendingWakeAckTask?.cancel()
         pendingWakeAckTask = nil
+        pendingReminderShortAckTask?.cancel()
+        pendingReminderShortAckTask = nil
         silenceEndpointTask?.cancel()
         silenceEndpointTask = nil
         noSpeechTimeoutTask?.cancel()
@@ -1175,6 +1197,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         case .idle:
             let match = VoiceWakeMatcher.match(transcript: transcript, wakeWords: wakeWords)
             if let match, !match.remainder.isEmpty {
+                pendingReminderShortAckTask?.cancel()
+                pendingReminderShortAckTask = nil
+                pendingWakeAckTask?.cancel()
+                pendingWakeAckTask = nil
                 if hasRingingReminder {
                     dismissActiveReminders(reason: "wake_word", playConfirmSound: false)
                 }
@@ -1183,10 +1209,30 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 return
             }
 
-            if hasRingingReminder,
-               VoiceReminderAckMatcher.isAcknowledge(transcript: transcript) || (match != nil && isFinal) {
-                dismissActiveReminders(reason: "voice_ack")
-                return
+            if hasRingingReminder {
+                let ackMatch = VoiceReminderAckMatcher.match(transcript: transcript)
+                if ackMatch == .strong || (ackMatch == .short && isFinal) || (match != nil && isFinal) {
+                    pendingReminderShortAckTask?.cancel()
+                    pendingReminderShortAckTask = nil
+                    pendingWakeAckTask?.cancel()
+                    pendingWakeAckTask = nil
+                    dismissActiveReminders(reason: match != nil ? "wake_word" : "voice_ack")
+                    return
+                }
+                if ackMatch == .short {
+                    if pendingReminderShortAckTask == nil {
+                        pendingReminderShortAckTask = Task { [weak self] in
+                            try? await Task.sleep(for: .milliseconds(280))
+                            guard !Task.isCancelled, let self, !self.isShutDown else { return }
+                            self.pendingReminderShortAckTask = nil
+                            guard self.state == .idle, self.recognitionGeneration == generation, self.hasRingingReminder else { return }
+                            self.dismissActiveReminders(reason: "voice_ack")
+                        }
+                    }
+                    return
+                }
+                pendingReminderShortAckTask?.cancel()
+                pendingReminderShortAckTask = nil
             }
 
             if match != nil {
@@ -1198,7 +1244,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                         self.pendingWakeAckTask = nil
                         guard self.state == .idle, self.recognitionGeneration == generation else { return }
                         if self.hasRingingReminder {
-                            self.dismissActiveReminders(reason: "voice_ack")
+                            self.dismissActiveReminders(reason: "wake_word")
                         } else {
                             self.beginWakeAckPlayback()
                         }
@@ -1456,12 +1502,14 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             return
         }
 
-        guard let item = primaryRingingReminder else { return }
+        guard !activeRingingReminders.isEmpty else { return }
         switch state {
         case .listening, .thinking, .speaking:
             return
         case .idle, .muted, .unavailable:
-            guard reminderDeduplicator.shouldPlay(id: item.id, ringCount: item.ringCount) else { return }
+            guard let item = activeRingingReminders.first(where: {
+                reminderDeduplicator.shouldPlay(id: $0.id, ringCount: $0.ringCount)
+            }) else { return }
             beginSpeaking(VoiceReminderSpeech.speechText(for: item), reminderID: item.id)
         }
     }

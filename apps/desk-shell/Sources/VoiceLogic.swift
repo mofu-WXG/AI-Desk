@@ -92,29 +92,46 @@ enum VoiceReminderSpeech {
     }
 }
 
+enum VoiceReminderAckMatch: Equatable, Sendable {
+    case none
+    case strong
+    case short
+}
+
 enum VoiceReminderAckMatcher {
     private static let phrases = [
         "知道了", "我知道了", "好的", "好吧", "好滴", "收到", "停下", "停止", "别响了", "别叫了",
         "不要响了", "关掉", "关闭", "取消", "闭嘴", "我醒了", "醒了", "起来了", "行了", "嗯嗯",
     ]
-    private static let shortReplies = ["停", "好", "嗯", "行"]
+    private static let exactShortReplies: Set<String> = [
+        "停", "停一下", "停一停", "好", "好呀", "好啊", "好哦", "好嘞", "嗯", "嗯啊", "行", "行呀", "行啊", "行吧",
+    ]
     private static let separators = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
 
-    static func isAcknowledge(transcript: String) -> Bool {
+    static func match(transcript: String) -> VoiceReminderAckMatch {
         let lowercase = transcript.lowercased()
         let cleaned = lowercase.components(separatedBy: separators).joined()
+        guard !cleaned.isEmpty else { return .none }
         if phrases.contains(where: { cleaned.contains($0) }) {
-            return true
+            return .strong
         }
         // Keep English word boundaries while allowing punctuation between "got" and "it".
         if lowercase.range(of: #"(?<![\p{Latin}\p{N}_])(?:okay|stop|dismiss|got[\p{P}\s]+it)(?![\p{Latin}\p{N}_])"#,
                            options: .regularExpression) != nil {
-            return true
+            return .strong
         }
-        return cleaned.count <= 3 && (
-            shortReplies.contains(where: { cleaned.contains($0) }) ||
-            lowercase.range(of: #"(?<![\p{Latin}\p{N}_])ok(?![\p{Latin}\p{N}_])"#, options: .regularExpression) != nil
-        )
+        if exactShortReplies.contains(cleaned) {
+            return .short
+        }
+        if cleaned == "ok" &&
+            lowercase.range(of: #"(?<![\p{Latin}\p{N}_])ok(?![\p{Latin}\p{N}_])"#, options: .regularExpression) != nil {
+            return .short
+        }
+        return .none
+    }
+
+    static func isAcknowledge(transcript: String) -> Bool {
+        match(transcript: transcript) != .none
     }
 }
 

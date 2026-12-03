@@ -193,10 +193,14 @@ if [[ -d "$app_bundle" ]]; then
   if signing_output="$(codesign -dr - "$app_bundle" 2>&1)"; then
     requirement="$(printf '%s\n' "$signing_output" | sed -n 's/^\(# \)\{0,1\}designated => //p')"
   fi
-  if [[ "$requirement" == *cdhash* ]]; then
-    warn "AI Desk.app 当前为临时签名，建议运行 ./apps/desk-shell/setup-signing.sh 固定签名"
-  elif [[ -n "$requirement" ]] && codesign --verify --strict "$app_bundle" >/dev/null 2>&1; then
-    pass "AI Desk.app 已启用持久化代码签名（升级不重置麦克风权限）"
+  if codesign --verify --strict "$app_bundle" >/dev/null 2>&1; then
+    if [[ "$requirement" == *cdhash* ]]; then
+      warn "AI Desk.app 当前为临时签名，建议运行 ./apps/desk-shell/setup-signing.sh 固定签名"
+    elif [[ -n "$requirement" ]]; then
+      pass "AI Desk.app 已启用持久化代码签名（升级不重置麦克风权限）"
+    else
+      warn "无法验证 AI Desk.app 代码签名，建议重新构建后再次自检"
+    fi
   else
     warn "无法验证 AI Desk.app 代码签名，建议重新构建后再次自检"
   fi

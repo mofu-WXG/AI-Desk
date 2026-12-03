@@ -11,7 +11,7 @@ bundle="$staging/AI Desk.app"
 
 mkdir -p "$bundle/Contents/"{MacOS,Resources}
 cp "$shell_dir/Info.plist" "$bundle/Contents/Info.plist"
-xcrun swiftc -swift-version 6 -O -target "$(uname -m)-apple-macosx14.0" \
+xcrun swiftc -swift-version 6 -warnings-as-errors -O -target "$(uname -m)-apple-macosx14.0" \
     -framework AppKit -framework WebKit -framework IOKit \
     -framework AVFoundation -framework Speech -framework CoreAudio \
     "$shell_dir"/Sources/*.swift -o "$bundle/Contents/MacOS/AI Desk"

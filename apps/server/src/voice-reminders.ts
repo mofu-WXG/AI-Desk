@@ -47,7 +47,7 @@ type LocalReminderCommand = {
 };
 
 const relativeTime = /^(半(?:\s*个)?|[0-9零〇一二两三四五六七八九十百]+(?:\s*个)?半?)\s*(秒钟?|分钟?|小时|钟头|天)\s*(?:以)?后[\s，,]*(.+)$/;
-const absoluteTime = /^(?:(明天|今天|明|今)\s*)?(?:(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|早|晚)\s*)?([0-9零〇一二两三四五六七八九十]+)\s*(?:[点时]\s*(?:(半)|([0-9零〇一二两三四五六七八九十]+)\s*分?)?|[:：]\s*([0-9]{2}))[\s，,]*(.+)$/;
+const absoluteTime = /^(?:(后天|明天|今天|明|今)\s*)?(?:(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|早|晚)\s*)?([0-9零〇一二两三四五六七八九十]+)\s*(?:[点时]\s*(?:(半)|([0-9零〇一二两三四五六七八九十]+)\s*分?)?|[:：]\s*([0-9]{2}))[\s，,]*(.+)$/;
 const unitSeconds: Readonly<Record<string, number>> = {
   秒: 1, 秒钟: 1, 分: 60, 分钟: 60, 小时: 3_600, 钟头: 3_600, 天: 86_400,
 };
@@ -114,8 +114,12 @@ export function parseLocalReminder(text: string, nowMs: number): LocalReminderCo
   if (/^(?:中午|下午|傍晚|晚上|晚)$/.test(period ?? "") && hour < 12) hour += 12;
   if (period === "凌晨" && hour === 12) hour = 0;
   const local = new Date(nowMs + beijingOffsetMs);
-  if (day?.startsWith("明")) local.setUTCDate(local.getUTCDate() + 1);
+  if (day === "后天") local.setUTCDate(local.getUTCDate() + 2);
+  else if (day?.startsWith("明")) local.setUTCDate(local.getUTCDate() + 1);
   local.setUTCHours(hour, minute, 0, 0);
+  if (!day && local.getTime() - beijingOffsetMs <= nowMs) {
+    local.setUTCDate(local.getUTCDate() + 1);
+  }
   return { tool: "set_reminder", args: { ...action, fireAt: new Date(local.getTime() - beijingOffsetMs).toISOString() } };
 }
 

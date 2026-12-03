@@ -428,7 +428,7 @@ export function ConsoleVoiceSection({
         </div>
       </div>
 
-      <ConsoleVoiceReminders voice={voice} adminToken={adminToken} nowMs={nowMs} />
+      <ConsoleVoiceReminders voice={voice} adminToken={adminToken} nowMs={nowMs} onTurnComplete={onTurnComplete} />
 
       {/* Hardware, Permissions & LLM Status Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

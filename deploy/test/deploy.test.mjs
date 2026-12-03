@@ -434,11 +434,11 @@ esac
   assert.equal(existsSync(invocationLog), false);
   mkdirSync(bundle, { recursive: true });
 
-  for (const [signature, expected, invokesVerify] of [
-    ["persistent", /PASS {2}AI Desk\.app 已启用持久化代码签名（升级不重置麦克风权限）/, true],
-    ["adhoc", /WARN {2}AI Desk\.app 当前为临时签名，建议运行 \.\/apps\/desk-shell\/setup-signing\.sh 固定签名/, false],
-    ["unsigned", /WARN {2}无法验证 AI Desk\.app 代码签名/, false],
-    ["tampered", /WARN {2}无法验证 AI Desk\.app 代码签名/, true],
+  for (const [signature, expected] of [
+    ["persistent", /PASS {2}AI Desk\.app 已启用持久化代码签名（升级不重置麦克风权限）/],
+    ["adhoc", /WARN {2}AI Desk\.app 当前为临时签名，建议运行 \.\/apps\/desk-shell\/setup-signing\.sh 固定签名/],
+    ["unsigned", /WARN {2}无法验证 AI Desk\.app 代码签名/],
+    ["tampered", /WARN {2}无法验证 AI Desk\.app 代码签名/],
   ]) {
     writeFileSync(invocationLog, "");
     const result = run(SELF_CHECK, args, { ...env, SIGNATURE_CASE: signature });
@@ -447,7 +447,7 @@ esac
     assert.match(output, expected);
     assert.match(output, /FAIL 0/);
     assert.doesNotMatch(output, /fixture-hash|\/fixture\/private|raw-signing-secret/);
-    assert.equal(readFileSync(invocationLog, "utf8"), invokesVerify ? "-dr\n--verify\n" : "-dr\n");
+    assert.equal(readFileSync(invocationLog, "utf8"), "-dr\n--verify\n");
   }
 });
 

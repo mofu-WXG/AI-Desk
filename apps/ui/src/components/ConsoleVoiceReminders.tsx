@@ -13,6 +13,7 @@ interface ConsoleVoiceRemindersProps {
   voice?: VoiceSnapshot;
   adminToken: string;
   nowMs: number;
+  onTurnComplete?: () => void;
 }
 
 const countdownPresets = [5, 15, 30, 60];
@@ -21,7 +22,7 @@ const maximumDelaySeconds = 30 * 86_400;
 const fieldClass = "min-w-0 rounded-lg border border-[#ccd6cd] bg-white px-2.5 py-1.5 text-sm";
 const buttonClass = "rounded-lg border border-[#ccd6cd] bg-white px-2.5 py-1.5 text-xs font-medium text-[#33483d] enabled:cursor-pointer enabled:hover:bg-[#edf2ea] disabled:opacity-50";
 
-export function ConsoleVoiceReminders({ voice, adminToken, nowMs }: ConsoleVoiceRemindersProps) {
+export function ConsoleVoiceReminders({ voice, adminToken, nowMs, onTurnComplete }: ConsoleVoiceRemindersProps) {
   const [list, setList] = useState<VoiceReminderListResponse | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -40,6 +41,8 @@ export function ConsoleVoiceReminders({ voice, adminToken, nowMs }: ConsoleVoice
   const activeCount = voice?.activeRemindersCount;
   const ringingId = voice?.ringingReminder?.id;
   const ringCount = voice?.ringingReminder?.ringCount;
+  const nextReminderId = voice?.nextReminder?.id;
+  const nextReminderFireAt = voice?.nextReminder?.fireAt;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -54,7 +57,7 @@ export function ConsoleVoiceReminders({ voice, adminToken, nowMs }: ConsoleVoice
       },
     );
     return () => controller.abort();
-  }, [activeCount, ringingId, ringCount, refresh]);
+  }, [activeCount, ringingId, ringCount, nextReminderId, nextReminderFireAt, refresh]);
 
   useEffect(() => () => mutationRef.current?.abort(), []);
 
@@ -72,6 +75,7 @@ export function ConsoleVoiceReminders({ voice, adminToken, nowMs }: ConsoleVoice
       if (controller.signal.aborted) return false;
       setFeedback({ ok: result.ok, message: result.ok ? successMessage : result.message });
       setRefresh((previous) => previous + 1);
+      if (result.ok) onTurnComplete?.();
       return result.ok;
     } catch {
       if (!controller.signal.aborted) {
@@ -124,7 +128,13 @@ export function ConsoleVoiceReminders({ voice, adminToken, nowMs }: ConsoleVoice
     .filter((record) => record.status !== "scheduled" && record.status !== "ringing")
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     .slice(0, 10);
-  const ringing = list ? list.ringing[0] : voice?.ringingReminder;
+  const listedRinging = list?.ringing[0];
+  const liveRinging = voice?.ringingReminder ?? undefined;
+  const ringing = listedRinging
+    ? (liveRinging && liveRinging.id === listedRinging.id && liveRinging.ringCount > listedRinging.ringCount
+      ? liveRinging
+      : listedRinging)
+    : liveRinging;
   const moreRinging = (list?.ringing.length ?? 0) - 1;
 
   return (

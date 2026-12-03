@@ -437,16 +437,16 @@ export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSu
   return (
     typeof obj.id === "string" && obj.id.trim().length > 0 &&
     (obj.kind === "alarm" || obj.kind === "reminder") &&
-    typeof obj.label === "string" && obj.label.trim().length > 0 && [...obj.label].length <= 80 &&
+    typeof obj.label === "string" && obj.label.trim().length > 0 &&
     isReminderTimestamp(obj.fireAt) &&
     typeof obj.status === "string" &&
     VALID_VOICE_REMINDER_STATUSES.has(obj.status as VoiceReminderStatus) &&
     isIntegerInRange(obj.repeatIntervalSec, 5, 120) &&
     isIntegerInRange(obj.maxRepeats, 1, 20) &&
     isIntegerInRange(obj.ringCount, 0, obj.maxRepeats) &&
-    (obj.status === "ringing"
-      ? obj.ringCount > 0 && isReminderTimestamp(obj.nextRingAt)
-      : obj.nextRingAt === null && (obj.status !== "scheduled" || obj.ringCount === 0))
+    (obj.nextRingAt === null || isReminderTimestamp(obj.nextRingAt)) &&
+    (obj.status !== "ringing" || obj.ringCount > 0) &&
+    (obj.status !== "scheduled" || obj.ringCount === 0)
   );
 }
 

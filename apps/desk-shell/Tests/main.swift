@@ -658,15 +658,22 @@ expect(VoiceReminderSpeech.speechText(for: reminderRoundTwo) == "第2次提醒�
 
 for transcript in [
     "知道了", "我知道了，马上来", "好 的！", "好吧", "好滴", "我收、到啦", "停下", "停止", "别响了", "别叫了",
-    "不要响了", "关掉", "关闭", "取消", "闭嘴", "我醒了", "醒了", "起来了", "行了", "嗯嗯", "嗯。", "停一下",
-    "好呀！", "行", "… OK! ", "Okay, I'm up.", "please STOP now", "Dismiss this", "GOT IT!", "Got，it", "请 stop 一下",
+    "不要响了", "关掉", "关闭", "取消", "闭嘴", "我醒了", "醒了", "起来了", "行了", "嗯嗯",
+    "Okay, I'm up.", "please STOP now", "Dismiss this", "GOT IT!", "Got，it", "请 stop 一下",
 ] {
+    expect(VoiceReminderAckMatcher.match(transcript: transcript) == .strong, "strong-acknowledges \(transcript)")
+    expect(VoiceReminderAckMatcher.isAcknowledge(transcript: transcript), "acknowledges \(transcript)")
+}
+for transcript in ["嗯。", "停一下", "好呀！", "行", "停", "好", "… OK! "] {
+    expect(VoiceReminderAckMatcher.match(transcript: transcript) == .short, "short-acknowledges \(transcript)")
     expect(VoiceReminderAckMatcher.isAcknowledge(transcript: transcript), "acknowledges \(transcript)")
 }
 for transcript in [
-    "", " ？！ ", "今天天气真好", "停在门口等我", "你最近还行吗", "嗯今天早上还下雨", "OK sure", "ok2", "_ok",
+    "", " ？！ ", "你好", "你好小", "你好呀", "不好", "不行", "停车", "银行",
+    "今天天气真好", "停在门口等我", "你最近还行吗", "嗯今天早上还下雨", "OK sure", "ok2", "_ok",
     "book", "smoke", "okapi", "stopped", "unstoppable", "nonstop", "stop2", "_stop", "dismissing", "okayish", "forgot it", "got item",
 ] {
+    expect(VoiceReminderAckMatcher.match(transcript: transcript) == .none, "ignores background or wake prefix \(transcript)")
     expect(!VoiceReminderAckMatcher.isAcknowledge(transcript: transcript), "ignores background speech \(transcript)")
 }
 
