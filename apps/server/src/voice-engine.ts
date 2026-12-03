@@ -117,6 +117,7 @@ const voiceToolDefinitions = [
         name: { type: "string", description: "设备或传感器名称，可传部分名称" },
         domain: { type: "string", enum: homeInventoryDomains },
         reading: { type: "string", enum: ["temperature", "humidity", "power", "battery"], description: "用户询问的测量类型" },
+        availability: { type: "string", enum: ["available", "unavailable"], description: "列举在线或不可用设备时使用" },
         listAreas: { type: "boolean", description: "用户询问 Home Assistant 的区域列表时传 true" },
         offset: { type: "integer", minimum: 0, description: "下一页使用工具返回的 nextOffset" },
       }, additionalProperties: false },

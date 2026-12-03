@@ -19,8 +19,8 @@ const domainTerms: Array<[HomeInventoryEntity["domain"], RegExp]> = [
   ["sensor", /^传感器$/],
 ];
 const areaQuestion = /^(?:家里|家中|智能家居|家居|homeassistant|ha)(?:有)?(?:哪些|几个)?(?:区域|房间)(?:列表|有哪些|有几个)?$/;
-const homeOverview = /^(?:家里|家中|智能家居|家居|homeassistant|ha)(?:的)?(?:设备)?(?:状态(?:怎么样|如何)?|有(?:哪些|什么)(?:设备)?(?:在线|可用)?|(?:在线|可用)设备有哪些)$/;
-const questionSuffix = /(?:状态(?:怎么样|如何)?|(?:有哪些|有什么)(?:在线|可用)?(?:设备|传感器)?(?:在线|可用)?|(?:在线|离线|可用)(?:吗|的有哪些)?|读数(?:是多少)?|是不是开着|开着吗|关着吗|开了吗|关了吗|亮不亮|亮没亮|怎么样|(?:是)?多少(?:度|瓦)?|几度)$/;
+const homeOverview = /^(?:家里|家中|智能家居|家居|homeassistant|ha)(?:的)?(?:设备)?(?:状态(?:怎么样|如何)?|有(?:哪些|什么)(?:在线|离线|可用|不可用)?(?:设备)?(?:在线|离线|可用|不可用)?|(?:在线|离线|可用|不可用)设备有哪些)$/;
+const questionSuffix = /(?:状态(?:怎么样|如何)?|(?:有哪些|有什么)(?:在线|离线|可用|不可用)?(?:设备|传感器)?(?:在线|离线|可用|不可用)?|(?:在线|离线|可用|不可用)(?:设备有哪些|吗|的有哪些)?|读数(?:是多少)?|是不是开着|开着吗|关着吗|开了吗|关了吗|亮不亮|亮没亮|怎么样|(?:是)?多少(?:度|瓦)?|几度)$/;
 const actionOrCompound = /[，,；;。！？!?]|(?:提醒|闹钟|定时|记住|忘掉|如果|然后|顺便|把.+(?:开|关|调|锁)|打开|关掉|关闭|关了(?!吗)|开启|开一下|关一下|调高|调低|调到|调成|调亮|调暗|设为|设成|设置|改成|开到|拉开|拉上|拉到|启动|停止|暂停|解锁|上锁|锁上|切到|换到|切换|锁定)/;
 const readings = ["temperature", "humidity", "power", "battery"] as const;
 const readingTerms = [/^(?:温度|室温)$/, /^湿度$/, /^功率$/, /^(?:电量|电池)$/];
@@ -30,12 +30,25 @@ function normalize(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
+function matchingAreas(areas: string[], term: string): string[] {
+  if (!term) return areas;
+  const exact = areas.filter((area) => normalize(area) === term);
+  return exact.length ? exact : areas.filter((area) => normalize(area).includes(term));
+}
+
+function listAvailability(question: string): { availability?: "available" | "unavailable" } {
+  if (!/有哪些|有什么/u.test(question)) return {};
+  if (/离线|不可用/u.test(question)) return { availability: "unavailable" };
+  if (/在线|可用/u.test(question)) return { availability: "available" };
+  return {};
+}
+
 export function matchHomeInventoryQuestion(text: string, inventory: Inventory | undefined): Record<string, unknown> | undefined {
   const question = text.trim().replace(/[。！？!?]+$/u, "").replace(/^(?:请问|帮我查一下|帮我看一下|查一下|看一下)\s*/u, "");
   if (actionOrCompound.test(question)) return;
   const normalized = normalize(question);
   if (areaQuestion.test(normalized)) return { listAreas: true };
-  if (homeOverview.test(normalized)) return {};
+  if (homeOverview.test(normalized)) return listAvailability(normalized);
   const suffix = questionSuffix.exec(normalized);
   if (!inventory || !suffix || !suffix.index) return;
   const target = normalized.slice(0, suffix.index).replace(/^家[里中]的?/u, "").replace(/的$/u, "");
@@ -52,16 +65,18 @@ export function matchHomeInventoryQuestion(text: string, inventory: Inventory | 
   const area = areaTerms.sort((a, b) => b.length - a.length)[0];
   if (!area) return;
   const subject = target.slice(area.length).replace(/^(?:里)?的?/u, "");
+  const availability = listAvailability(suffix[0]);
   if (!subject && /度$/.test(suffix[0])) return { area, reading: "temperature" };
   if (!subject && /瓦$/.test(suffix[0])) return { area, reading: "power" };
-  if (subject === "" || subject === "设备") return { area };
-  const areaEntities = inventory.entities.filter((entity) => entity.area && normalize(entity.area).includes(area));
+  if (subject === "" || subject === "设备") return { area, ...availability };
+  const matchedAreas = matchingAreas(inventory.areas, area);
+  const areaEntities = inventory.entities.filter((entity) => entity.area && matchedAreas.includes(entity.area));
   const name = entityName(areaEntities, subject);
   if (name) return { area, name, exactName: true };
   const reading = readings[readingTerms.findIndex((pattern) => pattern.test(subject))];
   if (reading) return { area, reading };
   const domain = domainTerms.find(([, pattern]) => pattern.test(subject))?.[0];
-  if (domain) return { area, domain };
+  if (domain) return { area, domain, ...availability };
 }
 
 function hasReading(entity: HomeInventoryEntity, reading: (typeof readings)[number]): boolean {
@@ -85,18 +100,20 @@ export function queryHomeInventory(inventory: Inventory | undefined, args: Recor
   const domain = homeInventoryDomains.find((value) => value === args.domain);
   const reading = readings.find((value) => value === args.reading);
   const offset = typeof args.offset === "number" && Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0;
-  const areas = inventory.areas.filter((candidate) => !area || normalize(candidate).includes(area));
+  const availability = args.availability === "available" || args.availability === "unavailable" ? args.availability : undefined;
+  const areas = matchingAreas(inventory.areas, area);
   const matches = inventory.entities.filter((entity) => (!area || (entity.area !== null && areas.includes(entity.area)))
     && (entityId ? entity.entityId === entityId : !name || (exactName ? normalize(entity.alias) === name
       : normalize(entity.alias).includes(name) || normalize(entity.entityId).includes(name)))
-    && (!domain || entity.domain === domain) && (!reading || hasReading(entity, reading)));
+    && (!domain || entity.domain === domain) && (!reading || hasReading(entity, reading))
+    && (!availability || entity.available === (availability === "available")));
   const results = matches.slice(offset, offset + 20).map(({ alias, area, domain, available, state, measurements }) => ({
     alias, area, domain, available, state, measurements,
   }));
   return {
     areas: areas.slice(0, 100), areaCount: areas.length, listAreas: args.listAreas === true,
     total: matches.length, online: matches.filter(({ available }) => available).length,
-    filtered: Boolean(area || name || domain || reading), results,
+    filtered: Boolean(area || name || domain || reading || availability), results,
     nextOffset: offset + results.length < matches.length ? offset + results.length : null,
   };
 }

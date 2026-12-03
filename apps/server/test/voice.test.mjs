@@ -491,7 +491,18 @@ test("local home shortcuts accept exact status questions and preserve other inte
   deepEqual(unassigned, { name: "客厅温度计", exactName: true });
   equal(queryHomeInventory(inventory, unassigned).results[0].area, null);
   deepEqual(matchHomeInventoryQuestion("客厅灯开了吗？", inventory), { area: "客厅", domain: "light" });
-  deepEqual(matchHomeInventoryQuestion("客厅有哪些设备在线？", inventory), { area: "客厅" });
+  deepEqual(matchHomeInventoryQuestion("客厅有哪些设备在线？", inventory), { area: "客厅", availability: "available" });
+  const areaInventory = {
+    areas: ["客厅", "另一处 客厅"],
+    entities: [
+      { ...inventory.entities[0], available: false },
+      { ...inventory.entities[0], entityId: "light.living", alias: "客厅主灯", available: true },
+      { ...inventory.entities[0], entityId: "light.other_living", area: "另一处 客厅", available: true },
+    ],
+  };
+  const online = queryHomeInventory(areaInventory, matchHomeInventoryQuestion("客厅有哪些设备在线？", areaInventory));
+  equal(online.total, 1);
+  equal(online.results[0].alias, "客厅主灯");
 });
 
 test("unconfigured local fallback handles desk status, host metrics, model usage, panel switching, time, and honest chat; health satisfies self-check without degrading overall", async (t) => {
