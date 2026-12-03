@@ -18,6 +18,12 @@ import type {
   VoiceMemoryCreateRequest,
   VoiceMemoryRecord,
   VoicePermissionState,
+  VoiceReminderCreateRequest,
+  VoiceReminderListResponse,
+  VoiceReminderMutationResponse,
+  VoiceReminderRecord,
+  VoiceReminderStatus,
+  VoiceReminderSummary,
   VoiceSettingsUpdateRequest,
   VoiceSnapshot,
   VoiceToolCallRecord,
@@ -39,7 +45,12 @@ export interface ApiErrorResult {
 export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotResponse> {
   const res = await fetch("/api/v1/desk", { cache: "no-store", signal });
   if (!res.ok) throw new Error(`desk_http_${res.status}`);
-  return (await res.json()) as DeskSnapshotResponse;
+  const snapshot = (await res.json()) as DeskSnapshotResponse;
+  if (snapshot.voice !== undefined && !isVoiceSnapshot(snapshot.voice)) {
+    const { voice: _invalidVoice, ...desk } = snapshot;
+    return desk;
+  }
+  return snapshot;
 }
 
 export async function fetchEvents(
@@ -371,6 +382,13 @@ const VALID_VOICE_TTS_VOICES = new Set<VoiceTtsVoiceId>([
 ]);
 const VALID_VOICE_MEMORY_CATEGORIES = new Set<VoiceMemoryCategory>(["preference", "fact", "note"]);
 const VALID_VOICE_MEMORY_SOURCES = new Set<VoiceMemoryRecord["source"]>(["voice", "console"]);
+const VALID_VOICE_REMINDER_STATUSES = new Set<VoiceReminderStatus>([
+  "scheduled",
+  "ringing",
+  "acknowledged",
+  "expired",
+  "cancelled",
+]);
 const VALID_PANEL_COMMAND_MODES = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
 const VALID_PANEL_IDS = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
 
@@ -394,6 +412,54 @@ export function isVoiceMemoryRecord(value: unknown): value is VoiceMemoryRecord 
     obj.createdAt.trim().length > 0 &&
     typeof obj.updatedAt === "string" &&
     obj.updatedAt.trim().length > 0
+  );
+}
+
+function isIntegerInRange(value: unknown, min: number, max = Number.MAX_SAFE_INTEGER): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function isReminderTimestamp(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ||
+    !Number.isFinite(Date.parse(value))
+  ) {
+    return false;
+  }
+  const day = value.slice(0, 10);
+  return new Date(`${day}T00:00:00Z`).toISOString().startsWith(day);
+}
+
+export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSummary {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.id === "string" && obj.id.trim().length > 0 &&
+    (obj.kind === "alarm" || obj.kind === "reminder") &&
+    typeof obj.label === "string" && obj.label.trim().length > 0 && [...obj.label].length <= 80 &&
+    isReminderTimestamp(obj.fireAt) &&
+    typeof obj.status === "string" &&
+    VALID_VOICE_REMINDER_STATUSES.has(obj.status as VoiceReminderStatus) &&
+    isIntegerInRange(obj.repeatIntervalSec, 5, 120) &&
+    isIntegerInRange(obj.maxRepeats, 1, 20) &&
+    isIntegerInRange(obj.ringCount, 0, obj.maxRepeats) &&
+    (obj.status === "ringing"
+      ? obj.ringCount > 0 && isReminderTimestamp(obj.nextRingAt)
+      : obj.nextRingAt === null && (obj.status !== "scheduled" || obj.ringCount === 0))
+  );
+}
+
+export function isVoiceReminderRecord(value: unknown): value is VoiceReminderRecord {
+  if (!isVoiceReminderSummary(value)) return false;
+  const record = value as VoiceReminderSummary & Record<string, unknown>;
+  return (
+    (record.lastRingAt === null || isReminderTimestamp(record.lastRingAt)) &&
+    (record.acknowledgedAt === null || isReminderTimestamp(record.acknowledgedAt)) &&
+    isStringOrNull(record.ackReason) &&
+    (record.source === "voice" || record.source === "console") &&
+    isReminderTimestamp(record.createdAt) &&
+    isReminderTimestamp(record.updatedAt)
   );
 }
 
@@ -473,6 +539,21 @@ export function isVoiceSnapshot(value: unknown): value is VoiceSnapshot {
   ) {
     return false;
   }
+  if (obj.activeRemindersCount !== undefined && !isIntegerInRange(obj.activeRemindersCount, 0, 50)) {
+    return false;
+  }
+  if (
+    obj.nextReminder !== undefined && obj.nextReminder !== null &&
+    (!isVoiceReminderSummary(obj.nextReminder) || obj.nextReminder.status !== "scheduled")
+  ) {
+    return false;
+  }
+  if (
+    obj.ringingReminder !== undefined && obj.ringingReminder !== null &&
+    (!isVoiceReminderSummary(obj.ringingReminder) || obj.ringingReminder.status !== "ringing")
+  ) {
+    return false;
+  }
   if (obj.reason !== undefined && typeof obj.reason !== "string") return false;
   return true;
 }
@@ -511,6 +592,174 @@ function parseRetryAfterSeconds(res: Response): number | undefined {
   const retryHeader = res.headers.get("retry-after");
   const parsed = retryHeader ? Number(retryHeader) : undefined;
   return parsed !== undefined && Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+const VOICE_REMINDERS_PATH = "/api/v1/voice/reminders";
+
+type VoiceReminderError = { ok: false; message: string; reason: string };
+type VoiceReminderMutationResult =
+  | ({ ok: true } & Pick<VoiceReminderMutationResponse, "record" | "id" | "count">)
+  | VoiceReminderError;
+
+export async function fetchVoiceReminders(signal?: AbortSignal): Promise<VoiceReminderListResponse> {
+  const res = await fetch(VOICE_REMINDERS_PATH, { cache: "no-store", signal });
+  if (!res.ok) throw new Error(`voice_reminders_http_${res.status}`);
+  const json: unknown = await res.json();
+  if (typeof json !== "object" || json === null || Array.isArray(json)) {
+    throw new Error("voice_reminders_invalid_response");
+  }
+  const { reminders, ringing, scheduledCount } = json as Record<string, unknown>;
+  if (
+    !Array.isArray(reminders) || !reminders.every(isVoiceReminderRecord) ||
+    !Array.isArray(ringing) || !ringing.every(isVoiceReminderRecord) ||
+    ringing.some((record) => record.status !== "ringing") ||
+    !isIntegerInRange(scheduledCount, 0, 50)
+  ) {
+    throw new Error("voice_reminders_invalid_response");
+  }
+  return { reminders, ringing, scheduledCount };
+}
+
+function voiceReminderMutationError(res: Response, reason?: string): VoiceReminderError {
+  if (reason === "reminder_limit_reached") {
+    return { ok: false, reason, message: "待响和响铃中的提醒已达 50 条，请先清理旧提醒" };
+  }
+  if (reason === "sensitive_reminder_rejected") {
+    return { ok: false, reason, message: "提醒标题包含疑似密钥或本地路径，已被安全策略拦截" };
+  }
+  const retryAfterSec = parseRetryAfterSeconds(res);
+  let message = "提醒操作失败，请稍后重试";
+  switch (res.status) {
+    case 400:
+      message = "提醒内容或时间无效，请检查后重试";
+      break;
+    case 401:
+      message = "需要输入正确的本地管理员会话令牌";
+      break;
+    case 403:
+      message = "请求来源未通过同源校验";
+      break;
+    case 404:
+      message = "未找到该提醒，可能已被清理";
+      break;
+    case 409:
+      message = "提醒状态已变化或已达数量上限，请刷新后重试";
+      break;
+    case 429:
+      message = retryAfterSec === undefined
+        ? "操作过于频繁，请稍后再试"
+        : `操作过于频繁，请 ${retryAfterSec} 秒后再试`;
+      break;
+    case 503:
+      message = "提醒服务暂不可用，请稍后重试";
+      break;
+  }
+  return { ok: false, message, reason: reason ?? `http_${res.status}` };
+}
+
+const invalidReminderResponse: VoiceReminderError = {
+  ok: false,
+  message: "服务端返回异常响应，未确认提醒操作成功",
+  reason: "invalid_response",
+};
+
+async function mutateVoiceReminder(
+  adminToken: string,
+  path: string,
+  method: "POST" | "DELETE",
+  payload: VoiceReminderCreateRequest | { reason?: string } | undefined,
+  signal?: AbortSignal,
+): Promise<VoiceReminderMutationResult> {
+  let res: Response;
+  try {
+    res = await fetch(`${VOICE_REMINDERS_PATH}${path}`, {
+      method,
+      headers: {
+        ...(payload !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+      signal,
+    });
+  } catch {
+    signal?.throwIfAborted();
+    return {
+      ok: false,
+      message: "无法连接本机 AI Desk 服务，请检查服务状态",
+      reason: "network_error",
+    };
+  }
+
+  const json: unknown = await res.json().catch(() => null);
+  signal?.throwIfAborted();
+  const body = typeof json === "object" && json !== null && !Array.isArray(json)
+    ? (json as Record<string, unknown>)
+    : {};
+  if (!res.ok) return voiceReminderMutationError(res, extractSafeReason(body));
+  if (
+    body.ok !== true ||
+    (body.record !== undefined && !isVoiceReminderRecord(body.record)) ||
+    (body.id !== undefined && (typeof body.id !== "string" || !body.id.trim())) ||
+    (body.count !== undefined && !isIntegerInRange(body.count, 0))
+  ) {
+    return invalidReminderResponse;
+  }
+  return {
+    ok: true,
+    ...(body.record !== undefined ? { record: body.record } : {}),
+    ...(body.id !== undefined ? { id: body.id } : {}),
+    ...(body.count !== undefined ? { count: body.count } : {}),
+  };
+}
+
+export async function createVoiceReminder(
+  adminToken: string,
+  input: VoiceReminderCreateRequest,
+  signal?: AbortSignal,
+): Promise<{ ok: true; record: VoiceReminderRecord } | VoiceReminderError> {
+  const result = await mutateVoiceReminder(adminToken, "", "POST", input, signal);
+  if (!result.ok) return result;
+  return result.record ? { ok: true, record: result.record } : invalidReminderResponse;
+}
+
+function voiceReminderPath(id: string): string | null {
+  const trimmed = id.trim();
+  return trimmed && trimmed !== "." && trimmed !== ".." ? `/${encodeURIComponent(trimmed)}` : null;
+}
+
+const invalidReminderId: VoiceReminderError = {
+  ok: false,
+  message: "无效的提醒标识",
+  reason: "invalid_id",
+};
+
+export async function ackVoiceReminder(
+  adminToken: string,
+  id: string,
+  reason?: string,
+  signal?: AbortSignal,
+): Promise<VoiceReminderMutationResult> {
+  const path = voiceReminderPath(id);
+  if (!path) return invalidReminderId;
+  return mutateVoiceReminder(adminToken, `${path}/ack`, "POST", { reason }, signal);
+}
+
+export async function ackAllVoiceReminders(
+  adminToken: string,
+  reason?: string,
+  signal?: AbortSignal,
+): Promise<VoiceReminderMutationResult> {
+  return mutateVoiceReminder(adminToken, "/ack-all", "POST", { reason }, signal);
+}
+
+export async function deleteVoiceReminder(
+  adminToken: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<VoiceReminderMutationResult> {
+  const path = voiceReminderPath(id);
+  if (!path) return invalidReminderId;
+  return mutateVoiceReminder(adminToken, path, "DELETE", undefined, signal);
 }
 
 function fallbackVoiceTurnMessage(status: number, retryAfterSec?: number): string {

@@ -1,6 +1,8 @@
 import {
   Activity,
   AlertTriangle,
+  Bell,
+  BellRing,
   CheckCircle2,
   Folder,
   Mic,
@@ -24,6 +26,7 @@ import {
 import { hasModelMetadata } from "../lib/model-brand";
 import { useDeskStream } from "../lib/useDeskStream";
 import {
+  formatReminderTime,
   resolveDeskVoiceCapsule,
   resolveDeskVoiceSubtitle,
   type VoiceTone,
@@ -179,7 +182,9 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
 
   const voiceCapsule = resolveDeskVoiceCapsule(snapshot?.voice, connected);
   const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
-  const voiceSubtitle = resolveDeskVoiceSubtitle(snapshot?.voice, connected);
+  const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
+  const nextReminder = connected && !ringingReminder ? snapshot?.voice?.nextReminder : null;
+  const voiceSubtitle = ringingReminder ? null : resolveDeskVoiceSubtitle(snapshot?.voice, connected);
 
   const voiceSubtitleStyle =
     voiceSubtitle?.state === "listening"
@@ -259,6 +264,18 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
               )}
               <span>{voiceCapsule.label}</span>
             </span>
+            {nextReminder && (
+              <span
+                title={`${formatReminderTime(nextReminder.fireAt, true)} ${nextReminder.label}`}
+                className="inline-flex min-w-0 max-w-[18cqw] items-center gap-[0.5cqw] text-[1.55cqw] text-[#afbaa8]"
+              >
+                <Bell aria-hidden="true" className="size-[1.45cqw] shrink-0" />
+                <time className="font-mono-tabular shrink-0" dateTime={nextReminder.fireAt}>
+                  {formatReminderTime(nextReminder.fireAt)}
+                </time>
+                <span className="truncate">{nextReminder.label}</span>
+              </span>
+            )}
             {activeCount > 0 && (
               <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.88cqw] py-[0.35cqw] text-[#c7ee99] text-[1.6cqw] font-mono-tabular font-semibold whitespace-nowrap shrink-0">
                 运行 {activeCount}
@@ -281,6 +298,25 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             </time>
           </div>
         </header>
+
+        {ringingReminder && (
+          <div
+            role="alert"
+            className="reminder-ringing flex h-[5.5cqw] min-w-0 shrink-0 items-center gap-[1.15cqw] rounded-[0.65cqw] border border-l-[0.45cqw] border-[#d99148] bg-[#402719] px-[1.45cqw] text-[#ffe1a8]"
+          >
+            <BellRing aria-hidden="true" className="size-[2.45cqw] shrink-0 text-[#ffbd70]" />
+            <span className="shrink-0 text-[2.1cqw] font-semibold">
+              {ringingReminder.kind === "alarm" ? "闹钟响铃" : "时间提醒"}
+            </span>
+            <span className="font-mono-tabular shrink-0 rounded-[0.5cqw] bg-[#664020] px-[0.8cqw] py-[0.25cqw] text-[1.65cqw]">
+              第 {ringingReminder.ringCount}/{ringingReminder.maxRepeats} 次
+            </span>
+            <strong className="min-w-0 flex-1 truncate text-[3.15cqw] leading-tight text-[#fff5e3]">
+              {ringingReminder.label}
+            </strong>
+            <span className="shrink-0 text-[1.85cqw]">说“知道了”结束</span>
+          </div>
+        )}
 
         {/* Main Split Body */}
         <main className="grid grid-cols-[minmax(0,1.52fr)_minmax(0,1fr)] gap-[2.4cqw] flex-1 min-h-0">
@@ -336,7 +372,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
         </main>
 
         {/* Event Highlight Band / Active Voice Live Subtitle Band */}
-        {voiceSubtitle ? (
+        {ringingReminder ? null : voiceSubtitle ? (
           <div
             role="status"
             aria-live="polite"

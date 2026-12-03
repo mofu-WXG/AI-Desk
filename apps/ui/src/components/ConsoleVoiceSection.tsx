@@ -29,6 +29,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { ConsoleVoiceReminders } from "./ConsoleVoiceReminders";
 import {
   clearVoiceHistory,
   createVoiceMemory,
@@ -59,6 +60,7 @@ import {
 interface ConsoleVoiceSectionProps {
   voice?: VoiceSnapshot;
   adminToken: string;
+  nowMs: number;
   onTurnComplete: () => Promise<boolean> | void;
 }
 
@@ -164,6 +166,7 @@ function panelCommandLabel(cmd: NonNullable<VoiceTurnResponse["panelCommand"]>):
 export function ConsoleVoiceSection({
   voice,
   adminToken,
+  nowMs,
   onTurnComplete,
 }: ConsoleVoiceSectionProps) {
   const [inputText, setInputText] = useState("");
@@ -424,6 +427,8 @@ export function ConsoleVoiceSection({
           )}
         </div>
       </div>
+
+      <ConsoleVoiceReminders voice={voice} adminToken={adminToken} nowMs={nowMs} />
 
       {/* Hardware, Permissions & LLM Status Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
