@@ -154,7 +154,7 @@
 - 设备白名单由本机配置文件（默认 `~/.ai-desk/home-entities.json`）显式声明 `entityId`、`alias`、`room`、`category`（`light` / `climate` / `cover`）与 `readback`（`confirmed` / `unconfirmed_ir`）。
 - **全屋只读目录（H02-01）**随现有状态轮询自动发现。轮询 `/api/states`，通过服务端固定的 `/api/template` 只读模板读取 HA 区域名和成员。区域未配置、无法读取或无法可靠归属时实体保持 `area: null`，禁止按名称猜测。区域目录取用 L0 权限，自动发现实体不会获得控制授权。
 - `SmartHomeSnapshot.inventory` 可选，含 `areas` 和 `entities`。只发现 `light`、`climate`、`cover`、`switch`、`fan`、`humidifier`、`media_player`、`vacuum`、`sensor` 和 `binary_sensor`，通过现有 L4 策略过滤实体 ID、设备类和名称。仅投影脱敏名称、区域、类型、可用性、已知状态和白名单单位的数值特性。原始属性和自由文本状态留在 HA 适配器内。HA 失联时保留上一次目录并标记实体不可用。
-- `/desk` 智能家居面板按区域展示当前可用的设备名称及主要状态和读数，完整列表可滚动。现有 `/console` 受控设备区继续使用控制白名单。语音查询支持按区域、设备名称或类型查目录，概览给出准确计数，离线查询明确说明无法确定当前状态。
+- `/desk` 智能家居面板按区域展示当前可用的设备名称及主要状态和读数，每页三项，支持自动和手动翻页。现有 `/console` 受控设备区继续使用控制白名单。语音查询支持按区域、设备名称或类型查目录，概览给出准确计数，离线或连接异常时说明无法确认当前状态。
 - 动作执行三阶段记录：`requestedAt`（用户请求）→ `haAcceptedAt`（HA 服务受理）→ `confirmedAt`（回读确认）；单向红外或无回读设备返回 `outcome: "accepted_unconfirmed"`（文案「已发送，设备状态未确认」），不得伪装为已确认。
 - 接口扩展：
   - `GET /api/v1/home`：返回脱敏后的 `SmartHomeSnapshot`（不含 HA URL / Token / 本地路径）；
