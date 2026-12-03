@@ -143,7 +143,7 @@
 ### 8.1 权限分级与不可绕过红线（服务端强制执行）
 | 级别 | 范围 | 服务端强制规则 |
 | --- | --- | --- |
-| `L0` | 只读查询 | 读取白名单设备状态、能力矩阵、HA 健康与审计记录 |
+| `L0` | 只读查询 | 读取已接入 HA 的家居区域、允许发现的实体状态、白名单设备能力、HA 健康与审计记录 |
 | `L1` | 预授权普通灯光（`light`） | 仅放行白名单内灯光 `turn_on` / `turn_off` / `set_brightness(0..100)` |
 | `L2` | 空调（`climate`）与窗帘（`cover`） | 仅放行白名单内实体；空调校验模式在实体 `supportedHvacModes` 内、温度在 `[max(16, minTemp), min(30, maxTemp)]` 安全区间内；窗帘 `set_position(0..100)` 校验 `supportsPosition`；实体 `unavailable`/`unknown` 一律拦截 |
 | `L3` | Windows 受控正常关机（Phase B） | 逐次人工确认并拦截活动任务/本地会话/过期状态 |
@@ -152,6 +152,9 @@
 ### 8.2 Home Assistant 适配与三阶段回读审计（`apps/server/adapters/ha-client`）
 - 凭据仅存 macOS Keychain（service `com.ai-desk.ha`，accounts `base-url` 与 `access-token`）；`base-url` 仅允许本机回环或局域网私网地址（`127.0.0.1` / `localhost` / `10.x` / `172.16-31.x` / `192.168.x` / `*.local`），禁止公网 SSRF 与重定向跟随（`redirect: "error"`）。
 - 设备白名单由本机配置文件（默认 `~/.ai-desk/home-entities.json`）显式声明 `entityId`、`alias`、`room`、`category`（`light` / `climate` / `cover`）与 `readback`（`confirmed` / `unconfirmed_ir`）。
+- **全屋只读目录（H02-01）**随现有状态轮询自动发现。轮询 `/api/states`，通过服务端固定的 `/api/template` 只读模板读取 HA 区域名和成员。区域未配置、无法读取或无法可靠归属时实体保持 `area: null`，禁止按名称猜测。区域目录取用 L0 权限，自动发现实体不会获得控制授权。
+- `SmartHomeSnapshot.inventory` 可选，含 `areas` 和 `entities`。只发现 `light`、`climate`、`cover`、`switch`、`fan`、`humidifier`、`media_player`、`vacuum`、`sensor` 和 `binary_sensor`，通过现有 L4 策略过滤实体 ID、设备类和名称。仅投影脱敏名称、区域、类型、可用性、已知状态和白名单单位的数值特性。原始属性和自由文本状态留在 HA 适配器内。HA 失联时保留上一次目录并标记实体不可用。
+- `/desk` 智能家居面板按区域展示当前可用的设备名称及主要状态和读数，完整列表可滚动。现有 `/console` 受控设备区继续使用控制白名单。语音查询支持按区域、设备名称或类型查目录，概览给出准确计数，离线查询明确说明无法确定当前状态。
 - 动作执行三阶段记录：`requestedAt`（用户请求）→ `haAcceptedAt`（HA 服务受理）→ `confirmedAt`（回读确认）；单向红外或无回读设备返回 `outcome: "accepted_unconfirmed"`（文案「已发送，设备状态未确认」），不得伪装为已确认。
 - 接口扩展：
   - `GET /api/v1/home`：返回脱敏后的 `SmartHomeSnapshot`（不含 HA URL / Token / 本地路径）；

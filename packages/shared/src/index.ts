@@ -177,6 +177,36 @@ export interface SmartHomeDevice {
   unconfirmed?: boolean;
 }
 
+export const homeInventoryDomains = [
+  "light", "climate", "cover", "switch", "fan", "humidifier", "media_player", "vacuum", "sensor", "binary_sensor",
+] as const;
+export const homeInventoryStates = [
+  "on", "off", "open", "opening", "closed", "closing", "heat", "cool", "heat_cool", "auto", "dry", "fan_only",
+  "idle", "playing", "paused", "standby", "buffering", "cleaning", "docked", "returning", "error", "measured",
+  "unknown", "unavailable",
+] as const;
+export const homeInventoryMeasurements = [
+  "reading", "brightness", "temperature", "target_temperature", "position", "humidity", "battery", "power", "volume", "speed",
+] as const;
+export const homeInventoryUnits = [
+  "", "%", "°C", "°F", "W", "kW", "kWh", "Wh", "V", "A", "mA", "mV", "ppm", "µg/m³", "μg/m³", "hPa", "Pa",
+  "lx", "dB", "s", "min", "h", "L", "m³", "°", "mm", "cm", "m", "km", "g", "kg", "Hz", "kHz", "m/s", "km/h",
+] as const;
+
+export interface HomeInventoryEntity {
+  entityId: string;
+  alias: string;
+  area: string | null;
+  domain: (typeof homeInventoryDomains)[number];
+  available: boolean;
+  state: (typeof homeInventoryStates)[number];
+  measurements: Array<{
+    kind: (typeof homeInventoryMeasurements)[number];
+    value: number;
+    unit: (typeof homeInventoryUnits)[number];
+  }>;
+}
+
 export interface SmartHomeSnapshot {
   status: "healthy" | "degraded" | "offline" | "unconfigured";
   sampledAt: string | null;
@@ -184,6 +214,7 @@ export interface SmartHomeSnapshot {
   configuredCount: number;
   onlineCount: number;
   devices: SmartHomeDevice[];
+  inventory?: { areas: string[]; entities: HomeInventoryEntity[] };
   reason?: string;
 }
 
