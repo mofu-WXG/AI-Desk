@@ -102,7 +102,8 @@ test("read-only discovery works without a control file and projects only allowed
     ["cover.office", "position", 42], ["humidifier.office", "humidity", 35.5], ["media_player.office", "volume", 42],
     ["vacuum.office", "battery", 80], ["sensor.zero", "reading", 0],
   ]) deepEqual(directory.get(id).measurements, [{ kind, value, unit: "%" }]);
-  for (const id of ["sensor.no_unit", "sensor.invalid_unit", "sensor.infinity", "sensor.free_text", "binary_sensor.incorrect"]) {
+  deepEqual(directory.get("sensor.no_unit").measurements, [{ kind: "reading", value: 206879, unit: "" }]);
+  for (const id of ["sensor.invalid_unit", "sensor.infinity", "sensor.free_text", "binary_sensor.incorrect"]) {
     const item = directory.get(id);
     equal(item.state, "unknown");
     equal(item.available, false);
