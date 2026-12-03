@@ -6,6 +6,7 @@ import { createT3CodeAppProvider } from "./source-app.js";
 import { startServer } from "./server.js";
 import { defaultVoiceBridgeTokenPath } from "./voice-bridge.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
+import { defaultTtsCacheDir, EdgeTtsService } from "./voice-tts.js";
 
 const defaultUiDist = fileURLToPath(new URL("../../ui/dist", import.meta.url));
 
@@ -14,6 +15,7 @@ try {
   if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
     throw new RangeError("invalid_port");
   }
+  const ttsCacheDir = process.env.AI_DESK_TTS_CACHE?.trim() || defaultTtsCacheDir;
   const app = await startServer({
     port,
     storePath: process.env.AI_DESK_STORE,
@@ -25,6 +27,8 @@ try {
     voiceEnabled: true,
     voiceBridgeTokenPath: process.env.AI_DESK_VOICE_BRIDGE_TOKEN?.trim() || defaultVoiceBridgeTokenPath,
     voiceLlmCredentialProvider: createMacKeychainVoiceLlmCredentialProvider(),
+    ttsCacheDir,
+    voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN,
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
