@@ -59,7 +59,7 @@ test("read-only discovery works without a control file and projects only allowed
       state("humidifier.office", "on", { current_humidity: 35.5 }),
       state("media_player.office", "playing", { volume_level: 0.42, media_title: privateText }),
       state("vacuum.office", "docked", { battery_level: 80 }),
-      state("sensor.air", "11.25", { unit_of_measurement: "µg/m³", friendly_name: token }),
+      state("sensor.air", "11.25", { unit_of_measurement: "µg/m³", friendly_name: "/Users/private" }),
       state("sensor.no_unit", "206879"),
       state("sensor.invalid_unit", "24", { unit_of_measurement: privateText }),
       state("sensor.infinity", "1e9999", { unit_of_measurement: "W" }),
