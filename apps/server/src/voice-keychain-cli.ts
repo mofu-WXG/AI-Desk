@@ -14,7 +14,8 @@ async function readCredential(): Promise<string> {
   return decode.decode(Buffer.concat(data, size)).replace(/\r?\n$/, "");
 }
 
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
 try {
   const option = args.length === 1 ? args[0] : undefined;
   switch (option) {
