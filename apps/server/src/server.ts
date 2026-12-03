@@ -286,7 +286,19 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       getHostMetrics: () => metrics,
       getModelUsage: () => modelUsage,
       getSmartHomeStatus: () => home,
-      executeSmartHomeAction: async (input) => (await executeHomeAction(input)).result,
+      executeSmartHomeAction: async (input) => {
+        const { result, auditFailed } = await executeHomeAction(input);
+        if (auditFailed) {
+          return {
+            ...result,
+            ok: false,
+            outcome: "failed",
+            reason: "audit_unavailable",
+            message: "审计记录写入失败，状态未确认",
+          };
+        }
+        return result;
+      },
     },
   });
   const app = Fastify({
