@@ -1,38 +1,58 @@
 import type {
   VoiceLifecycleState,
   VoiceLlmStatus,
+  VoiceMemoryCategory,
+  VoiceMemoryRecord,
   VoicePermissionState,
   VoiceSnapshot,
+  VoiceTtsVoiceId,
   VoiceTurnRecord,
   VoiceTurnResponse,
 } from "@ai-desk/shared";
 import {
   AlertTriangle,
   Bot,
+  Brain,
   CheckCircle2,
   Cpu,
   MessageSquare,
   Mic,
   MicOff,
+  Plus,
+  RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
+  Volume2,
   Wrench,
 } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
-import { clearVoiceHistory, sendVoiceTurn } from "../lib/api";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+  clearVoiceHistory,
+  createVoiceMemory,
+  deleteVoiceMemory,
+  fetchVoiceMemories,
+  sendVoiceTurn,
+  updateVoiceSettings,
+} from "../lib/api";
 import { formatTimeWithSeconds } from "../lib/format";
 import {
   VOICE_EXAMPLE_PROMPTS,
   VOICE_KEYCHAIN_SETUP_CMD,
+  VOICE_MEMORY_CATEGORIES,
+  VOICE_MEMORY_EXAMPLES,
+  VOICE_TTS_VOICE_OPTIONS,
   formatVoiceLatency,
   mergeVoiceTurns,
   voiceLlmStatusLabel,
+  voiceMemoryCategoryLabel,
   voicePermissionLabel,
   voiceStateLabel,
+  voiceToolLabel,
   voiceTriggerSourceLabel,
+  voiceTtsVoiceLabel,
   voiceTurnModeLabel,
 } from "../lib/voice";
 
@@ -104,6 +124,29 @@ function llmStatusBadgeClass(status: VoiceLlmStatus): string {
   }
 }
 
+function memoryCategoryBadgeClass(category: VoiceMemoryCategory): string {
+  switch (category) {
+    case "preference":
+      return "bg-[#e5f4ef] text-[#175146] border-[#b3d9cf]";
+    case "fact":
+      return "bg-[#ebf1f5] text-[#264659] border-[#c2d3de]";
+    case "note":
+      return "bg-[#fff4e3] text-[#834e16] border-[#e7c99d]";
+  }
+}
+
+function formatMemoryTimestamp(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "—";
+  return new Date(ms).toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
 function panelCommandLabel(cmd: NonNullable<VoiceTurnResponse["panelCommand"]>): string {
   if (cmd.mode === "next") return "已切换至下一面板";
   if (cmd.mode === "auto") return "已恢复副屏自动轮播";
@@ -130,6 +173,25 @@ export function ConsoleVoiceSection({
   const [pendingTurn, setPendingTurn] = useState<VoiceTurnRecord | null>(null);
   const [clearFeedback, setClearFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Edge Neural TTS persona state
+  const [optimisticTtsVoice, setOptimisticTtsVoice] = useState<VoiceTtsVoiceId | null>(null);
+  const [ttsUpdating, setTtsUpdating] = useState(false);
+  const [ttsFeedback, setTtsFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Long-term memory management state
+  const [memories, setMemories] = useState<VoiceMemoryRecord[]>([]);
+  const [memoriesLoaded, setMemoriesLoaded] = useState(false);
+  const [memoriesLoading, setMemoriesLoading] = useState(false);
+  const [memoriesError, setMemoriesError] = useState<string | null>(null);
+  const [memoryCategory, setMemoryCategory] = useState<VoiceMemoryCategory>("preference");
+  const [memoryInput, setMemoryInput] = useState("");
+  const [memorySubmitting, setMemorySubmitting] = useState(false);
+  const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
+  const [memoryFeedback, setMemoryFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const memoryFetchSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
   const hasAdminToken = adminToken.trim().length > 0;
   const busy = submitting || clearing;
 
@@ -138,6 +200,9 @@ export function ConsoleVoiceSection({
   const speechPermission: VoicePermissionState = voice?.speechPermission ?? "unavailable";
   const llmStatus: VoiceLlmStatus = voice?.llmStatus ?? "unconfigured";
   const wakeWord = voice?.wakeWord?.trim() || "你好小桌";
+  const activeTtsVoice: VoiceTtsVoiceId =
+    optimisticTtsVoice ?? voice?.ttsVoice ?? "zh-CN-XiaoxiaoNeural";
+  const memoryCount = voice?.memoryCount;
   const wakeWordActive =
     Boolean(voice?.wakeWordEnabled) &&
     micPermission === "granted" &&
@@ -152,6 +217,44 @@ export function ConsoleVoiceSection({
     wakeWordActive;
 
   const visibleTurns = mergeVoiceTurns(voice?.turns, pendingTurn, 20);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setOptimisticTtsVoice(null);
+  }, [voice?.ttsVoice]);
+
+  const loadMemories = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++memoryFetchSeqRef.current;
+    setMemoriesLoading(true);
+    setMemoriesError(null);
+    try {
+      const list = await fetchVoiceMemories(signal);
+      if (!mountedRef.current || seq !== memoryFetchSeqRef.current) return;
+      setMemories(list);
+      setMemoriesLoaded(true);
+    } catch (err) {
+      if (signal?.aborted) return;
+      if (!mountedRef.current || seq !== memoryFetchSeqRef.current) return;
+      if (err instanceof Error && err.name === "AbortError") return;
+      setMemoriesError("加载长期记忆库失败，请检查本机服务状态后重试");
+    } finally {
+      if (mountedRef.current && seq === memoryFetchSeqRef.current) {
+        setMemoriesLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadMemories(controller.signal);
+    return () => controller.abort();
+  }, [loadMemories, memoryCount]);
 
   useEffect(() => {
     if (!pendingTurn || !voice) return;
@@ -184,6 +287,13 @@ export function ConsoleVoiceSection({
           setPendingTurn(response.turn);
         }
         await onTurnComplete();
+        if (
+          response.turn?.toolCalls.some(
+            (tool) => tool.name === "remember_memory" || tool.name === "forget_memory",
+          )
+        ) {
+          void loadMemories();
+        }
       }
     } finally {
       setSubmitting(false);
@@ -204,6 +314,73 @@ export function ConsoleVoiceSection({
       }
     } finally {
       setClearing(false);
+    }
+  }
+
+  async function handleSelectTtsVoice(voiceId: VoiceTtsVoiceId) {
+    if (!hasAdminToken || ttsUpdating) return;
+    if (voiceId === activeTtsVoice && voice?.ttsVoice === voiceId) return;
+
+    setTtsUpdating(true);
+    setTtsFeedback(null);
+    try {
+      const result = await updateVoiceSettings({ ttsVoice: voiceId }, adminToken.trim());
+      if (result.ok) {
+        const appliedVoice = result.ttsVoice ?? voiceId;
+        setOptimisticTtsVoice(appliedVoice);
+        setTtsFeedback({
+          ok: true,
+          text: `已切换为「${voiceTtsVoiceLabel(appliedVoice)}」，后续语音回复与唤醒应答将同步生效`,
+        });
+        await onTurnComplete();
+      } else {
+        setTtsFeedback({ ok: false, text: result.message });
+      }
+    } finally {
+      setTtsUpdating(false);
+    }
+  }
+
+  async function handleAddMemory(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const content = memoryInput.trim();
+    if (!content || !hasAdminToken || memorySubmitting) return;
+
+    setMemorySubmitting(true);
+    setMemoryFeedback(null);
+    try {
+      const result = await createVoiceMemory(
+        { category: memoryCategory, content },
+        adminToken.trim(),
+      );
+      setMemoryFeedback({ ok: result.ok, text: result.message });
+      if (result.ok && result.record) {
+        const created = result.record;
+        setMemoryInput("");
+        setMemories((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+        setMemoriesLoaded(true);
+        setMemoriesError(null);
+        await onTurnComplete();
+        void loadMemories();
+      }
+    } finally {
+      setMemorySubmitting(false);
+    }
+  }
+
+  async function handleDeleteMemory(id: string) {
+    if (!hasAdminToken || deletingMemoryId !== null) return;
+    setDeletingMemoryId(id);
+    setMemoryFeedback(null);
+    try {
+      const result = await deleteVoiceMemory(id, adminToken.trim());
+      setMemoryFeedback({ ok: result.ok, text: result.message });
+      if (result.ok) {
+        setMemories((prev) => prev.filter((item) => item.id !== id));
+        await onTurnComplete();
+      }
+    } finally {
+      setDeletingMemoryId(null);
     }
   }
 
@@ -388,6 +565,84 @@ export function ConsoleVoiceSection({
         </div>
       )}
 
+      {/* Edge Neural TTS Voice Persona Switcher */}
+      <div
+        aria-label="拟人音色切换"
+        className="rounded-xl border border-[#dfe4dc] bg-[#fafbf7] p-4 space-y-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Volume2 className="h-4 w-4 text-[#2d5d4e] shrink-0" />
+            <h3 className="text-xs font-bold text-[#25362f]">拟人播报音色（Edge Neural TTS）</h3>
+            <span className="inline-flex items-center rounded-full border border-[#c6d1c3] bg-[#eaf1e6] px-2.5 py-0.5 text-[11px] font-medium text-[#28482f]">
+              当前生效：{voiceTtsVoiceLabel(activeTtsVoice)}
+            </span>
+          </div>
+
+          <div
+            role="group"
+            aria-label="选择语音播报音色"
+            className="flex flex-wrap items-center gap-2"
+          >
+            {VOICE_TTS_VOICE_OPTIONS.map((option) => {
+              const selected = activeTtsVoice === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={selected}
+                  disabled={!hasAdminToken || ttsUpdating}
+                  onClick={() => void handleSelectTtsVoice(option.id)}
+                  title={option.description}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                    selected
+                      ? "border-[#26382f] bg-[#26382f] text-[#ecf8e4]"
+                      : "border-[#cdd2c9] bg-[#fffefa] text-[#283530] hover:bg-[#eef0e8]"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      selected ? "bg-[#a7e69b]" : "bg-[#97a59d]"
+                    }`}
+                  />
+                  {option.buttonLabel}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5e6e66]">
+          <span>
+            默认由服务端热连接合成拟人语音并预缓存唤醒短应答；网络异常或断网时自动无缝回落 macOS 本地语音。
+          </span>
+          {ttsUpdating && <span className="text-[#2d5d4e] font-medium">正在切换音色...</span>}
+        </div>
+
+        {!hasAdminToken && (
+          <p className="text-[11px] text-[#7a644b]">
+            请先在上方“本地管理会话”填写管理员令牌以切换拟人播报音色
+          </p>
+        )}
+
+        {ttsFeedback && (
+          <div
+            className={`rounded-lg border px-3 py-2 text-xs flex items-center gap-2 ${
+              ttsFeedback.ok
+                ? "bg-[#eaf1e6] border-[#c6d1c3] text-[#28482f]"
+                : "bg-[#fff0e4] border-[#e8bf98] text-[#8a3f19]"
+            }`}
+          >
+            {ttsFeedback.ok ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>{ttsFeedback.text}</span>
+          </div>
+        )}
+      </div>
+
       {/* Console Live Dialogue & Debugging Input */}
       <div className="rounded-xl border border-[#dfe4dc] bg-[#fafbf7] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -513,8 +768,8 @@ export function ConsoleVoiceSection({
                 {lastTurnResponse.turn.toolCalls.map((tool, idx) => (
                   <span
                     key={`${tool.name}-${idx}`}
-                    title={tool.summary}
-                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono-tabular text-[11px] ${
+                    title={tool.summary ? `${tool.name}：${tool.summary}` : tool.name}
+                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium ${
                       tool.ok
                         ? "border-[#bfd3be] bg-[#fffefa] text-[#28482f]"
                         : "border-[#e6be9b] bg-[#fff3e8] text-[#8a3f19]"
@@ -525,7 +780,7 @@ export function ConsoleVoiceSection({
                         tool.ok ? "bg-[#4f8652]" : "bg-[#d47539]"
                       }`}
                     />
-                    {tool.name}
+                    {voiceToolLabel(tool.name)}
                   </span>
                 ))}
               </div>
@@ -565,15 +820,15 @@ export function ConsoleVoiceSection({
                     {turn.toolCalls.map((tool, idx) => (
                       <span
                         key={`${turn.id}-${tool.name}-${idx}`}
-                        title={tool.summary}
-                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono-tabular ${
+                        title={tool.summary ? `${tool.name}：${tool.summary}` : tool.name}
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium ${
                           tool.ok
                             ? "border-[#cad8c9] bg-[#fffefa] text-[#2b4d34]"
                             : "border-[#e6be9b] bg-[#fff3e8] text-[#8a3f19]"
                         }`}
                       >
                         <Wrench className="h-2.5 w-2.5 opacity-75" />
-                        {tool.name}
+                        {voiceToolLabel(tool.name)}
                       </span>
                     ))}
                   </div>
@@ -629,6 +884,210 @@ export function ConsoleVoiceSection({
             </div>
           </div>
         )}
+      </div>
+
+      {/* Long-Term Memory Bank (SQLite Persistent) */}
+      <div
+        aria-label="长期记忆库"
+        className="rounded-xl border border-[#dfe4dc] bg-[#fafbf7] p-4 space-y-3.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Brain className="h-4 w-4 text-[#2d5d4e] shrink-0" />
+            <h3 className="text-sm font-bold text-[#202928]">长期记忆库（跨重启持久化 · SQLite）</h3>
+            <span className="rounded-full border border-[#d2d9cf] bg-[#fffefa] px-2 py-0.5 text-[11px] font-mono-tabular text-[#4c5d54]">
+              {memoriesLoaded ? memories.length : (memoryCount ?? 0)} / 100 条
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={memoriesLoading}
+            onClick={() => void loadMemories()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2.5 py-1 text-xs font-medium text-[#283530] hover:bg-[#eef0e8] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          >
+            <RefreshCw className={`h-3 w-3 ${memoriesLoading ? "animate-spin" : ""}`} />
+            {memoriesLoading ? "刷新中..." : "刷新记忆"}
+          </button>
+        </div>
+
+        <p className="text-xs text-[#4b5b53] leading-relaxed">
+          小桌会自动把这里的偏好与事实注入每轮对话。您可以直接开口说“记住我喜欢……”或“忘掉关于……的记忆”，也可以在这里手动维护（严禁存密钥/密码/路径）。
+        </p>
+
+        {/* Manual Memory Create Form */}
+        <form onSubmit={(e) => void handleAddMemory(e)} className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="group"
+              aria-label="选择记忆类别"
+              className="inline-flex items-center rounded-lg border border-[#d4dbd1] bg-[#fffefa] p-0.5"
+            >
+              {VOICE_MEMORY_CATEGORIES.map((category) => {
+                const active = memoryCategory === category;
+                return (
+                  <button
+                    key={category}
+                    type="button"
+                    aria-pressed={active}
+                    disabled={!hasAdminToken || memorySubmitting}
+                    onClick={() => setMemoryCategory(category)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                      active
+                        ? "bg-[#26382f] text-[#ecf8e4]"
+                        : "text-[#3b4c44] hover:bg-[#eff2eb]"
+                    }`}
+                  >
+                    {voiceMemoryCategoryLabel(category)}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="text-[11px] font-mono-tabular text-[#66756d]">
+              {memoryInput.length} / 240 字
+            </span>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={memoryInput}
+              onChange={(e) => setMemoryInput(e.target.value)}
+              maxLength={240}
+              disabled={!hasAdminToken || memorySubmitting}
+              placeholder="输入一条要记住的偏好、事实或备忘（最多 240 字，严禁输入密钥或路径）"
+              aria-label="手动添加长期记忆输入框"
+              className="flex-1 min-w-0 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-3 py-2 text-xs text-[#202928] placeholder:text-[#86938b] focus:outline-none focus:ring-2 focus:ring-[#26382f]/30 disabled:bg-[#f2f3ee] disabled:cursor-not-allowed"
+            />
+            <button
+              type="submit"
+              disabled={!hasAdminToken || memorySubmitting || !memoryInput.trim()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#26382f] text-[#ecf8e4] px-3.5 py-2 text-xs font-medium hover:bg-[#1e2d25] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {memorySubmitting ? "保存中..." : "添加记忆"}
+            </button>
+          </div>
+        </form>
+
+        {!hasAdminToken && (
+          <p className="text-[11px] text-[#7a644b]">
+            请先在上方“本地管理会话”填写管理员令牌以手动添加或删除长期记忆
+          </p>
+        )}
+
+        {memoryFeedback && (
+          <div
+            className={`rounded-lg border px-3 py-2 text-xs flex items-center gap-2 ${
+              memoryFeedback.ok
+                ? "bg-[#eaf1e6] border-[#c6d1c3] text-[#28482f]"
+                : "bg-[#fff0e4] border-[#e8bf98] text-[#8a3f19]"
+            }`}
+          >
+            {memoryFeedback.ok ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>{memoryFeedback.text}</span>
+          </div>
+        )}
+
+        {memoriesError && (
+          <div className="rounded-lg border border-[#e8bf98] bg-[#fff5ed] px-3 py-2 text-xs text-[#7c3715] flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>{memoriesError}</span>
+          </div>
+        )}
+
+        {/* Memory Cards List */}
+        {memories.length > 0 ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-[340px] overflow-auto pr-0.5">
+            {memories.map((memory) => {
+              const isDeleting = deletingMemoryId === memory.id;
+              return (
+                <article
+                  key={memory.id}
+                  className="rounded-xl border border-[#dde2da] bg-[#fffefa] p-3 flex flex-col justify-between gap-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${memoryCategoryBadgeClass(
+                          memory.category,
+                        )}`}
+                      >
+                        {voiceMemoryCategoryLabel(memory.category)}
+                      </span>
+                      <span className="rounded border border-[#dce1d9] bg-[#f6f7f2] px-1.5 py-0.5 text-[10px] font-medium text-[#526259]">
+                        {memory.source === "voice" ? "语音记住" : "控制台录入"}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!hasAdminToken || deletingMemoryId !== null}
+                      onClick={() => void handleDeleteMemory(memory.id)}
+                      aria-label={`删除记忆：${memory.content.slice(0, 24)}`}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#e2d4c8] bg-[#fffaf5] px-2 py-0.5 text-[11px] font-medium text-[#8a3f19] hover:bg-[#fdece0] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      {isDeleting ? "删除中..." : "删除"}
+                    </button>
+                  </div>
+
+                  <p className="text-xs text-[#202928] leading-relaxed break-words">
+                    {memory.content}
+                  </p>
+
+                  <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#6d7c74]">
+                    <span title={memory.updatedAt}>
+                      更新于 {formatMemoryTimestamp(memory.updatedAt)}
+                    </span>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : memoriesLoading && !memoriesLoaded ? (
+          <div className="rounded-xl border border-[#e2e6de] bg-[#fffefa] p-4 text-xs text-[#5b6864]">
+            正在加载长期记忆库...
+          </div>
+        ) : !memoriesError ? (
+          <div className="rounded-xl border border-[#e2e6de] bg-[#fffefa] p-4 space-y-3">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-[#25322c]">长期记忆库还是空的</p>
+              <p className="text-xs text-[#5b6864]">
+                您可以直接对小桌说出以下口令，或点击示例填入上方表单手动保存：
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+              {VOICE_MEMORY_EXAMPLES.map((example) => (
+                <button
+                  key={example.content}
+                  type="button"
+                  onClick={() => {
+                    setMemoryCategory(example.category);
+                    setMemoryInput(example.content);
+                  }}
+                  className="rounded-lg border border-[#d8dfd6] bg-[#fafbf7] p-2.5 text-left space-y-1 hover:bg-[#eef3eb] transition-colors cursor-pointer"
+                >
+                  <span
+                    className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-medium ${memoryCategoryBadgeClass(
+                      example.category,
+                    )}`}
+                  >
+                    {voiceMemoryCategoryLabel(example.category)}
+                  </span>
+                  <p className="text-xs font-medium text-[#24342c] leading-snug">
+                    {example.content}
+                  </p>
+                  <p className="text-[11px] text-[#66756d]">语音说：「{example.voicePrompt}」</p>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
       </div>
     </section>
   );

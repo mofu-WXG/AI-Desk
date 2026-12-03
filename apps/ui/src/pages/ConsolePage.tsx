@@ -622,7 +622,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                 本地管理会话
               </h2>
               <p className="text-xs text-[#5b6864] leading-relaxed">
-                触发测试通知、标记告警已读、语音对话联调或执行家居控制需要同源校验与本机启动时配置的 <code>AI_DESK_ADMIN_TOKEN</code>。令牌仅保存在当前标签页 <code>sessionStorage</code>。
+                触发测试通知、标记告警已读、语音对话/音色与记忆管理或执行家居控制需要同源校验与本机启动时配置的 <code>AI_DESK_ADMIN_TOKEN</code>。令牌仅保存在当前标签页 <code>sessionStorage</code>。
               </p>
               <input
                 type="password"

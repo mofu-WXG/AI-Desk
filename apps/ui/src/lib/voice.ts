@@ -1,9 +1,11 @@
 import type {
   VoiceLifecycleState,
   VoiceLlmStatus,
+  VoiceMemoryCategory,
   VoicePermissionState,
   VoiceSnapshot,
   VoiceTriggerSource,
+  VoiceTtsVoiceId,
   VoiceTurnRecord,
 } from "@ai-desk/shared";
 
@@ -37,6 +39,103 @@ export const VOICE_EXAMPLE_PROMPTS: readonly string[] = [
 
 export const VOICE_KEYCHAIN_SETUP_CMD =
   "pnpm --filter @ai-desk/server voice:keychain -- --set-api-key";
+
+export const VOICE_TTS_VOICE_OPTIONS: readonly {
+  id: VoiceTtsVoiceId;
+  buttonLabel: string;
+  description: string;
+}[] = [
+  {
+    id: "zh-CN-XiaoxiaoNeural",
+    buttonLabel: "晓晓（自然女声）",
+    description: "温和自然，适合日常陪伴与研发播报",
+  },
+  {
+    id: "zh-CN-YunxiNeural",
+    buttonLabel: "云希（温暖男声）",
+    description: "沉稳清晰，适合简洁直接的指令反馈",
+  },
+] as const;
+
+export const VOICE_MEMORY_CATEGORIES: readonly VoiceMemoryCategory[] = [
+  "preference",
+  "fact",
+  "note",
+] as const;
+
+export const VOICE_MEMORY_EXAMPLES: readonly {
+  category: VoiceMemoryCategory;
+  content: string;
+  voicePrompt: string;
+}[] = [
+  {
+    category: "preference",
+    content: "回复尽量简洁直接，优先说结论",
+    voicePrompt: "记住我喜欢简洁直接的回复",
+  },
+  {
+    category: "fact",
+    content: "主力开发机是 Mac mini M4，常做 TypeScript 和 Node 项目",
+    voicePrompt: "记住我平时主要写 TypeScript 和 Node",
+  },
+  {
+    category: "note",
+    content: "每周五下午提醒我整理本周研发进展",
+    voicePrompt: "记住每周五下午提醒我整理进展",
+  },
+] as const;
+
+export function voiceTtsVoiceLabel(voice?: VoiceTtsVoiceId | null): string {
+  switch (voice) {
+    case "zh-CN-YunxiNeural":
+      return "云希 · 温暖男声";
+    case "zh-CN-XiaoxiaoNeural":
+    default:
+      return "晓晓 · 自然女声";
+  }
+}
+
+export function voiceMemoryCategoryLabel(category: VoiceMemoryCategory): string {
+  switch (category) {
+    case "preference":
+      return "习惯偏好";
+    case "fact":
+      return "个人事实";
+    case "note":
+      return "主动备忘";
+  }
+}
+
+export function voiceToolLabel(name: string): string {
+  switch (name) {
+    case "get_desk_status":
+      return "研发状态";
+    case "get_host_metrics":
+      return "主机资源";
+    case "get_model_usage":
+      return "模型用量";
+    case "get_smart_home_status":
+      return "家居状态";
+    case "switch_desk_panel":
+      return "切换面板";
+    case "control_smart_home":
+      return "家居控制";
+    case "get_weather":
+      return "实时天气";
+    case "get_current_time":
+      return "当前时间";
+    case "remember_memory":
+      return "写入记忆";
+    case "forget_memory":
+      return "遗忘记忆";
+    case "list_memories":
+      return "读取记忆";
+    case "set_voice_persona":
+      return "切换音色";
+    default:
+      return name.trim() || "未知工具";
+  }
+}
 
 export function voiceStateLabel(state?: VoiceLifecycleState | null): string {
   switch (state) {
