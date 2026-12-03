@@ -190,7 +190,8 @@ export const homeInventoryMeasurements = [
 ] as const;
 export const homeInventoryUnits = [
   "", "%", "°C", "°F", "W", "kW", "kWh", "Wh", "V", "A", "mA", "mV", "ppm", "µg/m³", "μg/m³", "hPa", "Pa",
-  "lx", "dB", "s", "min", "h", "L", "m³", "°", "mm", "cm", "m", "km", "g", "kg", "Hz", "kHz", "m/s", "km/h",
+  "lx", "dB", "s", "min", "h", "d", "L", "m³", "°", "mm", "cm", "m", "km", "g", "kg", "Hz", "kHz", "m/s", "km/h",
+  "KiB/s", "pages",
 ] as const;
 
 export interface HomeInventoryEntity {

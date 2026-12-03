@@ -444,7 +444,7 @@ test("voice answers area and sensor questions from the sanitized read-only inven
   })).json();
   const response = await query("客厅温度多少");
   equal(response.ok, true);
-  match(response.replyText, /客厅温度计23\.25°C/);
+  match(response.replyText, /客厅温度计读数23\.25°C/);
   match((await query("厨房有哪些设备")).replyText, /没有匹配/);
   match((await query("家里有哪些区域")).replyText, /2 个区域，客厅、厨房/);
 

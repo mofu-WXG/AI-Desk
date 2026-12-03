@@ -10,7 +10,7 @@ const stateNames: Record<HomeInventoryEntity["state"], string> = {
   docked: "已回充", returning: "正在回充", error: "故障", measured: "有读数", unknown: "状态未知", unavailable: "不可用",
 };
 const measurementNames: Record<HomeInventoryEntity["measurements"][number]["kind"], string> = {
-  reading: "", brightness: "亮度", temperature: "当前温度", target_temperature: "目标温度", position: "开度",
+  reading: "读数", brightness: "亮度", temperature: "当前温度", target_temperature: "目标温度", position: "开度",
   humidity: "湿度", battery: "电量", power: "功率", volume: "音量", speed: "速度",
 };
 const domainTerms: Array<[HomeInventoryEntity["domain"], RegExp]> = [
