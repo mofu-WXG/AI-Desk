@@ -86,7 +86,7 @@ export function ConsoleHomeAllowlist({ home, adminToken, onChange }: {
               {entries.map((entry) => (
                 <li key={entry.entityId} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
                   <span>{entry.alias}<span className="ml-2 text-xs text-[#536458]">
-                    {entry.room} · {homeCategoryLabel(entry.category)} · {homeReadbackLabel(entry.readback)}
+                    {entry.blocked ? "安全策略已禁止控制" : `${entry.room} · ${homeCategoryLabel(entry.category)} · ${homeReadbackLabel(entry.readback)}`}
                   </span></span>
                   <button type="button" disabled={busy} className={`${buttonClass} border border-[#c8d0c7] text-[#6b3e2e]`}
                     aria-label={`撤销 ${entry.alias} 的授权`}
@@ -100,7 +100,8 @@ export function ConsoleHomeAllowlist({ home, adminToken, onChange }: {
           <form className="space-y-2 border-t border-[#e6e9e3] pt-3" onSubmit={(event) => {
             event.preventDefault();
             if (selected && alias.trim() && room.trim()) void update({
-              operation: "add", entityId: selected.entityId, alias: alias.trim(), room: room.trim(), readback,
+              operation: "add", entityId: selected.entityId,
+              alias: alias.trim().replace(/ +/gu, " "), room: room.trim().replace(/ +/gu, " "), readback,
             });
           }}>
             <label className="grid gap-1 text-xs font-medium">

@@ -159,10 +159,12 @@ class HomeAssistantProvider implements SmartHomeProvider {
       if ((token && text.includes(token)) || isPrivateHomeInventoryEntity(text)) return fallback;
       return cleanHomeLabel(text, max) ?? fallback;
     };
-    return { entries: [...list.allowed.values()].filter(({ entityId }) => !this.#isForbidden(entityId)
-      && !(token && entityId.includes(token)) && !isPrivateHomeInventoryEntity(entityId)).map((entry) => ({
-      ...entry, alias: label(entry.alias, 48, "家居设备"), room: label(entry.room, 32, "未分区"),
-    })) };
+    const entries = [...list.allowed.values()]
+      .filter(({ entityId }) => !(token && entityId.includes(token)) && !isPrivateHomeInventoryEntity(entityId))
+      .map((entry) => this.#isForbidden(entry.entityId)
+        ? { ...entry, alias: "已禁止设备", room: "未分区", blocked: true as const }
+        : { ...entry, alias: label(entry.alias, 48, "家居设备"), room: label(entry.room, 32, "未分区") });
+    return { entries };
   }
 
   onUpdate(listener: (snapshot: SmartHomeSnapshot) => void): () => void {

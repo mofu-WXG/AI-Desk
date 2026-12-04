@@ -30,7 +30,7 @@ try {
     voiceLlmCredentialProvider: createMacKeychainVoiceLlmCredentialProvider(),
     ttsCacheDir,
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
-    adminToken: process.env.AI_DESK_ADMIN_TOKEN ?? await readMacAdminToken(),
+    adminToken: process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken(),
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();

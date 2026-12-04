@@ -263,6 +263,7 @@ export interface HomeAllowlistEntry {
   room: string;
   category: HomeDeviceCategory;
   readback: HomeReadbackMode;
+  blocked?: true;
 }
 
 export type HomeAllowlistChange =

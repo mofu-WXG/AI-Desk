@@ -72,6 +72,25 @@ test("console authorizes a discovered climate device, persists it, and revokes c
   equal(await readFile(ha.entitiesPath, "utf8"), "{bad json");
 });
 
+test("console can revoke a previously authorized device blocked by live HA metadata", async (t) => {
+  const blocked = entity("light.legacy", "旧设备", "light");
+  const { app, ha } = await withHa(t, {
+    entries: [entity("light.desk", "桌灯", "light"), blocked],
+    states: [state("light.desk", "off"), state(blocked.entityId, "off", { friendly_name: "取暖设备" })],
+  });
+  const url = `${homePath}/allowlist`;
+  const listed = await app.inject({ url, headers });
+  deepEqual(listed.json().entries.find(({ entityId }) => entityId === blocked.entityId), {
+    ...blocked, alias: "已禁止设备", room: "未分区", blocked: true,
+  });
+  equal((await response(app, { entityId: blocked.entityId, action: "turn_on" })).statusCode, 403);
+  equal((await app.inject({
+    method: "POST", url, headers, payload: { operation: "remove", entityId: blocked.entityId },
+  })).statusCode, 200);
+  equal((await app.inject({ url, headers })).json().entries.length, 1);
+  equal(ha.posts().length, 0);
+});
+
 test("unconfigured home keeps core health healthy and blocks L4 even with no provider", async (t) => {
   const fixture = setup(t);
   const app = await fixture.start({ adminToken: token });

@@ -53,11 +53,11 @@ export function parseHomeAllowlist(body: unknown): HomeAllowlistEntry[] | undefi
   const entries: HomeAllowlistEntry[] = [];
   for (const entry of body.entries as unknown[]) {
     if (typeof entry !== "object" || entry === null) return;
-    const { entityId, alias, room, category, readback } = entry as Record<string, unknown>;
+    const { entityId, alias, room, category, readback, blocked } = entry as Record<string, unknown>;
     if (typeof entityId !== "string" || typeof alias !== "string" || typeof room !== "string"
       || typeof category !== "string" || !isHomeAllowlistCategory(category)
-      || (readback !== "confirmed" && readback !== "unconfirmed_ir")) return;
-    entries.push({ entityId, alias, room, category, readback });
+      || (readback !== "confirmed" && readback !== "unconfirmed_ir") || (blocked !== undefined && blocked !== true)) return;
+    entries.push({ entityId, alias, room, category, readback, ...(blocked && { blocked }) });
   }
   return entries;
 }
