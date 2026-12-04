@@ -714,6 +714,12 @@ expect(VoiceWakeMatcher.matchAddress(transcript: "擦一下小桌", wakeWords: c
        "ignores a short name occurring inside ordinary speech")
 expect(VoiceWakeMatcher.matchAddress(transcript: "你好小桌客厅几度", wakeWords: configuredWake)?.remainder == "客厅几度",
        "keeps a question spoken in the first recognition result")
+expect(VoiceWakeMatcher.matchAddress(transcript: "呃，刚才说，你好小桌，现在几点", wakeWords: configuredWake)?.remainder == "现在几点",
+       "recognizes a full wake phrase after earlier text in the rolling buffer")
+for text in ["小桌子的价格", "小桌面怎么设置", "小桌游推荐", "小桌子，怎么做"] {
+    expect(VoiceWakeMatcher.matchAddress(transcript: text, wakeWords: configuredWake) == nil,
+           "does not treat the start of a noun as the short wake address")
+}
 var wakeOnly = VoiceWakeExchange(hasQuestion: false)
 expect(wakeOnly.listeningFeedback == .ready, "wake-only acknowledges during the listening session")
 expect(wakeOnly.replyAcknowledgement == .received, "gives an acknowledgement later if ready speech was interrupted before starting")
@@ -726,9 +732,13 @@ expect(oneShotWake.listeningFeedback == nil && oneShotWake.replyAcknowledgement 
        "acknowledges a one-shot question after receiving the entire question")
 expect(VoiceWakeFeedback.ready.commandText(from: "嗯，客厅几度") == "客厅几度", "keeps speech immediately after the ready prompt")
 expect(VoiceWakeFeedback.ready.commandText(from: "嗯") == "", "never submits a bare self acknowledgement")
-expect(VoiceWakeFeedback.retry.commandText(from: "刚才没听清，请再说") == "", "ignores a partial echo of the retry prompt")
-expect(VoiceWakeFeedback.retry.commandText(from: "刚才没听清请再说一遍，客厅几度") == "客厅几度",
+for echo in ["请重", "重说", "请重新", "重新说", "请再说", "再说一遍", "说一遍"] {
+    expect(VoiceWakeFeedback.retry.commandText(from: echo).isEmpty, "rejects a partial or variant retry echo")
+}
+expect(VoiceWakeFeedback.retry.commandText(from: "请重说，客厅几度") == "客厅几度",
        "keeps a new question immediately after the retry prompt")
+expect(VoiceWakeFeedback.retry.commandText(from: "重新说，客厅几度") == "客厅几度",
+       "keeps a user question even when the retry prompt is transcribed differently")
 expect(VoiceWakeFeedback.retry.commandText(from: "客厅几度") == "客厅几度", "preserves speech without prompt echo")
 let sampleReply = "小桌停止说话。" + String(repeating: "这是一句普通播报。", count: 18) + "小桌暂停回复说话。"
 let headEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 1, duration: 30)

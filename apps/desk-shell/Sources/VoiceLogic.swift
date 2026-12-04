@@ -123,22 +123,29 @@ enum VoicePlaybackCommand: Equatable, Sendable {
 enum VoiceWakeFeedback: String, Equatable {
     case ready = "嗯"
     case received = "收到了"
-    case retry = "刚才没听清，请再说一遍"
+    case retry = "请重说"
 
     func commandText(from transcript: String) -> String {
         let ignored = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         let text = VoiceTextCleaner.clean(transcript)
-        let expected = rawValue.unicodeScalars.filter { !ignored.contains($0) }
-        var offset = text.unicodeScalars.startIndex
-        for scalar in expected {
-            while offset < text.unicodeScalars.endIndex && ignored.contains(text.unicodeScalars[offset]) {
-                text.unicodeScalars.formIndex(after: &offset)
+        let variants = self == .retry
+            ? ["请重新说", "请重复说", "请再说一遍", "重新说", "重复说", "再说一遍", rawValue, "重说"]
+            : [rawValue]
+        let compact = String(String.UnicodeScalarView(text.unicodeScalars.filter { !ignored.contains($0) }))
+        guard !compact.isEmpty else { return "" }
+        for variant in variants {
+            if variant.contains(compact) { return "" }
+            if compact.hasPrefix(variant) {
+                var remaining = variant.unicodeScalars.count
+                var offset = text.unicodeScalars.startIndex
+                while remaining > 0 {
+                    if !ignored.contains(text.unicodeScalars[offset]) { remaining -= 1 }
+                    text.unicodeScalars.formIndex(after: &offset)
+                }
+                return String(text.unicodeScalars[offset...]).trimmingCharacters(in: ignored)
             }
-            guard offset != text.unicodeScalars.endIndex else { return "" }
-            guard text.unicodeScalars[offset] == scalar else { return text }
-            text.unicodeScalars.formIndex(after: &offset)
         }
-        return String(text.unicodeScalars[offset...]).trimmingCharacters(in: ignored)
+        return text
     }
 }
 
@@ -371,12 +378,11 @@ enum VoiceWakeMatcher {
     }
 
     static func matchAddress(transcript: String, wakeWords: [String]) -> VoiceWakeMatch? {
-        let normalized = normalizeWithIndices(transcript).map(\.char)
-        if let match = match(transcript: transcript, wakeWords: wakeWords),
-           normalized.starts(with: normalizeWithIndices(match.matchedWord).map(\.char)) {
-            return match
-        }
-        guard normalized.prefix(2) == ["小", "桌"] else { return nil }
+        if let match = match(transcript: transcript, wakeWords: wakeWords) { return match }
+        let normalized = normalizeWithIndices(transcript)
+        guard normalized.prefix(2).map(\.char) == ["小", "桌"] else { return nil }
+        let end = normalized[1].range.upperBound
+        guard end == transcript.endIndex || normalizeWithIndices(String(transcript[end])).isEmpty else { return nil }
         return match(transcript: transcript, wakeWords: ["小桌"])
     }
 

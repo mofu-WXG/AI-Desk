@@ -160,6 +160,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var pendingPlaybackCommand: VoicePlaybackCommand?
     private var playbackCommandTask: Task<Void, Never>?
     private var speechPauseTimeoutTask: Task<Void, Never>?
+    private var stoppedBadgeTask: Task<Void, Never>?
     private var systemSpeechEchoWindow = ""
     private(set) var isSpeechPaused = false
     private var speakingReminderID: String?
@@ -380,6 +381,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             turnTask = nil
             stopAudioCapture()
             enterStandby(reportImmediately: true, transientReason: "voice_playback_stopped")
+            clearStoppedBadgeLater()
             return
         }
         guard state == .speaking else { return }
@@ -390,7 +392,19 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         interruptSpeechWithoutResume()
         self.reason = "voice_playback_stopped"
         scheduleStateReport(immediate: true)
+        clearStoppedBadgeLater()
         schedulePostSpeechResume(generation: speechGeneration)
+    }
+
+    private func clearStoppedBadgeLater() {
+        stoppedBadgeTask?.cancel()
+        stoppedBadgeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self, !self.isShutDown,
+                  self.reason == "voice_playback_stopped" else { return }
+            self.reason = nil
+            self.scheduleStateReport(immediate: true)
+        }
     }
 
     var canPauseSpeech: Bool {
@@ -1315,16 +1329,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
         switch state {
         case .idle:
-            if VoicePlaybackCommand.match(transcript) != nil {
-                pendingWakeAckTask?.cancel()
-                pendingWakeAckTask = nil
-                if isFinal || errorDescription != nil {
-                    scheduleRecognitionRestart(hadError: errorDescription != nil)
-                }
-                return
-            }
+            let playbackCommand = VoicePlaybackCommand.match(transcript)
             let match = VoiceWakeMatcher.matchAddress(transcript: transcript, wakeWords: wakeWords)
-            if let match, !match.remainder.isEmpty {
+            if let match, !match.remainder.isEmpty, playbackCommand == nil {
                 pendingReminderShortAckTask?.cancel()
                 pendingReminderShortAckTask = nil
                 pendingWakeAckTask?.cancel()
@@ -1341,7 +1348,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             }
 
             if hasRingingReminder {
-                let ackMatch = VoiceReminderAckMatcher.match(transcript: transcript)
+                let ackMatch = playbackCommand == .stop ? .short : VoiceReminderAckMatcher.match(transcript: transcript)
                 if ackMatch == .strong || (ackMatch == .short && isFinal) || (match != nil && isFinal) {
                     pendingReminderShortAckTask?.cancel()
                     pendingReminderShortAckTask = nil
@@ -1364,6 +1371,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 }
                 pendingReminderShortAckTask?.cancel()
                 pendingReminderShortAckTask = nil
+            }
+
+            if playbackCommand != nil {
+                pendingWakeAckTask?.cancel()
+                pendingWakeAckTask = nil
+                if isFinal || errorDescription != nil {
+                    scheduleRecognitionRestart(hadError: errorDescription != nil)
+                }
+                return
             }
 
             if match != nil {
@@ -1427,26 +1443,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 scheduleStateReport(immediate: false)
             }
 
-            if errorDescription != nil && wakeExchange != nil {
-                if !retryWakeListening() { enterStandby(reportImmediately: true) }
-            } else if isFinal {
-                let current = VoiceTextCleaner.clean(liveTranscript ?? "")
-                if !current.isEmpty {
+            if isFinal || errorDescription != nil {
+                if !VoiceTextCleaner.isNoiseFragment(liveTranscript ?? "") {
                     finishListening(timedOut: false)
+                } else if errorDescription != nil && wakeExchange != nil {
+                    if !retryWakeListening() { enterStandby(reportImmediately: true) }
                 } else {
                     // Keep the active listening deadline when the recognizer ends at the wake word.
                     stripWakeInCurrentSession = false
                     if !startRecognitionSession() && !retryWakeListening() { enterStandby(reportImmediately: true) }
-                }
-            } else if errorDescription != nil {
-                let current = VoiceTextCleaner.clean(liveTranscript ?? "")
-                if !current.isEmpty {
-                    finishListening(timedOut: false)
-                } else {
-                    stripWakeInCurrentSession = false
-                    if !startRecognitionSession() {
-                        enterStandby(reportImmediately: true)
-                    }
                 }
             }
 
@@ -1633,13 +1638,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 self.stopAudioCapture()
                 self.enterStandby(reportImmediately: true)
             } else if self.state == .listening && captureNeedsRestart {
-                if self.retryWakeListening() { return }
-                let current = VoiceTextCleaner.clean(self.liveTranscript ?? "")
-                if !current.isEmpty {
+                if !VoiceTextCleaner.isNoiseFragment(self.liveTranscript ?? "") {
                     self.finishListening(timedOut: false)
                 } else {
                     self.stopAudioCapture()
-                    self.enterStandby(reportImmediately: true)
+                    if !self.retryWakeListening() { self.enterStandby(reportImmediately: true) }
                 }
             } else if captureNeedsRestart && self.wakeWordEnabled
                         && (self.state == .thinking || (self.state == .speaking && self.outgoingSpeechText != nil)) {
@@ -1658,6 +1661,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         maxListeningTask?.cancel()
         restartRetryTask?.cancel()
         postSpeechResumeTask?.cancel()
+        stoppedBadgeTask?.cancel()
         ttsFetchTask?.cancel()
         remoteVoiceSyncTask?.cancel()
         voiceSettingsTask?.cancel()
@@ -1676,6 +1680,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         maxListeningTask = nil
         restartRetryTask = nil
         postSpeechResumeTask = nil
+        stoppedBadgeTask = nil
         ttsFetchTask = nil
         remoteVoiceSyncTask = nil
         voiceSettingsTask = nil

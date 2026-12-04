@@ -153,6 +153,18 @@ test("voice bridge token creates 0600 file, reuses across restarts, rejects syml
   equal(nativeTurn.statusCode, 200);
   equal(nativeTurn.json().ok, true);
 
+  for (const reason of ["voice_playback_paused", "voice_playback_stopped"]) {
+    const publishState = (payload) => app.inject({
+      method: "POST",
+      url: "/api/v1/voice/state",
+      headers: { authorization: `Bearer ${firstToken}` },
+      payload,
+    });
+    equal((await publishState({ state: "speaking", reason })).json().voice.reason, reason);
+    equal((await json(app, "/api/v1/voice")).reason, reason);
+    equal((await publishState({ state: "idle" })).json().voice.reason, undefined);
+  }
+
   // Browser client (matching Origin) with adminToken succeeds
   const browserTurn = await postTurn(
     { origin: "http://localhost", authorization: `Bearer ${adminToken}` },
