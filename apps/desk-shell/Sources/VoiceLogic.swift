@@ -42,8 +42,8 @@ struct VoiceWakeMatch: Equatable, Sendable {
 }
 
 enum VoiceEndpointTimings {
-    static let silenceSubmitSeconds: TimeInterval = 2.4
-    static let shortFragmentSubmitSeconds: TimeInterval = 3.2
+    static let silenceSubmitSeconds: TimeInterval = 1.05
+    static let shortFragmentSubmitSeconds: TimeInterval = 1.65
     static let noSpeechTimeoutSeconds: TimeInterval = 8.0
     static let followUpListeningSeconds: TimeInterval = 6.5
     static let maxListeningSeconds: TimeInterval = 25.0
@@ -52,6 +52,49 @@ enum VoiceEndpointTimings {
     static let postReminderEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
     static let transcriptThrottleMilliseconds: Int = 250
+}
+
+enum VoicePlaybackCommand: Equatable, Sendable {
+    case stop
+    case pause
+    case resume
+
+    private static let phrases: [String: Self] = [
+        "闭嘴": .stop, "马上闭嘴": .stop, "立即闭嘴": .stop, "先闭嘴": .stop,
+        "停止说话": .stop, "停止播报": .stop, "别说了": .stop, "不要再说了": .stop,
+        "暂停说话": .pause, "暂停播报": .pause, "暂停回复": .pause, "暂停回复说话": .pause,
+        "继续说": .resume, "继续说话": .resume, "继续播报": .resume, "恢复播报": .resume,
+    ]
+
+    static var hints: [String] { phrases.keys.sorted() }
+
+    static func latestPhrase(
+        _ transcript: String, segments: [(text: String, start: TimeInterval, duration: TimeInterval)]
+    ) -> String {
+        guard segments.count > 1 else { return transcript }
+        // TTS and the user's interruption may arrive in the same recognition result.
+        for index in (1..<segments.count).reversed() {
+            let previous = segments[index - 1]
+            if segments[index].start - (previous.start + previous.duration) > 0.4 {
+                return segments[index...].map(\.text).joined(separator: " ")
+            }
+        }
+        return transcript
+    }
+
+    static func match(_ transcript: String, wakeWords: [String], outgoingText: String = "") -> Self? {
+        let normalized = compact(transcript)
+        let names = (wakeWords + ["小桌", "小卓"]).map(compact).filter { !$0.isEmpty }
+        let prefix = names.filter { normalized.hasPrefix($0) }.max { $0.count < $1.count } ?? ""
+        var command = String(normalized.dropFirst(prefix.count))
+        if command.hasPrefix("请") { command.removeFirst() }
+        guard let match = phrases[command], !compact(outgoingText).contains(command) else { return nil }
+        return match
+    }
+
+    private static func compact(_ text: String) -> String {
+        text.precomposedStringWithCompatibilityMapping.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
 }
 
 enum VoiceReminderKind: String, Codable, Equatable, Sendable {

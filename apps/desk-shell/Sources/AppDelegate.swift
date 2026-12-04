@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let voiceStatusItem = NSMenuItem()
     private let voiceTalkItem = NSMenuItem()
     private let voiceStopSpeakingItem = NSMenuItem()
+    private let voicePauseSpeakingItem = NSMenuItem()
     private let voiceWakeToggleItem = NSMenuItem()
     private var voiceTtsItems: [(voice: VoiceTtsVoice, item: NSMenuItem)] = []
     private let voicePermissionSeparator = NSMenuItem.separator()
@@ -300,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceTalkItem.keyEquivalent = " "
         voiceTalkItem.keyEquivalentModifierMask = [.command, .shift]
         configure(voiceStopSpeakingItem, title: "停止播报", action: #selector(stopVoiceSpeaking))
+        configure(voicePauseSpeakingItem, title: "暂停播报", action: #selector(toggleVoiceSpeechPause))
         configure(
             voiceWakeToggleItem,
             title: "免手语音唤醒（\(voice.primaryWakeWord)）",
@@ -322,6 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceMenu.addItem(.separator())
         voiceMenu.addItem(voiceTalkItem)
         voiceMenu.addItem(voiceStopSpeakingItem)
+        voiceMenu.addItem(voicePauseSpeakingItem)
         voiceMenu.addItem(voiceWakeToggleItem)
         voiceMenu.addItem(.separator())
         for ttsVoice in VoiceTtsVoice.allCases {
@@ -418,6 +421,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceStatusItem.title = voice.statusMenuTitle
         voiceTalkItem.isEnabled = voice.state != .thinking
         voiceStopSpeakingItem.isEnabled = voice.state == .speaking
+        voicePauseSpeakingItem.title = voice.isSpeechPaused ? "继续播报" : "暂停播报"
+        voicePauseSpeakingItem.isEnabled = voice.canPauseSpeech
         voiceWakeToggleItem.title = "免手语音唤醒（\(voice.primaryWakeWord)）"
         voiceWakeToggleItem.state = voice.wakeWordEnabled ? .on : .off
         for entry in voiceTtsItems {
@@ -500,6 +505,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func stopVoiceSpeaking() {
         voice.stopSpeaking()
+        refreshVoiceMenu()
+    }
+
+    @objc private func toggleVoiceSpeechPause() {
+        voice.toggleSpeechPause()
         refreshVoiceMenu()
     }
 
