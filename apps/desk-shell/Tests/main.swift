@@ -724,4 +724,49 @@ do {
 }
 expect(rejectedBadReminderToken, "rejects an invalid reminder bridge token")
 
+let playbackWakeWords = ["你好小桌", "AI Desk"]
+expect(VoiceEndpointTimings.silenceSubmitSeconds == 1.05 && VoiceEndpointTimings.shortFragmentSubmitSeconds == 1.65
+       && VoiceEndpointTimings.maxListeningSeconds == 25, "uses separate endpoint deadlines for complete phrases and fragments")
+expect(VoiceEndpointTimings.playbackPauseLimitSeconds == 60, "bounds unattended playback pause")
+let playbackCommands: [(String, VoicePlaybackCommand)] = [
+    ("闭嘴", .stop), ("立即闭嘴", .stop), ("小桌，停止说话！", .stop), ("你好小桌，请别说了", .stop),
+    ("暂停回复说话", .pause), ("暂停播报", .pause), ("AI Desk，恢复播报", .resume), ("继续说话", .resume),
+    ("你闭嘴", .stop), ("别说了吧", .stop), ("你停止说话", .stop), ("暂停一下", .pause), ("停", .stop),
+]
+for (text, command) in playbackCommands {
+    expect(VoicePlaybackCommand.match(text, wakeWords: playbackWakeWords) == command, "handles playback command \(text)")
+}
+for text in ["不要闭嘴", "继续", "暂停滚动", "暂停音乐", "停止说话是什么意思", "请继续", "客厅灯关掉"] {
+    expect(VoicePlaybackCommand.match(text, wakeWords: playbackWakeWords) == nil, "ignores non-playback command \(text)")
+}
+let sampleReply = "停止说话。" + String(repeating: "这是一句普通播报。", count: 18) + "暂停回复说话。"
+let headEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 1, duration: 30)
+let tailEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 29, duration: 30)
+expect(VoicePlaybackCommand.match("停止说话", wakeWords: playbackWakeWords, audibleText: headEcho) == nil,
+       "ignores commands being spoken by the assistant")
+expect(VoicePlaybackCommand.match("暂停回复说话", wakeWords: playbackWakeWords, audibleText: headEcho) == .pause,
+       "accepts commands mentioned later in the reply")
+expect(VoicePlaybackCommand.match("停止说话", wakeWords: playbackWakeWords, audibleText: tailEcho) == .stop,
+       "accepts commands mentioned earlier in the reply")
+expect(VoicePlaybackCommand.match("小桌，暂停回复说话", wakeWords: playbackWakeWords, audibleText: tailEcho) == .pause,
+       "distinguishes a named command from a spoken quote")
+expect(VoicePlaybackCommand.match("小桌，暂停回复说话", wakeWords: playbackWakeWords, audibleText: "请说小桌，暂停回复说话") == nil,
+       "filters spoken quotes that include the same name and command")
+let systemRange = (sampleReply as NSString).range(of: "暂停回复说话")
+let systemEcho = VoicePlaybackCommand.echoWindow(sampleReply, spokenRange: systemRange)
+expect(VoicePlaybackCommand.match("暂停回复说话", wakeWords: playbackWakeWords, audibleText: systemEcho) == nil,
+       "matches the synthesizer's current UTF-16 range")
+expect(VoicePlaybackCommand.match("停止说话", wakeWords: playbackWakeWords, audibleText: systemEcho) == .stop,
+       "a system-voice command mentioned outside the current sentence still works")
+let interruptedPhrase = VoicePlaybackCommand.latestPhrase("房间温度小桌停止说话", segments: [
+    ("房间", 0.1, 0.35), ("温度", 0.5, 0.25), ("小桌", 1.3, 0.3), ("停止说话", 1.7, 0.45),
+])
+expect(VoicePlaybackCommand.match(interruptedPhrase, wakeWords: playbackWakeWords) == .stop,
+       "isolates an interruption after a pause from previous recognition")
+let uninterruptedPhrase = VoicePlaybackCommand.latestPhrase("怎样停止说话", segments: [
+    ("怎样", 0.1, 0.25), ("停止说话", 0.42, 0.45),
+])
+expect(VoicePlaybackCommand.match(uninterruptedPhrase, wakeWords: playbackWakeWords) == nil,
+       "keeps a command inside an uninterrupted question from triggering stop")
+
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")

@@ -109,7 +109,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     var onPanelCommand: ((DeskPanelCommand) -> Void)?
 
     var statusMenuTitle: String {
-        VoiceStatusResolver.menuStatusTitle(
+        if isSpeechPaused { return "播报已暂停" }
+        return VoiceStatusResolver.menuStatusTitle(
             state: state,
             wakeWord: primaryWakeWord,
             micPermission: micPermission,
@@ -153,6 +154,13 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var audioPlayer: AVAudioPlayer?
     private var activeFallbackSpeechText: String?
     private var activeUtteranceID: ObjectIdentifier?
+    private var outgoingSpeechText: String?
+    private var pendingLocalSpeech: String?
+    private var pendingPlaybackCommand: VoicePlaybackCommand?
+    private var playbackCommandTask: Task<Void, Never>?
+    private var speechPauseTimeoutTask: Task<Void, Never>?
+    private var systemSpeechEchoWindow = ""
+    private(set) var isSpeechPaused = false
     private var speakingReminderID: String?
     private var reminderChime: NSSound?
 
@@ -375,14 +383,52 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         enterListening(source: .hotkey, initialRemainder: "", keepExistingSession: false)
     }
 
-    func stopSpeaking() {
+    func stopSpeaking(reason: String = "menu") {
         guard !isShutDown, state == .speaking else { return }
         if speakingReminderID != nil {
-            dismissActiveReminders(reason: "menu", playConfirmSound: true)
+            dismissActiveReminders(reason: reason, playConfirmSound: reason == "menu")
             return
         }
         interruptSpeechWithoutResume()
         schedulePostSpeechResume(generation: speechGeneration)
+    }
+
+    var canPauseSpeech: Bool {
+        state == .speaking && outgoingSpeechText != nil && speakingReminderID == nil
+    }
+
+    func toggleSpeechPause() {
+        guard canPauseSpeech, let generation = activeSpeechGeneration else { return }
+        cancelSpeechPauseTimeout()
+        isSpeechPaused.toggle()
+        if isSpeechPaused {
+            audioPlayer?.pause()
+            if synthesizer.isSpeaking { synthesizer.pauseSpeaking(at: .immediate) }
+            speechPauseTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(VoiceEndpointTimings.playbackPauseLimitSeconds))
+                guard !Task.isCancelled, let self, !self.isShutDown, self.isSpeechPaused,
+                      self.speechGeneration == generation else { return }
+                self.stopSpeaking()
+            }
+            announceNextRingingReminder()
+        } else if let pendingLocalSpeech {
+            self.pendingLocalSpeech = nil
+            speakWithLocalSynthesizer(pendingLocalSpeech, generation: generation)
+        } else if let audioPlayer {
+            if !audioPlayer.play() {
+                if let activeFallbackSpeechText {
+                    speakWithLocalSynthesizer(activeFallbackSpeechText, generation: generation)
+                } else {
+                    handlePlaybackEnded()
+                }
+            }
+        } else if synthesizer.isPaused {
+            synthesizer.continueSpeaking()
+        }
+        if outgoingSpeechText != nil && wakeWordEnabled && (audioEngine?.isRunning == true) {
+            startPlaybackCommandCapture()
+        }
+        onStateChanged?()
     }
 
     func dismissActiveReminders(reason: String, playConfirmSound: Bool = true) {
@@ -689,6 +735,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             return
         }
 
+        if VoicePlaybackCommand.match(capturedText, wakeWords: wakeWords) == .stop {
+            enterStandby(reportImmediately: true)
+            return
+        }
+
         guard deduplicator.shouldSubmit(capturedText, at: Date()) else {
             liveTranscript = nil
             enterStandby(reportImmediately: true)
@@ -768,6 +819,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
         shouldOpenFollowUpAfterSpeech = false
         enterListeningAfterWakeAck = true
+        isSpeechPaused = false
+        outgoingSpeechText = nil
+        pendingLocalSpeech = nil
 
         speechGeneration &+= 1
         let generation = speechGeneration
@@ -792,7 +846,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         reminderID: String? = nil
     ) {
         guard !isShutDown else { return }
-        // Guarantee microphone & recognizer are fully stopped before TTS output.
+        // Replace general recognition with a local session restricted to playback controls.
         stopAudioCapture()
         ttsFetchTask?.cancel()
         ttsFetchTask = nil
@@ -802,6 +856,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         stopSynthesizer()
 
         enterListeningAfterWakeAck = false
+        outgoingSpeechText = text
+        pendingLocalSpeech = nil
+        isSpeechPaused = false
         speakingReminderID = reminderID
         var chimeEnd: ContinuousClock.Instant?
         if reminderID != nil {
@@ -821,6 +878,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         reason = nil
         onStateChanged?()
         scheduleStateReport(immediate: true)
+        startPlaybackCommandCapture()
 
         guard case .edge(let edgeVoice) = voice else {
             speakWithLocalSynthesizer(text, generation: generation)
@@ -850,6 +908,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func interruptSpeechWithoutResume() {
+        cancelSpeechPauseTimeout()
         ttsFetchTask?.cancel()
         ttsFetchTask = nil
         postSpeechResumeTask?.cancel()
@@ -858,11 +917,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         shouldOpenFollowUpAfterSpeech = false
         speechGeneration &+= 1
         activeSpeechGeneration = nil
+        pendingLocalSpeech = nil
+        isSpeechPaused = false
         speakingReminderID = nil
         reminderChime?.stop()
         reminderChime = nil
         stopAudioPlayer()
         stopSynthesizer()
+        if outgoingSpeechText != nil { stopAudioCapture() }
+        outgoingSpeechText = nil
     }
 
     private func stopReminderPlayback(playConfirmSound: Bool) {
@@ -884,8 +947,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func stopSynthesizer() {
+        systemSpeechEchoWindow = ""
         activeUtteranceID = nil
-        if synthesizer.isSpeaking {
+        if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
     }
@@ -917,7 +981,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             // Assign before play() so synchronous didFinish callbacks on very short buffers always match.
             audioPlayer = player
             activeFallbackSpeechText = fallbackText
-            guard player.play() else {
+            guard isSpeechPaused || player.play() else {
                 stopAudioPlayer()
                 return false
             }
@@ -929,6 +993,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func speakWithLocalSynthesizer(_ text: String, generation: UInt64) {
         guard !isShutDown, speechGeneration == generation, state == .speaking else { return }
+        if isSpeechPaused {
+            pendingLocalSpeech = text
+            return
+        }
         stopAudioPlayer()
         stopSynthesizer()
         let utterance = AVSpeechUtterance(string: text)
@@ -940,6 +1008,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func schedulePostSpeechResume(generation: UInt64, echoGuardMilliseconds: Int? = nil) {
         postSpeechResumeTask?.cancel()
+        cancelSpeechPauseTimeout()
+        if outgoingSpeechText != nil { stopAudioCapture() }
+        outgoingSpeechText = nil
+        pendingLocalSpeech = nil
+        isSpeechPaused = false
         let isWakeAck = enterListeningAfterWakeAck
         enterListeningAfterWakeAck = false
         let openFollowUp = isWakeAck ? false : shouldOpenFollowUpAfterSpeech
@@ -1031,6 +1104,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
     }
 
+    nonisolated func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString characterRange: NSRange, utterance: AVSpeechUtterance
+    ) {
+        let utteranceID = ObjectIdentifier(utterance)
+        let window = VoicePlaybackCommand.echoWindow(utterance.speechString, spokenRange: characterRange)
+        Task { @MainActor [weak self] in
+            guard let self, self.activeUtteranceID == utteranceID else { return }
+            self.systemSpeechEchoWindow = window
+        }
+    }
+
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         let utteranceID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
@@ -1067,6 +1151,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
         scheduleWakeRollover()
         return true
+    }
+
+    private func startPlaybackCommandCapture() {
+        guard wakeWordEnabled, state == .speaking, outgoingSpeechText != nil else { return }
+        guard ensureAudioEngineRunning(), startRecognitionSession(playbackCommandsOnly: true) else {
+            stopAudioCapture()
+            return
+        }
+        scheduleWakeRollover()
     }
 
     private func ensureAudioEngineRunning() -> Bool {
@@ -1114,7 +1207,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
     }
 
-    private func startRecognitionSession() -> Bool {
+    private func startRecognitionSession(playbackCommandsOnly: Bool = false) -> Bool {
         guard let recognizer = speechRecognizer ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")),
               recognizer.isAvailable,
               recognizer.supportsOnDeviceRecognition else {
@@ -1122,6 +1215,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
         speechRecognizer = recognizer
 
+        clearPlaybackCommandCandidate()
         recognitionGeneration &+= 1
         let generation = recognitionGeneration
 
@@ -1132,15 +1226,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        request.taskHint = .dictation
-        request.contextualStrings = wakeWords
+        request.taskHint = playbackCommandsOnly ? .confirmation : .dictation
+        request.contextualStrings = playbackCommandsOnly ? VoicePlaybackCommand.hints : wakeWords
         request.requiresOnDeviceRecognition = true
 
         recognitionRequest = request
         recognitionSessionStartedAt = Date()
         audioTapBridge.setRequest(request)
 
-        recognitionTask = Self.makeRecognitionTask(recognizer: recognizer, request: request) { [weak self] transcript, isFinal, errorDescription in
+        recognitionTask = Self.makeRecognitionTask(
+            recognizer: recognizer, request: request, playbackCommandsOnly: playbackCommandsOnly
+        ) { [weak self] transcript, isFinal, errorDescription in
             Task { @MainActor [weak self] in
                 self?.handleRecognitionCallback(
                     generation: generation,
@@ -1154,6 +1250,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func stopAudioCapture() {
+        clearPlaybackCommandCandidate()
         recognitionGeneration &+= 1
         rolloverTask?.cancel()
         rolloverTask = nil
@@ -1263,7 +1360,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             }
 
             if isFinal || errorDescription != nil {
-                scheduleIdleRecognitionRestart(hadError: errorDescription != nil)
+                scheduleRecognitionRestart(hadError: errorDescription != nil)
             }
 
         case .listening:
@@ -1308,6 +1405,66 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 }
             }
 
+        case .speaking:
+            guard outgoingSpeechText != nil else { return }
+            if let command = VoicePlaybackCommand.match(
+                transcript, wakeWords: wakeWords, audibleText: audibleSpeechText()
+            ), command == .stop || (command == .pause && canPauseSpeech && !isSpeechPaused)
+                || (command == .resume && isSpeechPaused) {
+                if isFinal {
+                    clearPlaybackCommandCandidate()
+                    applyPlaybackCommand(command)
+                } else if pendingPlaybackCommand != command {
+                    clearPlaybackCommandCandidate()
+                    pendingPlaybackCommand = command
+                    playbackCommandTask = Task { [weak self] in
+                        // Let a partial command prefix settle before acting on it.
+                        try? await Task.sleep(for: .milliseconds(VoiceEndpointTimings.playbackCommandSettleMilliseconds))
+                        guard !Task.isCancelled, let self, !self.isShutDown,
+                              self.recognitionGeneration == generation, self.state == .speaking else { return }
+                        self.clearPlaybackCommandCandidate()
+                        self.applyPlaybackCommand(command)
+                    }
+                }
+                return
+            }
+            clearPlaybackCommandCandidate()
+            if isFinal || errorDescription != nil {
+                scheduleRecognitionRestart(hadError: errorDescription != nil)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func clearPlaybackCommandCandidate() {
+        playbackCommandTask?.cancel()
+        playbackCommandTask = nil
+        pendingPlaybackCommand = nil
+    }
+
+    private func audibleSpeechText() -> String {
+        guard !isSpeechPaused, let outgoingSpeechText else { return "" }
+        if let audioPlayer, audioPlayer.isPlaying {
+            return VoicePlaybackCommand.echoWindow(
+                outgoingSpeechText, elapsed: audioPlayer.currentTime, duration: audioPlayer.duration
+            )
+        }
+        return synthesizer.isSpeaking ? systemSpeechEchoWindow : ""
+    }
+
+    private func cancelSpeechPauseTimeout() {
+        speechPauseTimeoutTask?.cancel()
+        speechPauseTimeoutTask = nil
+    }
+
+    private func applyPlaybackCommand(_ command: VoicePlaybackCommand) {
+        switch command {
+        case .stop:
+            stopSpeaking(reason: "voice_ack")
+        case .pause where !isSpeechPaused, .resume where isSpeechPaused:
+            toggleSpeechPause()
         default:
             break
         }
@@ -1320,6 +1477,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         rolloverTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(VoiceEndpointTimings.wakeRolloverSeconds))
             guard !Task.isCancelled, let self, !self.isShutDown else { return }
+            if self.state == .speaking {
+                self.startPlaybackCommandCapture()
+                return
+            }
             guard self.state == .idle else { return }
             // Seamlessly recycle the recognition task every 45s to avoid Apple's 60s task limit.
             if self.ensureAudioEngineRunning(), self.startRecognitionSession() {
@@ -1330,8 +1491,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
     }
 
-    private func scheduleIdleRecognitionRestart(hadError: Bool) {
-        guard state == .idle else { return }
+    private func scheduleRecognitionRestart(hadError: Bool) {
+        let capturedGeneration = recognitionGeneration
         if hadError {
             consecutiveRecognitionErrors = min(consecutiveRecognitionErrors + 1, 6)
         } else {
@@ -1342,7 +1503,13 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         restartRetryTask?.cancel()
         restartRetryTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
-            guard !Task.isCancelled, let self, !self.isShutDown, self.state == .idle else { return }
+            guard !Task.isCancelled, let self, !self.isShutDown,
+                  self.recognitionGeneration == capturedGeneration else { return }
+            if self.state == .speaking {
+                self.startPlaybackCommandCapture()
+                return
+            }
+            guard self.state == .idle else { return }
             if self.ensureAudioEngineRunning(), self.startRecognitionSession() {
                 self.scheduleWakeRollover()
             } else {
@@ -1426,6 +1593,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                     self.stopAudioCapture()
                     self.enterStandby(reportImmediately: true)
                 }
+            } else if self.state == .speaking && self.outgoingSpeechText != nil
+                        && (self.inputDeviceName != previousDevice || self.audioEngine?.isRunning != true) {
+                self.stopAudioCapture()
+                self.startPlaybackCommandCapture()
             } else if self.inputDeviceName != previousDevice {
                 self.scheduleStateReport(immediate: true)
             }
@@ -1511,16 +1682,21 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             return
         }
 
-        guard !activeRingingReminders.isEmpty else { return }
+        announceNextRingingReminder()
+    }
+
+    private func announceNextRingingReminder() {
         switch state {
+        case .speaking where isSpeechPaused, .idle, .muted, .unavailable:
+            break
         case .listening, .thinking, .speaking:
             return
-        case .idle, .muted, .unavailable:
-            guard let item = activeRingingReminders.first(where: {
-                reminderDeduplicator.shouldPlay(id: $0.id, ringCount: $0.ringCount)
-            }) else { return }
-            beginSpeaking(VoiceReminderSpeech.speechText(for: item), reminderID: item.id)
         }
+        guard let item = activeRingingReminders.first(where: {
+            reminderDeduplicator.shouldPlay(id: $0.id, ringCount: $0.ringCount)
+        }) else { return }
+        if isSpeechPaused { interruptSpeechWithoutResume() }
+        beginSpeaking(VoiceReminderSpeech.speechText(for: item), reminderID: item.id)
     }
 
     private func sendReminderAcknowledgement(reason: String) async -> Bool {
@@ -1807,10 +1983,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private nonisolated static func makeRecognitionTask(
         recognizer: SFSpeechRecognizer,
         request: SFSpeechAudioBufferRecognitionRequest,
+        playbackCommandsOnly: Bool,
         onUpdate: @escaping @Sendable (String, Bool, String?) -> Void
     ) -> SFSpeechRecognitionTask {
         recognizer.recognitionTask(with: request) { result, error in
-            let transcript = result?.bestTranscription.formattedString ?? ""
+            var transcript = result?.bestTranscription.formattedString ?? ""
+            if playbackCommandsOnly, let segments = result?.bestTranscription.segments {
+                transcript = VoicePlaybackCommand.latestPhrase(
+                    transcript,
+                    segments: segments.map { ($0.substring, $0.timestamp, $0.duration) }
+                )
+            }
             let isFinal = result?.isFinal ?? false
             let errorText = error?.localizedDescription
             onUpdate(transcript, isFinal, errorText)
