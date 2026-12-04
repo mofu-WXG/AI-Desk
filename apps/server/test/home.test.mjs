@@ -1,4 +1,5 @@
 import { deepEqual, equal, match, ok } from "node:assert/strict";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import test from "node:test";
 import { createHomeAssistantProvider, emptyHomeSnapshot } from "@ai-desk/ha-client";
 import WebSocket from "ws";
@@ -35,6 +36,41 @@ async function withHa(t, options = {}) {
   await until(() => json(app, homePath), ({ status }) => status === "healthy");
   return { fixture, ha, app, advance: (ms = 1_000) => { now += ms; } };
 }
+
+test("console authorizes a discovered climate device, persists it, and revokes control", async (t) => {
+  const { app, ha } = await withHa(t, { entries: [entity("light.desk", "桌灯", "light")] });
+  const url = `${homePath}/allowlist`;
+  const get = (requestHeaders = { authorization: headers.authorization }) => app.inject({ url, headers: requestHeaders });
+  const post = (payload, requestHeaders = headers) => app.inject({ method: "POST", url, headers: requestHeaders, payload });
+  const add = { operation: "add", entityId: "climate.ac", alias: "客厅空调", room: "客厅", readback: "confirmed" };
+  const action = { entityId: add.entityId, action: "set_hvac_mode", hvacMode: "cool" };
+
+  equal((await get({})).statusCode, 401);
+  equal((await get({ ...headers, origin: "http://other.example" })).statusCode, 403);
+  equal((await post(add, { authorization: headers.authorization })).statusCode, 403);
+  equal((await post({ ...add, entityId: "lock.front" })).statusCode, 422);
+  equal((await post({ ...add, alias: "取暖设备" })).statusCode, 422);
+  equal((await response(app, action)).statusCode, 404);
+  const added = await post(add);
+  equal(added.statusCode, 200, added.body);
+  deepEqual(added.json().entries.map(({ entityId }) => entityId), ["light.desk", "climate.ac"]);
+  equal(added.json().entries[1].category, "climate");
+  equal((await post(add)).statusCode, 409);
+  equal((await stat(ha.entitiesPath)).mode & 0o777, 0o600);
+  equal(ha.posts().length, 0);
+  equal((await response(app, action)).json().outcome, "confirmed");
+
+  const removed = await post({ operation: "remove", entityId: add.entityId });
+  equal(removed.statusCode, 200);
+  equal((await response(app, action)).statusCode, 404);
+  equal(ha.posts().length, 1);
+  equal((await get()).json().entries.length, 1);
+  deepEqual(JSON.parse(await readFile(ha.entitiesPath, "utf8")), [entity("light.desk", "桌灯", "light")]);
+
+  await writeFile(ha.entitiesPath, "{bad json");
+  equal((await post(add)).json().reason, "invalid_allowlist");
+  equal(await readFile(ha.entitiesPath, "utf8"), "{bad json");
+});
 
 test("unconfigured home keeps core health healthy and blocks L4 even with no provider", async (t) => {
   const fixture = setup(t);

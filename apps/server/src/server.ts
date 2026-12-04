@@ -12,7 +12,7 @@ import {
 import { schemaVersion } from "@ai-desk/shared";
 import type {
   DeskHealthSummary, DeskPanelCommandEvent, DeskSnapshotResponse, EventsPageResponse, HealthResponse,
-  HomeActionResponse, HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
+  HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
   SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
   VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
   VoiceTtsVoiceId, VoiceTurnResponse,
@@ -41,6 +41,7 @@ import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import type { VoiceTtsService, WakeAudioIndex } from "./voice-tts.js";
+import { parseConsoleWakeWords } from "./wake-words.js";
 
 const loopback = "127.0.0.1";
 const defaultPort = 4170;
@@ -141,6 +142,24 @@ function homeActionStatus(result: HomeActionResponse): number {
     case "home_busy": return 409;
     default: return 400;
   }
+}
+
+function parseAllowlistChange(body: unknown): HomeAllowlistChange | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return;
+  const { operation, entityId, alias, room, readback } = body as Record<string, unknown>;
+  if (!isHomeEntityId(entityId)) return;
+  if (operation === "remove" && Object.keys(body).length === 2) return { operation, entityId };
+  if (operation === "add" && Object.keys(body).length === 5 && typeof alias === "string" && alias.length <= 48
+    && typeof room === "string" && room.length <= 32 && (readback === "confirmed" || readback === "unconfirmed_ir")) {
+    return { operation, entityId, alias, room, readback };
+  }
+}
+
+function sendAllowlistResult(reply: FastifyReply, result: HomeAllowlistResult): FastifyReply {
+  if ("entries" in result) return reply.send(result);
+  const { reason } = result;
+  return reply.code(reason === "allowlist_unavailable" ? 503 : reason === "device_not_eligible" ? 422 : 409)
+    .send({ reason });
 }
 
 function parseVoiceStateUpdate(body: unknown): VoiceStateUpdateRequest | undefined {
@@ -376,9 +395,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     return { kind: "health", ...getHealth(checkedAt), checkedAt: new Date(checkedAt).toISOString() };
   }
 
-  function writeAccess(request: FastifyRequest): 403 | 401 | undefined {
+  function writeAccess(request: FastifyRequest, allowMissingOrigin = false): 403 | 401 | undefined {
     const origin = localOrigin(request);
-    if (!origin || request.headers.origin !== origin) return 403;
+    if (!origin || (request.headers.origin !== origin
+      && !(allowMissingOrigin && request.headers.origin === undefined))) return 403;
     const authorization = request.headers.authorization;
     const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined;
     if (!adminDigest || !token || !timingSafeEqual(adminDigest, tokenDigest(token))) return 401;
@@ -423,6 +443,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   }
   const guardVoiceReminderWrite = rateLimitedVoiceWrite(voiceWriteAccess);
   const guardVoicePresentationWrite = rateLimitedVoiceWrite(writeAccess);
+  const guardConsoleSettingsWrite = rateLimitedVoiceWrite(writeAccess);
 
   function updateVoice(snapshot: VoiceSnapshot, force = false) {
     let safe = emptyVoiceSnapshot;
@@ -659,7 +680,31 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
 
+    routes.get("/api/v1/home/allowlist", async (request, reply) => {
+      const denied = writeAccess(request, true);
+      if (denied) return reply.code(denied).send({ reason: denied === 403 ? "origin_rejected" : "session_required" });
+      return sendAllowlistResult(reply, await homeProvider?.getAllowlist?.() ?? { reason: "allowlist_unavailable" });
+    });
+
+    routes.post<{ Body: unknown }>("/api/v1/home/allowlist", { onRequest: guardConsoleSettingsWrite }, async (request, reply) => {
+      const change = parseAllowlistChange(request.body);
+      if (!change) return reply.code(400).send({ reason: "invalid_allowlist_change" });
+      return sendAllowlistResult(reply, await homeProvider?.editAllowlist?.(change) ?? { reason: "allowlist_unavailable" });
+    });
+
     routes.get("/api/v1/voice", (): VoiceSnapshot => voice);
+
+    routes.get("/api/v1/voice/wake-words", () => ({ words: store.getConsoleWakeWords() }));
+
+    routes.post<{ Body: unknown }>("/api/v1/voice/wake-words", { onRequest: guardConsoleSettingsWrite }, (request, reply) => {
+      const body = request.body;
+      const words = body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length === 1
+        ? parseConsoleWakeWords((body as Record<string, unknown>).words)
+        : undefined;
+      if (!words) return reply.code(400).send({ reason: "invalid_wake_words" });
+      store.setConsoleWakeWords(words);
+      return { words };
+    });
 
     routes.post<{ Body: unknown }>(voiceDeskPreferencesPath, { onRequest: guardVoicePresentationWrite }, (request, reply) => {
       const patch = parseDeskPreferencesPatch(request.body);
