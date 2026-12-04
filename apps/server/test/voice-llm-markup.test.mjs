@@ -192,3 +192,33 @@ test("unconfirmed control replies never claim the device already changed", async
   ok(!result.replyText.includes("已经打开"));
   match(result.speechText, /尚未确认/);
 });
+
+test("a whitelist miss tells the model how to resolve the entity instead of guessing", async () => {
+  const bodies = [];
+  const engine = makeEngine(async (_url, init) => {
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    if (bodies.length === 1) {
+      return chatResponse({
+        content: null,
+        tool_calls: [{
+          id: "control-3", type: "function",
+          function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: "ha-wrong-group", action: "set_hvac_mode", hvacMode: "off" }) },
+        }],
+      });
+    }
+    return chatResponse({ content: "已经关掉了。" });
+  }, {
+    homeAction: async () => ({
+      ok: false, actionId: "action-3", entityId: "", permissionLevel: "L0", outcome: "rejected",
+      requestedAt: "2026-12-04T15:00:00.000Z", haAcceptedAt: null, confirmedAt: null,
+      message: "家居动作已拦截", reason: "entity_not_allowed",
+    }),
+  });
+
+  const result = await engine.handleTurn({ text: "帮我关掉客厅空调", source: "console" });
+  const toolResult = JSON.parse(bodies[1].messages.find(({ role }) => role === "tool").content);
+  equal(toolResult.reason, "entity_not_allowed");
+  match(toolResult.hint, /get_smart_home_status/);
+  equal(result.replyText, "家居设备：家居动作已拦截。");
+});

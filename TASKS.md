@@ -181,3 +181,4 @@
   - P1 控制确认：climate 的 `turn_on` 按 HVAC 模式判定；`turn_on/turn_off` 按实体域路由服务（`climate.turn_on`）；未在 1.5s 回读窗内确认的动作登记为待确认，后续轮询命中即自动清除 `unconfirmed`（90s 过期兜底）。策略层允许空调 `turn_on/turn_off`。
   - P2 事实播报：存在 `control_smart_home` 时，最终回复由工具返回的 `outcome`/`device` 确定性生成；`accepted_unconfirmed` 只播报"已发送，设备状态尚未确认"，禁止模型推断空调模式。
   - 验证：类型检查与构建通过，Node 测试 **130/130** 通过（新增 climate 服务路由、慢回读自愈、模式禁推断与未确认播报用例）。
+  - 验收补充（同日 23:44，DeepSeek V4.1 Flash）：控制前必须先由 `get_smart_home_status` 解析白名单 `entityId`；`entity_not_allowed` 工具结果附带重试提示，避免模型用设备分组 id 或别名猜测。Node 测试 **131/131** 通过。
