@@ -67,6 +67,16 @@ deploy/scripts/uninstall-launchagent.sh --all
 - 测试全部在 `mkdtempSync` 临时目录执行，不触碰真实 `~/Library/LaunchAgents`，
   也不启动或停止任何已运行的后台服务。
 
+### 控制台管理员令牌
+
+Mac 上的服务可以从钥匙串 `com.ai-desk.admin` 读取账号 `console` 的 64 位十六进制随机令牌。启动环境显式提供的 `AI_DESK_ADMIN_TOKEN` 优先。钥匙串配置与启动环境均由本机管理员管理。
+
+已配置钥匙串的 Mac 可用以下命令将令牌复制到剪贴板，再粘贴到 `/console` 的「管理员会话令牌」输入框。
+
+```bash
+/usr/bin/security find-generic-password -s com.ai-desk.admin -a console -w | /usr/bin/pbcopy
+```
+
 ## 测试
 
 ```bash
