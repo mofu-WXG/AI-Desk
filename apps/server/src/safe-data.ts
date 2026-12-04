@@ -1,14 +1,15 @@
 import { cleanPublicModelToken } from "@ai-desk/agent-watcher";
 import {
   cleanHomeLabel, emptyHomeSnapshot, homeOutcomeMessages, isForbiddenHomeDevice, isHomeEntityId,
-  isHomeHvacMode, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
+  isHomeHvacMode, isHomeInventoryDeviceId, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
 } from "@ai-desk/ha-client";
 import {
   cleanDisplayText, cleanModelToken, failureReasons, homeInventoryDomains, homeInventoryMeasurements,
   homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source,
 } from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryEntity, HostMetricsSnapshot,
+  ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
+  HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
   SmartHomeDevice, SmartHomeSnapshot, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
   VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnRecord,
@@ -250,7 +251,7 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
   const areas = new Set<string>();
   for (const value of inventory.areas.slice(0, 512)) {
     const area = cleanHomeLabel(value, 48);
-    if (area) areas.add(area);
+    if (area && !isPrivateHomeInventoryEntity(value)) areas.add(area);
   }
   const entities: HomeInventoryEntity[] = [];
   const seen = new Set<string>();
@@ -272,7 +273,30 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
       state: offline || (!available && state !== "unknown") ? "unavailable" : state, measurements,
     });
   }
-  return { areas: [...areas], entities };
+  if (!Array.isArray(inventory.devices)) return { areas: [...areas], entities };
+
+  const devices: HomeInventoryDevice[] = [];
+  const online = new Set(entities.filter(({ available }) => available).map(({ entityId }) => entityId));
+  const deviceIds = new Set<string>();
+  const grouped = new Set<string>();
+  for (const device of inventory.devices.slice(0, 2048)) {
+    if (!device || !isHomeInventoryDeviceId(device.id) || deviceIds.has(device.id)
+      || isForbiddenHomeDevice(device.alias) || isPrivateHomeInventoryEntity(device.alias)
+      || !Array.isArray(device.entityIds) || device.entityIds.length > 2048) continue;
+    const entityIds = [...new Set(device.entityIds.filter((id) => seen.has(id)))];
+    if (!entityIds.length || entityIds.some((id) => grouped.has(id))) continue;
+    const available = device.available === true && entityIds.some((id) => online.has(id))
+      && device.entityIds.every((id) => seen.has(id));
+    const area = cleanHomeLabel(device.area, 48);
+    const { activity } = device;
+    deviceIds.add(device.id);
+    for (const id of entityIds) grouped.add(id);
+    devices.push({
+      id: device.id, alias: cleanHomeLabel(device.alias, 48) ?? "家居设备", area: area && areas.has(area) ? area : null,
+      entityIds, available, activity: available && (activity === "idle" || activity === "working" || activity === "fault") ? activity : null,
+    });
+  }
+  return { areas: [...areas], entities, devices };
 }
 
 export function safeHomeSnapshot(snapshot: SmartHomeSnapshot): SmartHomeSnapshot {

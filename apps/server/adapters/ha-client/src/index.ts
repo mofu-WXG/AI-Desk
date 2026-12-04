@@ -5,8 +5,10 @@ import { asRecord, getTemperatureUnit, homeService, matchesHomeAction, parseDevi
 import type { TemperatureUnit } from "./device.js";
 import { defaultHomeEntitiesPath, loadHomeEntities } from "./entities.js";
 import type { HomeEntity, HomeEntityList } from "./entities.js";
-import { parseHomeAreas, projectHomeInventory } from "./inventory.js";
-import type { HomeAreas } from "./inventory.js";
+import { observeHomeInventory, parseHomeAreas, projectHomeInventory } from "./inventory.js";
+import type { HomeAreas, HomeInventorySample } from "./inventory.js";
+import { parseHomeDeviceRegistry } from "./inventory-registry.js";
+import type { HomeDeviceRegistry } from "./inventory-registry.js";
 import { createMacKeychainHomeCredentialProvider, validateHomeAssistantToken, validatePrivateHomeAssistantUrl } from "./keychain.js";
 import type { HomeAssistantCredentialProvider } from "./keychain.js";
 import { evaluateHomeActionPolicy, isForbiddenHomeDevice, parseHomeActionRequest } from "./policy.js";
@@ -16,6 +18,7 @@ import type { HomeConnection, TransportFailure } from "./transport.js";
 
 export { cleanHomeLabel, safeHomeState } from "./device.js";
 export { isPrivateHomeInventoryEntity } from "./inventory.js";
+export { isHomeInventoryDeviceId } from "./inventory-registry.js";
 export { checkHomeKeychain, deleteHomeKeychain, setHomeKeychain, validatePrivateHomeAssistantUrl } from "./keychain.js";
 export {
   evaluateHomeActionPolicy, isForbiddenHomeDevice, isHomeActionName, isHomeEntityId, isHomeHvacMode, parseHomeActionRequest,
@@ -36,16 +39,22 @@ interface Session {
   transport: HomeAssistantTransport;
   connection?: HomeConnection;
   unit?: TemperatureUnit;
-  areaCache?: { areas?: HomeAreas; sampledAt: number };
-  inventory?: SmartHomeSnapshot["inventory"];
+  areaCache?: MetadataCache<HomeAreas>;
+  registryCache?: MetadataCache<HomeDeviceRegistry>;
+  inventory?: HomeInventorySample;
   ready: boolean;
   polling?: Promise<void>;
   actionPending: boolean;
 }
 
 const readbackBudgetMs = 1_500;
-const areaCacheMs = 30_000;
-const areaRetryMs = 5_000;
+const metadataCacheMs = 30_000;
+const metadataRetryMs = 5_000;
+
+interface MetadataCache<T> {
+  value?: T;
+  sampledAt: number;
+}
 
 function interval(value: number | undefined, fallback: number, min: number, max = 2_147_483_647): number {
   const result = value ?? fallback;
@@ -255,10 +264,28 @@ class HomeAssistantProvider implements SmartHomeProvider {
           return typeof id === "string" && id.startsWith("climate.");
         })) return request("/api/config");
       });
-    const [states, config, areas] = await Promise.all([statesRequest, configRequest, this.#readAreas(session, connection)]);
+    const [states, config, areaCache, registryCache] = await Promise.all([
+      statesRequest, configRequest,
+      this.#readMetadata(session.areaCache, async () => {
+        const result = await session.transport.readAreas(connection, this.#timeoutMs, session.lifecycle.signal);
+        return result.ok ? parseHomeAreas(result.value, connection.accessToken) : undefined;
+      }),
+      this.#readMetadata(session.registryCache, async () => {
+        const result = await session.transport.readDeviceRegistry(connection, this.#timeoutMs, session.lifecycle.signal);
+        return result.ok ? parseHomeDeviceRegistry(result.value, connection.baseUrl, connection.accessToken) : undefined;
+      }),
+    ]);
     if (this.#session !== session) return;
-    if (!states.ok) return this.#markFailure(session, states.reason);
-    if (!Array.isArray(states.value)) return this.#markFailure(session, "ha_invalid_response");
+    session.areaCache = areaCache;
+    session.registryCache = registryCache;
+    const { value: registry } = registryCache;
+    for (const id of registry?.forbidden ?? []) this.#restricted.add(id);
+    if (!states.ok || !Array.isArray(states.value)) {
+      if (session.inventory && registry?.excluded.size) {
+        session.inventory.excluded = new Set([...(session.inventory.excluded ?? []), ...registry.excluded]);
+      }
+      return this.#markFailure(session, states.ok ? "ha_invalid_response" : states.reason);
+    }
 
     session.unit = config?.ok ? getTemperatureUnit(config.value) : undefined;
     session.ready = entities.allowed.size > 0;
@@ -271,18 +298,18 @@ class HomeAssistantProvider implements SmartHomeProvider {
       if (!entities.allowed.has(id)) this.#devices.delete(id);
     }
     for (const [id, entity] of entities.allowed) this.#setDevice(entity, byId.get(id), session);
-    session.inventory = projectHomeInventory(states.value, areas, session.unit, connection.accessToken, (id) => this.#isForbidden(id));
+    const { value: areas } = areaCache;
+    session.inventory = {
+      areas, registry, excluded: registry?.excluded ?? session.inventory?.excluded,
+      observations: observeHomeInventory(states.value, areas, session.unit, connection.accessToken),
+    };
     this.#publishDevices(session, this.#time());
   }
 
-  async #readAreas(session: Session, connection: HomeConnection): Promise<HomeAreas | undefined> {
-    const cache = session.areaCache;
+  async #readMetadata<T>(cache: MetadataCache<T> | undefined, read: () => Promise<T | undefined>): Promise<MetadataCache<T>> {
     const age = cache ? this.#now() - cache.sampledAt : Infinity;
-    if (cache && age >= 0 && age < (cache.areas ? areaCacheMs : areaRetryMs)) return cache.areas;
-    const result = await session.transport.readAreas(connection, this.#timeoutMs, session.lifecycle.signal);
-    const areas = result.ok ? parseHomeAreas(result.value, connection.accessToken) : undefined;
-    session.areaCache = { areas, sampledAt: this.#now() };
-    return areas;
+    if (cache && age >= 0 && age < (cache.value ? metadataCacheMs : metadataRetryMs)) return cache;
+    return { value: await read(), sampledAt: this.#now() };
   }
 
   #setDevice(entity: HomeEntity, value: unknown, session: Session): SmartHomeDevice | undefined {
@@ -296,15 +323,14 @@ class HomeAssistantProvider implements SmartHomeProvider {
     if (this.#devices.get(entity.entityId)?.unconfirmed) device.unconfirmed = true;
     this.#devices.set(entity.entityId, device);
     if (session.actionPending && session.inventory) {
-      const refreshed = projectHomeInventory([value], undefined, session.unit, accessToken, (id) => this.#isForbidden(id)).entities[0];
-      session.inventory = {
-        ...session.inventory,
-        entities: session.inventory.entities.flatMap((observed) => {
-          if (observed.entityId !== entity.entityId) return [observed];
-          if (refreshed?.entityId === observed.entityId) return [{ ...refreshed, area: observed.area }];
-          return device.available ? [] : [{ ...observed, state: "unavailable", available: false, measurements: [] }];
-        }),
-      };
+      const { areas, observations } = session.inventory;
+      const id = entity.entityId;
+      const observed = observations.get(id);
+      const refreshed = observeHomeInventory([value], areas, session.unit, accessToken).get(id);
+      if (refreshed) observations.set(id, refreshed);
+      else if (value === undefined && observed) observations.set(id, { ...observed, activity: null,
+        entity: { ...observed.entity, state: "unavailable", available: false, measurements: [] } });
+      else observations.delete(id);
     }
     return device;
   }
@@ -315,19 +341,17 @@ class HomeAssistantProvider implements SmartHomeProvider {
     const unitMissing = !session.unit && devices.some(({ category }) => category === "climate");
     const reason = onlineCount < devices.length ? "home_devices_unavailable"
       : unitMissing ? "ha_temperature_unit_unavailable" : undefined;
-    const inventory = session.inventory;
-    if (inventory) session.inventory = {
-      areas: inventory.areas, entities: inventory.entities.filter(({ entityId }) => !this.#isForbidden(entityId)),
-    };
+    const inventory = session.inventory && projectHomeInventory(session.inventory, (id) => this.#isForbidden(id));
     this.#publish({
       status: reason ? "degraded" : "healthy", sampledAt: at, lastOkAt: at,
-      configuredCount: devices.length, onlineCount, devices, inventory: session.inventory, ...(reason && { reason }),
+      configuredCount: devices.length, onlineCount, devices, inventory, ...(reason && { reason }),
     });
   }
 
   #resetConnection(session: Session): void {
     session.connection = undefined;
     session.areaCache = undefined;
+    session.registryCache = undefined;
     session.inventory = undefined;
     session.unit = undefined;
     session.ready = false;
@@ -346,6 +370,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
   #markFailure(session: Session, reason: TransportFailure): void {
     session.ready = false;
     session.areaCache = undefined;
+    session.registryCache = undefined;
     const connection = session.connection!;
     for (const id of this.#devices.keys()) {
       if (!this.#entities.allowed.has(id) || this.#isForbidden(id)) this.#devices.delete(id);
@@ -360,12 +385,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
       }
     }
     const devices = [...this.#devices.values()];
-    const lastInventory = session.inventory;
-    const inventory = lastInventory && {
-      areas: lastInventory.areas,
-      entities: lastInventory.entities.filter(({ entityId }) => !this.#isForbidden(entityId))
-        .map((entity) => ({ ...entity, available: false })),
-    };
+    const inventory = session.inventory && projectHomeInventory(session.inventory, (id) => this.#isForbidden(id), true);
     this.#publish({
       ...this.#snapshot, status: reason === "ha_unreachable" ? "offline" : "degraded", reason,
       sampledAt: this.#time(), onlineCount: 0, configuredCount: devices.length, devices, ...(inventory && { inventory }),

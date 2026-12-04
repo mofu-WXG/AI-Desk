@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createHomeAssistantProvider, validatePrivateHomeAssistantUrl } from "../dist/index.js";
-import { entity, mockHa, state, token } from "./mock-ha.mjs";
+import { entity, isAreaRead, isRegistryRead, mockHa, state, token } from "./mock-ha.mjs";
 
 async function setup(t, options = {}, providerOptions = {}) {
   const directory = await mkdtemp(join(tmpdir(), "desk-home-test-"));
@@ -34,6 +34,9 @@ async function start(provider) {
 }
 
 const execute = (provider, entityId, action, args) => provider.executeAction({ entityId, action, ...args });
+const registeredDevice = (id, entities, extra) => ({
+  id: id.toString(16).padStart(32, "0"), name: null, userName: null, area: null, entities, physical: true, hidden: [], ...extra,
+});
 
 function rejected(result, reason, permissionLevel) {
   equal(result.reason, reason);
@@ -127,7 +130,7 @@ test("read-only discovery works without a control file and projects only allowed
   for (const privateValue of [token, "/Users/private", "media_title", "privateText", "device_class"]) {
     ok(!payload.includes(privateValue));
   }
-  const templates = calls.filter(({ path }) => path === "/api/template");
+  const templates = calls.filter(isAreaRead);
   equal(templates.length, 1);
   equal(templates[0].method, "POST");
   deepEqual(templates[0].body, {
@@ -135,6 +138,129 @@ test("read-only discovery works without a control file and projects only allowed
   });
   rejected(await execute(provider, "light.desk", "turn_on"), "home_unavailable", "L0");
   deepEqual(posts(), []);
+});
+
+test("device inventory groups physical devices and uses current primary state as activity evidence", async (t) => {
+  const groups = [
+    registeredDevice(1, ["climate.ac", "sensor.ac_temp", "switch.ac_display", "sensor.ac_pin"],
+      { name: "原空调名", userName: "客厅空调", area: "客厅" }),
+    registeredDevice(2, ["climate.guest", "sensor.guest_temp"], { name: "客卧空调" }),
+    registeredDevice(3, ["sensor.room_temp", "sensor.room_battery"], { name: "室内传感器" }),
+    registeredDevice(4, ["vacuum.office", "switch.vacuum_sound"], { name: "清扫机器人", area: "未登记区域" }),
+    registeredDevice(5, ["light.pendant", "light.sconce"], { name: "吊灯组合", hidden: ["light.sconce"] }),
+    registeredDevice(6, ["sensor.cloud"], { name: "云服务", physical: false }),
+    registeredDevice(7, ["light.secret"], { name: "桌灯", userName: "API Key" }),
+    registeredDevice(8, ["light.desk"], { name: "Electric Heater", userName: "可疑桌灯" }),
+    registeredDevice(9, ["sensor.safety", "lock.front"], { name: "前门设备" }),
+    registeredDevice(10, ["switch.mode"], { name: "设备主机" }),
+    registeredDevice(11, ["sensor.device_secret"], { name: token, userName: "传感器" }),
+    registeredDevice(12, ["climate.stale", "sensor.stale_temp"], { name: "备用空调" }),
+  ];
+  const { provider, posts, calls } = await setup(t, {
+    registry: { devices: groups, standalone: ["cover.office", "sensor.unlinked", "switch.unlinked", "switch.plug"] },
+    areas: [{ name: "客厅", entities: ["cover.office", "sensor.ac_temp"] }, { name: "书房", entities: ["climate.ac"] }],
+    states: [
+      state("climate.ac", "cool", { hvac_action: "idle" }), state("sensor.ac_temp", "23"), state("switch.ac_display", "on"),
+      state("sensor.ac_pin", "123456"), state("climate.guest", "heat"), state("sensor.guest_temp", "19"),
+      state("sensor.room_temp", "20"), state("sensor.room_battery", "80"), state("vacuum.office", "error"),
+      state("switch.vacuum_sound", "on"), state("light.pendant", "off"), state("light.sconce", "on"),
+      state("sensor.cloud", "16"), state("light.secret", "on"), state("light.desk", "on"), state("sensor.safety", "1"),
+      state("switch.mode", "on"), state("sensor.device_secret", "11"),
+      state("climate.stale", "unavailable", { hvac_action: "heating" }), state("sensor.stale_temp", "22"),
+      state("cover.office", "closing", { friendly_name: "窗帘" }), state("sensor.unlinked", "2"), state("switch.unlinked", "on"),
+      state("switch.plug", "on", { device_class: "outlet", friendly_name: "插座" }),
+    ],
+  });
+  const { inventory } = await start(provider);
+  const { devices, entities } = inventory;
+  deepEqual(devices.map(({ id, ...item }) => item), [
+    { alias: "客厅空调", area: "客厅", entityIds: ["climate.ac", "sensor.ac_temp", "switch.ac_display"], available: true, activity: "idle" },
+    { alias: "客卧空调", area: null, entityIds: ["climate.guest", "sensor.guest_temp"], available: true, activity: null },
+    { alias: "室内传感器", area: null, entityIds: ["sensor.room_temp", "sensor.room_battery"], available: true, activity: null },
+    { alias: "清扫机器人", area: null, entityIds: ["vacuum.office", "switch.vacuum_sound"], available: true, activity: "fault" },
+    { alias: "吊灯组合", area: null, entityIds: ["light.pendant", "light.sconce"], available: true, activity: "idle" },
+    { alias: "设备主机", area: null, entityIds: ["switch.mode"], available: true, activity: null },
+    { alias: "备用空调", area: null, entityIds: ["climate.stale", "sensor.stale_temp"], available: false, activity: null },
+    { alias: "窗帘", area: "客厅", entityIds: ["cover.office"], available: true, activity: "working" },
+    { alias: "插座", area: null, entityIds: ["switch.plug"], available: true, activity: "working" },
+  ]);
+  equal(new Set(devices.map(({ id }) => id)).size, devices.length);
+  for (const device of devices) match(device.id, /^ha-[a-f0-9]{32}$/);
+  equal(entities.find(({ entityId }) => entityId === "climate.ac").area, "书房");
+  for (const id of ["switch.unlinked", "sensor.unlinked", "sensor.cloud"]) ok(entities.some(({ entityId }) => entityId === id));
+  const payload = JSON.stringify(inventory);
+  for (const value of [token, groups[0].id, "hvac_action", "light.secret", "light.desk", "sensor.device_secret", "sensor.ac_pin"]) {
+    ok(!payload.includes(value));
+  }
+  const requests = calls.filter(isRegistryRead);
+  equal(requests.length, 1);
+  equal(requests[0].method, "POST");
+  deepEqual(Object.keys(requests[0].body), ["template"]);
+  rejected(await execute(provider, "light.desk", "turn_on"), "forbidden_l4_device", "L4");
+  rejected(await execute(provider, "switch.plug", "turn_on"), "entity_not_allowed", "L0");
+  deepEqual(posts(), []);
+});
+
+test("the registry cache expires independently and retries without guessing device membership", async (t) => {
+  const firstGroup = registeredDevice(1, ["light.desk", "switch.desk_setting"], { name: "桌灯" });
+  const privateGroup = registeredDevice(2, ["sensor.audit"], { name: "Access PIN" });
+  let registry = { devices: [firstGroup, privateGroup], standalone: [] };
+  let now = Date.parse("2026-12-04T00:00:00.000Z");
+  const { provider, calls } = await setup(t, {
+    states: [state("light.desk", "off"), state("switch.desk_setting", "on"), state("sensor.audit", "123456")],
+    areas: [{ name: "书房", entities: ["light.desk"] }],
+    handle(request) {
+      if (!isRegistryRead(request)) return;
+      if (registry === "oversized") request.response.end(" ".repeat(256 * 1024) + "[]");
+      else request.send(registry);
+      return true;
+    },
+  }, { pollMs: 15, now: () => now });
+  const first = await start(provider);
+  equal(first.inventory.devices.length, 1);
+  equal(first.inventory.entities.length, 2);
+  // Conflicting registry memberships fail closed.
+  registry = { devices: [firstGroup, registeredDevice(3, ["light.desk"])], standalone: [] };
+  now += 29_000;
+  deepEqual((await nextSnapshot(provider)).inventory, first.inventory);
+  now += 1_000;
+  for (const value of [registry, "oversized"]) {
+    registry = value;
+    const stale = await nextSnapshot(provider);
+    equal(stale.inventory.devices, undefined);
+    deepEqual(stale.inventory.entities, first.inventory.entities);
+    const attempts = calls.filter(isRegistryRead).length;
+    now += 4_999;
+    equal((await nextSnapshot(provider)).inventory.devices, undefined);
+    equal(calls.filter(isRegistryRead).length, attempts);
+    now += 1;
+  }
+  registry = { devices: [{ ...firstGroup, userName: "阅读灯", area: "书房" }, privateGroup], standalone: [] };
+  deepEqual((await nextSnapshot(provider)).inventory.devices, [{ ...first.inventory.devices[0], alias: "阅读灯", area: "书房" }]);
+  equal(calls.filter(isAreaRead).length, 2);
+});
+
+test("readback refreshes device activity and a missing appliance remains unavailable despite online controls", async (t) => {
+  const { provider, calls, devices } = await setup(t, {
+    states: [state("climate.ac", "off", { hvac_modes: ["cool", "off"] }), state("switch.ac_display", "on")],
+    registry: { devices: [registeredDevice(1, ["climate.ac", "switch.ac_display"], { name: "空调" })], standalone: [] },
+    handle({ path, devices: observed, send }) {
+      if (path !== "/api/services/climate/set_hvac_mode") return;
+      const climate = observed.get("climate.ac");
+      climate.state = "cool";
+      climate.attributes.hvac_action = "cooling";
+      send([climate]);
+      return true;
+    },
+  });
+  const [initial] = (await start(provider)).inventory.devices;
+  equal(initial.activity, "idle");
+  equal((await execute(provider, "climate.ac", "set_hvac_mode", { hvacMode: "cool" })).outcome, "confirmed");
+  deepEqual(provider.getSnapshot().inventory.devices, [{ ...initial, activity: "working" }]);
+  devices.delete("climate.ac");
+  rejected(await execute(provider, "climate.ac", "set_hvac_mode", { hvacMode: "off" }), "device_unavailable", "L2");
+  deepEqual(provider.getSnapshot().inventory.devices, [{ ...initial, available: false, activity: null }]);
+  equal(calls.filter(isRegistryRead).length, 1);
 });
 
 test("area mappings expire, reject ambiguous membership and degrade independently of device reads", async (t) => {
@@ -152,8 +278,9 @@ test("area mappings expire, reject ambiguous membership and degrade independentl
       { name: "设备区", entities: ["light.office"] }, { name: " 设备区 ", entities: [] },
       { name: token, entities: ["light.hall"] },
     ],
-    handle({ path, response }) {
-      if (path !== "/api/template" || mode === "area") return;
+    handle(request) {
+      const { response } = request;
+      if (!isAreaRead(request) || mode === "area") return;
       if (mode === "redirect") {
         response.writeHead(302, { Location: "/redirected-template" });
         response.end();
@@ -165,7 +292,7 @@ test("area mappings expire, reject ambiguous membership and degrade independentl
       return true;
     },
   }, { pollMs: 15, now: () => now });
-  const attempts = () => calls.filter(({ path }) => path === "/api/template").length;
+  const attempts = () => calls.filter(isAreaRead).length;
   const first = await start(provider);
   deepEqual(first.inventory.areas, ["客厅", "餐厅"]);
   deepEqual(first.inventory.entities.map(({ area }) => area), ["客厅", null, null, null, null]);
@@ -195,12 +322,13 @@ test("an outage retains only the current connection's last observed directory", 
   const { provider, baseUrl, directory, calls, devices } = await setup(t, {
     states: [state("light.desk", "on")],
     tokens: [token, otherToken],
-    handle({ path, authorization, response, send }) {
+    registry: { devices: [], standalone: ["light.desk"] },
+    handle({ path, body, authorization, response, send }) {
       if (path === "/api/states" && offline) {
         response.destroy();
         return true;
       }
-      if (path !== "/api/template") return;
+      if (!isAreaRead({ path, body })) return;
       send([{ name: authorization === `Bearer ${token}` ? "帐号甲" : "帐号乙", entities: ["light.desk"] }]);
       return true;
     },
@@ -213,7 +341,10 @@ test("an outage retains only the current connection's last observed directory", 
   equal(lost.status, "offline");
   equal(lost.lastOkAt, first.lastOkAt);
   equal(lost.onlineCount, 0);
-  deepEqual(lost.inventory, { areas: ["帐号甲"], entities: [{ ...first.inventory.entities[0], available: false }] });
+  deepEqual(lost.inventory, {
+    areas: ["帐号甲"], entities: [{ ...first.inventory.entities[0], available: false }],
+    devices: [{ ...first.inventory.devices[0], available: false, activity: null }],
+  });
 
   currentToken = otherToken;
   const changedWhileOffline = await nextSnapshot(provider);
@@ -227,14 +358,18 @@ test("an outage retains only the current connection's last observed directory", 
   equal(recovered.inventory.entities[0].available, true);
   equal(recovered.inventory.entities[0].state, "off");
   equal(recovered.inventory.entities[0].area, "帐号乙");
+  deepEqual(recovered.inventory.devices, [{ ...first.inventory.devices[0], area: "帐号乙", activity: "idle" }]);
 
   const other = await mockHa(t, directory, {
     states: [state("light.desk", "on")], tokens: [otherToken], areas: [{ name: "另一套房", entities: ["light.desk"] }],
+    registry: { devices: [], standalone: ["light.desk"] },
   });
   activeUrl = other.baseUrl;
   const moved = await nextSnapshot(provider);
   equal(moved.inventory.entities[0].area, "另一套房");
-  equal(other.calls.filter(({ path }) => path === "/api/template").length, 1);
+  equal(other.calls.filter(isAreaRead).length, 1);
+  equal(other.calls.filter(isRegistryRead).length, 1);
+  ok(moved.inventory.devices[0].id !== first.inventory.devices[0].id);
   ok(calls.some(({ path, authorization }) => path === "/api/template" && authorization === `Bearer ${otherToken}`));
 });
 

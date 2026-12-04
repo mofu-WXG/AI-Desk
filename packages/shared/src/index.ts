@@ -208,6 +208,15 @@ export interface HomeInventoryEntity {
   }>;
 }
 
+export interface HomeInventoryDevice {
+  id: string;
+  alias: string;
+  area: string | null;
+  entityIds: string[];
+  available: boolean;
+  activity: "idle" | "working" | "fault" | null;
+}
+
 export interface SmartHomeSnapshot {
   status: "healthy" | "degraded" | "offline" | "unconfigured";
   sampledAt: string | null;
@@ -215,7 +224,7 @@ export interface SmartHomeSnapshot {
   configuredCount: number;
   onlineCount: number;
   devices: SmartHomeDevice[];
-  inventory?: { areas: string[]; entities: HomeInventoryEntity[] };
+  inventory?: { areas: string[]; entities: HomeInventoryEntity[]; devices?: HomeInventoryDevice[] };
   reason?: string;
 }
 

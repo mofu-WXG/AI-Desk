@@ -1,5 +1,6 @@
 import { lookup } from "node:dns";
 import { Agent, fetch } from "undici";
+import { deviceRegistryTemplate } from "./inventory-registry.js";
 import { isPrivateHomeAssistantAddress } from "./keychain.js";
 
 export type TransportFailure = "ha_auth_failed" | "ha_unreachable" | "ha_request_failed" | "ha_invalid_response";
@@ -13,7 +14,7 @@ export interface HomeConnection {
 }
 
 const maxJsonResponseBytes = 4 * 1024 * 1024;
-const maxAreaResponseBytes = 256 * 1024;
+const maxTemplateResponseBytes = 256 * 1024;
 const areaTemplate = "{% set ns = namespace(result=[]) %}{% for a in areas() %}{% set ns.result = ns.result + [{'name': area_name(a), 'entities': area_entities(a)}] %}{% endfor %}{{ ns.result | to_json }}";
 
 export class HomeAssistantTransport {
@@ -44,7 +45,12 @@ export class HomeAssistantTransport {
   }
 
   readAreas(connection: HomeConnection, timeoutMs: number, lifecycle: AbortSignal): Promise<Result> {
-    return this.#request(connection, "/api/template", timeoutMs, lifecycle, { template: areaTemplate }, maxAreaResponseBytes);
+    return this.#request(connection, "/api/template", timeoutMs, lifecycle, { template: areaTemplate }, maxTemplateResponseBytes);
+  }
+
+  readDeviceRegistry(connection: HomeConnection, timeoutMs: number, lifecycle: AbortSignal): Promise<Result> {
+    return this.#request(connection, "/api/template", timeoutMs, lifecycle,
+      { template: deviceRegistryTemplate }, maxTemplateResponseBytes);
   }
 
   async #request(
