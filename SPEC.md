@@ -233,5 +233,5 @@
 ### 9.8 控制台唤醒词和设备授权（H02-03）
 
 - `GET /api/v1/voice/wake-words` 返回 `{words:string[]}`。`POST` 同一路径接受 `{words:string[]}`，以 SQLite 持久化并返回保存后的同一结构。写入口须使用控制台同源与管理员令牌。侧边应用在空闲时同步生效。最多 16 条，单条 2～32 个字母、数字、组合符或空格，去重。空列表恢复 App 自带及启动配置的词表。自定义词追加到该词表，播报控制口令使用 §9.1 的固定前缀。
-- `GET /api/v1/home/allowlist` 返回 `{entries: HomeAllowlistEntry[]}`。`POST` 同一路径接受 `{operation:"add", entityId, alias, room, readback}` 或 `{operation:"remove", entityId}`，成功返回 `{entries}`。两个入口使用控制台同源鉴权和管理员令牌（GET 可过同源校验的浏览器请求）。`HomeAllowlistEntry = {entityId:string, alias:string, room:string, category:HomeDeviceCategory, readback:HomeReadbackMode}`。界面从已发现目录选择实体，以名称、区域和回读方式确认。
+- `GET /api/v1/home/allowlist` 返回 `{entries: HomeAllowlistEntry[]}`。`POST` 同一路径接受 `{operation:"add", entityId, alias, room, readback}` 或 `{operation:"remove", entityId}`，成功返回 `{entries}`。两个入口使用控制台同源鉴权和管理员令牌（GET 可过同源校验的浏览器请求）。`HomeAllowlistEntry = {entityId:string, alias:string, room:string, category:HomeDeviceCategory, readback:HomeReadbackMode, blocked?:true}`。界面从已发现目录选择实体，以名称、区域和回读方式确认。旧授权被实时安全策略封禁时，管理员可通过占位条目撤销授权。
 - 使用现有本机授权 JSON，保留旧条目。添加仅接受当前 HA 目录中可用且经过安全检查的 `light`、`climate`、`cover`，类别由服务端确定。L4 拒绝添加。撤销在写成功后即生效，配置修改与控制动作不得交叠。原文件失效时报告错误，保存使用同目录原子替换。授权操作本身只更新配置，一切设备动作走 §8.2。
