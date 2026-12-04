@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
+import { readMacAdminToken } from "./admin-keychain.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startServer } from "./server.js";
@@ -29,7 +30,7 @@ try {
     voiceLlmCredentialProvider: createMacKeychainVoiceLlmCredentialProvider(),
     ttsCacheDir,
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
-    adminToken: process.env.AI_DESK_ADMIN_TOKEN,
+    adminToken: process.env.AI_DESK_ADMIN_TOKEN ?? await readMacAdminToken(),
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();
