@@ -34,10 +34,12 @@ import {
 import { streamEvents } from "./stream.js";
 import { DeskStore } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
+import { avatarRequestLimit, parseVoiceAvatar } from "./voice-avatar.js";
 import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bridge.js";
 import { VoiceEngine } from "./voice-engine.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
+import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import type { VoiceTtsService, WakeAudioIndex } from "./voice-tts.js";
 
 const loopback = "127.0.0.1";
@@ -54,8 +56,10 @@ const voiceTtsPath = "/api/v1/voice/tts";
 const voiceTtsWindowMs = 10_000;
 const voiceTtsWindowLimit = 20;
 const voiceRemindersPath = "/api/v1/voice/reminders";
-const voiceReminderWriteWindowMs = 10_000;
-const voiceReminderWriteWindowLimit = 20;
+const voiceDeskPreferencesPath = "/api/v1/voice/desk-preferences";
+const voiceAvatarPath = "/api/v1/voice/avatars/:role";
+const voiceSettingsWriteWindowMs = 10_000;
+const voiceSettingsWriteWindowLimit = 20;
 const allowedHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/;
 const voiceLifecycleStates = new Set<VoiceLifecycleState>([
   "idle", "listening", "thinking", "speaking", "muted", "unavailable",
@@ -229,8 +233,6 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let voiceTurnCount = 0;
   let voiceTtsWindowStart = -Infinity;
   let voiceTtsCount = 0;
-  let voiceReminderWriteWindowStart = -Infinity;
-  let voiceReminderWriteCount = 0;
   let reminderTimer: ReturnType<typeof setInterval> | undefined;
   let voice: VoiceSnapshot = emptyVoiceSnapshot;
   let voiceRevision = 0;
@@ -325,6 +327,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       forgetMemoriesByQuery: (query) => store.forgetVoiceMemoriesByQuery(query),
       reminders: store,
       getTtsVoice: () => store.getVoiceTtsVoice(),
+      getDeskPreferences: () => store.getDeskPreferences(),
+      updateDeskPreferences: (patch) => store.updateDeskPreferences(patch),
       setTtsVoice: (nextVoice) => {
         const saved = store.setVoiceTtsVoice(nextVoice);
         void ttsService?.ensureWakeCache(saved).catch(() => {});
@@ -397,22 +401,28 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     if (!bridgeMatch && !adminMatch) return 401;
   }
 
-  async function guardVoiceReminderWrite(request: FastifyRequest, reply: FastifyReply) {
-    const denied = voiceWriteAccess(request);
-    if (denied) {
-      return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
-    }
-    const checkedAt = now();
-    if (checkedAt - voiceReminderWriteWindowStart >= voiceReminderWriteWindowMs || checkedAt < voiceReminderWriteWindowStart) {
-      voiceReminderWriteWindowStart = checkedAt;
-      voiceReminderWriteCount = 0;
-    }
-    if (voiceReminderWriteCount >= voiceReminderWriteWindowLimit) {
-      const retrySeconds = Math.ceil((voiceReminderWriteWindowStart + voiceReminderWriteWindowMs - checkedAt) / 1_000);
-      return reply.header("Retry-After", String(retrySeconds)).code(429).send({ ok: false, reason: "rate_limited" });
-    }
-    voiceReminderWriteCount++;
+  function rateLimitedVoiceWrite(authorize: typeof voiceWriteAccess) {
+    let windowStart = -Infinity;
+    let count = 0;
+    return async (request: FastifyRequest, reply: FastifyReply) => {
+      const denied = authorize(request);
+      if (denied) {
+        return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+      }
+      const checkedAt = now();
+      if (checkedAt - windowStart >= voiceSettingsWriteWindowMs || checkedAt < windowStart) {
+        windowStart = checkedAt;
+        count = 0;
+      }
+      if (count >= voiceSettingsWriteWindowLimit) {
+        const retrySeconds = Math.ceil((windowStart + voiceSettingsWriteWindowMs - checkedAt) / 1_000);
+        return reply.header("Retry-After", String(retrySeconds)).code(429).send({ ok: false, reason: "rate_limited" });
+      }
+      count++;
+    };
   }
+  const guardVoiceReminderWrite = rateLimitedVoiceWrite(voiceWriteAccess);
+  const guardVoicePresentationWrite = rateLimitedVoiceWrite(writeAccess);
 
   function updateVoice(snapshot: VoiceSnapshot, force = false) {
     let safe = emptyVoiceSnapshot;
@@ -562,7 +572,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   });
 
   app.addHook("onSend", async (_request, reply, payload) => {
-    reply.header("Cache-Control", "no-store");
+    if (!reply.hasHeader("Cache-Control")) reply.header("Cache-Control", "no-store");
     return payload;
   });
   app.setErrorHandler((error, request, reply) => {
@@ -581,6 +591,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
       if (request.routeOptions.url === voiceRemindersPath) {
         return reply.code(code).send({ ok: false, reason: "invalid_reminder" });
+      }
+      if (request.routeOptions.url === voiceAvatarPath || request.routeOptions.url === voiceDeskPreferencesPath) {
+        return reply.code(code).send({ ok: false, reason: request.routeOptions.url === voiceAvatarPath
+          ? "invalid_voice_avatar" : "invalid_desk_preferences" });
       }
       return reply.code(code).send({ error: "invalid_request" });
     }
@@ -646,6 +660,42 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
 
     routes.get("/api/v1/voice", (): VoiceSnapshot => voice);
+
+    routes.post<{ Body: unknown }>(voiceDeskPreferencesPath, { onRequest: guardVoicePresentationWrite }, (request, reply) => {
+      const patch = parseDeskPreferencesPatch(request.body);
+      if (!patch || !store.updateDeskPreferences(patch)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_desk_preferences" });
+      }
+      voiceEngine.syncMetadata(true);
+      return reply.code(200).send({ ok: true });
+    });
+
+    routes.post<{ Params: { role: string }; Body: unknown }>(voiceAvatarPath, {
+      bodyLimit: avatarRequestLimit,
+      onRequest: guardVoicePresentationWrite,
+    }, async (request, reply) => {
+      const role = deskRole(request.params.role);
+      const avatar = role ? await parseVoiceAvatar(request.body) : undefined;
+      if (!role || !avatar) return reply.code(400).send({ ok: false, reason: "invalid_voice_avatar" });
+      store.saveVoiceAvatar(role, avatar);
+      voiceEngine.syncMetadata(true);
+      return reply.code(200).send({ ok: true });
+    });
+
+    routes.get<{ Params: { role: string }; Querystring: { v?: string; revision?: string } }>(voiceAvatarPath, (request, reply) => {
+      const role = deskRole(request.params.role);
+      const avatar = role ? store.getVoiceAvatar(role) : undefined;
+      const revision = request.query.v ?? request.query.revision;
+      if (!avatar || (revision !== undefined && revision !== avatar.revision)) {
+        return reply.header("Cache-Control", "no-store").code(404).send({ error: "not_found" });
+      }
+      return reply.type(avatar.contentType)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cross-Origin-Resource-Policy", "same-origin")
+        .header("Cache-Control", revision ? "private, max-age=31536000, immutable" : "no-cache")
+        .header("ETag", `"${avatar.revision}"`)
+        .send(avatar.data);
+    });
 
     routes.get("/api/v1/health", (): HealthResponse => {
       const { health, checkedAt } = statusMessage();
@@ -960,6 +1010,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         ...(result.turn ? { turn: result.turn } : {}),
         replyText: result.replyText,
         speechText: result.speechText,
+        ...(result.roleVoice ? { roleVoice: result.roleVoice } : {}),
         ...(safeCommand ? { panelCommand: safeCommand } : {}),
       };
       return reply.code(200).send(response);

@@ -1,7 +1,26 @@
 import { homeInventoryDomains } from "@ai-desk/shared";
-import type { HomeInventoryEntity, SmartHomeSnapshot } from "@ai-desk/shared";
+import type { HomeInventoryEntity, SmartHomeSnapshot, VoiceTurnPresentation } from "@ai-desk/shared";
 
-type Inventory = NonNullable<SmartHomeSnapshot["inventory"]>;
+// The HA adapter owns the physical inventory contract. This projection uses only its public fields.
+interface PhysicalDevice {
+  id: string;
+  alias: string;
+  area: string | null;
+  entityIds: string[];
+  available: boolean;
+  activity: "idle" | "working" | "fault" | null;
+}
+type Inventory = NonNullable<SmartHomeSnapshot["inventory"]> & { devices?: PhysicalDevice[] };
+type Detail = NonNullable<VoiceTurnPresentation["detail"]>;
+export interface HomeVoiceContext {
+  deviceId?: string;
+  ambiguity?: { areas: string[]; args: Record<string, unknown> };
+}
+export interface HomeVoiceResult {
+  summary: string;
+  detail?: Detail;
+  context?: HomeVoiceContext;
+}
 export const homeInventoryQueryDomains = [...homeInventoryDomains, "sensors"] as const;
 
 const stateNames: Record<HomeInventoryEntity["state"], string> = {
@@ -25,8 +44,18 @@ const homeOverview = /^(?:家里|家中|智能家居|家居|homeassistant|ha)(?:
 const questionSuffix = /(?:状态(?:怎么样|如何)?|(?:有哪些|有什么)(?:在线|离线|可用|不可用)?(?:设备|传感器)?(?:在线|离线|可用|不可用)?|(?:在线|离线|可用|不可用)(?:(?:设备|传感器)有哪些|吗|的有哪些)?|读数(?:是多少)?|是不是开着|开着吗|关着吗|开了吗|关了吗|亮不亮|亮没亮|怎么样|(?:是)?多少(?:度|瓦)?|几度)$/;
 const actionOrCompound = /[，,；;。！？!?]|(?:提醒|闹钟|定时|记住|忘掉|如果|然后|顺便|把.+(?:开|关|调|锁)|打开|关掉|关闭|关了(?!吗)|开启|开一下|关一下|调高|调低|调到|调成|调亮|调暗|设为|设成|设置|改成|开到|拉开|拉上|拉到|启动|停止|暂停|解锁|上锁|锁上|切到|换到|切换|锁定)/;
 const readings = ["temperature", "humidity", "power", "battery"] as const;
-const readingTerms = [/^(?:温度|室温)$/, /^湿度$/, /^功率$/, /^(?:电量|电池)$/];
+const readingTerms = [/^(?:(?:当前|室内)?温度|室温)$/, /^湿度$/, /^功率$/, /^(?:电量|电池)$/];
 const genericAlias = /^(?:温度|室温|湿度|功率|电量|电池|状态|设备|内存|cpu|磁盘)$/i;
+const deviceFields = [
+  "当前温度和目标温度", "当前和目标温度", "当前温度", "目标温度", "设定温度", "设定了?", "室内温度", "室温", "温度",
+  "湿度", "亮度", "开度", "功率", "电量", "电池", "音量", "速度", "状态",
+].join("|");
+const deviceQuestion = new RegExp(
+  `^(.*?)(?:的)?(?:(${deviceFields})(?:分别|各|现在)?(?:是|为)?(?:多少(?:度|瓦)?|几度|怎么样|如何|呢|吗)?`
+  + "|(?:现在|当前)?(?:详细状态|详情|明细|(?:是)?什么状态|状态|怎么样|如何|在做什么|在干什么|是否在线|是不是开着|开着吗|关着吗|开了吗|关了吗|亮不亮)(?:怎么样|如何|呢)?"
+  + "|(?:现在|当前)?(?:几度|多少度|多少瓦|呢))$", "u",
+);
+const activityNames = { idle: "空闲", working: "工作中", fault: "故障" };
 
 function normalize(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
@@ -92,6 +121,48 @@ export function matchHomeInventoryQuestion(text: string, inventory: Inventory | 
   if (reading) return { area, reading };
 }
 
+export function matchPhysicalHomeQuestion(
+  text: string, inventory: Inventory | undefined, previous: HomeVoiceContext | undefined,
+): Record<string, unknown> | undefined {
+  const question = text.trim().replace(/[。！？!?]+$/u, "")
+    .replace(/^(?:请问|帮我查一下|帮我看一下|查一下|看一下|看看|查看|显示)s*/u, "")
+    .replace(/^那(?=它)/u, "");
+  if (actionOrCompound.test(question) || /(?:并且|以及|还有|同时|或者|接着|再帮我|再查|之后|给我|一下)/u.test(question)) return;
+  const normalized = normalize(question);
+  const ambiguity = previous?.ambiguity;
+  if (ambiguity) {
+    const areaName = normalized.replace(/(?:里?的)?(?:那个|这个|这台|那台|那一个)?$/u, "");
+    const matches = matchingAreas(ambiguity.areas, areaName);
+    if (areaName && matches.length === 1) return { ...ambiguity.args, area: matches[0] };
+  }
+  const lookup = deviceQuestion.exec(normalized);
+  if (!lookup) return;
+  const subject = lookup[1]!;
+  const field = lookup[2] ?? (/(?:现在|当前)(?:几|多少)度$/.test(normalized) ? "当前温度"
+    : /度$/.test(normalized) ? "温度" : /瓦$/.test(normalized) ? "功率" : undefined);
+  if (subject === "它" || subject === "这台设备" || subject === "那台设备") {
+    if (previous?.deviceId) return { deviceId: previous.deviceId, field };
+    return;
+  }
+  if (!subject || !inventory?.devices?.length || genericAlias.test(subject)) return;
+  const exact = inventory.devices.find(({ alias }) => normalize(alias) === subject);
+  if (exact && !matchDomain(subject) && !inventory.areas.some((area) => normalize(area) === subject)) {
+    return { name: exact.alias, exactName: true, field };
+  }
+  const area = inventory.areas.map(normalize)
+    .filter((value) => value.length > 1 && subject.startsWith(value))
+    .sort((a, b) => b.length - a.length)[0];
+  const name = area ? subject.slice(area.length).replace(/^(?:里)?的?/u, "") : subject;
+  if (!name) return;
+  const domain = matchDomain(name);
+  if (domain && domain !== "sensors" && domain !== "sensor" && domain !== "binary_sensor") {
+    return { ...(area && { area }), domain, field };
+  }
+  const named = inventory.devices.find((device) => normalize(device.alias) === name
+    && (!area || (device.area && normalize(device.area) === area)));
+  if (named) return { ...(area && { area }), name: named.alias, exactName: true, field };
+}
+
 function hasReading(entity: HomeInventoryEntity, reading: (typeof readings)[number]): boolean {
   const label = `${entity.alias} ${entity.entityId}`;
   const matchesLabel = {
@@ -103,7 +174,7 @@ function hasReading(entity: HomeInventoryEntity, reading: (typeof readings)[numb
       || reading === "power" && (unit === "W" || unit === "kW"))));
 }
 
-export function queryHomeInventory(inventory: Inventory | undefined, args: Record<string, unknown>) {
+export function queryHomeInventory(inventory: Inventory | undefined, args: Record<string, unknown>, pageSize = 20) {
   if (!inventory) return;
   const area = typeof args.area === "string" ? normalize(args.area.slice(0, 80)) : "";
   const nameArg = typeof args.name === "string" ? args.name.trim().toLowerCase().slice(0, 128) : "";
@@ -121,14 +192,155 @@ export function queryHomeInventory(inventory: Inventory | undefined, args: Recor
       : normalize(entity.alias).includes(name) || normalize(entity.entityId).includes(name)))
     && (!domains.length || domains.includes(entity.domain)) && (!reading || hasReading(entity, reading))
     && (!availability || entity.available === (availability === "available")));
-  const results = matches.slice(offset, offset + 20).map(({ alias, area, domain, available, state, measurements }) => ({
+  const results = matches.slice(offset, offset + pageSize).map(({ alias, area, domain, available, state, measurements }) => ({
     alias, area, domain, available, state, measurements,
   }));
   return {
-    areas: areas.slice(0, 100), areaCount: areas.length, listAreas: args.listAreas === true,
+    areas: areas.slice(0, pageSize === 20 ? 100 : pageSize), areaCount: areas.length, listAreas: args.listAreas === true,
     total: matches.length, online: matches.filter(({ available }) => available).length,
     filtered: Boolean(area || name || domain || reading || availability), results,
     nextOffset: offset + results.length < matches.length ? offset + results.length : null,
+  };
+}
+
+function displayMeasurement({ value, unit }: HomeInventoryEntity["measurements"][number]): string {
+  return `${Number(value.toFixed(2))}${unit}`;
+}
+
+function displayEntity(entity: Omit<HomeInventoryEntity, "entityId">): string {
+  if (!entity.available) return entity.state === "unknown" ? "状态未知" : "当前不可用";
+  const measurements = entity.measurements.filter(({ kind }) => !(entity.domain === "light" && entity.state === "off" && kind === "brightness"));
+  const values = measurements.map((measurement) => `${measurementNames[measurement.kind]} ${displayMeasurement(measurement)}`);
+  if (entity.state !== "measured" || values.length === 0) values.unshift(stateNames[entity.state]);
+  return values.join("，");
+}
+
+function deviceActivity(device: PhysicalDevice): string {
+  if (!device.available) return "当前不可用";
+  return device.activity ? activityNames[device.activity] : "状态待确认";
+}
+
+function withArea(area: string | null, label: string): string {
+  return area && !normalize(label).startsWith(normalize(area)) ? `${area}的${label}` : label;
+}
+
+type MeasurementKind = HomeInventoryEntity["measurements"][number]["kind"];
+const deviceReadingKinds: Partial<Record<string, MeasurementKind[]>> = {
+    当前温度和目标温度: ["temperature", "target_temperature"], 当前和目标温度: ["temperature", "target_temperature"],
+    温度: ["temperature", "target_temperature"], 当前温度: ["temperature"], 室内温度: ["temperature"], 室温: ["temperature"],
+    目标温度: ["target_temperature"], 设定温度: ["target_temperature"], 设定: ["target_temperature"], 设定了: ["target_temperature"],
+    湿度: ["humidity"], 亮度: ["brightness"],
+    开度: ["position"], 功率: ["power"], 电量: ["battery"], 电池: ["battery"], 音量: ["volume"], 速度: ["speed"],
+};
+
+function deviceReadings(entities: HomeInventoryEntity[], selectedKinds: MeasurementKind[]) {
+  const values: Detail["rows"] = [];
+  const seen = new Set<string>();
+  for (const entity of entities) {
+    if (!entity.available) continue;
+    for (const measurement of entity.measurements) {
+      if (entity.domain === "light" && entity.state === "off" && measurement.kind === "brightness") continue;
+      let kind = measurement.kind;
+      if (kind === "reading") {
+        const standalone = readings.find((reading) => hasReading(entity, reading));
+        if (standalone) kind = standalone;
+      }
+      if (selectedKinds.length ? !selectedKinds.includes(kind) : kind === "reading") continue;
+      const label = measurementNames[kind];
+      const value = displayMeasurement(measurement);
+      const key = `${kind}|${value}`;
+      if (!seen.has(key)) values.push({ label, value });
+      seen.add(key);
+    }
+  }
+  if (selectedKinds.length) {
+    for (const kind of selectedKinds) {
+      if (!values.some(({ label }) => label === measurementNames[kind])) {
+        values.push({ label: measurementNames[kind], value: "暂无读数" });
+      }
+    }
+  }
+  return values;
+}
+
+export function describePhysicalHome(
+  inventory: Inventory | undefined, args: Record<string, unknown>, sampledAt: string | null,
+): HomeVoiceResult | undefined {
+  if (!inventory?.devices || args.listAreas === true || (args.reading && !args.name && !args.deviceId && !args.domain) || args.domain === "sensors"
+    || args.domain === "sensor" || args.domain === "binary_sensor") return;
+  const area = typeof args.area === "string" ? normalize(args.area.slice(0, 80)) : "";
+  const name = typeof args.name === "string" ? normalize(args.name.slice(0, 128)) : "";
+  const readingField = { temperature: "温度", humidity: "湿度", power: "功率", battery: "电量" };
+  const reading = readings.find((item) => item === args.reading);
+  const field = args.field ?? (reading ? readingField[reading] : undefined);
+  const areas = matchingAreas(inventory.areas, area);
+  const byId = new Map(inventory.entities.map((entity) => [entity.entityId, entity]));
+  const eligible = inventory.devices.filter((device) =>
+    (!area || (device.area && areas.includes(device.area)))
+    && (!args.deviceId || device.id === args.deviceId)
+    && (!args.domain || device.entityIds.some((id) => byId.get(id)?.domain === args.domain)),
+  );
+  const exact = name ? eligible.filter((device) => normalize(device.alias) === name
+    || (device.area && [device.area + device.alias, device.area + "的" + device.alias].some((label) => normalize(label) === name))
+    || device.entityIds.some((id) => normalize(id) === name)) : eligible;
+  const devices = !exact.length && name && args.exactName !== true
+    ? eligible.filter(({ alias }) => normalize(alias).includes(name)) : exact;
+  const candidateAreas = [...new Set(devices.flatMap(({ area }) => area ? [area] : []))];
+  if (devices.length > 1 && (name || field)) {
+    const preview = candidateAreas.slice(0, 3).join("、") + (candidateAreas.length > 3 ? `等 ${candidateAreas.length} 个区域` : "");
+    const clarify = candidateAreas.length > 1
+      ? `找到 ${devices.length} 台匹配设备，分别在${preview}，你指哪个区域？`
+      : `找到 ${devices.length} 台匹配设备，请补充完整设备名称或所在区域。`;
+    return {
+      summary: clarify,
+      ...(candidateAreas.length > 1 ? {
+        context: { ambiguity: { areas: candidateAreas, args } },
+        detail: { title: "选择设备所在区域", rows: candidateAreas.map((label) => ({ label, value: "有匹配设备" })), sampledAt },
+      } : {}),
+    };
+  }
+  const matching = devices.filter(({ available }) =>
+    args.availability === "available" ? available : args.availability !== "unavailable" || !available,
+  );
+  const device = matching.length === 1 && (name || args.deviceId || field || args.domain) ? matching[0] : undefined;
+  if (device) {
+    const title = withArea(device.area, device.alias);
+    const entities = device.entityIds.map((id) => byId.get(id)).filter((item) => item !== undefined);
+    const state = deviceActivity(device);
+    const selectedKinds = typeof field === "string" && Object.hasOwn(deviceReadingKinds, field) ? deviceReadingKinds[field]! : [];
+    const values = device.available ? deviceReadings(entities, selectedKinds) : [];
+    const summaryRows = [...new Map(values.map((row) => [row.label, row])).values()].slice(0, 3);
+    const summary = [`${title}${state}`, ...summaryRows.map(({ label, value }) => `${label} ${value}`)].join("，") + "。";
+    const rows = [{ label: "工作状态", value: state }];
+    if (device.available) {
+      if (selectedKinds.length) rows.push(...values);
+      else rows.push(...entities.map((entity) => ({ label: entity.alias, value: displayEntity(entity) })));
+    }
+    return { summary, detail: { title, rows, sampledAt }, context: { deviceId: device.id } };
+  }
+  if (name && devices.length === 0 && !args.deviceId) return; // A standalone component may match.
+  if (!matching.length) return { summary: "这个查询范围没有匹配的家居设备。" };
+  const online = matching.filter(({ available }) => available).length;
+  const summary = `找到 ${matching.length} 台设备，当前可用 ${online} 台。`;
+  const title = area && areas.length === 1 ? `${areas[0]}设备` : "家居设备";
+  return {
+    summary, detail: { title, rows: matching.map((item) => ({ label: withArea(item.area, item.alias), value: deviceActivity(item) })), sampledAt },
+  };
+}
+
+export function describeHomeEntities(
+  inventory: Inventory | undefined, args: Record<string, unknown>, sampledAt: string | null,
+): Detail | undefined {
+  const result = queryHomeInventory(inventory, { ...args, offset: 0 }, 2048);
+  if (!result) return;
+  if (result.listAreas && result.areas.length) {
+    return { title: "家居区域", rows: result.areas.map((label) => ({ label, value: "区域" })), sampledAt };
+  }
+  if (!result.results.length) return;
+  return {
+    title: result.areas.length === 1 ? `${result.areas[0]}实体` : "家居实体",
+    rows: result.results.map((entity) => ({ label: withArea(entity.area, entity.alias), value: displayEntity(entity) })),
+    sampledAt,
   };
 }
 
