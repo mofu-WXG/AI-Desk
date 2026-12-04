@@ -170,11 +170,12 @@
 
 ### 9.1 端侧采集、唤醒与防回声（`apps/desk-shell`）
 - **双触发模式**：
-  - **免手语音唤醒**：常驻使用 `AVAudioEngine` + `SFSpeechRecognizer(locale: "zh-CN")`（`requiresOnDeviceRecognition = true`，~45s 无缝滚转规避 60s 限制），默认主唤醒词「你好小桌」（兼容「小桌小桌」「嘿小桌」「你好小卓」「小卓小卓」「你好小左」「AI Desk」，支持 `AI_DESK_WAKE_WORDS` 覆盖），支持一步直达（如「你好小桌，现在有什么任务」自动剥离唤醒词前缀）。
+  - **免手语音唤醒**：常驻使用 `AVAudioEngine` + `SFSpeechRecognizer(locale: "zh-CN")`（`requiresOnDeviceRecognition = true`，~45s 无缝滚转规避 60s 限制），默认主唤醒词「你好小桌」，也可在句首直接称呼「小桌」（兼容「小桌小桌」「嘿小桌」「你好小卓」「小卓小卓」「你好小左」「AI Desk」，支持 `AI_DESK_WAKE_WORDS` 覆盖），支持一步直达（如「你好小桌，现在有什么任务」自动剥离唤醒词前缀）。
   - **快捷键说话与静音**：支持快捷键立即说话（`⌘⇧Space`）与一键静音开关（`⌘⇧M`，关闭后立即释放 `AVAudioEngine` 音频采集并上报 `muted`）。
 - **静默端点与防自听回声**：
   - 进入 `listening` 后，一般转写停顿 `1.05s` 自动提交。两个字以内的片段等待 `1.65s`，单轮最长 `25s`。
-  - 免手唤醒开启且权限可用时，回复播报期间切换到端侧播放控制识别。匹配「闭嘴」「停止说话」「别说了」时取消当前播报，匹配「暂停回复说话」和「继续说」时暂停和恢复同一条回复。播报识别的音频和转写留在端侧，识别候选与当前播放位置附近的文本比对以过滤回声。macOS 系统音色使用合成器报告的字词位置，Edge 音色从音频进度估算。暂停最多 `60s`，到时结束本轮播报。新响铃会结束暂停并开始提醒。唤醒应答短音频仍停麦。播报结束后保留回声保护延时，快捷键和菜单也可打断。
+  - 单独唤醒时在保留收音的识别会话里用本地「嗯」回应。唤醒和问题连说时听完问题，再提示「收到了」。第一次没有收到有效指令时提示重说并保持另一个 `6.5s` 的监听窗口，避免要求再次唤醒。
+  - 免手唤醒开启且权限可用时，准备回复及播报期间使用端侧播放控制识别。使用「小桌闭嘴」「小桌停止说话」「小桌别说」结束播报，或放弃正在等待的语音回复。使用「小桌暂停」「小桌继续」暂停和恢复当前播报。播报控制口令要求以「小桌」开头。播报识别的音频和转写留在端侧，识别候选与当前播放位置附近的文本比对以过滤回声。macOS 系统音色使用合成器报告的字词位置，Edge 音色从音频进度估算。暂停最多 `60s`，到时结束本轮播报。新响铃会结束暂停并开始提醒。播报结束后保留回声保护延时，快捷键和菜单也可打断。
 - **权限诚实态**：`micPermission` 与 `speechPermission` 如实上报 `granted` / `denied` / `not_determined` / `unavailable`，未授权时严禁伪装成正常监听。
 
 ### 9.2 对话大脑、凭据安全与工具边界（`apps/server`）
@@ -199,7 +200,7 @@
 - **免费神经拟人 TTS 与热连接**：
   - 服务端内置纯 TypeScript `EdgeTtsService`（`Sec-MS-GEC v2` 握手、时钟偏移自动修正、持久化预热 WebSocket 长连接），支持切换 **`zh-CN-XiaoxiaoNeural`（晓晓，默认）** 与 **`zh-CN-YunxiNeural`（云希）**；
   - `POST /api/v1/voice/tts`（回环 + `voiceWriteAccess` 鉴权）输出 `audio/mpeg` 供 `AI Desk.app` 经 `AVAudioPlayer` 播放，异常/断网时端侧无缝回落 macOS `AVSpeechSynthesizer`；
-  - `GET /api/v1/voice/wake-audio?index=0..2` 返回磁盘预缓存的同音色唤醒短应答（「我在呢」「嗯，请说」「来啦」），端侧唤醒瞬间 **0ms 零延迟播报**，播报前停麦、播报结束 250ms 后开启全新离线识别会话，消除冷启动丢字。
+  - `GET /api/v1/voice/wake-audio?index=0..2` 保留预缓存应答给旧客户端。当前 macOS 应用按 §9.1 播本地应答并保持收音。
 - **三层个人记忆系统（SQLite 持久化）**：
   - 在 `desk.sqlite` 增设 `voice_memories` 表（`preference` / `fact` / `note`，最多 100 条，严格拒绝写入密钥/Token/原始路径）与 `voice_settings` 表（持久化 `ttsVoice`）；
   - 为大模型新增白名单工具：`remember_memory`、`forget_memory`、`list_memories` 与 `set_voice_persona`；每轮对话自动将已保存的长期记忆注入系统提示词；
