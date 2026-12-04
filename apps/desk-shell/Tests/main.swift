@@ -492,6 +492,19 @@ let snapshotWithUnknownVoice = try JSONDecoder().decode(
 )
 expect(snapshotWithUnknownVoice.ttsVoice == nil, "ignores unknown ttsVoice without failing decode")
 
+for (payloadRoleVoice, expectedVoice) in [
+    ("macos", VoiceTurnPlaybackVoice.local),
+    ("zh-CN-XiaoxiaoNeural", .edge(.xiaoxiao)),
+    ("zh-CN-YunxiNeural", .edge(.yunxi)),
+    ("future-voice", .edge(nil)),
+    (nil, .edge(nil))
+] {
+    var payload: [String: Any] = ["ok": true, "replyText": "回复", "speechText": "播报"]
+    if let payloadRoleVoice { payload["roleVoice"] = payloadRoleVoice }
+    let response = try JSONDecoder().decode(VoiceTurnResponse.self, from: JSONSerialization.data(withJSONObject: payload))
+    expect(response.playbackVoice == expectedVoice, "uses the same turn's supported voice or the legacy server default")
+}
+
 let ttsReq = try VoiceAPIRequestBuilder.buildTtsRequest(
     origin: defaults.origin,
     text: "  你好，今天天气晴朗\n  ",

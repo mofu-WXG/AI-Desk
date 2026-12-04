@@ -730,7 +730,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             let textToSpeak = preferredSpeech.isEmpty ? fallbackReply : preferredSpeech
 
             if !textToSpeak.isEmpty {
-                beginSpeaking(textToSpeak)
+                beginSpeaking(textToSpeak, voice: response.playbackVoice)
             } else {
                 liveTranscript = nil
                 enterStandby(reportImmediately: true, transientReason: response.reason)
@@ -786,7 +786,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         speakWithLocalSynthesizer("我在呢", generation: generation)
     }
 
-    private func beginSpeaking(_ text: String, reminderID: String? = nil) {
+    private func beginSpeaking(
+        _ text: String,
+        voice: VoiceTurnPlaybackVoice = .edge(nil),
+        reminderID: String? = nil
+    ) {
         guard !isShutDown else { return }
         // Guarantee microphone & recognizer are fully stopped before TTS output.
         stopAudioCapture()
@@ -818,9 +822,14 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         onStateChanged?()
         scheduleStateReport(immediate: true)
 
+        guard case .edge(let edgeVoice) = voice else {
+            speakWithLocalSynthesizer(text, generation: generation)
+            return
+        }
+
         ttsFetchTask = Task { [weak self] in
             guard let self else { return }
-            let audioData = await self.fetchEdgeTtsAudio(text: text)
+            let audioData = await self.fetchEdgeTtsAudio(text: text, voice: edgeVoice)
             if let chimeEnd {
                 try? await ContinuousClock().sleep(until: chimeEnd)
             }
@@ -1760,13 +1769,12 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
     }
 
-    private func fetchEdgeTtsAudio(text: String) async -> Data? {
+    private func fetchEdgeTtsAudio(text: String, voice: VoiceTtsVoice?) async -> Data? {
         guard let token = VoiceBridgeToken.load(from: tokenURL) else { return nil }
-        // Omit explicit voice override so the server speaks with its authoritative persisted ttsVoice.
         guard let request = try? VoiceAPIRequestBuilder.buildTtsRequest(
             origin: origin,
             text: text,
-            voice: nil,
+            voice: voice,
             token: token
         ) else {
             return nil
