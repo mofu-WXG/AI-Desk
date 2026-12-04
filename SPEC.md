@@ -229,3 +229,9 @@
 - `VoiceSnapshot.deskPreferences?: DeskPreferences` 包含 `bubbleSeconds`（8，2～120）、`detailSeconds`（20，5～300）、`scrollSecondsPerRow`（2，0.5～10）、`bubbleMotion`（true）和 `roles: Record<DeskRole,{avatar: DeskRole | "custom", voice: DeskRoleVoice, avatarRevision?: string}>`。GET /api/v1/voice 返回快照。POST /api/v1/voice/desk-preferences 接受部分更新，roles 按角色和已提供字段合并。POST /api/v1/voice/avatars/:role 接受 JSON { dataUrl } 的 PNG/WebP 小图，验证后选择自定义形象；GET 同路径返回图片，revision 用作缓存版本。写操作沿用控制台鉴权与限流。
 - `VoiceTurnRecord.presentation?` 为 `{ role: DeskRole, bubbleAnswer: string, detail?: { title: string, rows: Array<{label: string,value: string}>, sampledAt: string | null }, scrollCommand?: "pause" | "resume" | "back" }`。显示与播报采用同一轮结果。家居详情按已确认设备查相关字段，支持紧邻的「它」追问；同名且无法消歧时询问区域。长详情须完整展示，可分段获取。普通设备列表和详情均可纵向滚动，首尾各停两秒，详情至少展示一遍再自动返回。
 - 左侧角色气泡只显示最近一轮，问题一行、回答两行，方案 A 优先保留结论、数值与单位。轻微上浮一次，播报结束后计时，无播报的控制台对话从结果到达计时。新轮替换旧轮。语音和控制台均能调整时长、速度、动画和角色绑定，设置在重启后恢复。
+
+### 9.8 控制台唤醒词和设备授权（H02-03）
+
+- `GET /api/v1/voice/wake-words` 返回 `{words:string[]}`。`POST` 同一路径接受 `{words:string[]}`，以 SQLite 持久化并返回保存后的同一结构。写入口须使用控制台同源与管理员令牌。侧边应用在空闲时同步生效。最多 16 条，单条 2～32 个字母、数字、组合符或空格，去重。空列表恢复 App 自带及启动配置的词表。自定义词追加到该词表，播报控制口令使用 §9.1 的固定前缀。
+- `GET /api/v1/home/allowlist` 返回 `{entries: HomeAllowlistEntry[]}`。`POST` 同一路径接受 `{operation:"add", entityId, alias, room, readback}` 或 `{operation:"remove", entityId}`，成功返回 `{entries}`。两个入口使用控制台同源鉴权和管理员令牌（GET 可过同源校验的浏览器请求）。`HomeAllowlistEntry = {entityId:string, alias:string, room:string, category:HomeDeviceCategory, readback:HomeReadbackMode, blocked?:true}`。界面从已发现目录选择实体，以名称、区域和回读方式确认。旧授权被实时安全策略封禁时，管理员可通过占位条目撤销授权。
+- 使用现有本机授权 JSON，保留旧条目。添加仅接受当前 HA 目录中可用且经过安全检查的 `light`、`climate`、`cover`，类别由服务端确定。L4 拒绝添加。撤销在写成功后即生效，配置修改与控制动作不得交叠。原文件失效时报告错误，保存使用同目录原子替换。授权操作本身只更新配置，一切设备动作走 §8.2。

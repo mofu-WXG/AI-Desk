@@ -377,6 +377,13 @@ enum VoiceWakeMatcher {
         return resolved.isEmpty ? defaultWakeWords : resolved
     }
 
+    static func combinedWakeWords(defaults: [String], custom: [String]) -> [String] {
+        var seen = Set<String>()
+        return (defaults + custom).filter {
+            seen.insert($0.precomposedStringWithCanonicalMapping.lowercased()).inserted
+        }
+    }
+
     static func matchAddress(transcript: String, wakeWords: [String]) -> VoiceWakeMatch? {
         if let match = match(transcript: transcript, wakeWords: wakeWords) { return match }
         let normalized = normalizeWithIndices(transcript)
@@ -666,6 +673,10 @@ struct VoiceSnapshotSummary: Decodable, Equatable, Sendable {
     }
 }
 
+struct VoiceConsoleWakeWords: Decodable, Sendable {
+    let words: [String]
+}
+
 enum VoiceBridgeToken {
     static var defaultURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -816,6 +827,12 @@ enum VoiceAPIRequestBuilder {
             token: token,
             timeout: 5,
             body: JSONEncoder().encode(payload)
+        )
+    }
+
+    static func buildConsoleWakeWordsRequest(origin: LoopbackOrigin) throws -> URLRequest {
+        try makeGetRequest(
+            origin: origin, path: "/api/v1/voice/wake-words", queryItems: nil, timeout: 1, accept: "application/json"
         )
     }
 

@@ -773,4 +773,14 @@ let uninterruptedPhrase = VoicePlaybackCommand.latestPhrase("怎样小桌停止�
 expect(VoicePlaybackCommand.match(uninterruptedPhrase) == nil,
        "keeps a command inside an uninterrupted question from triggering stop")
 
+let configuredWords = VoiceWakeMatcher.combinedWakeWords(
+    defaults: ["你好小桌", "AI Desk"], custom: ["ai desk", "你好小管家"]
+)
+expect(configuredWords == ["你好小桌", "AI Desk", "你好小管家"], "appends custom wake words without duplicates")
+expect(VoiceWakeMatcher.matchAddress(transcript: "你好小管家，几点了", wakeWords: configuredWords)?.remainder == "几点了",
+       "a saved alias reaches the normal recognizer matcher")
+expect(VoicePlaybackCommand.match("你好小管家闭嘴") == nil, "custom wake words do not change playback command matching")
+let consoleWakeRequest = try VoiceAPIRequestBuilder.buildConsoleWakeWordsRequest(origin: defaults.origin)
+expect(consoleWakeRequest.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/wake-words", "syncs wake settings from loopback")
+
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")

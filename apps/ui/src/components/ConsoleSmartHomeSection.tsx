@@ -33,6 +33,7 @@ import {
   sortHomeDevicesForDesk,
 } from "../lib/smart-home";
 import { HomeDeviceIcon } from "./HomeDeviceIcon";
+import { ConsoleHomeAllowlist } from "./ConsoleHomeAllowlist";
 
 interface ConsoleSmartHomeSectionProps {
   home?: SmartHomeSnapshot;
@@ -546,6 +547,8 @@ export function ConsoleSmartHomeSection({
         </p>
       </div>
 
+      <ConsoleHomeAllowlist home={home} adminToken={adminToken} onChange={onActionComplete} />
+
       {/* Unconfigured or Empty or Device Grid */}
       {isUnconfigured ? (
         <div className="rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -554,8 +557,7 @@ export function ConsoleSmartHomeSection({
               未接入 Home Assistant · 待部署
             </p>
             <p className="text-xs text-[#5b6864] leading-relaxed">
-              请通过 <code>ha:keychain</code> 将 Home Assistant 地址与令牌写入本机 macOS Keychain，并在{" "}
-              <code>~/.ai-desk/home-entities.json</code> 声明 L1/L2 白名单设备（未接入时严禁展示模拟设备）。
+              请通过 <code>ha:keychain</code> 将 Home Assistant 地址与令牌写入本机 macOS Keychain。
             </p>
           </div>
         </div>
@@ -563,7 +565,7 @@ export function ConsoleSmartHomeSection({
         <div className="rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-5 text-xs text-[#5b6864]">
           {status === "offline"
             ? "Home Assistant 当前离线，恢复连接后将自动同步白名单设备状态。"
-            : "当前白名单中暂无设备，请在 ~/.ai-desk/home-entities.json 配置 L1/L2 白名单实体。"}
+            : "当前暂无白名单设备，可在上方添加控制授权。"}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

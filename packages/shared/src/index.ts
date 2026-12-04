@@ -257,12 +257,31 @@ export interface HomeActionResponse {
   reason?: string;
 }
 
+export interface HomeAllowlistEntry {
+  entityId: string;
+  alias: string;
+  room: string;
+  category: HomeDeviceCategory;
+  readback: HomeReadbackMode;
+  blocked?: true;
+}
+
+export type HomeAllowlistChange =
+  | { operation: "add"; entityId: string; alias: string; room: string; readback: HomeReadbackMode }
+  | { operation: "remove"; entityId: string };
+
+export type HomeAllowlistResult = { entries: HomeAllowlistEntry[] } | {
+  reason: "home_busy" | "invalid_allowlist" | "allowlist_conflict" | "device_not_eligible" | "allowlist_unavailable";
+};
+
 export interface SmartHomeProvider {
   start(): void;
   stop(): void;
   getSnapshot(): SmartHomeSnapshot;
   onUpdate(listener: (snapshot: SmartHomeSnapshot) => void): () => void;
   executeAction(request: HomeActionRequest): Promise<HomeActionResponse>;
+  getAllowlist?(): Promise<HomeAllowlistResult>;
+  editAllowlist?(change: HomeAllowlistChange): Promise<HomeAllowlistResult>;
 }
 
 export interface ComponentStatusDetail {
