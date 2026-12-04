@@ -154,7 +154,7 @@
 - 设备白名单由本机配置文件（默认 `~/.ai-desk/home-entities.json`）显式声明 `entityId`、`alias`、`room`、`category`（`light` / `climate` / `cover`）与 `readback`（`confirmed` / `unconfirmed_ir`）。
 - **全屋只读目录（H02-01）**随现有状态轮询自动发现。轮询 `/api/states`，通过服务端固定的 `/api/template` 只读模板读取 HA 区域名和成员。区域未配置、无法读取或无法可靠归属时实体保持 `area: null`，禁止按名称猜测。区域目录取用 L0 权限，自动发现实体不会获得控制授权。
 - `SmartHomeSnapshot.inventory` 可选，含 `areas` 和 `entities`。只发现 `light`、`climate`、`cover`、`switch`、`fan`、`humidifier`、`media_player`、`vacuum`、`sensor` 和 `binary_sensor`，通过现有 L4 策略过滤实体 ID、设备类和名称。仅投影脱敏名称、区域、类型、可用性、已知状态和白名单单位的数值特性。原始属性和自由文本状态留在 HA 适配器内。HA 失联时保留上一次目录并标记实体不可用。
-- `/desk` 智能家居面板按区域展示当前可用的设备名称及主要状态和读数，每页三项，支持自动和手动翻页。现有 `/console` 受控设备区继续使用控制白名单。语音查询支持按区域、设备名称或类型查目录，概览给出准确计数，离线或连接异常时说明无法确认当前状态。
+- `/desk` 智能家居面板按区域展示可用整机的名称与工作状态；详情与滚动交互见 §9.7。现有 `/console` 受控设备区继续使用控制白名单。语音查询支持按区域、设备名称或类型查目录，概览给出准确计数，离线或连接异常时说明无法确认当前状态。
 - 动作执行三阶段记录：`requestedAt`（用户请求）→ `haAcceptedAt`（HA 服务受理）→ `confirmedAt`（回读确认）；单向红外或无回读设备返回 `outcome: "accepted_unconfirmed"`（文案「已发送，设备状态未确认」），不得伪装为已确认。
 - 接口扩展：
   - `GET /api/v1/home`：返回脱敏后的 `SmartHomeSnapshot`（不含 HA URL / Token / 本地路径）；
@@ -220,3 +220,11 @@
 ### 9.6 `AI Desk.app` 持久化本机代码签名（免重复麦克风/语音授权）
 - `apps/desk-shell/setup-signing.sh` 在用户登录钥匙串一次性生成并信任 10 年期本机自签名 Code Signing 证书（默认 CN：`AI Desk Local Code Signer`），私钥仅存 macOS Keychain，严禁写入仓库或日志；
 - `apps/desk-shell/build.sh` 自动检测该证书并使用固定证书指纹的 Designated Requirement 签名（`designated => identifier "com.mofu-wxg.ai-desk.shell" and certificate leaf = H"<sha1>"`），彻底消除每次重编译因 `cdhash` 变化导致的 macOS TCC 麦克风与语音识别权限重置；未初始化证书时平滑降级 ad-hoc 并给出提示。
+
+### 9.7 副屏设备概览、语音详情与角色（H02-02）
+
+- 只读设备目录新增可选 `inventory.devices: HomeInventoryDevice[]`。每项为 `{ id, alias, area: string | null, entityIds: string[], available: boolean, activity: "idle" | "working" | "fault" | null }`。id 为本地不透明键。按 HA 登记的物理设备归并，组件保留在 entities 中。可独立辨识的整机可单列，归属不明的部件仅供查询。可用设备活动证据不足时显示「状态待确认」；确知离线的整机从概览隐藏。红线与权限沿用 §8.2。
+- `DeskRole = "resources" | "work" | "home" | "other"`，`DeskRoleVoice = VoiceTtsVoiceId | "macos"`。内置形象以四个角色 ID 命名。默认资源用 macOS 中文声，研发用云希，家居和其他用晓晓。每轮按实际问题或工具确定角色，返回的 `VoiceTurnResponse.roleVoice?` 专供该轮端侧播报。旧客户端仍可沿用全局声音。
+- `VoiceSnapshot.deskPreferences?: DeskPreferences` 包含 `bubbleSeconds`（8，2～120）、`detailSeconds`（20，5～300）、`scrollSecondsPerRow`（2，0.5～10）、`bubbleMotion`（true）和 `roles: Record<DeskRole,{avatar: DeskRole | "custom", voice: DeskRoleVoice, avatarRevision?: string}>`。GET /api/v1/voice 返回快照。POST /api/v1/voice/desk-preferences 接受部分更新，roles 按角色和已提供字段合并。POST /api/v1/voice/avatars/:role 接受 JSON { dataUrl } 的 PNG/WebP 小图，验证后选择自定义形象；GET 同路径返回图片，revision 用作缓存版本。写操作沿用控制台鉴权与限流。
+- `VoiceTurnRecord.presentation?` 为 `{ role: DeskRole, bubbleAnswer: string, detail?: { title: string, rows: Array<{label: string,value: string}>, sampledAt: string | null }, scrollCommand?: "pause" | "resume" | "back" }`。显示与播报采用同一轮结果。家居详情按已确认设备查相关字段，支持紧邻的「它」追问；同名且无法消歧时询问区域。长详情须完整展示，可分段获取。普通设备列表和详情均可纵向滚动，首尾各停两秒，详情至少展示一遍再自动返回。
+- 左侧角色气泡只显示最近一轮，问题一行、回答两行，方案 A 优先保留结论、数值与单位。轻微上浮一次，播报结束后计时，无播报的控制台对话从结果到达计时。新轮替换旧轮。语音和控制台均能调整时长、速度、动画和角色绑定，设置在重启后恢复。
