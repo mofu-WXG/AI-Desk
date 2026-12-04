@@ -684,3 +684,49 @@ test("missing credentials disable HA and invalid control files still allow read-
   await assertReadOnly(entitiesPath);
   deepEqual(f.posts(), []);
 });
+
+test("climate turn_on dispatches the climate service and confirms an HVAC mode readback", async (t) => {
+  const { provider, posts } = await setup(t, {
+    entries: [entity("climate.ac", "空调", "climate")],
+    states: [state("climate.ac", "off", {
+      hvac_modes: ["off", "auto", "cool"], min_temp: 16, max_temp: 30, current_temperature: 23, temperature: 25,
+    })],
+  });
+  await start(provider);
+  const result = await execute(provider, "climate.ac", "turn_on");
+  equal(result.outcome, "confirmed");
+  equal(result.device.hvacMode, "auto");
+  equal(result.device.unconfirmed, undefined);
+  deepEqual(posts().map(({ path }) => path), ["/api/services/climate/turn_on"]);
+});
+
+test("a slow unconfirmed action clears its pending badge once a later poll observes the requested state", async (t) => {
+  let accepted = false;
+  let stateReads = 0;
+  const { provider } = await setup(t, {
+    entries: [entity("climate.ac", "空调", "climate")],
+    states: [state("climate.ac", "off", {
+      hvac_modes: ["off", "auto"], min_temp: 16, max_temp: 30, current_temperature: 23, temperature: 25,
+    })],
+    handle({ method, path, devices, send }) {
+      if (method === "POST" && path === "/api/services/climate/turn_on") {
+        // Accepted by HA, but the cloud integration updates the entity later.
+        accepted = true;
+        send([]);
+        return true;
+      }
+      if (accepted && method === "GET" && (path === "/api/states" || path === "/api/states/climate.ac")) {
+        stateReads += 1;
+        if (stateReads > 3) devices.get("climate.ac").state = "auto";
+      }
+      return false;
+    },
+  }, { pollMs: 20 });
+  await start(provider);
+  const result = await execute(provider, "climate.ac", "turn_on");
+  equal(result.outcome, "accepted_unconfirmed");
+  equal(result.device.unconfirmed, true);
+  for (let i = 0; i < 100 && provider.getSnapshot().devices[0]?.unconfirmed; i++) await delay(10);
+  equal(provider.getSnapshot().devices[0].unconfirmed, undefined);
+  equal(provider.getSnapshot().devices[0].state, "auto");
+});

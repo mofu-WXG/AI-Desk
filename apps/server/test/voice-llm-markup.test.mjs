@@ -26,12 +26,32 @@ const deskStatus = () => ({
   runs: [],
 });
 
-function makeEngine(fetchImpl) {
+const homeSnapshot = (devices = []) => ({
+  status: "healthy", sampledAt: "2026-12-04T15:00:00.000Z", lastOkAt: "2026-12-04T15:00:00.000Z",
+  devices, configuredCount: devices.length, onlineCount: devices.length,
+  inventory: { areas: [], entities: [], devices: [] },
+});
+
+const climateDevice = (overrides = {}) => ({
+  entityId: "climate.ac", alias: "客厅空调", room: "客厅", category: "climate",
+  permissionLevel: "L2", available: true, state: "auto", readback: "confirmed",
+  hvacMode: "auto", currentTemperature: 21, targetTemperature: 23,
+  brightnessPercent: null, positionPercent: null, ...overrides,
+});
+
+const homeActionResult = (overrides = {}) => ({
+  ok: true, actionId: "action-1", entityId: "climate.ac", permissionLevel: "L2",
+  outcome: "confirmed", requestedAt: "2026-12-04T15:00:00.000Z",
+  haAcceptedAt: "2026-12-04T15:00:00.100Z", confirmedAt: "2026-12-04T15:00:00.200Z",
+  message: "设备状态已确认", device: climateDevice(), ...overrides,
+});
+
+function makeEngine(fetchImpl, { homeAction = async () => homeActionResult(), home = homeSnapshot() } = {}) {
   return new VoiceEngine({
     context: {
       getDeskStatus: deskStatus,
-      getSmartHomeStatus: () => ({ status: "unconfigured", inventory: { areas: [], entities: [], devices: [] } }),
-      executeSmartHomeAction() { throw new Error("read-only turn attempted a write"); },
+      getSmartHomeStatus: () => home,
+      executeSmartHomeAction: (input) => homeAction(input),
     },
     credentialProvider: {
       async read() {
@@ -118,4 +138,57 @@ test("formatSpeechText removes provider tool-call markup before speaking", () =>
   match(formatSpeechText(`好的${dsmlCall("get_smart_home_status", { domain: "climate" })}`), /^好的[，。]?$/);
   equal(formatSpeechText("正常<|endoftext|>"), "正常");
   equal(formatSpeechText("<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"get_desk_status\"></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"), "已处理完成。");
+});
+
+test("control replies report only tool facts and never infer an AC mode", async () => {
+  let step = 0;
+  const engine = makeEngine(async () => {
+    step += 1;
+    if (step === 1) {
+      return chatResponse({
+        content: null,
+        tool_calls: [{
+          id: "control-1", type: "function",
+          function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: "climate.ac", action: "turn_on" }) },
+        }],
+      });
+    }
+    return chatResponse({ content: "已经打开，切到制热模式了。" });
+  }, { homeAction: async () => homeActionResult() });
+
+  const result = await engine.handleTurn({ text: "帮我打开客厅空调", source: "console" });
+  equal(result.turn.mode, "llm");
+  equal(result.turn.toolCalls[0].name, "control_smart_home");
+  ok(!result.replyText.includes("制热"), "model-invented mode must not be spoken");
+  match(result.replyText, /自动模式/);
+  match(result.replyText, /室温 21 度/);
+  match(result.replyText, /目标 23 度/);
+});
+
+test("unconfirmed control replies never claim the device already changed", async () => {
+  let step = 0;
+  const engine = makeEngine(async () => {
+    step += 1;
+    if (step === 1) {
+      return chatResponse({
+        content: null,
+        tool_calls: [{
+          id: "control-2", type: "function",
+          function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: "climate.ac", action: "turn_on" }) },
+        }],
+      });
+    }
+    return chatResponse({ content: "已经打开了，切到制热模式了。" });
+  }, {
+    homeAction: async () => homeActionResult({
+      outcome: "accepted_unconfirmed", confirmedAt: null, message: "已发送，设备状态未确认",
+      device: climateDevice({ state: "off", hvacMode: "off", unconfirmed: true }),
+    }),
+  });
+
+  const result = await engine.handleTurn({ text: "帮我打开客厅空调", source: "console" });
+  equal(result.replyText, "客厅空调：已发送开启指令，设备状态尚未确认。");
+  ok(!result.replyText.includes("制热"));
+  ok(!result.replyText.includes("已经打开"));
+  match(result.speechText, /尚未确认/);
 });
