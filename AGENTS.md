@@ -72,10 +72,10 @@
 
 | 角色 | 默认模型（T3 Code 配置） | 备选模型 | 核心职责 | 写代码权限 |
 | --- | --- | --- | --- | --- |
-| **主控端（PM / 项目经理 / Orchestrator）** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`，项目默认主控） | **Codex 6.2**（`codex / gpt-6.2-sol`, `reasoningEffort: high`）<br>`antigravity / gemini-pro-orchestrator-neon` | 需求拆解、维护 `SPEC.md`/`TASKS.md`、拆分任务契约、通过 `delegate_task` 调度并行子任务、仲裁审查意见、组织集成与向项目负责人汇报阻塞 | 协调文档与小修；大块功能优先派发专业角色 |
-| **主力架构与核心开发 / 系统集成** | **Codex 6.2**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`） | `codex / gpt-6.2-astra`（复杂架构与疑难排障） | 工程骨架搭建、`apps/server` 核心服务、SQLite schema 与事务状态机、`agent-watcher` 勘验与实现、主机指标、outbox 推送投递器、多分支集成与回归 | 完整写权限（独立 worktree） |
-| **图形交互与 UI 验收** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`） | `antigravity / gemini-4-carbon` | `/desk` 副屏（800×480、三态像素形象、远距可读性、断线/过期态）与 `/console` 前端实现；使用 T3 Code `preview_*` / `html_preview` 做视觉验收、交互检查与截图留证 | 前端 `apps/ui` 写权限 + 视觉验收签收 |
-| **独立审查（只读 Reviewer）** | **Codex 6.2 Astra 与 Antigravity · Gemini 4 Neon**（按 §7 根据实现方分派） | 按 §4.2 升级复审 | 独立审查代码质量、状态机边界（重复终态/乱序/重启/日志轮转）、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
+| **主控端（PM / 项目经理 / Orchestrator）** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`，项目默认主控） | Neon 达上限时用 **Antigravity · Claude Opus 5.5**（`antigravity / claude-opus-5-5`, `thought_level: high`）或 **Claude Sonnet 5.5**（`antigravity / claude-sonnet-5-5`, `thought_level: high`）；与 **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high`）交替 | 需求拆解、维护 `SPEC.md`/`TASKS.md`、拆分任务契约、通过 `delegate_task` 调度并行子任务、仲裁审查意见、组织集成与向项目负责人汇报阻塞 | 协调文档与小修；大块功能按不同厂家交替原则派发专业角色 |
+| **主力架构与核心开发 / 系统集成** | **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`） | 无特殊需求**仅使用 Codex 6.2 Sol**（取消 Astra / Astra Max 自动接管；Codex 达配额上限时，Codex 负责的开发暂停并待恢复后继续） | 工程骨架搭建、`apps/server` 核心服务、SQLite schema 与事务状态机、`agent-watcher` 勘验与实现、主机指标、outbox 推送投递器、多分支集成与回归 | 完整写权限（独立 worktree） |
+| **图形交互与 UI 验收** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`） | Neon 达上限时用 **Antigravity · Claude Opus 5.5**（`antigravity / claude-opus-5-5`）或 **Claude Sonnet 5.5**（`antigravity / claude-sonnet-5-5`）替代 | `/desk` 副屏（800×480、1280×720、三态像素形象、远距可读性、断线/过期态）与 `/console` 前端实现；使用 T3 Code `preview_*` / `html_preview` 做视觉验收、交互检查与截图留证 | 前端 `apps/ui` 写权限 + 视觉验收签收 |
+| **独立审查（只读 Reviewer）** | **不同厂家模型交替只读审查**：**Codex 6.2 Sol** 与 **Antigravity（Gemini 4 Neon，达上限时由 Claude Opus 5.5 / Sonnet 5.5 替代）**（按 §7 根据实现方分派） | 按 §4.2 提档复审（不打破不同厂家交替原则） | 独立审查代码质量、状态机边界（重复终态/乱序/重启/日志轮转）、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
 | **规格清晰的独立子任务** | **OpenCode · DeepSeek V4.1 Flash**（`opencode / deepseek/deepseek-flash`, `variant: high`） | `opencode / opencode/deepseek-v4.1-flash-free`<br>`opencode / deepseek/deepseek-v4-pro` | 契约已锁定的独立模块：纯函数工具、Schema 校验、单测/边界测试、合成日志 fixture、脚本与文档整理 | 限定在任务明确指定的目录/文件内（独立 worktree） |
 
 ### 4.1 并行多线程开发规则
@@ -94,7 +94,7 @@
         ↓
    自测通过（typecheck + build + unit test）
         ↓
-   Codex 与 Antigravity 按 §7 交叉只读审查 + Neon 800×480 UI 验收（前端变更）
+   Codex 与 Antigravity 按 §7 不同厂家交替只读审查 + Antigravity 副屏视口 UI 验收（前端变更）
         ↓
    修复 P0/P1 问题（小改动直接修；重大变更按 §7 重新开 delegate_task 复审）
         ↓
@@ -125,10 +125,10 @@
 
 | 原执行模型 / 场景 | 触发条件 | 升级目标模型（T3 Code 配置） | 说明 |
 | --- | --- | --- | --- |
-| **OpenCode · DeepSeek V4.1 Flash**（后端/逻辑/单测/修 Bug） | 需求理解偏差或修复失败 **≥ 3 次** | **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: xhigh`）<br>或 **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`） | 核心逻辑、并发与疑难排障优先升 **Codex 6.2 Astra**；跨模块需求理解与方案重梳可升 **Gemini 4 Neon** |
-| **OpenCode · DeepSeek V4.1 Flash**（前端/样式/交互问题） | 理解偏差或修复失败 **≥ 3 次** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`） | 结合 `preview_*` 在 `800×480` 视口实测收口 |
-| **Codex / Antigravity**（独立审查） | 无法理解复杂需求或审查结论 **≥ 3 轮** 无法收敛 | 按 §7 选定审查方，优先提高该侧模型的推理档位。最高档位仍无法收敛时，由主控端仲裁。 | 主控端与实现方属于同一提供方时，由项目负责人仲裁 |
-| **Codex 6.2 Sol**（常规主力开发） | 顽固架构/系统 Bug 修复失败 **≥ 3 次** | **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: xhigh`）+ **Gemini 4 Neon** 交叉诊断 | 若最高档位模型连续 2 次仍无法收敛，暂停自动迭代并上报项目负责人 |
+| **OpenCode · DeepSeek V4.1 Flash**（后端/逻辑/单测/修 Bug） | 需求理解偏差或修复失败 **≥ 3 次** | **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`）<br>或 **Antigravity**（优先 `Gemini 4 Neon`，达上限时用 `Claude Opus 5.5` / `Claude Sonnet 5.5`） | 核心逻辑、并发与疑难排障优先升 **Codex 6.2 Sol**；跨模块需求理解与方案重梳可由 **Antigravity** 协助（无特殊需求不切 Astra / Astra Max） |
+| **OpenCode · DeepSeek V4.1 Flash**（前端/样式/交互问题） | 理解偏差或修复失败 **≥ 3 次** | **Antigravity**（优先 `Gemini 4 Neon`，`thought_level: xhigh`；达上限时用 `Claude Opus 5.5` / `Claude Sonnet 5.5`） | 结合 `preview_*` 在 `800×480` 与 `1280×720` 视口实测收口 |
+| **Codex / Antigravity**（独立审查） | 无法理解复杂需求或审查结论 **≥ 3 轮** 无法收敛 | 按 §7 保持**不同厂家模型交替**，优先提高该侧模型的推理档位（Codex 侧仅用 `gpt-6.2-sol`；Antigravity 侧 Neon 达上限时用 `Claude Opus 5.5` / `Sonnet 5.5`）。最高档位仍无法收敛时，由主控端仲裁。 | 主控端与实现方属于同一厂家时，由项目负责人仲裁 |
+| **Codex 6.2 Sol**（常规主力开发） | 顽固架构/系统 Bug 修复失败 **≥ 3 次** | 提高 **Codex 6.2 Sol** 推理档位 + **Antigravity**（`Gemini 4 Neon` / `Claude Opus 5.5` / `Claude Sonnet 5.5`）跨厂家交叉诊断 | **取消 Astra / Astra Max 自动接管规则**（无项目负责人明确指定不启用 Astra）；若连续 2 次仍无法收敛，暂停自动迭代并带精确现象上报项目负责人 |
 
 3. **升级交接规范（Handoff Packet）**：
    - 升级时须**新开一个 `delegate_task`**（不复用已陷入死循环的旧会话；如旧任务仍在跑先 `task_cancel`）。
@@ -165,7 +165,7 @@
 [可选正文：说明变更原因、关键设计取舍、测试与审查结果]
 
 Refs: <P1-xx / W1-xx>
-Reviewed-by: <Codex-6.2-Astra / Gemini-4-Neon / Human（如适用）>
+Reviewed-by: <Codex-6.2-Sol / Gemini-4-Neon / Claude-Opus-5.5 / Claude-Sonnet-5.5 / Human（如适用）>
 ```
 
 - **允许的 `<type>`**：
@@ -188,7 +188,7 @@ Reviewed-by: <Codex-6.2-Astra / Gemini-4-Neon / Human（如适用）>
    - 状态机、去重、游标恢复与脱敏单元测试通过
 3. **独立审查闭环**：
    - 涉及核心状态机、SQLite 事务、采集器、通知投递或安全边界的变更，合入 `main` 前须按 §7 完成独立审查并关闭所有 P0 问题；
-   - 涉及 `/desk` 或 `/console` 的视觉与交互改动，须经过 **Neon** 在 `800×480` 及桌面视口下验收。
+   - 涉及 `/desk` 或 `/console` 的视觉与交互改动，须经过 **Antigravity**（优先 Neon，达上限时由 Claude Opus 5.5 / Sonnet 5.5 替代）在 `800×480`、`1280×720` 及桌面视口下验收。
 
 ---
 
@@ -210,9 +210,11 @@ Reviewed-by: <Codex-6.2-Astra / Gemini-4-Neon / Human（如适用）>
 
 - **规范文件命名**：固定采用 `AGENTS.md`（Codex / OpenCode / Antigravity / T3 Code 自动加载）。
 - **项目默认主控**：`Antigravity · Gemini 4 Neon`（`thought_level: high`），新建线程默认启用 `worktree` 隔离；环境后台调度为 `performance`，Source Control 风格为 `conventional_commits`。
+- **Codex 侧模型约束**：**取消 Astra / Astra Max 自动接管规则**。没有项目负责人明确指定的特殊需求时，Codex 侧统一**仅使用 Codex 6.2 Sol**（`codex / gpt-6.2-sol`）。若 Codex 触发配额上限，由 Codex 负责的开发/修复部分暂停，待 Codex 配额恢复后继续。
+- **Antigravity 侧配额替代**：默认使用 **Gemini 4 Neon**（`antigravity / gemini-4-neon`）；当 Neon 达到配额上限时，使用 **Claude Opus 5.5**（`antigravity / claude-opus-5-5`）和 **Claude Sonnet 5.5**（`antigravity / claude-sonnet-5-5`）替代。
 - **GitHub 提交流程**：仓库绑定 `https://github.com/mofu-WXG/AI-Desk.git`，提交身份 `mofu-WXG <144998571+mofu-WXG@users.noreply.github.com>`；功能开发采用短生命周期分支 + PR（推荐 Squash Merge），合入前通过自动验证与独立审查。
 - **OpenCode DeepSeek 渠道**：优先 `deepseek/deepseek-flash`，额度受限时降级 `opencode/deepseek-v4.1-flash-free`；连续失败 ≥ 3 次严格触发 4.2 升级机制。
-- **独立审查基线**采用 **Codex 与 Antigravity 交叉只读审查**。审查者须独立于实现者，Grok 退出审查排班。
-  - **Codex 实现** → **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: xhigh`）。
-  - **Antigravity 实现** → **Codex 6.2 Astra**（`codex / gpt-6.2-astra`, `reasoningEffort: high`）。
-  - **OpenCode · DeepSeek 实现** → 由主控端按变更范围从上述两位审查者中指派一位。
+- **不同厂家模型交替开发与独立审查基线（重要原则）**：**Antigravity 与 Codex 交替**推进并执行交叉只读审查，审查者必须来自与实现者**不同厂家**，严禁自审；Grok 退出审查排班。
+  - **Codex 实现**（`codex / gpt-6.2-sol`）→ **Antigravity 审查**（优先 `antigravity / gemini-4-neon`, `thought_level: xhigh`；Neon 达上限时用 `antigravity / claude-opus-5-5` 或 `antigravity / claude-sonnet-5-5`, `thought_level: high`）。
+  - **Antigravity 实现**（`gemini-4-neon` / `claude-opus-5-5` / `claude-sonnet-5-5`）→ **Codex 6.2 Sol 审查**（`codex / gpt-6.2-sol`, `reasoningEffort: high`；若 Codex 达配额上限，待恢复后完成跨厂家复审）。
+  - **OpenCode · DeepSeek 实现** → 由主控端按变更范围从 Antigravity 或 Codex 6.2 Sol 中指派一位不同厂家模型审查。
