@@ -154,4 +154,15 @@
 
 - **H02-02 副屏设备概览与角色语音（暂停等待 Codex 恢复）**。已确认采用设备归并、按问句展示详情、四类角色与方案 A 气泡，默认参数与接口见 SPEC §9.7。常规实现由 Codex 6.2 Sol 负责，Antigravity（Neon；达上限时 Claude Opus 5.5 / Sonnet 5.5）负责不同厂家独立审查与视口验收。
   - 真实 HA 只读核对了 11 个区域、100 个实体和 12 个登记组。8 台符合整机展示条件，3 台在线且缺少可判断工作状态的信号。服务端集成测试阶段，按名称提问返回该设备 34 个成员的详情，但直接追问「它还有哪些数据」未延续设备上下文，部分已约定的语音改参说法（如「把气泡停留改成 15 秒」）未命中。
-  - **状态更新（2026-12-04）**：副屏界面与 Mac 播报端已集成至 `feat/desk-device-roles`（`880c92a`），全量构建与自动化测试通过（Swift 363 + Node 193 绿）；原 Astra Max 接管子任务因 Codex 配额耗尽（预计 18:17 恢复）已失败结束。按负责人最新指示取消 Astra Max 接管规则，上述两项服务端语音偏差留待 **Codex 配额恢复后由 Codex 6.2 Sol 继续修复**；Antigravity（Neon）对 `880c92a` 的跨厂家 UI/Swift 只读审查与双视口验收独立推进，线上副屏维持原版本不变。
+  - **状态更新（2026-12-04）**：副屏界面与 Mac 播报端已集成至 `feat/desk-device-roles`（`880c92a`），全量构建与自动化测试通过（Swift 363 + Node 193 绿）；原 Astra Max 接管子任务因 Codex 配额耗尽（预计 18:17 恢复）已失败结束。按负责人最新指示取消 Astra Max 接管规则，Codex 开发与修复部分暂停等待恢复。
+  - **跨厂家只读审查结论（Antigravity · Gemini 4 Neon，目标 `880c92a`，`Request Changes` · 0 P0 / 4 P1 / 5 P2）**：
+    - **已通过项**：`apps/desk-shell/**` 当轮分角色播报与 3 音色（`macOS 中文` / `云希` / `晓晓`）及 363/363 Swift 校验；`/desk` 在 `800×480` 与 `1280×720` 下无遮挡/截断、首页仅展示在线整机不漏部件、35 行详情完整滚动至少一遍后自动还原、4 角色视觉区分、WS 断线保护与重载不复现过期状态、`/console` 1440×900 音色试听。
+    - **待 Codex 6.2 Sol 恢复后统一修复清单**：
+      1. **服务端语音（2 项）**：追问「它还有哪些数据」延续上一轮设备上下文与家居角色；补齐「把气泡停留改成 15 秒」等已约定语音改参口令。
+      2. **UI P1（4 项，合入前必改）**：
+         - `P1-1`：气泡过期后调大 `bubbleSeconds` 会复活旧对话气泡（`DeskConversationBubble.tsx` / `desk-voice-presentation.ts`，过期时需清除或按 `turnId` 永久抑制）；
+         - `P1-2`：重置内置形象后再选「已上传形象」保存，因保存前预请求 404 导致 `failedPath` 卡死仍显示内置机器人（`DeskRoleAvatar.tsx` / `ConsoleDeskPreferences.tsx`）；
+         - `P1-3`：播报中途触发闹钟响铃会提前启动气泡倒计时导致仍在说话时气泡消失（`desk-voice-presentation.ts`，`!voice.ringingReminder` 仅应限制 `pending -> speaking`）；
+         - `P1-4`：`/console` 试听音色 `<select>` 受 `FIELD` 中 `w-full` 覆盖撑宽至 `1036px` 导致工具栏折成 3 行（`ConsoleDeskPreferences.tsx`）。
+      3. **UI P2（5 项，顺带打磨）**：上传 PNG/WebP 形象不应继承 `image-rendering: pixelated`（限定 `canvas.desk-role-avatar`）；`voiceToolLabel` 补齐 `set_desk_preferences` 与 `desk_scroll` 中文标签；`DeskSmartHomePanel` 隐藏切回时同步重置滚动相位；语音改参时不关闭当前详情面板；头像上传提示补齐 `512×512` 尺寸限制并修正禁用态光标。
+    - 线上副屏（`4170` 端口）全程未改动，维持原版本运行；待 Codex 恢复并由 **Codex 6.2 Sol** 完成上述修复后，再由 **Antigravity** 执行跨厂家复审与部署。
