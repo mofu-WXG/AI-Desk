@@ -147,3 +147,8 @@ export function deskAvatarPath(role: DeskRole, revision?: string): string {
   const path = `/api/v1/voice/avatars/${role}`;
   return revision === undefined ? path : `${path}?${new URLSearchParams({ v: revision })}`;
 }
+
+export function deskAvatarPreviewBinding(saved: DeskRolePreferences, draft: DeskRolePreferences): DeskRolePreferences {
+  // The image endpoint serves only the saved custom binding.
+  return draft.avatar === "custom" && saved.avatar !== "custom" ? saved : draft;
+}

@@ -1,25 +1,8 @@
 import type { DeskPreferences } from "@ai-desk/shared";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { DESK_ROLE_LABELS } from "../lib/desk-preferences";
 import type { DeskVoiceBubble } from "../lib/desk-voice-presentation";
 import { DeskRoleAvatar } from "./DeskRoleAvatar";
-
-export function useVisibleDeskBubble(
-  bubble: DeskVoiceBubble | null,
-  bubbleSeconds: number,
-  connected: boolean,
-): DeskVoiceBubble | null {
-  const [expired, setExpired] = useState<number>();
-  const deadline = bubble && bubble.speech !== "speaking" ? bubble.countdownFrom + bubbleSeconds * 1_000 : null;
-  useEffect(() => {
-    if (deadline === null) return;
-    const timer = window.setTimeout(() => setExpired(deadline), Math.max(0, deadline - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [deadline]);
-
-  if (!connected || (deadline !== null && (expired === deadline || Date.now() >= deadline))) return null;
-  return bubble;
-}
 
 export function DeskConversationBubble({ bubble, preferences }: { bubble: DeskVoiceBubble; preferences: DeskPreferences }) {
   const [animate] = useState(() => preferences.bubbleMotion && Date.now() - bubble.arrivedAt < 500);

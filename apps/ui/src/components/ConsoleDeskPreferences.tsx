@@ -3,7 +3,13 @@ import { ImagePlus, SlidersHorizontal, Volume2 } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { fetchVoiceAudition, fetchVoiceSnapshot, updateDeskPreferences, uploadDeskAvatar } from "../lib/api";
 import {
-  DESK_NUMBER_FIELDS, DESK_ROLES, DESK_ROLE_LABELS, DESK_VOICE_LABELS, isDeskNumber, isDeskRoleVoice,
+  DESK_NUMBER_FIELDS,
+  DESK_ROLES,
+  DESK_ROLE_LABELS,
+  DESK_VOICE_LABELS,
+  deskAvatarPreviewBinding,
+  isDeskNumber,
+  isDeskRoleVoice,
 } from "../lib/desk-preferences";
 import { deskPreferencesFor, isOlderVoiceSnapshot } from "../lib/desk-voice-presentation";
 import { DeskRoleAvatar } from "./DeskRoleAvatar";
@@ -14,7 +20,7 @@ const NUMBER_FIELDS = Object.keys(DESK_NUMBER_FIELDS) as NumberField[];
 const VOICE_OPTIONS = Object.keys(DESK_VOICE_LABELS).filter(isDeskRoleVoice);
 const AUDITION_TEXT = "你好，我是你的 AI Desk 助手。";
 const MAX_AVATAR_BYTES = 256 * 1024;
-const FIELD = "w-full rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
+const FIELD = "rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
 const BUTTON = "inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2.5 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#edf2e9] disabled:opacity-50";
 
 function readImageDataUrl(file: File): Promise<string> {
@@ -251,7 +257,7 @@ export function ConsoleDeskPreferences({ voice, adminToken }: { voice?: VoiceSna
               <label key={field} className="grid gap-1 text-xs text-[#3c4d43]">
                 {label}
                 <input
-                  className={FIELD}
+                  className={`${FIELD} w-full`}
                   type="number"
                   required
                   min={min}
@@ -277,12 +283,16 @@ export function ConsoleDeskPreferences({ voice, adminToken }: { voice?: VoiceSna
             return (
               <div key={role} className="space-y-2 rounded-lg border border-[#dfe4dc] bg-[#f3f6ef] p-2.5">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[#2d3e36]">
-                  <DeskRoleAvatar role={role} binding={binding} className="size-12 rounded-md bg-[#25302a] p-1" />
+                  <DeskRoleAvatar
+                    role={role}
+                    binding={deskAvatarPreviewBinding(saved, binding)}
+                    className="size-12 rounded-md bg-[#25302a] p-1"
+                  />
                   {label}
                 </div>
                 <label className="grid gap-1 text-xs text-[#3c4d43]">
                   形象
-                  <select className={FIELD} aria-label={`${label}角色形象`} value={binding.avatar}
+                  <select className={`${FIELD} w-full`} aria-label={`${label}角色形象`} value={binding.avatar}
                     onChange={(event) => editRole(role, { avatar: event.currentTarget.value as DeskRolePreferences["avatar"] })}>
                     {DESK_ROLES.map((avatar) => <option key={avatar} value={avatar}>{DESK_ROLE_LABELS[avatar]}机器人</option>)}
                     {(saved.avatarRevision || saved.avatar === "custom") && <option value="custom">已上传形象</option>}
@@ -290,7 +300,7 @@ export function ConsoleDeskPreferences({ voice, adminToken }: { voice?: VoiceSna
                 </label>
                 <label className="grid gap-1 text-xs text-[#3c4d43]">
                   音色
-                  <select className={FIELD} aria-label={`${label}角色音色`} value={binding.voice} onChange={(event) => {
+                  <select className={`${FIELD} w-full`} aria-label={`${label}角色音色`} value={binding.voice} onChange={(event) => {
                     const voice = event.currentTarget.value;
                     if (isDeskRoleVoice(voice)) editRole(role, { voice });
                   }}>
@@ -301,7 +311,8 @@ export function ConsoleDeskPreferences({ voice, adminToken }: { voice?: VoiceSna
                   <ImagePlus className="size-3.5" aria-hidden="true" />
                   上传 PNG / WebP
                   <input type="file" accept="image/png,image/webp" aria-label={`上传${label}角色形象`}
-                    className="absolute inset-0 cursor-pointer opacity-0"
+                    aria-describedby="desk-avatar-upload-requirements"
+                    className="absolute inset-0 opacity-0 enabled:cursor-pointer"
                     onChange={(event) => {
                       const file = event.currentTarget.files?.[0];
                       event.currentTarget.value = "";
@@ -312,6 +323,7 @@ export function ConsoleDeskPreferences({ voice, adminToken }: { voice?: VoiceSna
             );
           })}
         </fieldset>
+        <p id="desk-avatar-upload-requirements" className="text-xs text-[#3c4d43]">形象图片最大 512×512 像素、256 KB</p>
         <div className="flex flex-wrap items-center gap-2">
           <button type="submit" className={BUTTON} disabled={!token || saving || !edits}>保存副屏设置</button>
           {!token && <span className="text-xs text-[#795c40]">填写本地管理员令牌后可修改设置</span>}

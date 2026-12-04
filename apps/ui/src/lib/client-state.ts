@@ -7,10 +7,13 @@ import type {
   RunState,
   StoredEvent,
   StreamServerMessage,
+  VoiceSnapshot,
 } from "@ai-desk/shared";
 import { formatRunKey } from "./format.js";
 import {
   INITIAL_DESK_VOICE_PRESENTATION,
+  deskPreferencesFor,
+  expireDeskVoiceBubble,
   isOlderVoiceSnapshot,
   updateDeskVoicePresentation,
   type DeskVoicePresentation,
@@ -58,6 +61,18 @@ export function createInitialDeskClientState(): DeskClientState {
     latestPanelCommand: null,
     deskVoice: INITIAL_DESK_VOICE_PRESENTATION,
   };
+}
+
+export function expireDeskBubble(state: DeskClientState, nowMs: number): DeskClientState {
+  const deskVoice = expireDeskVoiceBubble(state.deskVoice, deskPreferencesFor(state.snapshot?.voice).bubbleSeconds, nowMs);
+  return deskVoice === state.deskVoice ? state : { ...state, deskVoice };
+}
+
+function applyDeskVoiceSnapshot(state: DeskClientState, voice: VoiceSnapshot, nowMs: number, live: boolean): DeskVoicePresentation {
+  // The previous deadline still applies if the browser delayed the expiration timer.
+  const current = expireDeskVoiceBubble(state.deskVoice, deskPreferencesFor(state.snapshot?.voice).bubbleSeconds, nowMs);
+  const next = updateDeskVoicePresentation(current, voice, nowMs, live);
+  return expireDeskVoiceBubble(next, deskPreferencesFor(voice).bubbleSeconds, nowMs);
 }
 
 export function nextReconnectDelayMs(attempt: number): number {
@@ -202,7 +217,7 @@ export function applyDeskSnapshot(
     ...state,
     snapshot: effectiveSnapshot,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
-      ? updateDeskVoicePresentation(state.deskVoice, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
+      ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
       : state.deskVoice,
     events,
     cpuHistory: appendCpuSample(state.cpuHistory, effectiveSnapshot.metrics),
@@ -362,7 +377,7 @@ export function applyStreamMessage(
     if (isOlderVoiceSnapshot(state.snapshot.voice, message.voice)) return state;
     return {
       ...state,
-      deskVoice: updateDeskVoicePresentation(state.deskVoice, message.voice, nowMs, true),
+      deskVoice: applyDeskVoiceSnapshot(state, message.voice, nowMs, true),
       snapshot: {
         ...state.snapshot,
         voice: message.voice,

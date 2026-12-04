@@ -12,7 +12,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
-import { DeskConversationBubble, useVisibleDeskBubble } from "../components/DeskConversationBubble";
+import { DeskConversationBubble } from "../components/DeskConversationBubble";
 import { PixelAvatar } from "../components/PixelAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
 import { computeDeskPresentation, computeDisplayElapsedSec } from "../lib/client-state";
@@ -89,7 +89,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
   const snapshot = state.snapshot;
   const connected = state.connectionStatus === "live";
   const preferences = deskPreferencesFor(snapshot?.voice);
-  const bubble = useVisibleDeskBubble(state.deskVoice.bubble, preferences.bubbleSeconds, connected);
+  const bubble = connected ? state.deskVoice.bubble : null;
 
   const freshness = snapshot?.freshness ?? {
     status: "unknown" as const,

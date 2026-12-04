@@ -37,6 +37,7 @@ import {
   computeDeskPresentation,
   computeDisplayElapsedSec,
   createInitialDeskClientState,
+  expireDeskBubble,
   nextReconnectDelayMs,
 } from "../dist-test/src/lib/client-state.js";
 import {
@@ -105,7 +106,8 @@ import {
   voiceTurnModeLabel,
 } from "../dist-test/src/lib/voice.js";
 
-import { DEFAULT_DESK_PREFERENCES } from "../dist-test/src/lib/desk-preferences.js";
+import { DEFAULT_DESK_PREFERENCES, deskAvatarPath, deskAvatarPreviewBinding } from "../dist-test/src/lib/desk-preferences.js";
+import { advanceDeskScrollOffset } from "../dist-test/src/lib/desk-scroll.js";
 
 const T0 = "2026-12-01T10:00:00.000Z";
 const T1 = "2026-12-01T10:00:10.000Z";
@@ -1641,7 +1643,7 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
   );
 });
 
-test("voiceTtsVoiceLabel, voiceMemoryCategoryLabel, and voiceToolLabel map all 16 tools and their labels", () => {
+test("voiceTtsVoiceLabel, voiceMemoryCategoryLabel, and voiceToolLabel translate voices, categories, and tools", () => {
   assert.equal(voiceTtsVoiceLabel("zh-CN-XiaoxiaoNeural"), "晓晓 · 自然女声");
   assert.equal(voiceTtsVoiceLabel("zh-CN-YunxiNeural"), "云希 · 温暖男声");
   assert.equal(voiceTtsVoiceLabel(undefined), "晓晓 · 自然女声");
@@ -1656,6 +1658,8 @@ test("voiceTtsVoiceLabel, voiceMemoryCategoryLabel, and voiceToolLabel map all 1
   assert.equal(voiceToolLabel("get_model_usage"), "模型用量");
   assert.equal(voiceToolLabel("get_smart_home_status"), "家居状态");
   assert.equal(voiceToolLabel("switch_desk_panel"), "切换面板");
+  assert.equal(voiceToolLabel("set_desk_preferences"), "调整副屏设置");
+  assert.equal(voiceToolLabel("desk_scroll"), "控制副屏滚动");
   assert.equal(voiceToolLabel("control_smart_home"), "家居控制");
   assert.equal(voiceToolLabel("get_weather"), "实时天气");
   assert.equal(voiceToolLabel("get_current_time"), "当前时间");
@@ -2160,6 +2164,119 @@ test("desk settings submit part of the wire preferences and accept the narrow ac
     ["/api/v1/voice/desk-preferences", patch, "Bearer test-admin"],
     ["/api/v1/voice/avatars/work", { dataUrl }, "Bearer test-admin"],
   ]);
+});
+
+test("console avatar preview requests the uploaded image only after the saved binding activates it", () => {
+  const reset = { ...DEFAULT_DESK_PREFERENCES.home, avatarRevision: "revision-1" };
+  const draft = { ...reset, avatar: "custom" };
+  assert.equal(deskAvatarPreviewBinding(reset, draft), reset);
+  const saved = { ...draft };
+  const preview = deskAvatarPreviewBinding(saved, saved);
+  assert.equal(preview.avatar, "custom");
+  assert.equal(deskAvatarPath("home", preview.avatarRevision), "/api/v1/voice/avatars/home?v=revision-1");
+  const builtInDraft = { ...draft, avatar: "work" };
+  assert.equal(deskAvatarPreviewBinding(saved, builtInDraft), builtInDraft);
+});
+
+test("desk scrolling preserves fractional progress and reaches the bottom within one pixel", () => {
+  assert.equal(advanceDeskScrollOffset(0, 0, 2.5, 100), 2.5);
+  assert.equal(advanceDeskScrollOffset(2.5, 2, 2.5, 100), 5);
+  assert.equal(advanceDeskScrollOffset(5, 50, 2.5, 100), 52.5);
+  assert.equal(advanceDeskScrollOffset(97, 97, 2.9, 101), 99.9);
+  assert.equal(advanceDeskScrollOffset(99.9, 100, 0.2, 101), 101);
+});
+
+test("an expired desk bubble stays cleared after a duration increase via stream or HTTP", () => {
+  const start = Date.parse(T1);
+  const turn = makeVoiceTurn({
+    source: "console",
+    presentation: { role: "home", bubbleAnswer: "23.4°C" },
+  });
+  const voice = makeVoiceSnapshot({ turns: [turn], deskPreferences: DEFAULT_DESK_PREFERENCES });
+  const shown = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ voice }), start);
+  assert.equal(expireDeskBubble(shown, start + 7_999), shown);
+  const expired = expireDeskBubble(shown, start + 8_000);
+  assert.equal(expired.deskVoice.bubble, null);
+  assert.equal(expired.deskVoice.newestTurnId, turn.id);
+
+  const longer = {
+    ...voice, lastUpdatedAt: T2,
+    deskPreferences: { ...DEFAULT_DESK_PREFERENCES, bubbleSeconds: 60 },
+  };
+  for (const current of [shown, expired]) {
+    // The browser may deliver the preference update before its delayed expiration timer.
+    const streamed = applyStreamMessage(current, { kind: "voice", voice: longer }, Date.parse(T2));
+    const reloaded = applyDeskSnapshot(current, makeSnapshot({ voice: longer }), Date.parse(T2));
+    assert.equal(streamed.deskVoice.bubble, null);
+    assert.equal(reloaded.deskVoice.bubble, null);
+    assert.equal(streamed.snapshot.voice.deskPreferences.bubbleSeconds, 60);
+  }
+
+  const beforeDeadline = start + 7_000;
+  const extended = { ...longer, lastUpdatedAt: new Date(beforeDeadline).toISOString() };
+  const early = applyStreamMessage(shown, { kind: "voice", voice: extended }, beforeDeadline);
+  assert.equal(expireDeskBubble(early, start + 8_000).deskVoice.bubble.turnId, turn.id);
+  const shortened = { ...extended, deskPreferences: { ...DEFAULT_DESK_PREFERENCES, bubbleSeconds: 2 } };
+  assert.equal(applyStreamMessage(shown, { kind: "voice", voice: shortened }, beforeDeadline).deskVoice.bubble, null);
+  const replacement = { ...turn, id: "new-bubble", createdAt: T2 };
+  const next = applyStreamMessage(expired, { kind: "voice", voice: { ...longer, turns: [turn, replacement] } }, Date.parse(T2));
+  assert.equal(next.deskVoice.bubble.turnId, replacement.id);
+});
+
+test("a ringing reminder cannot activate a pending bubble or end an ongoing speech bubble", () => {
+  const start = Date.parse(T1);
+  const turn = makeVoiceTurn({ presentation: { role: "home", bubbleAnswer: "23.4°C" } });
+  let state = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ voice: makeVoiceSnapshot({ turns: [turn] }) }), start);
+  function send(voiceState, offset, ringingReminder = null) {
+    const now = start + offset;
+    state = applyStreamMessage(state, { kind: "voice", voice: makeVoiceSnapshot({
+      turns: [turn], state: voiceState, ringingReminder, lastUpdatedAt: new Date(now).toISOString(),
+    }) }, now);
+  }
+
+  send("speaking", 100, ringingVoiceReminder);
+  assert.equal(state.deskVoice.bubble.speech, "pending");
+  send("speaking", 200);
+  assert.equal(state.deskVoice.bubble.speech, "speaking");
+  send("speaking", 1_000, ringingVoiceReminder);
+  assert.equal(state.deskVoice.bubble.speech, "speaking");
+  assert.equal(expireDeskBubble(state, start + 10_000), state);
+  send("listening", 13_000, ringingVoiceReminder);
+  assert.equal(state.deskVoice.bubble.speech, "finished");
+  assert.equal(state.deskVoice.bubble.countdownFrom, start + 13_000);
+  assert.equal(expireDeskBubble(state, start + 21_000).deskVoice.bubble, null);
+});
+
+test("a voice preference change preserves the open detail and its pause state", () => {
+  const start = Date.parse(T1);
+  const detail = { title: "客厅温度计", rows: [{ label: "室温", value: "23.4°C" }], sampledAt: T1 };
+  const query = makeVoiceTurn({ presentation: { role: "home", bubbleAnswer: "23.4°C", detail } });
+  const pause = makeVoiceTurn({ id: "pause", presentation: { role: "home", bubbleAnswer: "已暂停", scrollCommand: "pause" } });
+  const settings = makeVoiceTurn({
+    id: "settings", createdAt: T2,
+    toolCalls: [{ name: "set_desk_preferences", ok: true, summary: "每行滚动改成 3 秒" }],
+    presentation: { role: "other", bubbleAnswer: "已调整副屏设置" },
+  });
+  let state = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ voice: makeVoiceSnapshot({ turns: [query] }) }), start);
+  state = applyStreamMessage(state, { kind: "voice", voice: makeVoiceSnapshot({ turns: [query, pause] }) }, start + 100);
+  const paused = state.deskVoice.detail;
+  assert.equal(paused.paused, true);
+  const voice = makeVoiceSnapshot({
+    turns: [query, pause, settings], lastUpdatedAt: T2,
+    deskPreferences: { ...DEFAULT_DESK_PREFERENCES, scrollSecondsPerRow: 3 },
+  });
+  state = applyStreamMessage(state, { kind: "voice", voice }, Date.parse(T2));
+  assert.equal(state.deskVoice.detail, paused);
+  assert.equal(state.deskVoice.bubble.turnId, settings.id);
+
+  const replacement = { ...settings, id: "replacement", presentation: { ...settings.presentation, detail } };
+  const replace = { ...voice, turns: [...voice.turns, replacement] };
+  state = applyStreamMessage(state, { kind: "voice", voice: replace }, Date.parse(T2));
+  assert.deepEqual(state.deskVoice.detail, { turnId: replacement.id, detail, paused: false });
+
+  const back = { ...settings, id: "back", presentation: { ...settings.presentation, scrollCommand: "back" } };
+  state = applyStreamMessage(state, { kind: "voice", voice: { ...replace, turns: [...replace.turns, back] } }, Date.parse(T2));
+  assert.equal(state.deskVoice.detail, null);
 });
 
 test("desk countdown follows native speech completion and uses console arrival without resetting on replay", () => {

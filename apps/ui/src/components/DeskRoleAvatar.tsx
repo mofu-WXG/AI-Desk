@@ -52,6 +52,13 @@ function BuiltInRobot({ role, className }: { role: DeskRole; className: string }
   return <canvas ref={canvas} width={20} height={18} aria-hidden="true" className={className} />;
 }
 
+function CustomAvatar({ role, path, className }: { role: DeskRole; path: string; className: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <BuiltInRobot role={role} className={className} />;
+
+  return <img src={path} alt={`${DESK_ROLE_LABELS[role]}角色形象`} className={className} onError={() => setFailed(true)} />;
+}
+
 export function DeskRoleAvatar({
   role,
   binding,
@@ -61,15 +68,10 @@ export function DeskRoleAvatar({
   binding: DeskRolePreferences;
   className?: string;
 }) {
-  const [failedPath, setFailedPath] = useState<string>();
-  const path = binding.avatar === "custom" ? deskAvatarPath(role, binding.avatarRevision) : undefined;
   const classes = `desk-role-avatar ${className ?? ""}`;
-  return path && path !== failedPath ? (
-    <img
-      src={path}
-      alt={`${DESK_ROLE_LABELS[role]}角色形象`}
-      className={classes}
-      onError={() => setFailedPath(path)}
-    />
-  ) : <BuiltInRobot role={binding.avatar === "custom" ? role : binding.avatar} className={classes} />;
+  if (binding.avatar === "custom") {
+    const path = deskAvatarPath(role, binding.avatarRevision);
+    return <CustomAvatar key={path} role={role} path={path} className={classes} />;
+  }
+  return <BuiltInRobot role={binding.avatar} className={classes} />;
 }

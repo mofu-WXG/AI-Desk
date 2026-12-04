@@ -57,8 +57,11 @@ body,
 }
 
 .desk-role-avatar {
-  image-rendering: pixelated;
   object-fit: contain;
+}
+
+canvas.desk-role-avatar {
+  image-rendering: pixelated;
 }
 
 .desk-conversation-bubble {

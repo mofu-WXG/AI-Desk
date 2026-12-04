@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useRef } from "react";
+import { advanceDeskScrollOffset } from "../lib/desk-scroll";
 
 const END_HOLD_MS = 2_000;
 
@@ -50,13 +51,11 @@ export function DeskScrollingRows({
         scroll.phaseElapsed = 0;
       } else if (scroll.phase === "travel") {
         const perRow = list.scrollHeight / Math.max(1, list.childElementCount);
-        // Let manual scrolling reposition the list without changing the reading speed.
-        if (Math.abs(list.scrollTop - offset) > 1) offset = list.scrollTop;
         // Keep neighboring frames overlapping if the display wakes up or skips frames.
         const distance = Math.min(list.clientHeight / 4, delta * perRow / (secondsPerRow * 1_000));
-        offset = Math.min(maxOffset, offset + distance);
+        offset = advanceDeskScrollOffset(offset, list.scrollTop, distance, maxOffset);
         list.scrollTop = offset;
-        if (offset >= maxOffset) {
+        if (offset === maxOffset) {
           scroll.phase = "end";
           scroll.phaseElapsed = 0;
         }

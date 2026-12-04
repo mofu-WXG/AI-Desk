@@ -549,13 +549,13 @@ export function RightPanelDeck({
         <HostMetricsPanelBody metrics={metrics} cpuHistory={cpuHistory} />
       ) : activePanelId === "model_usage" ? (
         <ModelUsagePanelBody modelUsage={modelUsage} nowMs={nowMs} />
+      ) : activePanelId === "smart_home" ? (
+        <DeskSmartHomePanel
+          home={home}
+          connectionStatus={connectionStatus}
+          secondsPerRow={preferences.scrollSecondsPerRow}
+        />
       ) : null}
-      <DeskSmartHomePanel
-        home={home}
-        visible={!detail && activePanelId === "smart_home"}
-        connectionStatus={connectionStatus}
-        secondsPerRow={preferences.scrollSecondsPerRow}
-      />
     </aside>
   );
 }

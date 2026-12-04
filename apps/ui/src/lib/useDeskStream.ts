@@ -6,9 +6,11 @@ import {
   applyEventsPage,
   applyStreamMessage,
   createInitialDeskClientState,
+  expireDeskBubble,
   nextReconnectDelayMs,
   type DeskClientState,
 } from "./client-state";
+import { deskBubbleDeadline, deskPreferencesFor } from "./desk-voice-presentation";
 
 export interface UseDeskStreamOptions {
   loadInitialTimeline?: boolean;
@@ -26,6 +28,19 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   const fetchAbortRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
   const attemptRef = useRef(0);
+
+  const bubbleDeadline = deskBubbleDeadline(
+    state.deskVoice.bubble,
+    deskPreferencesFor(state.snapshot?.voice).bubbleSeconds,
+  );
+  useEffect(() => {
+    if (bubbleDeadline === null) return;
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setState((current) => expireDeskBubble(current, now));
+    }, Math.max(0, Math.ceil(bubbleDeadline - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [bubbleDeadline]);
 
   const scheduleReconnect = useCallback(
     (generation: number, allowSeqReset: boolean) => {

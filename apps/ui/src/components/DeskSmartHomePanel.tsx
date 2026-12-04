@@ -8,12 +8,10 @@ import { DeskScrollingRows } from "./DeskScrollingRows";
 
 export function DeskSmartHomePanel({
   home,
-  visible,
   connectionStatus,
   secondsPerRow,
 }: {
   home?: SmartHomeSnapshot;
-  visible: boolean;
   connectionStatus: ConnectionStatus;
   secondsPerRow: number;
 }) {
@@ -33,7 +31,7 @@ export function DeskSmartHomePanel({
             : "暂无在线设备";
 
   return (
-    <div className={visible ? "flex flex-col flex-1 min-h-0 pt-[0.95cqw] gap-[0.75cqw]" : "hidden"}>
+    <div className="flex flex-col flex-1 min-h-0 pt-[0.95cqw] gap-[0.75cqw]">
       {showSummary && (
         <div className="flex items-center justify-between gap-[0.65cqw] shrink-0 text-[1.58cqw]">
           <span
@@ -56,7 +54,7 @@ export function DeskSmartHomePanel({
       )}
 
       {connected && devices.length > 0 ? (
-        <DeskScrollingRows label="在线家居设备" active={visible} secondsPerRow={secondsPerRow}>
+        <DeskScrollingRows label="在线家居设备" active secondsPerRow={secondsPerRow}>
           {devices.map((device) => (
             <li key={device.id} className="desk-device-row">
               <div className="min-w-0">
