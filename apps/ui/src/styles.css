@@ -56,6 +56,70 @@ body,
   --status-soft: #3b2e24;
 }
 
+.desk-role-avatar {
+  image-rendering: pixelated;
+  object-fit: contain;
+}
+
+.desk-conversation-bubble {
+  position: relative;
+  padding: 0.85cqw 1.15cqw;
+  border: 1px solid #506a58;
+  border-radius: 0.95cqw;
+  background: #24342c;
+}
+
+.desk-conversation-bubble::before {
+  position: absolute;
+  top: 50%;
+  left: -0.48cqw;
+  width: 0.85cqw;
+  height: 0.85cqw;
+  border-bottom: 1px solid #506a58;
+  border-left: 1px solid #506a58;
+  background: inherit;
+  content: "";
+  transform: translateY(-50%) rotate(45deg);
+}
+
+@keyframes desk-conversation-in {
+  from { transform: translateY(0.65cqw); }
+  to { transform: translateY(0); }
+}
+
+.desk-conversation-float {
+  animation: desk-conversation-in 280ms ease-out both;
+}
+
+.desk-scrolling-rows {
+  scrollbar-width: none;
+}
+
+.desk-device-row {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75cqw;
+  border: 1px solid #435b49;
+  border-radius: 0.72cqw;
+  background: #1b2720;
+  padding: 0.55cqw 1cqw;
+}
+
+.desk-detail-button {
+  cursor: pointer;
+  border: 1px solid #506a58;
+  border-radius: 0.55cqw;
+  background: #1a231e;
+  color: #c8daca;
+  padding: 0.45cqw;
+}
+
+.desk-detail-button:is(:hover, :focus-visible) {
+  color: #f2f7ee;
+}
+
 @keyframes reminder-glow {
   0%, 100% { box-shadow: inset 0 0 0 0 #e68f3c00; }
   50% { box-shadow: inset 0 0 0 2px #e68f3c90; }

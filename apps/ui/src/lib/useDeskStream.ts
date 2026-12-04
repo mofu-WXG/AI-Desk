@@ -171,14 +171,37 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
    */
   const refreshSnapshot = useCallback(async (): Promise<boolean> => {
     const generation = generationRef.current;
+    const previousVoice = stateRef.current.snapshot?.voice;
     try {
       const snapshot = await fetchDesk();
       if (generation !== generationRef.current) return false;
-      setState((prev) => applyDeskSnapshot(prev, snapshot, Date.now()));
+      setState((prev) => {
+        const currentVoice = prev.snapshot?.voice;
+        const sameRevision = currentVoice?.lastUpdatedAt === snapshot.voice?.lastUpdatedAt;
+        return applyDeskSnapshot(
+          prev,
+          currentVoice !== previousVoice && sameRevision ? { ...snapshot, voice: currentVoice } : snapshot,
+          Date.now(),
+        );
+      });
       return true;
     } catch {
       return false;
     }
+  }, []);
+
+  const controlDeskDetail = useCallback((turnId: string, command: "pause" | "resume" | "back") => {
+    setState((current) => {
+      const detail = current.deskVoice.detail;
+      if (!detail || detail.turnId !== turnId) return current;
+      return {
+        ...current,
+        deskVoice: {
+          ...current.deskVoice,
+          detail: command === "back" ? null : { ...detail, paused: command === "pause" },
+        },
+      };
+    });
   }, []);
 
   const loadOlderEvents = useCallback(async () => {
@@ -218,6 +241,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     state,
     nowMs,
     refreshSnapshot,
+    controlDeskDetail,
     loadOlderEvents,
   };
 }

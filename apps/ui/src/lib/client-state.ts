@@ -9,6 +9,12 @@ import type {
   StreamServerMessage,
 } from "@ai-desk/shared";
 import { formatRunKey } from "./format.js";
+import {
+  INITIAL_DESK_VOICE_PRESENTATION,
+  isOlderVoiceSnapshot,
+  updateDeskVoicePresentation,
+  type DeskVoicePresentation,
+} from "./desk-voice-presentation.js";
 
 export type ConnectionStatus = "connecting" | "live" | "disconnected";
 
@@ -29,6 +35,7 @@ export interface DeskClientState {
   lastClientSyncAt: number | null;
   needsResync: boolean;
   latestPanelCommand: DeskPanelCommandEvent | null;
+  deskVoice: DeskVoicePresentation;
 }
 
 export const MAX_CPU_HISTORY = 24;
@@ -49,6 +56,7 @@ export function createInitialDeskClientState(): DeskClientState {
     lastClientSyncAt: null,
     needsResync: false,
     latestPanelCommand: null,
+    deskVoice: INITIAL_DESK_VOICE_PRESENTATION,
   };
 }
 
@@ -160,7 +168,7 @@ export function applyDeskSnapshot(
     ...(snapshot.home === undefined && state.snapshot?.home !== undefined
       ? { home: state.snapshot.home }
       : {}),
-    ...(snapshot.voice === undefined && state.snapshot?.voice !== undefined
+    ...((snapshot.voice === undefined || isOlderVoiceSnapshot(state.snapshot?.voice, snapshot.voice)) && state.snapshot?.voice !== undefined
       ? { voice: state.snapshot.voice }
       : {}),
   };
@@ -193,6 +201,9 @@ export function applyDeskSnapshot(
   return {
     ...state,
     snapshot: effectiveSnapshot,
+    deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
+      ? updateDeskVoicePresentation(state.deskVoice, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
+      : state.deskVoice,
     events,
     cpuHistory: appendCpuSample(state.cpuHistory, effectiveSnapshot.metrics),
     frozenPresentation,
@@ -348,8 +359,10 @@ export function applyStreamMessage(
   }
 
   if (message.kind === "voice") {
+    if (isOlderVoiceSnapshot(state.snapshot.voice, message.voice)) return state;
     return {
       ...state,
+      deskVoice: updateDeskVoicePresentation(state.deskVoice, message.voice, nowMs, true),
       snapshot: {
         ...state.snapshot,
         voice: message.voice,

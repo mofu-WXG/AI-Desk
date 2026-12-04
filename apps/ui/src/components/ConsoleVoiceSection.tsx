@@ -29,6 +29,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { ConsoleDeskPreferences } from "./ConsoleDeskPreferences";
 import { ConsoleVoiceReminders } from "./ConsoleVoiceReminders";
 import {
   clearVoiceHistory,
@@ -570,15 +571,14 @@ export function ConsoleVoiceSection({
         </div>
       )}
 
-      {/* Edge Neural TTS Voice Persona Switcher */}
       <div
-        aria-label="拟人音色切换"
+        aria-label="默认播报音色"
         className="rounded-xl border border-[#dfe4dc] bg-[#fafbf7] p-4 space-y-2.5"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <Volume2 className="h-4 w-4 text-[#2d5d4e] shrink-0" />
-            <h3 className="text-xs font-bold text-[#25362f]">拟人播报音色（Edge Neural TTS）</h3>
+            <h3 className="text-xs font-bold text-[#25362f]">默认播报音色（Edge Neural TTS）</h3>
             <span className="inline-flex items-center rounded-full border border-[#c6d1c3] bg-[#eaf1e6] px-2.5 py-0.5 text-[11px] font-medium text-[#28482f]">
               当前生效：{voiceTtsVoiceLabel(activeTtsVoice)}
             </span>
@@ -619,14 +619,14 @@ export function ConsoleVoiceSection({
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5e6e66]">
           <span>
-            默认由服务端热连接合成拟人语音并预缓存唤醒短应答；网络异常或断网时自动无缝回落 macOS 本地语音。
+            用于唤醒短应答、提醒及未指定角色音色的播报。网络异常时使用 macOS 本地语音。
           </span>
           {ttsUpdating && <span className="text-[#2d5d4e] font-medium">正在切换音色...</span>}
         </div>
 
         {!hasAdminToken && (
           <p className="text-[11px] text-[#7a644b]">
-            请先在上方“本地管理会话”填写管理员令牌以切换拟人播报音色
+            填写本地管理员令牌后可切换默认播报音色
           </p>
         )}
 
@@ -647,6 +647,8 @@ export function ConsoleVoiceSection({
           </div>
         )}
       </div>
+
+      <ConsoleDeskPreferences voice={voice} adminToken={adminToken} />
 
       {/* Console Live Dialogue & Debugging Input */}
       <div className="rounded-xl border border-[#dfe4dc] bg-[#fafbf7] p-4 space-y-3">

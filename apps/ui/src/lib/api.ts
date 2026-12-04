@@ -1,5 +1,7 @@
 import type {
   DeskPanelCommandEvent,
+  DeskPreferencesPatch,
+  DeskRole,
   DeskRightPanelId,
   DeskSnapshotResponse,
   EventsPageResponse,
@@ -37,6 +39,13 @@ import type {
   homeInventoryStates,
   homeInventoryUnits,
 } from "@ai-desk/shared";
+import {
+  deskAvatarPath,
+  isDeskRoleVoice,
+  parseDeskPreferences,
+  parseVoiceTurnPresentation,
+  parseHomeInventoryDevices,
+} from "./desk-preferences.js";
 
 export interface ApiErrorResult {
   ok: false;
@@ -50,11 +59,15 @@ export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotRespo
   const res = await fetch("/api/v1/desk", { cache: "no-store", signal });
   if (!res.ok) throw new Error(`desk_http_${res.status}`);
   const snapshot = (await res.json()) as DeskSnapshotResponse;
-  if (snapshot.home !== undefined && !isSmartHomeSnapshot(snapshot.home)) {
-    delete snapshot.home;
+  if (snapshot.home !== undefined) {
+    const home = parseSmartHomeSnapshot(snapshot.home);
+    if (home) snapshot.home = home;
+    else delete snapshot.home;
   }
-  if (snapshot.voice !== undefined && !isVoiceSnapshot(snapshot.voice)) {
-    delete snapshot.voice;
+  if (snapshot.voice !== undefined) {
+    const voice = parseVoiceSnapshot(snapshot.voice);
+    if (voice) snapshot.voice = voice;
+    else delete snapshot.voice;
   }
   return snapshot;
 }
@@ -281,6 +294,14 @@ export function isSmartHomeSnapshot(value: unknown): value is SmartHomeSnapshot 
   if (obj.inventory !== undefined && !isHomeInventory(obj.inventory)) return false;
   if (obj.reason !== undefined && typeof obj.reason !== "string") return false;
   return true;
+}
+
+function parseSmartHomeSnapshot(value: unknown): SmartHomeSnapshot | undefined {
+  if (!isSmartHomeSnapshot(value)) return undefined;
+  if (!value.inventory) return value;
+  const { areas, entities, devices } = value.inventory;
+  const inventory = { areas, entities, ...(devices !== undefined ? { devices: parseHomeInventoryDevices(devices) ?? [] } : {}) };
+  return { ...value, inventory };
 }
 
 function inferRequestPermissionLevel(request: HomeActionRequest): PermissionLevel {
@@ -619,6 +640,79 @@ export function isVoiceSnapshot(value: unknown): value is VoiceSnapshot {
   return true;
 }
 
+function parseVoiceTurnRecord(value: unknown): VoiceTurnRecord | undefined {
+  if (!isVoiceTurnRecord(value)) return undefined;
+  const { id, source, userText, replyText, mode, toolCalls, createdAt, latencyMs } = value;
+  const presentation = parseVoiceTurnPresentation(value.presentation);
+  return { id, source, userText, replyText, mode, toolCalls, createdAt, latencyMs, ...(presentation ? { presentation } : {}) };
+}
+
+function parseVoiceSnapshot(value: unknown): VoiceSnapshot | undefined {
+  if (!isVoiceSnapshot(value)) return undefined;
+  const { deskPreferences, ...snapshot } = value;
+  const preferences = parseDeskPreferences(deskPreferences);
+  return {
+    ...snapshot,
+    turns: snapshot.turns.flatMap((turn) => parseVoiceTurnRecord(turn) ?? []),
+    ...(preferences ? { deskPreferences: preferences } : {}),
+  };
+}
+
+export async function fetchVoiceSnapshot(signal?: AbortSignal): Promise<VoiceSnapshot> {
+  const response = await fetch("/api/v1/voice", { cache: "no-store", signal });
+  if (!response.ok) throw new Error(`voice_http_${response.status}`);
+  const voice = parseVoiceSnapshot(await response.json());
+  if (!voice) throw new Error("voice_invalid_response");
+  return voice;
+}
+
+async function postDeskVoiceSetting(
+  path: string,
+  payload: DeskPreferencesPatch | { dataUrl: string },
+  adminToken: string,
+): Promise<{ ok: true } | ApiErrorResult> {
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify(payload),
+    });
+    if (response.ok) {
+      const body: unknown = await response.json();
+      if (body && typeof body === "object" && "ok" in body && body.ok === true) return { ok: true };
+    }
+    const message = response.status === 401 ? "需要正确的本地管理员令牌"
+      : response.status === 403 ? "请求来源未通过同源校验"
+      : response.status === 404 ? "当前服务版本未提供这项设置"
+      : response.status === 429 ? "操作过于频繁，请稍后再试"
+      : "保存失败，请检查设置或图片格式与大小";
+    return { ok: false, status: response.status, message };
+  } catch {
+    return { ok: false, status: 0, message: "无法确认保存结果，请刷新后重试" };
+  }
+}
+
+export function updateDeskPreferences(update: DeskPreferencesPatch, adminToken: string) {
+  return postDeskVoiceSetting("/api/v1/voice/desk-preferences", update, adminToken);
+}
+
+export function uploadDeskAvatar(role: DeskRole, dataUrl: string, adminToken: string) {
+  return postDeskVoiceSetting(deskAvatarPath(role), { dataUrl }, adminToken);
+}
+
+export async function fetchVoiceAudition(voice: VoiceTtsVoiceId, text: string, adminToken: string, signal: AbortSignal) {
+  const response = await fetch("/api/v1/voice/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ text, voice }),
+    signal,
+  });
+  if (!response.ok || !response.headers.get("content-type")?.startsWith("audio/mpeg")) {
+    throw new Error("voice_audition_unavailable");
+  }
+  return response.blob();
+}
+
 export function isDeskPanelCommandEvent(value: unknown): value is DeskPanelCommandEvent {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
@@ -888,11 +982,13 @@ export async function sendVoiceTurn(
 
   if (res.ok) {
     if (body.ok === true && rawReplyText !== undefined) {
+      const turn = parseVoiceTurnRecord(body.turn);
       return {
         ok: true,
         replyText: rawReplyText,
         speechText: typeof body.speechText === "string" ? body.speechText : rawReplyText,
-        ...(isVoiceTurnRecord(body.turn) ? { turn: body.turn } : {}),
+        ...(turn ? { turn } : {}),
+        ...(isDeskRoleVoice(body.roleVoice) ? { roleVoice: body.roleVoice } : {}),
         ...(isDeskPanelCommandEvent(body.panelCommand) ? { panelCommand: body.panelCommand } : {}),
         ...(safeReason !== undefined ? { reason: safeReason } : {}),
       };
@@ -1256,17 +1352,13 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       ) {
         return null;
       }
-      if (
-        kind === "home" &&
-        (!("home" in parsed) || !isSmartHomeSnapshot((parsed as { home: unknown }).home))
-      ) {
-        return null;
+      if (kind === "home") {
+        const home = parseSmartHomeSnapshot("home" in parsed ? parsed.home : undefined);
+        return home ? { kind, home } : null;
       }
-      if (
-        kind === "voice" &&
-        (!("voice" in parsed) || !isVoiceSnapshot((parsed as { voice: unknown }).voice))
-      ) {
-        return null;
+      if (kind === "voice") {
+        const voice = parseVoiceSnapshot("voice" in parsed ? parsed.voice : undefined);
+        return voice ? { kind, voice } : null;
       }
       if (
         kind === "panel_command" &&

@@ -14,6 +14,7 @@ import {
   fetchDesk,
   fetchVoiceMemories,
   fetchVoiceReminders,
+  fetchVoiceSnapshot,
   isDeskPanelCommandEvent,
   isSmartHomeSnapshot,
   isVoiceMemoryRecord,
@@ -23,6 +24,8 @@ import {
   parseStreamMessage,
   sendVoiceTurn,
   updateVoiceSettings,
+  updateDeskPreferences,
+  uploadDeskAvatar,
 } from "../dist-test/src/lib/api.js";
 import {
   DEFAULT_TIMELINE_LIMIT,
@@ -101,6 +104,8 @@ import {
   voiceTtsVoiceLabel,
   voiceTurnModeLabel,
 } from "../dist-test/src/lib/voice.js";
+
+import { DEFAULT_DESK_PREFERENCES } from "../dist-test/src/lib/desk-preferences.js";
 
 const T0 = "2026-12-01T10:00:00.000Z";
 const T1 = "2026-12-01T10:00:10.000Z";
@@ -823,66 +828,47 @@ test("desk HTTP and WebSocket accept optional home inventory and reject malforme
   }
 });
 
-test("desk directory includes all available inventory entities with their real areas and primary readings", () => {
-  const entities = [
-    { ...inventorySensor, entityId: "sensor.living_temperature", area: "客厅" },
-    inventorySensor,
-    {
-      ...inventorySensor,
-      entityId: "sensor.unassigned",
-      area: null,
-      measurements: [{ kind: "reading", value: 0, unit: "%" }],
-    },
-    {
-      entityId: "light.living",
-      alias: "主灯",
-      area: "客厅",
-      domain: "light",
-      available: true,
-      state: "on",
-      measurements: [{ kind: "brightness", value: 50, unit: "%" }],
-    },
-    {
-      ...inventorySensor,
-      entityId: "sensor.unknown",
-      area: null,
-      state: "unknown",
-      measurements: [],
-    },
-    { ...inventorySensor, entityId: "sensor.offline", available: false },
-    { ...inventorySensor, entityId: "sensor.unavailable", state: "unavailable" },
-  ];
-  const home = makeHomeSnapshot({ inventory: { areas: ["客厅", "书房"], entities } });
-  assert.deepEqual(getDeskHomeDirectory(home), {
-    totalCount: 7,
-    entities: [
-      { entityId: "sensor.living_temperature", alias: "温度", area: "客厅", reading: "23.4°C" },
-      { entityId: "light.living", alias: "主灯", area: "客厅", reading: "开 · 50%" },
-      { entityId: "sensor.study_temperature", alias: "温度", area: "书房", reading: "23.4°C" },
-      { entityId: "sensor.unassigned", alias: "温度", area: null, reading: "0%" },
+test("desk directory presents available physical devices and does not show inventory components", () => {
+  const tablet = {
+    id: "device-a", alias: "平板", area: "书房", entityIds: ["sensor.battery", "sensor.display"],
+    available: true, activity: null,
+  };
+  const vacuum = {
+    id: "device-b", alias: "扫地机器人", area: "客厅", entityIds: ["vacuum.living"],
+    available: true, activity: "working",
+  };
+  const disconnected = { ...tablet, id: "device-c", alias: "离线设备", available: false };
+  const home = makeHomeSnapshot({
+    inventory: { areas: ["客厅", "书房"], entities: [inventorySensor], devices: [tablet, disconnected, vacuum] },
+  });
+  const message = parseStreamMessage(JSON.stringify({ kind: "home", home }));
+  assert.deepEqual(getDeskHomeDirectory(message.home), {
+    totalCount: 3,
+    devices: [
+      { id: "device-b", alias: "扫地机器人", area: "客厅", reading: "工作中" },
+      { id: "device-a", alias: "平板", area: "书房", reading: "状态待确认" },
     ],
   });
-  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 7, entities: [] });
+  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 3, devices: [] });
+  assert.deepEqual(getDeskHomeDirectory({ ...home, inventory: { ...home.inventory, devices: [] } }), {
+    totalCount: 0, devices: [],
+  });
 });
 
-test("desk directory falls back to available allowlisted devices only when inventory is absent", () => {
-  const home = makeHomeSnapshot();
+test("pre-feature desk directory falls back to the control allowlist without revealing sensor entities", () => {
+  const home = makeHomeSnapshot({ inventory: { areas: [], entities: [inventorySensor] } });
   const [light, climate, cover] = home.devices;
   home.devices = [{ ...light, available: false }, climate, { ...cover, state: "unknown" }];
   assert.deepEqual(getDeskHomeDirectory(home), {
     totalCount: 3,
-    entities: [
+    devices: [
       {
-        entityId: climate.entityId,
+        id: climate.entityId,
         alias: climate.alias,
         area: climate.room,
         reading: "制冷 · 25.5°→24° · 未确认",
       },
     ],
-  });
-  assert.deepEqual(getDeskHomeDirectory({ ...home, inventory: { areas: [], entities: [] } }), {
-    totalCount: 0,
-    entities: [],
   });
 });
 
@@ -2139,4 +2125,100 @@ test("apps/ui only uses type-only imports from @ai-desk/shared and build bundle 
       );
     }
   }
+});
+
+test("voice HTTP and WebSocket retain the legacy snapshot when new optional fields are malformed", async (t) => {
+  const first = makeVoiceTurn({
+    presentation: { role: "home", bubbleAnswer: "室温 23.4°C", detail: { title: "室温", rows: [null] } },
+  });
+  const second = makeVoiceTurn({ presentation: { role: "unknown", bubbleAnswer: "无效角色" } });
+  const voice = makeVoiceSnapshot({ deskPreferences: { bubbleSeconds: 0 }, turns: [first, second] });
+  const home = makeHomeSnapshot({ inventory: { areas: [], entities: [inventorySensor], devices: [null] } });
+  const socketVoice = parseStreamMessage(JSON.stringify({ kind: "voice", voice })).voice;
+  assert.equal(socketVoice.deskPreferences, undefined);
+  assert.deepEqual(socketVoice.turns[0].presentation, { role: "home", bubbleAnswer: "室温 23.4°C" });
+  assert.equal(socketVoice.turns[1].presentation, undefined);
+
+  t.mock.method(globalThis, "fetch", async (url) => Response.json(url.endsWith("/voice") ? voice : makeSnapshot({ voice, home })));
+  const desk = await fetchDesk();
+  assert.deepEqual(desk.voice, socketVoice);
+  assert.deepEqual(desk.home.inventory.devices, []);
+  assert.deepEqual(await fetchVoiceSnapshot(), socketVoice);
+});
+
+test("desk settings submit part of the wire preferences and accept the narrow acknowledgement", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push([path, JSON.parse(init.body), init.headers.Authorization]);
+    return Response.json({ ok: true });
+  });
+  const patch = { roles: { resources: { voice: "zh-CN-YunxiNeural" } }, scrollSecondsPerRow: 0.5 };
+  assert.deepEqual(await updateDeskPreferences(patch, "test-admin"), { ok: true });
+  const dataUrl = "data:image/webp;base64,YWJj";
+  assert.deepEqual(await uploadDeskAvatar("work", dataUrl, "test-admin"), { ok: true });
+  assert.deepEqual(calls, [
+    ["/api/v1/voice/desk-preferences", patch, "Bearer test-admin"],
+    ["/api/v1/voice/avatars/work", { dataUrl }, "Bearer test-admin"],
+  ]);
+});
+
+test("desk countdown follows native speech completion and uses console arrival without resetting on replay", () => {
+  const start = Date.parse(T1);
+  const detail = { title: "客厅温度计", rows: [{ label: "室温", value: "23.4°C" }], sampledAt: T1 };
+  const native = makeVoiceTurn({
+    id: "native", source: "hotkey", createdAt: T1,
+    presentation: { role: "home", bubbleAnswer: "室温 23.4°C", detail },
+  });
+  const timestamp = (offset) => new Date(start + offset).toISOString();
+  let state = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ voice: makeVoiceSnapshot({ turns: [] }) }), start);
+  state = applyConnectionState(state, "live", null, start);
+  function send(voiceState, offset, turns = [native]) {
+    state = applyStreamMessage(state, { kind: "voice", voice: makeVoiceSnapshot({
+      state: voiceState, lastUpdatedAt: timestamp(offset), turns, deskPreferences: DEFAULT_DESK_PREFERENCES,
+    }) }, start + offset);
+  }
+
+  send("idle", 0);
+  assert.equal(state.deskVoice.bubble.speech, "pending");
+  send("speaking", 10);
+  assert.equal(state.deskVoice.bubble.speech, "speaking");
+  send("listening", 13_000);
+  assert.equal(state.deskVoice.bubble.countdownFrom, start + 13_000);
+  send("speaking", 14_000);
+  assert.equal(state.deskVoice.bubble.speech, "finished");
+
+  const consoleTurn = (id, command, offset) => makeVoiceTurn({
+    id, source: "console", createdAt: timestamp(offset),
+    presentation: { role: "home", bubbleAnswer: command, scrollCommand: command },
+  });
+  const pause = consoleTurn("pause", "pause", 15_000);
+  send("speaking", 15_000, [native, pause]);
+  assert.equal(state.deskVoice.detail.paused, true);
+  assert.equal(state.deskVoice.bubble.speech, "finished");
+  assert.equal(state.deskVoice.bubble.countdownFrom, start + 15_000);
+  send("idle", 16_000, [native, pause]);
+  assert.equal(state.deskVoice.bubble.countdownFrom, start + 15_000);
+  const resume = consoleTurn("resume", "resume", 17_000);
+  send("idle", 17_000, [native, pause, resume]);
+  assert.equal(state.deskVoice.detail.paused, false);
+  const back = consoleTurn("back", "back", 18_000);
+  send("idle", 18_000, [native, pause, resume, back]);
+  assert.equal(state.deskVoice.detail, null);
+  send("speaking", 15_000, [native, pause]);
+  assert.equal(state.deskVoice.bubble.turnId, "back");
+  assert.equal(state.deskVoice.detail, null);
+});
+
+test("an expired historical result never opens a detail on snapshot and stream reconnect replay", () => {
+  const turn = makeVoiceTurn({
+    id: "historical", source: "console", createdAt: T1,
+    presentation: { role: "home", bubbleAnswer: "空闲", detail: { title: "扫地机器人", rows: [], sampledAt: T1 } },
+  });
+  const voice = makeVoiceSnapshot({ turns: [turn], lastUpdatedAt: T1 });
+  let state = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ voice }), Date.parse(T2));
+  assert.equal(state.deskVoice.bubble, null);
+  assert.equal(state.deskVoice.detail, null);
+  state = applyStreamMessage(state, { kind: "voice", voice }, Date.parse(T2));
+  assert.equal(state.deskVoice.bubble, null);
+  assert.equal(state.deskVoice.detail, null);
 });
