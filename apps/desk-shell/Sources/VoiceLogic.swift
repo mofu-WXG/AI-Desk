@@ -48,7 +48,8 @@ enum VoiceEndpointTimings {
     static let followUpListeningSeconds: TimeInterval = 6.5
     static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
-    static let postWakeAckEchoGuardMilliseconds: Int = 250
+    static let wakeCommandGraceMilliseconds = 280
+    static let wakeRetryListeningSeconds: TimeInterval = 6.5
     static let postReminderEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
     static let transcriptThrottleMilliseconds: Int = 250
@@ -63,12 +64,12 @@ enum VoicePlaybackCommand: Equatable, Sendable {
 
     private static let phrases: [String: Self] = [
         "闭嘴": .stop, "马上闭嘴": .stop, "立即闭嘴": .stop, "先闭嘴": .stop,
-        "停": .stop, "停止说话": .stop, "停止播报": .stop, "别说了": .stop, "不要再说了": .stop,
-        "暂停一下": .pause, "暂停说话": .pause, "暂停播报": .pause, "暂停回复": .pause, "暂停回复说话": .pause,
-        "继续说": .resume, "继续说话": .resume, "继续播报": .resume, "恢复播报": .resume,
+        "停": .stop, "停止说话": .stop, "停止播报": .stop, "别说": .stop, "别说了": .stop, "不要再说了": .stop,
+        "暂停": .pause, "暂停一下": .pause, "暂停说话": .pause, "暂停播报": .pause, "暂停回复": .pause, "暂停回复说话": .pause,
+        "继续": .resume, "继续说": .resume, "继续说话": .resume, "继续播报": .resume, "恢复播报": .resume,
     ]
 
-    static var hints: [String] { phrases.keys.sorted() }
+    static var hints: [String] { phrases.keys.sorted().map { "小桌" + $0 } }
 
     static func latestPhrase(
         _ transcript: String, segments: [(text: String, start: TimeInterval, duration: TimeInterval)]
@@ -84,15 +85,13 @@ enum VoicePlaybackCommand: Equatable, Sendable {
         return transcript
     }
 
-    static func match(_ transcript: String, wakeWords: [String], audibleText: String = "") -> Self? {
+    static func match(_ transcript: String, audibleText: String = "") -> Self? {
         let normalized = compact(transcript)
-        let names = (wakeWords + ["小桌", "小卓"]).map(compact).filter { !$0.isEmpty }
-        let prefix = names.filter { normalized.hasPrefix($0) }.max { $0.count < $1.count } ?? ""
-        var command = String(normalized.dropFirst(prefix.count))
+        guard normalized.hasPrefix("小桌") else { return nil }
+        var command = String(normalized.dropFirst(2))
         if command.hasPrefix("请") || command.hasPrefix("你") { command.removeFirst() }
         if command.hasSuffix("吧") { command.removeLast() }
-        let echoCandidate = prefix.isEmpty ? command : normalized
-        guard let match = phrases[command], !compact(audibleText).contains(echoCandidate) else { return nil }
+        guard let match = phrases[command], !compact(audibleText).contains(normalized) else { return nil }
         return match
     }
 
@@ -118,6 +117,47 @@ enum VoicePlaybackCommand: Equatable, Sendable {
 
     private static func compact(_ text: String) -> String {
         text.precomposedStringWithCompatibilityMapping.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+}
+
+enum VoiceWakeFeedback: String, Equatable {
+    case ready = "嗯"
+    case received = "收到了"
+    case retry = "刚才没听清，请再说一遍"
+
+    func commandText(from transcript: String) -> String {
+        let ignored = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        let text = VoiceTextCleaner.clean(transcript)
+        let expected = rawValue.unicodeScalars.filter { !ignored.contains($0) }
+        var offset = text.unicodeScalars.startIndex
+        for scalar in expected {
+            while offset < text.unicodeScalars.endIndex && ignored.contains(text.unicodeScalars[offset]) {
+                text.unicodeScalars.formIndex(after: &offset)
+            }
+            guard offset != text.unicodeScalars.endIndex else { return "" }
+            guard text.unicodeScalars[offset] == scalar else { return text }
+            text.unicodeScalars.formIndex(after: &offset)
+        }
+        return String(text.unicodeScalars[offset...]).trimmingCharacters(in: ignored)
+    }
+}
+
+struct VoiceWakeExchange {
+    private(set) var listeningFeedback: VoiceWakeFeedback?
+    private var acknowledged = false
+
+    init(hasQuestion: Bool) {
+        listeningFeedback = hasQuestion ? nil : .ready
+    }
+
+    var replyAcknowledgement: VoiceWakeFeedback? { acknowledged ? nil : .received }
+
+    mutating func markAcknowledged() { acknowledged = true }
+
+    mutating func retryAfterMiss() -> Bool {
+        guard listeningFeedback != .retry else { return false }
+        listeningFeedback = .retry
+        return true
     }
 }
 
@@ -328,6 +368,16 @@ enum VoiceWakeMatcher {
             }
         }
         return resolved.isEmpty ? defaultWakeWords : resolved
+    }
+
+    static func matchAddress(transcript: String, wakeWords: [String]) -> VoiceWakeMatch? {
+        let normalized = normalizeWithIndices(transcript).map(\.char)
+        if let match = match(transcript: transcript, wakeWords: wakeWords),
+           normalized.starts(with: normalizeWithIndices(match.matchedWord).map(\.char)) {
+            return match
+        }
+        guard normalized.prefix(2) == ["小", "桌"] else { return nil }
+        return match(transcript: transcript, wakeWords: ["小桌"])
     }
 
     static func match(transcript: String, wakeWords: [String] = defaultWakeWords) -> VoiceWakeMatch? {
@@ -671,7 +721,6 @@ enum VoiceAPIError: Error, Equatable, Sendable {
     case invalidEndpoint
     case invalidToken
     case emptyText
-    case invalidWakeAudioIndex
 }
 
 enum VoiceAPIRequestBuilder {
@@ -747,27 +796,6 @@ enum VoiceAPIRequestBuilder {
         )
         request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
         return request
-    }
-
-    static func buildWakeAudioRequest(
-        origin: LoopbackOrigin,
-        index: Int,
-        voice: VoiceTtsVoice? = nil
-    ) throws -> URLRequest {
-        guard (0...2).contains(index) else {
-            throw VoiceAPIError.invalidWakeAudioIndex
-        }
-        var queryItems = [URLQueryItem(name: "index", value: String(index))]
-        if let voice {
-            queryItems.append(URLQueryItem(name: "voice", value: voice.rawValue))
-        }
-        return try makeGetRequest(
-            origin: origin,
-            path: "/api/v1/voice/wake-audio",
-            queryItems: queryItems,
-            timeout: 5,
-            accept: "audio/mpeg"
-        )
     }
 
     static func buildVoiceSettingsRequest(

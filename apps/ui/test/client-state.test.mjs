@@ -1566,6 +1566,14 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
     micActive: true,
     pulse: false,
   });
+  assert.equal(
+    resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "speaking", reason: "voice_playback_paused" }), true).label,
+    "播报已暂停",
+  );
+  assert.equal(
+    resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "idle", reason: "voice_playback_stopped" }), true).label,
+    "已停止播报",
+  );
   assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "muted" }), true), {
     tone: "muted",
     label: "已静音",

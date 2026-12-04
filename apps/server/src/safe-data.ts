@@ -435,6 +435,7 @@ const voiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-
 const voiceReasons = new Set([
   "voice_llm_unconfigured", "voice_llm_auth_failed", "voice_llm_error", "voice_llm_invalid_credentials",
   "voice_keychain_unavailable", "voice_mic_denied", "voice_speech_denied", "voice_unavailable", "voice_muted",
+  "voice_playback_paused", "voice_playback_stopped",
 ]);
 
 function scrubVoiceText(value: unknown, maxLength: number): string | undefined {
