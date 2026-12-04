@@ -166,4 +166,4 @@
          - `P1-4`：`/console` 试听音色 `<select>` 受 `FIELD` 中 `w-full` 覆盖撑宽至 `1036px` 导致工具栏折成 3 行（`ConsoleDeskPreferences.tsx`）。
       3. **UI P2（5 项，顺带打磨）**：上传 PNG/WebP 形象不应继承 `image-rendering: pixelated`（限定 `canvas.desk-role-avatar`）；`voiceToolLabel` 补齐 `set_desk_preferences` 与 `desk_scroll` 中文标签；`DeskSmartHomePanel` 隐藏切回时同步重置滚动相位；语音改参时不关闭当前详情面板；头像上传提示补齐 `512×512` 尺寸限制并修正禁用态光标。
   - Codex 6.2 Sol 已在 `2826e03` 和 `6e8a1de` 提交修复。集成验证通过 199 项 Node 测试和 363 项 Swift 检查。隔离服务接入真实 HA 做了 11 轮只读语音验证，包括 35 行设备详情、紧邻追问、时长与速度设置、按角色切换音色和暂停、继续、返回。
-  - 目标提交 `6e8a1de` 的两路 Neon 复审因配额上限结束。Claude Opus 5.5 接续服务端与 HA 独立审查，Claude Sonnet 5.5 接续副屏与控制台视口复审。生产副屏当前运行主干版本。
+  - 目标提交 `6e8a1de` 的两路 Neon 复审因配额上限结束。Claude Opus 5.5 接续服务端与 HA 独立审查时触发 Antigravity 第三方额度上限，审查未完成。Claude Sonnet 5.5 接续副屏与控制台视口复审。生产副屏当前运行主干版本。
