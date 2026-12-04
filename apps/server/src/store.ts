@@ -18,6 +18,7 @@ import { isDigest, isSensitiveReminderContent, isSensitiveVoiceContent, isTimest
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
 import { parseReminderFireAt } from "./voice-reminders.js";
+import { parseConsoleWakeWords } from "./wake-words.js";
 
 type Changes = Extract<WatchUpdate, { kind: "changes" }>;
 
@@ -835,6 +836,29 @@ export class DeskStore {
       `).run(voice, nowIso);
       return voice;
     });
+  }
+
+  getConsoleWakeWords(): string[] {
+    return this.#access(() => {
+      const row = this.#db.prepare<[], { value: string }>(
+        "SELECT value FROM voice_settings WHERE key = 'console_wake_words'",
+      ).get();
+      if (!row) return [];
+      try {
+        return parseConsoleWakeWords(JSON.parse(row.value)) ?? [];
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        return [];
+      }
+    });
+  }
+
+  setConsoleWakeWords(words: string[]): void {
+    this.#write(() => this.#db.prepare(`
+      INSERT INTO voice_settings (key, value, updated_at)
+      VALUES ('console_wake_words', ?, ?)
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(JSON.stringify(words), new Date(this.#now()).toISOString()));
   }
 
   #readDeskPreferences(): DeskPreferences {

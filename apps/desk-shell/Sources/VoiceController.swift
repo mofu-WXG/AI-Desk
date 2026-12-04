@@ -91,7 +91,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private let synthesizer = AVSpeechSynthesizer()
     private let wakeFeedbackSynthesizer = AVSpeechSynthesizer()
 
-    let wakeWords: [String]
+    private let configuredWakeWords: [String]
+    private(set) var wakeWords: [String]
+    private var pendingWakeWords: [String]?
     var primaryWakeWord: String { wakeWords.first ?? "你好小桌" }
 
     private(set) var state: VoiceLifecycleState = .unavailable
@@ -202,7 +204,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     ) {
         self.origin = origin
         self.tokenURL = tokenURL
-        self.wakeWords = VoiceWakeMatcher.resolveWakeWords(environment: environment)
+        let initialWakeWords = VoiceWakeMatcher.resolveWakeWords(environment: environment)
+        self.configuredWakeWords = initialWakeWords
+        self.wakeWords = initialWakeWords
 
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -608,6 +612,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func enterStandby(reportImmediately: Bool, transientReason: String? = nil) {
         guard !isShutDown else { return }
+        if let pendingWakeWords {
+            wakeWords = pendingWakeWords
+            self.pendingWakeWords = nil
+        }
         stopWakeFeedback()
         wakeExchange = nil
         silenceEndpointTask?.cancel()
@@ -1701,13 +1709,36 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         guard reminderPollTask == nil else { return }
         reminderPollTask = Task { [weak self] in
             let clock = ContinuousClock()
+            var nextWakeWordsPoll = clock.now
             while !Task.isCancelled {
                 guard self != nil else { return }
                 let nextPoll = clock.now.advanced(by: .seconds(1))
-                await self?.pollReminders()
+                if clock.now >= nextWakeWordsPoll {
+                    nextWakeWordsPoll = clock.now.advanced(by: .seconds(3))
+                    async let reminders: Void? = self?.pollReminders()
+                    await self?.pollConsoleWakeWords()
+                    _ = await reminders
+                } else {
+                    await self?.pollReminders()
+                }
                 try? await clock.sleep(until: nextPoll)
             }
         }
+    }
+
+    private func pollConsoleWakeWords() async {
+        guard let request = try? VoiceAPIRequestBuilder.buildConsoleWakeWordsRequest(origin: origin),
+              let (data, response) = try? await session.data(for: request),
+              !Task.isCancelled, !isShutDown,
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let payload = try? JSONDecoder().decode(VoiceConsoleWakeWords.self, from: data),
+              payload.words.count <= 16,
+              payload.words.allSatisfy({ (2...32).contains($0.unicodeScalars.count) }) else { return }
+        let next = VoiceWakeMatcher.combinedWakeWords(defaults: configuredWakeWords, custom: payload.words)
+        pendingWakeWords = next == wakeWords ? nil : next
+        guard pendingWakeWords != nil, state == .idle || state == .muted || state == .unavailable,
+              pendingWakeAckTask == nil, pendingReminderShortAckTask == nil else { return }
+        enterStandby(reportImmediately: true)
     }
 
     private func pollReminders() async {

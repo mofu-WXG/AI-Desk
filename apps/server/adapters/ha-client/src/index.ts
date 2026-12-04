@@ -1,11 +1,13 @@
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import type { HomeActionRequest, HomeActionResponse, SmartHomeDevice, SmartHomeProvider, SmartHomeSnapshot } from "@ai-desk/shared";
-import { asRecord, getTemperatureUnit, homeService, matchesHomeAction, parseDevice } from "./device.js";
+import type {
+  HomeActionRequest, HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, SmartHomeDevice, SmartHomeProvider, SmartHomeSnapshot,
+} from "@ai-desk/shared";
+import { asRecord, cleanHomeLabel, getTemperatureUnit, homeService, matchesHomeAction, parseDevice } from "./device.js";
 import type { TemperatureUnit } from "./device.js";
-import { defaultHomeEntitiesPath, loadHomeEntities } from "./entities.js";
+import { defaultHomeEntitiesPath, editHomeEntities, loadHomeEntities } from "./entities.js";
 import type { HomeEntity, HomeEntityList } from "./entities.js";
-import { observeHomeInventory, parseHomeAreas, projectHomeInventory } from "./inventory.js";
+import { isPrivateHomeInventoryEntity, observeHomeInventory, parseHomeAreas, projectHomeInventory } from "./inventory.js";
 import type { HomeAreas, HomeInventorySample } from "./inventory.js";
 import { parseHomeDeviceRegistry } from "./inventory-registry.js";
 import type { HomeDeviceRegistry } from "./inventory-registry.js";
@@ -83,6 +85,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
   #snapshot = emptyHomeSnapshot;
   #timer?: NodeJS.Timeout;
   #session?: Session;
+  #editingAllowlist = false;
 
   constructor(options: HomeAssistantOptions) {
     this.#entitiesPath = options.entitiesPath ?? defaultHomeEntitiesPath();
@@ -115,6 +118,62 @@ class HomeAssistantProvider implements SmartHomeProvider {
     return this.#snapshot;
   }
 
+  async getAllowlist(): Promise<HomeAllowlistResult> {
+    return this.#publicAllowlist(await loadHomeEntities(this.#entitiesPath));
+  }
+
+  async editAllowlist(change: HomeAllowlistChange): Promise<HomeAllowlistResult> {
+    const session = this.#session;
+    if (this.#editingAllowlist || session?.actionPending) return { reason: "home_busy" };
+    this.#editingAllowlist = true;
+    clearTimeout(this.#timer);
+    try {
+      await session?.polling;
+      let entry: HomeEntity | undefined;
+      if (change.operation === "add") {
+        const device = this.#snapshot.inventory?.entities.find(({ entityId }) => entityId === change.entityId);
+        const category = device?.domain;
+        const sampledAt = Date.parse(this.#snapshot.sampledAt ?? "");
+        const token = session?.connection?.accessToken;
+        const alias = cleanHomeLabel(change.alias, 48);
+        const room = cleanHomeLabel(change.room, 32);
+        if (!session || this.#session !== session || !token || !device?.available
+          || !Number.isFinite(sampledAt) || this.#now() - sampledAt > this.#pollMs + this.#timeoutMs * 2
+          || (category !== "light" && category !== "climate" && category !== "cover")
+          || this.#isForbidden(change.entityId) || isForbiddenHomeDevice(change.entityId, change.alias, change.room)
+          || isPrivateHomeInventoryEntity(change.alias, change.room)
+          || !alias || alias !== change.alias.trim() || alias.includes(token)
+          || !room || room !== change.room.trim() || room.includes(token)) return { reason: "device_not_eligible" };
+        entry = { entityId: change.entityId, category, alias, room, readback: change.readback };
+      }
+      this.#entities = await editHomeEntities(this.#entitiesPath, change.entityId, entry);
+      if (change.operation === "remove") this.#devices.delete(change.entityId);
+      return this.#publicAllowlist(this.#entities);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "";
+      return { reason: reason === "invalid_allowlist" || reason === "allowlist_conflict" || reason === "device_not_eligible"
+        ? reason : "allowlist_unavailable" };
+    } finally {
+      this.#editingAllowlist = false;
+      if (this.#session) this.#poll(this.#session);
+    }
+  }
+
+  #publicAllowlist(list: HomeEntityList): HomeAllowlistResult {
+    if (list.invalid) return { reason: "invalid_allowlist" };
+    const token = this.#session?.connection?.accessToken;
+    const label = (text: string, max: number, fallback: string) => {
+      if ((token && text.includes(token)) || isPrivateHomeInventoryEntity(text)) return fallback;
+      return cleanHomeLabel(text, max) ?? fallback;
+    };
+    const entries = [...list.allowed.values()]
+      .filter(({ entityId }) => !(token && entityId.includes(token)) && !isPrivateHomeInventoryEntity(entityId))
+      .map((entry) => this.#isForbidden(entry.entityId)
+        ? { ...entry, alias: "已禁止设备", room: "未分区", blocked: true as const }
+        : { ...entry, alias: label(entry.alias, 48, "家居设备"), room: label(entry.room, 32, "未分区") });
+    return { entries };
+  }
+
   onUpdate(listener: (snapshot: SmartHomeSnapshot) => void): () => void {
     this.#events.on("update", listener);
     return () => this.#events.off("update", listener);
@@ -126,6 +185,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     const session = this.#session;
     // The first configuration load can reveal an L4 alias, even with missing credentials.
     await session?.polling;
+    if (this.#editingAllowlist) return rejectHomeAction(response, "home_busy");
     const checked = parseHomeActionRequest(request);
     if (this.#isForbidden(request.entityId)) return rejectHomeAction(response, "forbidden_l4_device", "L4");
     if (!checked) return rejectHomeAction(response, "invalid_home_action");
@@ -224,13 +284,13 @@ class HomeAssistantProvider implements SmartHomeProvider {
   }
 
   #schedule(session: Session): void {
-    if (this.#session !== session || session.actionPending || session.polling) return;
+    if (this.#session !== session || session.actionPending || session.polling || this.#editingAllowlist) return;
     clearTimeout(this.#timer);
     this.#timer = setTimeout(() => this.#poll(session), this.#pollMs).unref();
   }
 
   #poll(session: Session): void {
-    if (this.#session !== session || session.actionPending || session.polling) return;
+    if (this.#session !== session || session.actionPending || session.polling || this.#editingAllowlist) return;
     session.polling = this.#sample(session).finally(() => {
       session.polling = undefined;
       this.#schedule(session);

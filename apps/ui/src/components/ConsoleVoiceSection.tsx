@@ -31,6 +31,7 @@ import {
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ConsoleDeskPreferences } from "./ConsoleDeskPreferences";
 import { ConsoleVoiceReminders } from "./ConsoleVoiceReminders";
+import { ConsoleWakeWords } from "./ConsoleWakeWords";
 import {
   clearVoiceHistory,
   createVoiceMemory,
@@ -649,6 +650,7 @@ export function ConsoleVoiceSection({
       </div>
 
       <ConsoleDeskPreferences voice={voice} adminToken={adminToken} />
+      <ConsoleWakeWords adminToken={adminToken} />
 
       {/* Console Live Dialogue & Debugging Input */}
       <div className="rounded-xl border border-[#dfe4dc] bg-[#fafbf7] p-4 space-y-3">
