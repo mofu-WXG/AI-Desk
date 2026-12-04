@@ -34,7 +34,7 @@ export function turnRole(text: string, calls: readonly VoiceToolCallRecord[], pa
 }
 
 export function matchDeskScrollCommand(text: string, detailInContext = false): ScrollCommand | undefined {
-  const command = text.trim().replace(/[。！？!?]+$/u, "").replace(/^(?:请帮我|帮我|请)\s*/u, "");
+  const command = text.normalize("NFKC").replace(/\s+/gu, "").replace(/[。！？!?]+$/u, "").replace(/^(?:请帮我|帮我|请)/u, "");
   if (/^(?:先)?(?:暂停|停止|停)(?:一下)?(?:(?:详情|设备列表|列表|家居面板)(?:的)?)?滚动$/u.test(command)) return "pause";
   if (/^(?:继续|恢复)(?:(?:详情|设备列表|列表|家居面板)(?:的)?)?(?:往下)?滚动$/u.test(command)) return "resume";
   if (/^(?:(?:返回|回到|回去看)(?:家居|设备)?(?:总览|概览|列表)|(?:退出|关闭|返回)(?:家居|设备)?详情)$/u.test(command)) return "back";
@@ -46,29 +46,40 @@ export function matchDeskScrollCommand(text: string, detailInContext = false): S
 }
 
 const bubbleLength = 60;
-const valueWithUnit = /[+-]?\d+(?:\.\d+)?\s*(?:[KMB]\s*)?(?:%|°[CF]?|GiB|MiB|KiB|GB|MB|kWh|kW|Wh|ppm|Hz|Token|W|V|A|项|个|台|条|美元|元|度|瓦|秒|分钟|小时|天)/giu;
+const valueWithUnit = /[+-]?\d+(?:\.\d+)?\s*(?:[KMB]\s*)?(?:%|°[CF]?|[℃℉]|GiB|MiB|KiB|GB|MB|kWh|kW|Wh|ppm|Hz|Tokens?|W|V|A|项|个|台|条|美元|元|摄氏度|华氏度|度|瓦|秒(?:钟|每行|\/行)?|分钟|小时|天)(?![A-Za-z])/giu;
+const charCount = (value: string) => [...value].length;
+
+function trimBubble(text: string, limit: number): string {
+  return charCount(text) <= limit ? text : [...text].slice(0, limit - 1).join("").trimEnd() + "…";
+}
+
+function fitMeasuredPhrase(phrase: string, limit: number): string {
+  if (charCount(phrase) <= limit) return phrase;
+  let fitted = "";
+  for (const [value] of phrase.matchAll(valueWithUnit)) {
+    const next = fitted ? `${fitted}，${value}` : value;
+    if (charCount(next) <= limit) fitted = next;
+  }
+  return fitted;
+}
 
 export function summarizeVoiceBubble(speech: string): string {
-  if ([...speech].length <= bubbleLength) return speech;
-  const phrases = speech.replace(/^[^。！？，；]{0,32}?当前(?=(?:CPU|内存|磁盘))/u, "")
-    .split(/[。！？，；]+\s*/u).map((phrase) => phrase.trim()).filter(Boolean);
-  const first = phrases[0];
-  if (!first) return speech;
-  const units = (phrase: string) => [...phrase.matchAll(valueWithUnit)].map(([value]) => value);
-  const compact = (phrase: string) => [...phrase].length <= bubbleLength ? phrase
-    : units(phrase).join("，");
-  const measured = phrases.slice(1).filter((phrase) => units(phrase).length > 0);
-  const trim = (phrase: string, limit: number) => [...phrase].length <= limit ? phrase
-    : [...phrase].slice(0, limit - 1).join("") + "…";
-  let answer = compact(first) || trim(first, bubbleLength);
-  if (!units(first).length && measured.length > 0) {
-    const firstValue = compact(measured.shift()!);
-    const spaceForConclusion = bubbleLength - [...firstValue].length - 1;
-    answer = spaceForConclusion >= 6 ? `${trim(first, spaceForConclusion)}，${firstValue}` : firstValue;
-  }
+  if (charCount(speech) <= bubbleLength) return speech;
+  const [first, ...rest] = speech.split(/[。！？，；!?,;]+\s*/u).map((phrase) => phrase.trim()).filter(Boolean);
+  if (!first) return trimBubble(speech, bubbleLength);
+  const firstValue = first.matchAll(valueWithUnit).next().value;
+  const measured = rest.filter((phrase) => !phrase.matchAll(valueWithUnit).next().done);
+  const joined = [first, ...measured].join("，");
+  if (charCount(joined) <= bubbleLength) return joined;
+
+  const lead = firstValue ? first.slice(0, firstValue.index).trimEnd() : first;
+  if (firstValue) measured.unshift(first.slice(firstValue.index));
+  const budget = bubbleLength - (lead ? Math.min(12, charCount(lead)) + 1 : 0);
+  let values = "";
   for (const phrase of measured) {
-    const next = compact(phrase);
-    if (next && [...answer, "，", ...next].length <= bubbleLength) answer += "，" + next;
+    const next = fitMeasuredPhrase(phrase, budget - (values ? charCount(values) + 1 : 0));
+    if (next) values = values ? `${values}，${next}` : next;
   }
-  return answer;
+  if (!values) return trimBubble(first, bubbleLength);
+  return lead ? `${trimBubble(lead, bubbleLength - charCount(values) - 1)}，${values}` : values;
 }

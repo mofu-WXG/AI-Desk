@@ -55,6 +55,11 @@ const deviceQuestion = new RegExp(
   + "|(?:现在|当前)?(?:详细状态|详情|明细|(?:是)?什么状态|状态|怎么样|如何|在做什么|在干什么|是否在线|是不是开着|开着吗|关着吗|开了吗|关了吗|亮不亮)(?:怎么样|如何|呢)?"
   + "|(?:现在|当前)?(?:几度|多少度|多少瓦|呢))$", "u",
 );
+const deviceReference = "(?:它|这台设备|那台设备)";
+const deviceReferencePattern = new RegExp(`^${deviceReference}$`, "u");
+const allDeviceDataQuestion = new RegExp(
+  `^${deviceReference}(?:还?有(?:哪些|什么)(?:数据|信息|读数|参数)|的?(?:全部|所有|完整)(?:数据|信息|详情|读数|参数))(?:呢|吗)?$`, "u",
+);
 const activityNames = { idle: "空闲", working: "工作中", fault: "故障" };
 
 function normalize(text: string): string {
@@ -124,11 +129,15 @@ export function matchHomeInventoryQuestion(text: string, inventory: Inventory | 
 export function matchPhysicalHomeQuestion(
   text: string, inventory: Inventory | undefined, previous: HomeVoiceContext | undefined,
 ): Record<string, unknown> | undefined {
-  const question = text.trim().replace(/[。！？!?]+$/u, "")
-    .replace(/^(?:请问|帮我查一下|帮我看一下|查一下|看一下|看看|查看|显示)s*/u, "")
-    .replace(/^那(?=它)/u, "");
-  if (actionOrCompound.test(question) || /(?:并且|以及|还有|同时|或者|接着|再帮我|再查|之后|给我|一下)/u.test(question)) return;
+  const question = text.normalize("NFKC").trim().replace(/[。！？!?]+$/u, "")
+    .replace(/^(?:(?:请帮我|请问|帮我|请)\s*)?(?:查一下|看一下|看看|查看|显示)?\s*/u, "")
+    .replace(/^那\s*(?=它)/u, "");
+  if (actionOrCompound.test(question)) return;
   const normalized = normalize(question);
+  if (allDeviceDataQuestion.test(question.replace(/\s+/gu, ""))) {
+    return previous?.deviceId ? { deviceId: previous.deviceId } : undefined;
+  }
+  if (/(?:并且|以及|还有|同时|或者|接着|再帮我|再查|之后|给我|一下)/u.test(question)) return;
   const ambiguity = previous?.ambiguity;
   if (ambiguity) {
     const areaName = normalized.replace(/(?:里?的)?(?:那个|这个|这台|那台|那一个)?$/u, "");
@@ -138,14 +147,13 @@ export function matchPhysicalHomeQuestion(
   const lookup = deviceQuestion.exec(normalized);
   if (!lookup) return;
   const subject = lookup[1]!;
-  const field = lookup[2] ?? (/(?:现在|当前)(?:几|多少)度$/.test(normalized) ? "当前温度"
-    : /度$/.test(normalized) ? "温度" : /瓦$/.test(normalized) ? "功率" : undefined);
-  if (subject === "它" || subject === "这台设备" || subject === "那台设备") {
+  const field = lookup[2] ?? (/度$/.test(normalized) ? "温度" : /瓦$/.test(normalized) ? "功率" : undefined);
+  if (deviceReferencePattern.test(subject)) {
     if (previous?.deviceId) return { deviceId: previous.deviceId, field };
     return;
   }
-  if (!subject || !inventory?.devices?.length || genericAlias.test(subject)) return;
-  const exact = inventory.devices.find(({ alias }) => normalize(alias) === subject);
+  if (!subject || !inventory || genericAlias.test(subject)) return;
+  const exact = inventory.devices?.find(({ alias }) => normalize(alias) === subject);
   if (exact && !matchDomain(subject) && !inventory.areas.some((area) => normalize(area) === subject)) {
     return { name: exact.alias, exactName: true, field };
   }
@@ -155,12 +163,13 @@ export function matchPhysicalHomeQuestion(
   const name = area ? subject.slice(area.length).replace(/^(?:里)?的?/u, "") : subject;
   if (!name) return;
   const domain = matchDomain(name);
-  if (domain && domain !== "sensors" && domain !== "sensor" && domain !== "binary_sensor") {
+  const named = inventory.devices?.find((device) => normalize(device.alias) === name
+    && (!area || (device.area && normalize(device.area) === area)));
+  if (named && (area || !domain)) return { ...(area && { area }), name: named.alias, exactName: true, field };
+  if ((inventory.devices?.length || (domain === "climate" && field === "温度"))
+    && domain && domain !== "sensors" && domain !== "sensor" && domain !== "binary_sensor") {
     return { ...(area && { area }), domain, field };
   }
-  const named = inventory.devices.find((device) => normalize(device.alias) === name
-    && (!area || (device.area && normalize(device.area) === area)));
-  if (named) return { ...(area && { area }), name: named.alias, exactName: true, field };
 }
 
 function hasReading(entity: HomeInventoryEntity, reading: (typeof readings)[number]): boolean {
@@ -263,10 +272,23 @@ function deviceReadings(entities: HomeInventoryEntity[], selectedKinds: Measurem
   return values;
 }
 
+function describeDevice(
+  title: string, state: string, entities: HomeInventoryEntity[], field: unknown, sampledAt: string | null,
+): HomeVoiceResult {
+  const selectedKinds = typeof field === "string" && Object.hasOwn(deviceReadingKinds, field) ? deviceReadingKinds[field]! : [];
+  const values = deviceReadings(entities, selectedKinds);
+  const summaryRows = [...new Map(values.map((row) => [row.label, row])).values()].slice(0, 3);
+  const summary = [`${title}${state}`, ...summaryRows.map(({ label, value }) => `${label} ${value}`)].join("，") + "。";
+  const rows = [{ label: "工作状态", value: state }];
+  if (selectedKinds.length) rows.push(...values);
+  else rows.push(...entities.map((entity) => ({ label: entity.alias, value: displayEntity(entity) })));
+  return { summary, detail: { title, rows, sampledAt } };
+}
+
 export function describePhysicalHome(
   inventory: Inventory | undefined, args: Record<string, unknown>, sampledAt: string | null,
 ): HomeVoiceResult | undefined {
-  if (!inventory?.devices || args.listAreas === true || (args.reading && !args.name && !args.deviceId && !args.domain) || args.domain === "sensors"
+  if (!inventory || args.listAreas === true || (args.reading && !args.name && !args.deviceId && !args.domain) || args.domain === "sensors"
     || args.domain === "sensor" || args.domain === "binary_sensor") return;
   const area = typeof args.area === "string" ? normalize(args.area.slice(0, 80)) : "";
   const name = typeof args.name === "string" ? normalize(args.name.slice(0, 128)) : "";
@@ -275,7 +297,7 @@ export function describePhysicalHome(
   const field = args.field ?? (reading ? readingField[reading] : undefined);
   const areas = matchingAreas(inventory.areas, area);
   const byId = new Map(inventory.entities.map((entity) => [entity.entityId, entity]));
-  const eligible = inventory.devices.filter((device) =>
+  const eligible = (inventory.devices ?? []).filter((device) =>
     (!area || (device.area && areas.includes(device.area)))
     && (!args.deviceId || device.id === args.deviceId)
     && (!args.domain || device.entityIds.some((id) => byId.get(id)?.domain === args.domain)),
@@ -285,6 +307,17 @@ export function describePhysicalHome(
     || device.entityIds.some((id) => normalize(id) === name)) : eligible;
   const devices = !exact.length && name && args.exactName !== true
     ? eligible.filter(({ alias }) => normalize(alias).includes(name)) : exact;
+  // A climate entity can still provide readings when HA's physical registry is unavailable.
+  if (!devices.length && args.domain === "climate" && field === "温度" && !name && !args.deviceId) {
+    const climates = inventory.entities.filter((entity) => entity.domain === "climate"
+      && (!area || (entity.area && areas.includes(entity.area))));
+    if (climates.length === 1) {
+      const climate = climates[0]!;
+      return describeDevice(withArea(climate.area, climate.alias), stateNames[climate.state], [climate], field, sampledAt);
+    }
+    if (climates.length) return; // Use the entity listing when a single unit cannot be identified.
+  }
+  if (!inventory.devices) return;
   const candidateAreas = [...new Set(devices.flatMap(({ area }) => area ? [area] : []))];
   if (devices.length > 1 && (name || field)) {
     const preview = candidateAreas.slice(0, 3).join("、") + (candidateAreas.length > 3 ? `等 ${candidateAreas.length} 个区域` : "");
@@ -305,18 +338,8 @@ export function describePhysicalHome(
   const device = matching.length === 1 && (name || args.deviceId || field || args.domain) ? matching[0] : undefined;
   if (device) {
     const title = withArea(device.area, device.alias);
-    const entities = device.entityIds.map((id) => byId.get(id)).filter((item) => item !== undefined);
-    const state = deviceActivity(device);
-    const selectedKinds = typeof field === "string" && Object.hasOwn(deviceReadingKinds, field) ? deviceReadingKinds[field]! : [];
-    const values = device.available ? deviceReadings(entities, selectedKinds) : [];
-    const summaryRows = [...new Map(values.map((row) => [row.label, row])).values()].slice(0, 3);
-    const summary = [`${title}${state}`, ...summaryRows.map(({ label, value }) => `${label} ${value}`)].join("，") + "。";
-    const rows = [{ label: "工作状态", value: state }];
-    if (device.available) {
-      if (selectedKinds.length) rows.push(...values);
-      else rows.push(...entities.map((entity) => ({ label: entity.alias, value: displayEntity(entity) })));
-    }
-    return { summary, detail: { title, rows, sampledAt }, context: { deviceId: device.id } };
+    const entities = device.available ? device.entityIds.map((id) => byId.get(id)).filter((item) => item !== undefined) : [];
+    return { ...describeDevice(title, deviceActivity(device), entities, field, sampledAt), context: { deviceId: device.id } };
   }
   if (name && devices.length === 0 && !args.deviceId) return; // A standalone component may match.
   if (!matching.length) return { summary: "这个查询范围没有匹配的家居设备。" };

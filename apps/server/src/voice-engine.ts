@@ -763,6 +763,8 @@ export class VoiceEngine {
   clearHistory(): VoiceSnapshot {
     this.#turns = [];
     this.#homeContext = undefined;
+    // A turn already awaiting the model must not restore cleared history or device context.
+    this.#homeTurn = undefined;
     this.#lastUpdatedAt = this.#isoNow();
     return this.#emitUpdate();
   }
@@ -780,6 +782,8 @@ export class VoiceEngine {
 
     const startedAt = this.#now();
     this.#turnInFlight = true;
+    const homeTurn: { result?: HomeVoiceResult } = {};
+    this.#homeTurn = homeTurn;
     const previousState = this.#state;
     this.#state = "thinking";
     this.#liveTranscript = redactReminderUtterance(redactSecrets(userText, this.#extraSecrets));
@@ -789,8 +793,6 @@ export class VoiceEngine {
     const toolCalls: VoiceToolCallRecord[] = [];
     let panelCommand: DeskPanelCommandEvent | undefined;
     const secretsToRedact: string[] = [...this.#extraSecrets];
-    const homeTurn: { result?: HomeVoiceResult } = {};
-    this.#homeTurn = homeTurn;
 
     try {
       const localAck = isReminderAcknowledgement(userText) && this.#readReminderSummary()?.ringingReminder;
@@ -798,7 +800,8 @@ export class VoiceEngine {
       const detailInContext = Boolean(lastPresentation?.detail || lastPresentation?.scrollCommand === "pause"
         || lastPresentation?.scrollCommand === "resume");
       const scrollCommand = !localAck ? matchDeskScrollCommand(userText, detailInContext) : undefined;
-      const preference = !localAck && !scrollCommand ? matchSpokenDeskPreference(userText) : undefined;
+      const preference = !localAck && !scrollCommand
+        ? matchSpokenDeskPreference(userText, this.#readDeskPreferences().scrollSecondsPerRow) : undefined;
       const inventory = this.#context.getSmartHomeStatus().inventory;
       const homeQuery = !localAck && !scrollCommand && !preference
         ? matchPhysicalHomeQuestion(userText, inventory, this.#homeContext) ?? matchHomeInventoryQuestion(userText, inventory)
@@ -857,7 +860,8 @@ export class VoiceEngine {
       const role = preference?.role ?? (scrollCommand ? "home" : turnRole(userText, toolCalls, panelCommand));
       const legacyVoiceChanged = toolCalls.some((call) => call.name === "set_voice_persona" && call.ok);
       const roleVoice = legacyVoiceChanged ? this.#readTtsVoice() : this.#readDeskPreferences().roles[role].voice;
-      const detail = homeTurn.result?.detail;
+      const historyCleared = this.#homeTurn !== homeTurn;
+      const detail = historyCleared ? undefined : homeTurn.result?.detail;
       const redact = (value: string) => redactSecrets(value, secretsToRedact);
       const presentation: VoiceTurnPresentation = {
         role,
@@ -887,15 +891,17 @@ export class VoiceEngine {
       });
       const turn = turns[0]!;
 
-      if (turn.presentation?.detail) {
-        this.#turns = this.#turns.map((previous) => {
-          if (!previous.presentation?.detail) return previous;
-          const { detail: _previousDetail, ...presentation } = previous.presentation;
-          return { ...previous, presentation };
-        });
+      if (!historyCleared) {
+        if (turn.presentation?.detail) {
+          this.#turns = this.#turns.map((previous) => {
+            if (!previous.presentation?.detail) return previous;
+            const { detail: _previousDetail, ...presentation } = previous.presentation;
+            return { ...previous, presentation };
+          });
+        }
+        this.#homeContext = role === "home" ? homeTurn.result?.context : undefined;
+        this.#turns = [...this.#turns, turn].slice(-maxHistoryTurns);
       }
-      this.#homeContext = role === "home" ? homeTurn.result?.context : undefined;
-      this.#turns = [...this.#turns, turn].slice(-maxHistoryTurns);
       this.#lastUpdatedAt = createdAt;
       if (this.#state === "thinking") {
         this.#state = previousState === "muted" || previousState === "unavailable" ? previousState : "idle";
@@ -1464,13 +1470,11 @@ export class VoiceEngine {
     }
 
     // 8. Voice persona switching
-    if (/(?:换|切换|改成|改用|用|声音换).*(?:云希|男声)|^(?:云希|男声)$/.test(text)) {
-      const result = await this.#executeTool("set_voice_persona", { voice: "yunxi" }, toolCalls, onPanelCommand);
-      return typeof result.summary === "string" ? `${result.summary}。` : "已切换到云希男声。";
-    }
-    if (/(?:换|切换|改成|改用|用|声音换).*(?:晓晓|女声)|^(?:晓晓|女声)$/.test(text)) {
-      const result = await this.#executeTool("set_voice_persona", { voice: "xiaoxiao" }, toolCalls, onPanelCommand);
-      return typeof result.summary === "string" ? `${result.summary}。` : "已切换到晓晓女声。";
+    const persona = /^(?:请帮我|帮我|请)?\s*(?:(?:把)?(?:全局)?(?:语音|声音|音色)\s*)?(?:(?:换|切换|改)(?:成|到|为|用)?|用)?\s*(云希(?:男声)?|晓晓(?:女声)?|男声|女声)(?:播报|说话)?[。！？!?]*$/u.exec(text);
+    if (persona) {
+      const voice = /云希|男声/u.test(persona[1]!) ? "yunxi" : "xiaoxiao";
+      const result = await this.#executeTool("set_voice_persona", { voice }, toolCalls, onPanelCommand);
+      return `${result.summary}。`;
     }
 
     // 9. Long-term memory lookup / forget / remember
@@ -1672,7 +1676,8 @@ export class VoiceEngine {
     const payload = this.#buildSmartHomePayload(snapshot, args);
     const canRead = payload.configured && !payload.connectionIssue && Boolean(snapshot.sampledAt);
     const physical = canRead ? describePhysicalHome(snapshot.inventory, args, snapshot.sampledAt) : undefined;
-    const summary = physical?.summary ?? this.#summarizeSmartHome(payload);
+    let summary = physical?.summary ?? this.#summarizeSmartHome(payload);
+    if (!canRead && args.field === "温度") summary += "当前温度、目标温度和采样时间均无法确认。";
     const detail = physical?.detail ?? (canRead && !physical ? describeHomeEntities(snapshot.inventory, args, snapshot.sampledAt) : undefined);
     if (this.#homeTurn) this.#homeTurn.result = { summary, detail, context: physical?.context };
     toolCalls.push({ name: "get_smart_home_status", ok: canRead, summary });

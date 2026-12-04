@@ -1,7 +1,8 @@
 import { deepEqual, equal, match, ok } from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { crc32, deflateSync } from "node:zlib";
 import test from "node:test";
-import { defaultDeskPreferences, opaqueId } from "@ai-desk/shared";
+import { defaultDeskPreferences } from "@ai-desk/shared";
 import WebSocket from "ws";
 import { safeVoiceSnapshot } from "../dist/safe-data.js";
 import { VoiceEngine } from "../dist/voice-engine.js";
@@ -46,6 +47,12 @@ function upload(data, type = "image/png") {
 }
 
 const post = (app, url, payload, headers = consoleHeaders) => app.inject({ method: "POST", url, headers, payload });
+
+async function askConsole(app, text) {
+  const response = await post(app, `${voicePath}/turn`, { text, source: "console" });
+  equal(response.statusCode, 200, response.body);
+  return response.json();
+}
 
 test("desk preferences merge per field, use console authentication, and preserve legacy settings", async (t) => {
   const fixture = setup(t);
@@ -169,46 +176,81 @@ test("avatar upload verifies bounded raster data, atomically selects a role, and
 test("spoken preferences are persisted and the current turn uses the new role voice", async (t) => {
   const fixture = setup(t);
   let now = Date.now();
-  const app = await fixture.start({ adminToken: token, now: () => now });
+  const options = { adminToken: token, now: () => now };
+  const app = await fixture.start(options);
   const turn = async (text) => {
     now += 10_000;
-    const result = await post(app, `${voicePath}/turn`, { text, source: "console" });
-    equal(result.statusCode, 200, result.body);
-    return result.json();
+    return askConsole(app, text);
+  };
+  const set = async (text) => {
+    const result = await turn(text);
+    deepEqual(result.turn.toolCalls.map(({ name, ok }) => [name, ok]), [["set_desk_preferences", true]], text);
+    return result;
   };
   equal((await turn("研发状态")).roleVoice, "zh-CN-YunxiNeural");
   const resource = await turn("CPU 多少");
   equal(resource.turn.presentation.role, "resources");
   equal(resource.roleVoice, "macos");
-  const setting = await turn("把研发角色的音色换成系统中文声");
+  const setting = await set("研发机器人换成系统声音");
   equal(setting.turn.presentation.role, "work");
   equal(setting.roleVoice, "macos");
-  equal(setting.turn.toolCalls[0].name, "set_desk_preferences");
   equal((await turn("研发状态")).roleVoice, "macos");
-  await turn("把家居角色的头像换成研发形象");
-  await turn("把气泡显示时间设置成十五秒");
-  await turn("详情时长调到二十五秒");
-  await turn("滚动速度设为每行零点五秒");
-  await turn("关闭气泡动画");
-  const invalid = await turn("把气泡时长改成121秒");
-  equal(invalid.turn.toolCalls[0].ok, false);
-  match(invalid.replyText, /超出范围/);
+  for (const [text, voice] of [
+    ["把家居机器人的声音换成云希", "zh-CN-YunxiNeural"],
+    ["把家居机器人的声音换成晓晓女声", "zh-CN-XiaoxiaoNeural"],
+    ["家居机器人换成 macOS 中文", "macos"],
+    ["把家居机器人的声音换成云熙", "zh-CN-YunxiNeural"],
+  ]) {
+    const result = await set(text);
+    equal(result.turn.presentation.role, "home", text);
+    equal(result.roleVoice, voice, text);
+  }
+  await set("把家居角色的头像换成研发形象");
+  await set("把气泡显示时间设置成十四秒");
+  await set("把气泡停留改成 15 秒");
+  await set("详情时长调到二十五秒");
+  await set("详情保留 30 秒");
+  await set("关闭气泡动画");
+  for (const [text, seconds] of [
+    ["滚动速度设为每行九点八秒", 9.8], ["滚慢一点", 10], ["滚快一点", 9.5],
+    ["滚动速度设为每行零点七秒", 0.7], ["滚快一点", 0.5], ["滚慢一点", 1],
+  ]) {
+    await set(text);
+    equal((await json(app, voicePath)).deskPreferences.scrollSecondsPerRow, seconds, text);
+  }
+  for (const text of ["气泡停留改成 1 秒", "气泡停留改成 121 秒", "详情保留 4 秒", "详情保留 301 秒", "滚动速度设为每行 11 秒"]) {
+    const invalid = await turn(text);
+    deepEqual(invalid.turn.toolCalls.map(({ name, ok }) => [name, ok]), [["set_desk_preferences", false]], text);
+    match(invalid.replyText, /超出范围/);
+  }
+  for (const text of ["继续", "详情保留 60 秒，然后开空调", "请告诉我家居机器人的声音是不是云希", "家居机器人换成晓晓，然后关空调"]) {
+    const result = await turn(text);
+    deepEqual(result.turn.toolCalls, [], text);
+    equal(result.turn.presentation.scrollCommand, undefined, text);
+  }
   const state = await json(app, voicePath);
   deepEqual(state.deskPreferences, {
-    bubbleSeconds: 15, detailSeconds: 25, scrollSecondsPerRow: 0.5, bubbleMotion: false,
+    bubbleSeconds: 15, detailSeconds: 30, scrollSecondsPerRow: 1, bubbleMotion: false,
     roles: {
       ...defaultDeskPreferences.roles,
       work: { avatar: "work", voice: "macos" },
-      home: { avatar: "work", voice: "zh-CN-XiaoxiaoNeural" },
+      home: { avatar: "work", voice: "zh-CN-YunxiNeural" },
     },
   });
   const events = await json(app, "/api/v1/events?after=0");
   ok(events.events.some((event) => event.type === "voice.turn" && event.summary.includes("set_desk_preferences")));
+  await app.close();
+  const restarted = await fixture.start(options);
+  deepEqual((await json(restarted, voicePath)).deskPreferences, state.deskPreferences);
+  equal((await askConsole(restarted, "暂停滚动")).roleVoice, "zh-CN-YunxiNeural");
+  equal((await askConsole(restarted, "滚慢一点")).turn.toolCalls[0].ok, true);
+  equal((await json(restarted, voicePath)).deskPreferences.scrollSecondsPerRow, 1.5);
 });
 
 const when = dateAt(Date.now());
 const physical = (name, area, ids, fields = {}) => ({
-  id: opaqueId("home-device", area + name), alias: name, area, entityIds: ids, available: true, activity: "working", ...fields,
+  id: `ha-${createHash("sha256").update(`${area}/${name}`).digest("hex").slice(0, 32)}`,
+  alias: name, area, entityIds: ids, available: true, activity: "working", ...fields,
 });
 const entity = (entityId, alias, area, state, measurements = []) => ({
   entityId, alias, area, domain: entityId.split(".")[0], available: true, state, measurements,
@@ -251,6 +293,8 @@ test("physical home queries resolve a room, follow only the previous group, and 
     { label: "目标温度", value: "23°C" },
   ]);
   equal(scoped.turn.presentation.detail.sampledAt, when);
+  const temperature = await ask("客厅空调现在几度？");
+  deepEqual(temperature.turn.presentation.detail, scoped.turn.presentation.detail);
 
   const follow = await ask("它的湿度呢？");
   match(follow.replyText, /湿度 43%/);
@@ -263,7 +307,7 @@ test("physical home queries resolve a room, follow only the previous group, and 
   match(overview.turn.presentation.detail.rows.at(-1).label, /插座 28/);
   equal(overview.turn.presentation.detail.rows.at(-1).value, "状态待确认");
 
-  for (const [text, command] of [["暂停滚动", "pause"], ["继续", "resume"], ["返回概览", "back"]]) {
+  for (const [text, command] of [["暂停滚动", "pause"], ["继续", "resume"], ["继续滚动", "resume"], ["返回设备列表", "back"]]) {
     equal((await ask(text)).turn.presentation.scrollCommand, command);
   }
   equal((await ask("它的温度呢")).turn.presentation.role, "other");
@@ -277,11 +321,137 @@ test("physical home queries resolve a room, follow only the previous group, and 
   home = { ...home, status: "degraded", reason: "ha_auth_failed" };
   const invalidConnection = await ask("卧室的中央空调目标温度多少");
   match(invalidConnection.speechText, /连接异常/);
+  home = { ...home, status: "healthy", reason: undefined, sampledAt: null };
+  const noSample = await ask("客厅空调现在几度");
+  match(noSample.replyText, /当前温度、目标温度和采样时间均无法确认/);
+  equal(noSample.turn.presentation.detail, undefined);
+  home = { ...home, sampledAt: when, inventory: {
+    areas: inventory.areas,
+    entities: [{ ...living, measurements: living.measurements.slice(0, 1) }],
+  } };
+  const ungrouped = await ask("客厅空调现在几度");
+  match(ungrouped.replyText, /当前温度 26\.4°C，目标温度 暂无读数/);
+  equal(ungrouped.turn.presentation.detail.sampledAt, when);
 
   for (const text of [
     "给中央空调设置目标温度", "把客厅中央空调调低几度", "客厅中央空调关掉，顺便查湿度",
     "天气如何，然后查一下客厅中央空调的温度", "给我写一个中央空调的功率公式", "继续滚动并关掉空调",
   ]) equal(matchPhysicalHomeQuestion(text, inventory, { deviceId: inventory.devices[0].id }), undefined, text);
+});
+
+test("voice API keeps complete device details across adjacent follow-ups and routes compound requests", async (t) => {
+  const fixture = setup(t);
+  let now = Date.now();
+  const members = Array.from({ length: 34 }, (_, index) => ({
+    ...entity(`sensor.appliance_${index}`, `部件 ${index + 1}`, "客厅", "measured", [m("reading", index + 1, "W")]),
+    rawPath: "/Users/example/private",
+  }));
+  const lamp = entity("light.living", "主灯", "客厅", "off");
+  const bed = entity("sensor.bedroom", "卧室部件", "卧室", "measured", [m("reading", 83, "W")]);
+  const inventory = {
+    areas: ["客厅", "卧室"],
+    entities: [...members, lamp, bed],
+    devices: [physical("环境面板", "客厅", members.map(({ entityId }) => entityId)), physical("环境面板", "卧室", [bed.entityId])],
+  };
+  const snapshot = { status: "healthy", sampledAt: when, lastOkAt: when, inventory, devices: [], configuredCount: 0, onlineCount: 0 };
+  const forwarded = [];
+  const actions = [];
+  const pendingReply = Promise.withResolvers();
+  const releaseReply = Promise.withResolvers();
+  const app = await fixture.start({
+    adminToken: token, now: () => now,
+    homeProvider: {
+      start() {}, stop() {}, getSnapshot: () => snapshot, onUpdate: () => () => {},
+      executeAction(action) { actions.push(action); throw new Error("fixture does not perform device writes"); },
+    },
+    voiceLlmCredentialProvider: {
+      async read() { return { baseUrl: "http://127.0.0.1:11434/v1", model: "local-test", apiKey: "" }; },
+    },
+    voiceFetch: async (_url, init) => {
+      const message = JSON.parse(init.body).messages.at(-1);
+      if (message.role === "user") {
+        forwarded.push(message.content);
+        if (message.content.endsWith("打开客厅主灯")) {
+          return Response.json({ choices: [{ message: { tool_calls: [{ id: "light", function: {
+            name: "control_smart_home", arguments: JSON.stringify({ entityId: lamp.entityId, action: "turn_on" }),
+          } }] } }] });
+        }
+        if (message.content === "介绍一下客厅的环境面板") {
+          return Response.json({ choices: [{ message: { tool_calls: [{ id: "delayed-details", function: {
+            name: "get_smart_home_status", arguments: JSON.stringify({ area: "客厅", name: "环境面板" }),
+          } }] } }] });
+        }
+      } else if (message.tool_call_id === "delayed-details") {
+        pendingReply.resolve();
+        await releaseReply.promise;
+      }
+      return Response.json({ choices: [{ message: { content: "请补充需要查询的设备。" } }] });
+    },
+  });
+  const ask = (text) => {
+    now += 10_000;
+    return askConsole(app, text);
+  };
+  const first = await ask("客厅的环境面板的详情");
+  const detail = first.turn.presentation.detail;
+  equal(first.turn.presentation.role, "home");
+  equal(detail.title, "客厅的环境面板");
+  deepEqual(detail.rows.map(({ label }) => label), ["工作状态", ...members.map(({ alias }) => alias)]);
+  equal(detail.sampledAt, when);
+  for (const text of ["它还有哪些数据？", "它还有什么数据", "它现在怎么样", "看看它的全部信息", "请帮我看看 它的全部信息"]) {
+    const follow = await ask(text);
+    equal(follow.turn.presentation.role, "home", text);
+    deepEqual(follow.turn.presentation.detail, detail, text);
+    ok(!JSON.stringify(follow).includes("/Users/example/private"));
+  }
+  deepEqual(forwarded, []);
+  deepEqual(actions, []);
+
+  for (const [text, command] of [["暂停滚动", "pause"], ["继续", "resume"], ["继续滚动", "resume"], ["返回设备列表", "back"]]) {
+    const result = await ask(text);
+    equal(result.turn.presentation.role, "home", text);
+    equal(result.turn.presentation.scrollCommand, command, text);
+  }
+  await ask("客厅的环境面板的详情");
+  equal((await post(app, `${voicePath}/clear`, {})).statusCode, 200);
+  deepEqual((await json(app, voicePath)).turns, []);
+  const cleared = await ask("它还有哪些数据？");
+  equal(cleared.turn.presentation.role, "other");
+  equal(cleared.turn.presentation.detail, undefined);
+
+  const ambiguous = await ask("环境面板的详情");
+  match(ambiguous.replyText, /你指哪个区域/);
+  deepEqual(ambiguous.turn.presentation.detail.rows.map(({ label }) => label), ["客厅", "卧室"]);
+  const scoped = await ask("卧室的那个");
+  deepEqual(scoped.turn.presentation.detail.rows.map(({ label }) => label), ["工作状态", "卧室部件"]);
+  await ask("帮我查一下今天有什么任务");
+  equal((await ask("它现在怎么样")).turn.presentation.detail, undefined);
+
+  const compoundCommands = [
+    "它还有哪些数据，同时打开客厅主灯", "继续滚动并打开客厅主灯", "详情保留 90 秒，然后打开客厅主灯", "打开客厅主灯",
+  ];
+  for (const text of compoundCommands) {
+    await ask("客厅的环境面板的详情");
+    const result = await ask(text);
+    equal(result.turn.mode, "llm", text);
+    deepEqual(result.turn.toolCalls.map(({ name }) => name), ["control_smart_home"], text);
+    equal(result.turn.presentation.detail, undefined, text);
+    equal(result.turn.presentation.scrollCommand, undefined, text);
+  }
+  deepEqual(actions, compoundCommands.map(() => ({ entityId: lamp.entityId, action: "turn_on" })));
+  deepEqual(forwarded, ["它还有哪些数据？", "帮我查一下今天有什么任务", "它现在怎么样", ...compoundCommands]);
+  deepEqual((await json(app, voicePath)).deskPreferences, defaultDeskPreferences);
+
+  const pending = ask("介绍一下客厅的环境面板");
+  try {
+    await Promise.race([pendingReply.promise, pending.then(() => { throw new Error("voice turn did not pause after reading details"); })]);
+    equal((await post(app, `${voicePath}/clear`, {})).statusCode, 200);
+  } finally {
+    releaseReply.resolve();
+  }
+  equal((await pending).turn.presentation.detail, undefined);
+  deepEqual((await json(app, voicePath)).turns, []);
+  equal((await ask("它还有哪些数据")).turn.presentation.role, "other");
 });
 
 test("actual LLM tools determine the role and public presentation is sanitized", async (t) => {
@@ -306,6 +476,9 @@ test("actual LLM tools determine the role and public presentation is sanitized",
   equal(result.roleVoice, "macos");
   match(result.turn.presentation.bubbleAnswer, /34%.*5\.2 GiB/);
   match(summarizeVoiceBubble(`主机状态已确认${"附加说明".repeat(20)}，可用内存 5.2 GiB。`), /可用内存 5\.2 GiB/);
+  const climateBubble = summarizeVoiceBubble(`空调制冷中${"附加说明".repeat(20)}当前室温 26.4℃，设定温度 23℃。`);
+  match(climateBubble, /^空调制冷中.*26\.4℃.*23℃/);
+  ok([...climateBubble].length <= 60);
   const state = await json(app, voicePath);
   deepEqual(state.turns.at(-1).presentation, result.turn.presentation);
 
