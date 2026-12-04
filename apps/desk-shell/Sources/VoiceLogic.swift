@@ -52,6 +52,8 @@ enum VoiceEndpointTimings {
     static let postReminderEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
     static let transcriptThrottleMilliseconds: Int = 250
+    static let playbackCommandSettleMilliseconds = 300
+    static let playbackPauseLimitSeconds = 60
 }
 
 enum VoicePlaybackCommand: Equatable, Sendable {
@@ -61,8 +63,8 @@ enum VoicePlaybackCommand: Equatable, Sendable {
 
     private static let phrases: [String: Self] = [
         "闭嘴": .stop, "马上闭嘴": .stop, "立即闭嘴": .stop, "先闭嘴": .stop,
-        "停止说话": .stop, "停止播报": .stop, "别说了": .stop, "不要再说了": .stop,
-        "暂停说话": .pause, "暂停播报": .pause, "暂停回复": .pause, "暂停回复说话": .pause,
+        "停": .stop, "停止说话": .stop, "停止播报": .stop, "别说了": .stop, "不要再说了": .stop,
+        "暂停一下": .pause, "暂停说话": .pause, "暂停播报": .pause, "暂停回复": .pause, "暂停回复说话": .pause,
         "继续说": .resume, "继续说话": .resume, "继续播报": .resume, "恢复播报": .resume,
     ]
 
@@ -82,14 +84,36 @@ enum VoicePlaybackCommand: Equatable, Sendable {
         return transcript
     }
 
-    static func match(_ transcript: String, wakeWords: [String], outgoingText: String = "") -> Self? {
+    static func match(_ transcript: String, wakeWords: [String], audibleText: String = "") -> Self? {
         let normalized = compact(transcript)
         let names = (wakeWords + ["小桌", "小卓"]).map(compact).filter { !$0.isEmpty }
         let prefix = names.filter { normalized.hasPrefix($0) }.max { $0.count < $1.count } ?? ""
         var command = String(normalized.dropFirst(prefix.count))
-        if command.hasPrefix("请") { command.removeFirst() }
-        guard let match = phrases[command], !compact(outgoingText).contains(command) else { return nil }
+        if command.hasPrefix("请") || command.hasPrefix("你") { command.removeFirst() }
+        if command.hasSuffix("吧") { command.removeLast() }
+        let echoCandidate = prefix.isEmpty ? command : normalized
+        guard let match = phrases[command], !compact(audibleText).contains(echoCandidate) else { return nil }
         return match
+    }
+
+    static func echoWindow(
+        _ text: String, elapsed: TimeInterval, duration: TimeInterval
+    ) -> String {
+        guard elapsed.isFinite, duration.isFinite, duration > 0 else { return "" }
+        // Edge audio has no word timeline here. Estimate the local position from
+        // playback progress and include nearby text for pauses and variable speech rate.
+        let words = compact(text)
+        let count = Double(words.count)
+        let start = Int(count * min(1, max(0, (elapsed - 2) / duration)))
+        let end = Int(ceil(count * min(1, max(0, (elapsed + 2) / duration))))
+        return String(words.dropFirst(start).prefix(end - start))
+    }
+
+    static func echoWindow(_ text: String, spokenRange: NSRange) -> String {
+        guard let range = Range(spokenRange, in: text) else { return "" }
+        let start = text.index(range.lowerBound, offsetBy: -12, limitedBy: text.startIndex) ?? text.startIndex
+        let end = text.index(range.upperBound, offsetBy: 12, limitedBy: text.endIndex) ?? text.endIndex
+        return String(text[start..<end])
     }
 
     private static func compact(_ text: String) -> String {
