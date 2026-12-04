@@ -173,8 +173,8 @@
   - **免手语音唤醒**：常驻使用 `AVAudioEngine` + `SFSpeechRecognizer(locale: "zh-CN")`（`requiresOnDeviceRecognition = true`，~45s 无缝滚转规避 60s 限制），默认主唤醒词「你好小桌」（兼容「小桌小桌」「嘿小桌」「你好小卓」「小卓小卓」「你好小左」「AI Desk」，支持 `AI_DESK_WAKE_WORDS` 覆盖），支持一步直达（如「你好小桌，现在有什么任务」自动剥离唤醒词前缀）。
   - **快捷键说话与静音**：支持快捷键立即说话（`⌘⇧Space`）与一键静音开关（`⌘⇧M`，关闭后立即释放 `AVAudioEngine` 音频采集并上报 `muted`）。
 - **静默端点与防自听回声**：
-  - 进入 `listening` 后在用户停顿 `1.4s`（或最长 `15s`）时自动提交转写；
-  - 播报前必须暂停麦克风识别，经 `AVSpeechSynthesizer`（优先 `zh-CN` `Tingting`）播报，播报结束后延迟 `350ms` 再恢复待命，防止扬声器回声误唤醒；支持快捷键/菜单立即打断播报。
+  - 进入 `listening` 后，一般转写停顿 `1.05s` 自动提交。两个字以内的片段等待 `1.65s`，单轮最长 `25s`。
+  - 免手唤醒开启且权限可用时，回复播报期间切换到端侧播放控制识别。匹配「闭嘴」「停止说话」「别说了」时取消当前播报，匹配「暂停回复说话」和「继续说」时暂停和恢复同一条回复。播报识别的音频和转写留在端侧，识别候选会和当前播报文本比对以过滤回声。唤醒应答短音频仍停麦。播报结束后保留回声保护延时，快捷键和菜单也可打断。
 - **权限诚实态**：`micPermission` 与 `speechPermission` 如实上报 `granted` / `denied` / `not_determined` / `unavailable`，未授权时严禁伪装成正常监听。
 
 ### 9.2 对话大脑、凭据安全与工具边界（`apps/server`）
@@ -213,7 +213,7 @@
   - 新增 4 个白名单工具（总计 16 项）：`set_reminder`、`list_reminders`、`cancel_reminder`、`ack_reminder`，并在系统提示词中注入精确的当前北京时间（`Asia/Shanghai` + 星期几），同时保留离线中文自然语言解析兜底；
   - 暴露回环路由：`GET /api/v1/voice/reminders`、`POST /api/v1/voice/reminders`、`POST /api/v1/voice/reminders/:id/ack`、`POST /api/v1/voice/reminders/ack-all`、`DELETE /api/v1/voice/reminders/:id`（写入口全部走 `voiceWriteAccess` + 限流），并通过 `VoiceSnapshot`（`activeRemindersCount`、`nextReminder`、`ringingReminder`）经 `WS /api/v1/stream` 实时同步。
 - **循环播报与免唤醒应答（`apps/desk-shell` + `/desk` + `/console`）**：
-  - `AI Desk.app` 监听活跃响铃，按 `(id, ringCount)` 严格去重，每轮停麦 → 播放轻提示音 + 当前 Edge Neural 音色播报提醒内容（失败无缝回落本地语音）→ 等待 250ms 防回声后自动开启**免唤醒应答监听窗**；
+  - `AI Desk.app` 监听活跃响铃，按 `(id, ringCount)` 严格去重，每轮切至端侧播放控制识别 → 播放轻提示音 + 当前 Edge Neural 音色播报提醒内容（失败无缝回落本地语音）→ 等待 250ms 防回声后自动开启**免唤醒应答监听窗**；
   - 响铃期间用户直接说出应答词（如「知道了」「好的」「收到」「停」「停止」「关闭」「取消」「别响了」「我醒了」「OK」等）、喊唤醒词、点击菜单栏「停止当前闹钟/提醒」或点击 `/console` 停止按钮，均立即停播并调用 `ack-all` 结束提醒；
   - `/desk` 响铃时顶部呈现醒目脉冲提醒横幅（显示第 `N/10` 次与标题），平时轻量提示下一条提醒时间；`/console` 提供新建闹钟/倒计时、响铃一键停止与待响/历史列表管理。
 
