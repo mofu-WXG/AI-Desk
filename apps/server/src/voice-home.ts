@@ -41,6 +41,8 @@ const domainTerms: Array<[(typeof homeInventoryQueryDomains)[number], RegExp]> =
 ];
 const areaQuestion = /^(?:家里|家中|智能家居|家居|homeassistant|ha)(?:有)?(?:哪些|几个)?(?:区域|房间)(?:列表|有哪些|有几个)?$/;
 const homeOverview = /^(?:家里|家中|智能家居|家居|homeassistant|ha)(?:的)?(?:设备|传感器)?(?:状态(?:怎么样|如何)?|有(?:哪些|什么)(?:在线|离线|可用|不可用)?(?:设备|传感器)?(?:在线|离线|可用|不可用)?|(?:在线|离线|可用|不可用)(?:设备|传感器)有哪些)$/;
+const homeDeviceOverview = /^(?:家里|家中|智能家居|家居|homeassistant|ha)的?(?:设备|传感器)(?:怎么样|如何)$/;
+const homeDeviceCount = /^(.+?)有(?:几|多少)[台个](在线|离线|可用|不可用)?设备(在线|离线|可用|不可用)?$/;
 const questionSuffix = /(?:状态(?:怎么样|如何)?|(?:有哪些|有什么)(?:在线|离线|可用|不可用)?(?:设备|传感器)?(?:在线|离线|可用|不可用)?|(?:在线|离线|可用|不可用)(?:(?:设备|传感器)有哪些|吗|的有哪些)?|读数(?:是多少)?|是不是开着|开着吗|关着吗|开了吗|关了吗|亮不亮|亮没亮|怎么样|(?:是)?多少(?:度|瓦)?|几度)$/;
 const actionOrCompound = /[，,；;。！？!?]|(?:提醒|闹钟|定时|记住|忘掉|如果|然后|顺便|把.+(?:开|关|调|锁)|打开|关掉|关闭|关了(?!吗)|开启|开一下|关一下|调高|调低|调到|调成|调亮|调暗|设为|设成|设置|改成|开到|拉开|拉上|拉到|启动|停止|暂停|解锁|上锁|锁上|切到|换到|切换|锁定)/;
 const readings = ["temperature", "humidity", "power", "battery"] as const;
@@ -76,25 +78,37 @@ function matchDomain(term: string) {
   return domainTerms.find(([, pattern]) => pattern.test(term))?.[0];
 }
 
-function listAvailability(question: string): { availability?: "available" | "unavailable" } {
-  if (!/有哪些|有什么/u.test(question)) return {};
+function availabilityFilter(question: string): { availability?: "available" | "unavailable" } {
   if (/离线|不可用/u.test(question)) return { availability: "unavailable" };
   if (/在线|可用/u.test(question)) return { availability: "available" };
   return {};
 }
 
 export function matchHomeInventoryQuestion(text: string, inventory: Inventory | undefined): Record<string, unknown> | undefined {
-  const question = text.trim().replace(/[。！？!?]+$/u, "").replace(/^(?:请问|帮我查一下|帮我看一下|查一下|看一下)\s*/u, "");
+  const question = text.trim().replace(/[。！？!?]+$/u, "")
+    .replace(/^(?:请问|帮我查一下|帮我看一下|查一下|看一下|看看)\s*/u, "")
+    .replace(/^(?:现在|当前)\s*/u, "");
   if (actionOrCompound.test(question)) return;
   const normalized = normalize(question);
   if (areaQuestion.test(normalized)) return { listAreas: true };
-  if (homeOverview.test(normalized)) {
-    return { ...listAvailability(normalized), ...(normalized.includes("传感器") && { domain: "sensors" }) };
+  if (homeOverview.test(normalized) || homeDeviceOverview.test(normalized)) {
+    return { ...availabilityFilter(normalized), ...(normalized.includes("传感器") && { domain: "sensors" }) };
+  }
+  if (/^(?:在线|离线|可用|不可用)设备有哪些$/u.test(normalized)) return availabilityFilter(normalized);
+  const count = homeDeviceCount.exec(normalized);
+  if (count) {
+    const [, scope = "", before, after] = count;
+    if (before && after && before !== after) return;
+    const availability = availabilityFilter(before ?? after ?? "");
+    if (/^(?:家里|家中|智能家居|家居|homeassistant|ha)$/u.test(scope)) return availability;
+    const area = inventory?.areas.find((name) => normalize(name) === scope);
+    if (area) return { area, ...availability };
+    return;
   }
   const suffix = questionSuffix.exec(normalized);
   if (!inventory || !suffix || !suffix.index) return;
   const target = normalized.slice(0, suffix.index).replace(/^家[里中]的?/u, "").replace(/的$/u, "");
-  const availability = listAvailability(suffix[0]);
+  const availability = /有哪些|有什么/u.test(suffix[0]) ? availabilityFilter(suffix[0]) : {};
   const entityName = (entities: Inventory["entities"], term: string): string | undefined => {
     if (term.length < 2 || genericAlias.test(term)) return;
     const id = entities.find(({ entityId }) => normalize(entityId) === term)?.entityId;

@@ -899,7 +899,8 @@ export class VoiceEngine {
             return { ...previous, presentation };
           });
         }
-        this.#homeContext = role === "home" ? homeTurn.result?.context : undefined;
+        const keepsHomeContext = preference || scrollCommand === "pause" || scrollCommand === "resume";
+        if (!keepsHomeContext) this.#homeContext = role === "home" ? homeTurn.result?.context : undefined;
         this.#turns = [...this.#turns, turn].slice(-maxHistoryTurns);
       }
       this.#lastUpdatedAt = createdAt;

@@ -307,8 +307,26 @@ test("physical home queries resolve a room, follow only the previous group, and 
   match(overview.turn.presentation.detail.rows.at(-1).label, /插座 28/);
   equal(overview.turn.presentation.detail.rows.at(-1).value, "状态待确认");
 
+  inventory.devices[2] = { ...inventory.devices[2], available: false };
+  for (const [question, total, available] of [
+    ["看看家里设备怎么样", 31, 30], ["现在家居状态", 31, 30], ["家里有几台设备", 31, 30],
+    ["家里有几个设备", 31, 30], ["客厅有几台设备在线", 29, 29], ["在线设备有哪些", 30, 30],
+  ]) {
+    const answer = await ask(question);
+    equal(answer.turn.presentation.role, "home", question);
+    match(answer.replyText, new RegExp(`找到 ${total} 台设备，当前可用 ${available} 台`), question);
+  }
+  for (const question of ["上海有几个设备", "看看家里设备怎么样，然后把灯关掉"]) {
+    const answer = await ask(question);
+    ok(!answer.turn.toolCalls.some(({ name }) => name === "get_smart_home_status"), question);
+  }
+
+  await ask("客厅中央空调的详情");
+  await ask("把气泡停留改成 15 秒");
+  match((await ask("它的湿度呢")).replyText, /湿度 43%/);
   for (const [text, command] of [["暂停滚动", "pause"], ["继续", "resume"], ["继续滚动", "resume"], ["返回设备列表", "back"]]) {
     equal((await ask(text)).turn.presentation.scrollCommand, command);
+    if (command !== "back") match((await ask("它的湿度呢")).replyText, /湿度 43%/);
   }
   equal((await ask("它的温度呢")).turn.presentation.role, "other");
   await ask("客厅中央空调的详情");
