@@ -748,6 +748,8 @@ export class VoiceEngine {
     }
     if (request.reason !== undefined) {
       this.#reason = /^[a-z0-9_.-]{1,64}$/.test(request.reason) ? request.reason : undefined;
+    } else if (this.#reason === "voice_playback_paused" || this.#reason === "voice_playback_stopped") {
+      this.#reason = undefined;
     } else if (request.state === "idle" || request.state === "listening" || request.state === "speaking") {
       if (this.#reason === "voice_unavailable" || this.#reason === "voice_muted") {
         this.#reason = undefined;

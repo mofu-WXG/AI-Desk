@@ -420,7 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         voiceStatusItem.title = voice.statusMenuTitle
         voiceTalkItem.isEnabled = voice.state != .thinking
-        voiceStopSpeakingItem.isEnabled = voice.state == .speaking
+        voiceStopSpeakingItem.isEnabled = voice.state == .speaking || voice.state == .thinking
         voicePauseSpeakingItem.title = voice.isSpeechPaused ? "继续播报" : "暂停播报"
         voicePauseSpeakingItem.isEnabled = voice.canPauseSpeech
         voiceWakeToggleItem.title = "免手语音唤醒（\(voice.primaryWakeWord)）"

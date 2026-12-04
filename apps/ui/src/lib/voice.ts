@@ -351,7 +351,7 @@ export function resolveDeskVoiceCapsule(
   if (voice.state === "speaking") {
     return {
       tone: "speaking",
-      label: "播报中",
+      label: voice.reason === "voice_playback_paused" ? "播报已暂停" : voice.reason === "voice_playback_stopped" ? "已停止播报" : "播报中",
       micActive: true,
       pulse: false,
     };
@@ -360,7 +360,7 @@ export function resolveDeskVoiceCapsule(
   if (voice.state === "idle" && voice.wakeWordEnabled && hasVoicePermissionsGranted(voice)) {
     return {
       tone: "idle",
-      label: "小桌待命",
+      label: voice.reason === "voice_playback_stopped" ? "已停止播报" : "小桌待命",
       micActive: true,
       pulse: false,
     };

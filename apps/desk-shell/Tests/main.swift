@@ -557,43 +557,6 @@ do {
 }
 expect(rejectedBadTtsToken, "rejects invalid token in buildTtsRequest")
 
-let wakeAudioReqWithVoice = try VoiceAPIRequestBuilder.buildWakeAudioRequest(
-    origin: defaults.origin,
-    index: 2,
-    voice: .yunxi
-)
-expect(
-    wakeAudioReqWithVoice.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/wake-audio?index=2&voice=zh-CN-YunxiNeural",
-    "builds loopback wake-audio URL with index and voice"
-)
-expect(wakeAudioReqWithVoice.httpMethod == "GET", "uses GET for wake-audio request")
-expect(wakeAudioReqWithVoice.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header on wake-audio request")
-expect(wakeAudioReqWithVoice.value(forHTTPHeaderField: "Authorization") == nil, "omits Authorization on GET wake-audio request")
-
-let wakeAudioReqNoVoice = try VoiceAPIRequestBuilder.buildWakeAudioRequest(
-    origin: envConfig.origin,
-    index: 0,
-    voice: nil
-)
-expect(
-    wakeAudioReqNoVoice.url?.absoluteString == "http://localhost:4171/api/v1/voice/wake-audio?index=0",
-    "builds loopback wake-audio URL without voice query when nil"
-)
-
-for badIndex in [-1, 3] {
-    var rejectedWakeIndex = false
-    do {
-        _ = try VoiceAPIRequestBuilder.buildWakeAudioRequest(
-            origin: defaults.origin,
-            index: badIndex,
-            voice: .xiaoxiao
-        )
-    } catch VoiceAPIError.invalidWakeAudioIndex {
-        rejectedWakeIndex = true
-    }
-    expect(rejectedWakeIndex, "rejects out-of-range wake-audio index \(badIndex)")
-}
-
 let settingsReq = try VoiceAPIRequestBuilder.buildVoiceSettingsRequest(
     origin: defaults.origin,
     voice: .yunxi,
@@ -623,7 +586,8 @@ expect(snapshotReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice", 
 expect(snapshotReq.httpMethod == "GET", "uses GET for voice snapshot request")
 expect(snapshotReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header on voice snapshot request")
 expect(snapshotReq.value(forHTTPHeaderField: "Authorization") == nil, "omits Authorization on GET voice snapshot request")
-expect(VoiceEndpointTimings.postWakeAckEchoGuardMilliseconds == 250, "uses 250ms echo guard after wake ack")
+expect(VoiceEndpointTimings.wakeCommandGraceMilliseconds == 280 && VoiceEndpointTimings.wakeRetryListeningSeconds == 6.5,
+       "provides a short wake-word grace period and one bounded retry window")
 
 let reminderList = try JSONDecoder().decode(VoiceReminderListResponse.self, from: Data("""
     {
@@ -724,49 +688,89 @@ do {
 }
 expect(rejectedBadReminderToken, "rejects an invalid reminder bridge token")
 
-let playbackWakeWords = ["你好小桌", "AI Desk"]
 expect(VoiceEndpointTimings.silenceSubmitSeconds == 1.05 && VoiceEndpointTimings.shortFragmentSubmitSeconds == 1.65
        && VoiceEndpointTimings.maxListeningSeconds == 25, "uses separate endpoint deadlines for complete phrases and fragments")
 expect(VoiceEndpointTimings.playbackPauseLimitSeconds == 60, "bounds unattended playback pause")
 let playbackCommands: [(String, VoicePlaybackCommand)] = [
-    ("闭嘴", .stop), ("立即闭嘴", .stop), ("小桌，停止说话！", .stop), ("你好小桌，请别说了", .stop),
-    ("暂停回复说话", .pause), ("暂停播报", .pause), ("AI Desk，恢复播报", .resume), ("继续说话", .resume),
-    ("你闭嘴", .stop), ("别说了吧", .stop), ("你停止说话", .stop), ("暂停一下", .pause), ("停", .stop),
+    ("小桌闭嘴", .stop), ("小桌，立即闭嘴", .stop), ("小桌，停止说话！", .stop), ("小桌，请别说了", .stop),
+    ("小桌别说", .stop), ("小桌暂停", .pause), ("小桌暂停回复说话", .pause), ("小桌继续", .resume),
+    ("小桌，你闭嘴", .stop), ("小桌别说了吧", .stop), ("小桌停", .stop),
 ]
 for (text, command) in playbackCommands {
-    expect(VoicePlaybackCommand.match(text, wakeWords: playbackWakeWords) == command, "handles playback command \(text)")
+    expect(VoicePlaybackCommand.match(text) == command, "handles playback command \(text)")
 }
-for text in ["不要闭嘴", "继续", "暂停滚动", "暂停音乐", "停止说话是什么意思", "请继续", "客厅灯关掉"] {
-    expect(VoicePlaybackCommand.match(text, wakeWords: playbackWakeWords) == nil, "ignores non-playback command \(text)")
+for text in [
+    "闭嘴", "暂停", "继续", "别说了", "你好小桌闭嘴", "AI Desk恢复播报", "小桌不要闭嘴", "小桌暂停滚动",
+    "小桌暂停音乐", "小桌停止说话是什么意思", "请继续", "客厅灯关掉", "小桌",
+] {
+    expect(VoicePlaybackCommand.match(text) == nil, "ignores non-playback command \(text)")
 }
-let sampleReply = "停止说话。" + String(repeating: "这是一句普通播报。", count: 18) + "暂停回复说话。"
+
+let configuredWake = VoiceWakeMatcher.defaultWakeWords
+expect(VoiceWakeMatcher.matchAddress(transcript: "小桌", wakeWords: configuredWake)?.remainder == "", "recognizes the name alone")
+expect(VoiceWakeMatcher.matchAddress(transcript: "小桌，客厅几度", wakeWords: configuredWake)?.remainder == "客厅几度",
+       "keeps a question spoken after the short form of the wake word")
+expect(VoiceWakeMatcher.matchAddress(transcript: "擦一下小桌", wakeWords: configuredWake) == nil,
+       "ignores a short name occurring inside ordinary speech")
+expect(VoiceWakeMatcher.matchAddress(transcript: "你好小桌客厅几度", wakeWords: configuredWake)?.remainder == "客厅几度",
+       "keeps a question spoken in the first recognition result")
+expect(VoiceWakeMatcher.matchAddress(transcript: "呃，刚才说，你好小桌，现在几点", wakeWords: configuredWake)?.remainder == "现在几点",
+       "recognizes a full wake phrase after earlier text in the rolling buffer")
+for text in ["小桌子的价格", "小桌面怎么设置", "小桌游推荐", "小桌子，怎么做"] {
+    expect(VoiceWakeMatcher.matchAddress(transcript: text, wakeWords: configuredWake) == nil,
+           "does not treat the start of a noun as the short wake address")
+}
+var wakeOnly = VoiceWakeExchange(hasQuestion: false)
+expect(wakeOnly.listeningFeedback == .ready, "wake-only acknowledges during the listening session")
+expect(wakeOnly.replyAcknowledgement == .received, "gives an acknowledgement later if ready speech was interrupted before starting")
+wakeOnly.markAcknowledged()
+expect(wakeOnly.replyAcknowledgement == nil, "already acknowledged wake need not announce again after hearing the question")
+expect(wakeOnly.retryAfterMiss() && wakeOnly.listeningFeedback == .retry && !wakeOnly.retryAfterMiss(),
+       "opens only one new window without asking for another wake word")
+let oneShotWake = VoiceWakeExchange(hasQuestion: true)
+expect(oneShotWake.listeningFeedback == nil && oneShotWake.replyAcknowledgement == .received,
+       "acknowledges a one-shot question after receiving the entire question")
+expect(VoiceWakeFeedback.ready.commandText(from: "嗯，客厅几度") == "客厅几度", "keeps speech immediately after the ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "嗯") == "", "never submits a bare self acknowledgement")
+for echo in ["请重", "重说", "请重新", "重新说", "请再说", "再说一遍", "说一遍",
+             "请重说一遍", "请重新说一遍", "重复说一遍", "嗯请重说", "好的请重说", "请重说，请重说"] {
+    expect(VoiceWakeFeedback.retry.commandText(from: echo).isEmpty, "rejects a partial or variant retry echo")
+}
+expect(VoiceWakeFeedback.retry.commandText(from: "请重说，客厅几度") == "客厅几度",
+       "keeps a new question immediately after the retry prompt")
+expect(VoiceWakeFeedback.retry.commandText(from: "重新说，客厅几度") == "客厅几度",
+       "keeps a user question even when the retry prompt is transcribed differently")
+expect(VoiceWakeFeedback.retry.commandText(from: "嗯，请重说一遍，客厅几度") == "客厅几度",
+       "keeps the question after a longer variant of the retry echo")
+expect(VoiceWakeFeedback.retry.commandText(from: "客厅几度") == "客厅几度", "preserves speech without prompt echo")
+let sampleReply = "小桌停止说话。" + String(repeating: "这是一句普通播报。", count: 18) + "小桌暂停回复说话。"
 let headEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 1, duration: 30)
 let tailEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 29, duration: 30)
-expect(VoicePlaybackCommand.match("停止说话", wakeWords: playbackWakeWords, audibleText: headEcho) == nil,
+expect(VoicePlaybackCommand.match("小桌停止说话", audibleText: headEcho) == nil,
        "ignores commands being spoken by the assistant")
-expect(VoicePlaybackCommand.match("暂停回复说话", wakeWords: playbackWakeWords, audibleText: headEcho) == .pause,
+expect(VoicePlaybackCommand.match("小桌暂停回复说话", audibleText: headEcho) == .pause,
        "accepts commands mentioned later in the reply")
-expect(VoicePlaybackCommand.match("停止说话", wakeWords: playbackWakeWords, audibleText: tailEcho) == .stop,
+expect(VoicePlaybackCommand.match("小桌停止说话", audibleText: tailEcho) == .stop,
        "accepts commands mentioned earlier in the reply")
-expect(VoicePlaybackCommand.match("小桌，暂停回复说话", wakeWords: playbackWakeWords, audibleText: tailEcho) == .pause,
+expect(VoicePlaybackCommand.match("小桌，请暂停回复说话", audibleText: tailEcho) == .pause,
        "distinguishes a named command from a spoken quote")
-expect(VoicePlaybackCommand.match("小桌，暂停回复说话", wakeWords: playbackWakeWords, audibleText: "请说小桌，暂停回复说话") == nil,
+expect(VoicePlaybackCommand.match("小桌，暂停回复说话", audibleText: "请说小桌，暂停回复说话") == nil,
        "filters spoken quotes that include the same name and command")
 let systemRange = (sampleReply as NSString).range(of: "暂停回复说话")
 let systemEcho = VoicePlaybackCommand.echoWindow(sampleReply, spokenRange: systemRange)
-expect(VoicePlaybackCommand.match("暂停回复说话", wakeWords: playbackWakeWords, audibleText: systemEcho) == nil,
+expect(VoicePlaybackCommand.match("小桌暂停回复说话", audibleText: systemEcho) == nil,
        "matches the synthesizer's current UTF-16 range")
-expect(VoicePlaybackCommand.match("停止说话", wakeWords: playbackWakeWords, audibleText: systemEcho) == .stop,
+expect(VoicePlaybackCommand.match("小桌停止说话", audibleText: systemEcho) == .stop,
        "a system-voice command mentioned outside the current sentence still works")
 let interruptedPhrase = VoicePlaybackCommand.latestPhrase("房间温度小桌停止说话", segments: [
     ("房间", 0.1, 0.35), ("温度", 0.5, 0.25), ("小桌", 1.3, 0.3), ("停止说话", 1.7, 0.45),
 ])
-expect(VoicePlaybackCommand.match(interruptedPhrase, wakeWords: playbackWakeWords) == .stop,
+expect(VoicePlaybackCommand.match(interruptedPhrase) == .stop,
        "isolates an interruption after a pause from previous recognition")
-let uninterruptedPhrase = VoicePlaybackCommand.latestPhrase("怎样停止说话", segments: [
-    ("怎样", 0.1, 0.25), ("停止说话", 0.42, 0.45),
+let uninterruptedPhrase = VoicePlaybackCommand.latestPhrase("怎样小桌停止说话", segments: [
+    ("怎样", 0.1, 0.25), ("小桌停止说话", 0.42, 0.45),
 ])
-expect(VoicePlaybackCommand.match(uninterruptedPhrase, wakeWords: playbackWakeWords) == nil,
+expect(VoicePlaybackCommand.match(uninterruptedPhrase) == nil,
        "keeps a command inside an uninterrupted question from triggering stop")
 
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")
