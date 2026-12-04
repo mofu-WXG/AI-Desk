@@ -6,9 +6,11 @@ import {
   applyEventsPage,
   applyStreamMessage,
   createInitialDeskClientState,
+  expireDeskBubble,
   nextReconnectDelayMs,
   type DeskClientState,
 } from "./client-state";
+import { deskBubbleDeadline, deskPreferencesFor } from "./desk-voice-presentation";
 
 export interface UseDeskStreamOptions {
   loadInitialTimeline?: boolean;
@@ -26,6 +28,19 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   const fetchAbortRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
   const attemptRef = useRef(0);
+
+  const bubbleDeadline = deskBubbleDeadline(
+    state.deskVoice.bubble,
+    deskPreferencesFor(state.snapshot?.voice).bubbleSeconds,
+  );
+  useEffect(() => {
+    if (bubbleDeadline === null) return;
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setState((current) => expireDeskBubble(current, now));
+    }, Math.max(0, Math.ceil(bubbleDeadline - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [bubbleDeadline]);
 
   const scheduleReconnect = useCallback(
     (generation: number, allowSeqReset: boolean) => {
@@ -171,14 +186,37 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
    */
   const refreshSnapshot = useCallback(async (): Promise<boolean> => {
     const generation = generationRef.current;
+    const previousVoice = stateRef.current.snapshot?.voice;
     try {
       const snapshot = await fetchDesk();
       if (generation !== generationRef.current) return false;
-      setState((prev) => applyDeskSnapshot(prev, snapshot, Date.now()));
+      setState((prev) => {
+        const currentVoice = prev.snapshot?.voice;
+        const sameRevision = currentVoice?.lastUpdatedAt === snapshot.voice?.lastUpdatedAt;
+        return applyDeskSnapshot(
+          prev,
+          currentVoice !== previousVoice && sameRevision ? { ...snapshot, voice: currentVoice } : snapshot,
+          Date.now(),
+        );
+      });
       return true;
     } catch {
       return false;
     }
+  }, []);
+
+  const controlDeskDetail = useCallback((turnId: string, command: "pause" | "resume" | "back") => {
+    setState((current) => {
+      const detail = current.deskVoice.detail;
+      if (!detail || detail.turnId !== turnId) return current;
+      return {
+        ...current,
+        deskVoice: {
+          ...current.deskVoice,
+          detail: command === "back" ? null : { ...detail, paused: command === "pause" },
+        },
+      };
+    });
   }, []);
 
   const loadOlderEvents = useCallback(async () => {
@@ -218,6 +256,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     state,
     nowMs,
     refreshSnapshot,
+    controlDeskDetail,
     loadOlderEvents,
   };
 }

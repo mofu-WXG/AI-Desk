@@ -138,6 +138,7 @@
     - `V1.1-10`（Codex 6.2 Sol，`6eacce0`）：`/desk` 顶部响铃脉冲横幅与下条提醒轻提示、`/console`「闹钟与时间提醒」管理面板与 `self-check.sh` 持久化签名检查；经 **Antigravity（Gemini 4 Neon `xhigh`）** 独立只读审查修复 P1（放宽入站 `isVoiceReminderSummary` 过约束、合并实时 `voice.ringingReminder` 防止缓存遮蔽并监听 `nextReminder` 变更）与 P2（写后触发 `onTurnComplete`、`self-check.sh` 先 `--verify --strict` 再判 `cdhash`，前端 24/24 + 部署 29/29 通过）。
   - **实机验证状态**：全仓 **560/560** 自动化校验通过；本机一次性签发并验证 `AI Desk Local Code Signer` 固定代码签名（两次重编译 Designated Requirement 完全一致且无 `cdhash`），`com.ai-desk.server` 与 `com.ai-desk.shell` 已热重载上线并完成实机 DeepSeek 设闹钟/响铃循环/应答停止联调。
 - **审查流程决策（2026-12-03）**。后续审查与复审按 [AGENTS.md §7](AGENTS.md#7-已确认基线约定) 由 Codex 和 Antigravity 交叉只读完成。Grok 因额度用尽退出审查排班。
+- **多模型协作规则修订（2026-12-04）**：取消 Astra / Astra Max 自动接管规则，无特殊需求 Codex 侧统一仅用 **Codex 6.2 Sol**（`codex / gpt-6.2-sol`）；Neon 达到配额上限后可用 **Claude Opus 5.5** / **Claude Sonnet 5.5**（`antigravity` 通道）替代；坚持 **Antigravity 与 Codex 不同厂家模型交替开发与检查**核心原则；Codex 负责的开发任务在配额耗尽期间暂停，待 Codex 恢复后继续。
 - **延后 / 后续迭代 Backlog**：
   1. **Home Assistant 实体部署验收（`H02`）与 V1.0 Phase B（摄像头预览 + Windows WOL / L3 受控关机）**：按负责人要求顺延至语音交互闭环完成后再推进；
      - **H02-01 全屋 HA 状态**。按 [SPEC.md §8.2](SPEC.md#82-home-assistant-适配与三阶段回读审计appsserveradaptersha-client) 扩展全区域只读发现、按区域或设备语音查询及副屏在线设备列表。功能分支已在 Mac mini 部署，实测读到 11 个区域、100 个只读实体，37 个具有可展示的当前状态。语音接口与 TTS 生成了中文音频，`800×480`、`1280×720` 视口的分页均通过核对。首轮审查问题已修复，控制指令分流、失联提示和已知状态筛选已加回归验证。工作区 181 项测试、部署 29 项测试及本机自检 12 项均通过。实体控制验收仍按 `H02` 单独记录。
@@ -150,3 +151,22 @@
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |
 | --- | --- | --- | --- | --- |
 | — | — | — | — | 暂无升级记录 |
+
+- **H02-02 副屏设备概览与角色语音（合入前验证通过）**。已确认采用设备归并、按问句展示详情、四类角色与方案 A 气泡，默认参数与接口见 SPEC §9.7。常规实现由 Codex 6.2 Sol 负责，Antigravity（Neon；达上限时 Claude Opus 5.5 / Sonnet 5.5）负责不同厂家独立审查与视口验收。
+  - 真实 HA 只读核对了 11 个区域、100 个实体和 12 个登记组。8 台符合整机展示条件，3 台在线且缺少可判断工作状态的信号。服务端集成测试阶段，按名称提问返回该设备 34 个成员的详情，但直接追问「它还有哪些数据」未延续设备上下文，部分已约定的语音改参说法（如「把气泡停留改成 15 秒」）未命中。
+  - **状态更新（2026-12-04）**：副屏界面与 Mac 播报端已集成至 `feat/desk-device-roles`（`880c92a`），全量构建与自动化测试通过（Swift 363 + Node 193 绿）；原 Astra Max 接管子任务因 Codex 配额耗尽（预计 18:17 恢复）已失败结束。按负责人最新指示取消 Astra Max 接管规则，Codex 开发与修复部分暂停等待恢复。
+  - **跨厂家只读审查结论（Antigravity · Gemini 4 Neon，目标 `880c92a`，`Request Changes` · 0 P0 / 4 P1 / 5 P2）**：
+    - **已通过项**：`apps/desk-shell/**` 当轮分角色播报与 3 音色（`macOS 中文` / `云希` / `晓晓`）及 363/363 Swift 校验；`/desk` 在 `800×480` 与 `1280×720` 下无遮挡/截断、首页仅展示在线整机不漏部件、35 行详情完整滚动至少一遍后自动还原、4 角色视觉区分、WS 断线保护与重载不复现过期状态、`/console` 1440×900 音色试听。
+    - **首轮审查与集成发现的问题**：
+      1. **服务端语音（2 项）**：追问「它还有哪些数据」延续上一轮设备上下文与家居角色；补齐「把气泡停留改成 15 秒」等已约定语音改参口令。
+      2. **UI P1（4 项，合入前必改）**：
+         - `P1-1`：气泡过期后调大 `bubbleSeconds` 会复活旧对话气泡（`DeskConversationBubble.tsx` / `desk-voice-presentation.ts`，过期时需清除或按 `turnId` 永久抑制）；
+         - `P1-2`：重置内置形象后再选「已上传形象」保存，因保存前预请求 404 导致 `failedPath` 卡死仍显示内置机器人（`DeskRoleAvatar.tsx` / `ConsoleDeskPreferences.tsx`）；
+         - `P1-3`：播报中途触发闹钟响铃会提前启动气泡倒计时导致仍在说话时气泡消失（`desk-voice-presentation.ts`，`!voice.ringingReminder` 仅应限制 `pending -> speaking`）；
+         - `P1-4`：`/console` 试听音色 `<select>` 受 `FIELD` 中 `w-full` 覆盖撑宽至 `1036px` 导致工具栏折成 3 行（`ConsoleDeskPreferences.tsx`）。
+      3. **UI P2（5 项，顺带打磨）**：上传 PNG/WebP 形象不应继承 `image-rendering: pixelated`（限定 `canvas.desk-role-avatar`）；`voiceToolLabel` 补齐 `set_desk_preferences` 与 `desk_scroll` 中文标签；`DeskSmartHomePanel` 隐藏切回时同步重置滚动相位；语音改参时不关闭当前详情面板；头像上传提示补齐 `512×512` 尺寸限制并修正禁用态光标。
+  - Codex 6.2 Sol 已在 `2826e03` 和 `6e8a1de` 提交修复。集成验证通过 199 项 Node 测试和 363 项 Swift 检查。隔离服务接入真实 HA 做了 11 轮只读语音验证，包括 35 行设备详情、紧邻追问、时长与速度设置、按角色切换音色和暂停、继续、返回。
+  - 目标提交 `6e8a1de` 的两路 Neon 复审因配额上限结束。Claude Opus 5.5 接续服务端与 HA 独立审查时触发 Antigravity 第三方额度上限，审查未完成。Claude Sonnet 5.5 接续副屏与控制台视口复审时也触发同一额度上限。两路审查均未出结论。
+  - 项目负责人授权本次由 OpenCode · DeepSeek V4.1 Flash 接续服务端与 HA 的独立审查，以及副屏和控制台视口验收。两路以 `6e8a1de` 为审查目标。审查期间生产副屏运行原主干版本。
+  - DeepSeek 副屏与 macOS 播报端审查通过（`6e8a1de`，0 P0 / 0 P1）。Neon 首轮 4 项 P1 和 5 项 P2 均已关闭。隔离 Chrome 核对 `800×480`、`1280×720` 和控制台 `1440×900`，验证了 35 行详情完成滚动、角色气泡、断线恢复和头像切换。补充观察为目录格式异常时副屏显示空目录，现有用例覆盖该行为。
+  - DeepSeek 服务端与 HA 独立审查通过（`6e8a1de`，0 P0 / 0 P1 / 6 P2）。Codex Sol 在 `0e5d7ab` 补齐了改设置、暂停或继续滚动后的设备追问，以及本地家居概览和计数问法。复跑类型检查、构建和 199 项 Node 测试通过。其余观察为同区同名消歧、设备登记暂缺时的目录回退与高风险设备名称变体覆盖，作为后续改进记录。Mac 应用候选包通过签名验证，使用与已安装版本相同的指定要求。

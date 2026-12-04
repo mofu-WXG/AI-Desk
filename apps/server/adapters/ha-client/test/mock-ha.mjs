@@ -11,8 +11,10 @@ export const entity = (entityId, alias, category, readback = "confirmed") => ({
 export const state = (entity_id, value, attributes = {}) => ({
   entity_id, state: value, attributes, last_updated: updatedAt,
 });
+export const isRegistryRead = ({ path, body }) => path === "/api/template" && body?.template?.includes("device_entities(");
+export const isAreaRead = (request) => request.path === "/api/template" && !isRegistryRead(request);
 
-export async function mockHa(t, directory, { entries, states, handle, unit = "°C", areas = [], tokens = [token] } = {}) {
+export async function mockHa(t, directory, { entries, states, handle, unit = "°C", areas = [], registry, tokens = [token] } = {}) {
   const entitiesPath = join(directory, "home-entities.json");
   await writeFile(entitiesPath, JSON.stringify(entries ?? [
     entity("light.desk", "桌灯", "light"),
@@ -39,8 +41,10 @@ export async function mockHa(t, directory, { entries, states, handle, unit = "°
     if (!tokens.some((value) => authorization === `Bearer ${value}`)) return send({}, 401);
     if (handle?.({ method, path, body, authorization, response, send, devices })) return;
     if (method === "POST" && path === "/api/template") {
+      const value = isRegistryRead({ path, body }) ? registry : areas;
+      if (!value) return send({}, 404);
       response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-      return response.end(JSON.stringify(areas));
+      return response.end(JSON.stringify(value));
     }
     if (path === "/api/config") return send({ unit_system: { temperature: unit }, config_dir: "/Users/private/.ha" });
     if (path === "/api/states") return send([...devices.values()]);

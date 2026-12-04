@@ -12,9 +12,11 @@ import {
   Volume2,
 } from "lucide-react";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
+import { DeskConversationBubble } from "../components/DeskConversationBubble";
 import { PixelAvatar } from "../components/PixelAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
 import { computeDeskPresentation, computeDisplayElapsedSec } from "../lib/client-state";
+import { deskPreferencesFor } from "../lib/desk-voice-presentation";
 import {
   formatClock,
   formatDuration,
@@ -83,9 +85,11 @@ interface DeskPageProps {
 }
 
 export function DeskPage({ onNavigate }: DeskPageProps) {
-  const { state, nowMs } = useDeskStream();
+  const { state, nowMs, controlDeskDetail } = useDeskStream();
   const snapshot = state.snapshot;
   const connected = state.connectionStatus === "live";
+  const preferences = deskPreferencesFor(snapshot?.voice);
+  const bubble = connected ? state.deskVoice.bubble : null;
 
   const freshness = snapshot?.freshness ?? {
     status: "unknown" as const,
@@ -184,7 +188,8 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
   const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
   const nextReminder = connected && !ringingReminder ? snapshot?.voice?.nextReminder : null;
-  const voiceSubtitle = ringingReminder ? null : resolveDeskVoiceSubtitle(snapshot?.voice, connected);
+  const subtitle = ringingReminder ? null : resolveDeskVoiceSubtitle(snapshot?.voice, connected);
+  const voiceSubtitle = bubble && subtitle?.state === "speaking" ? null : subtitle;
 
   const voiceSubtitleStyle =
     voiceSubtitle?.state === "listening"
@@ -328,7 +333,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             </div>
 
             <div className="flex items-center gap-[2.4cqw] my-auto">
-              <PixelAvatar face={face} className="w-[19cqw] h-[15.8cqw] shrink-0" />
+              {!bubble && <PixelAvatar face={face} className="w-[19cqw] h-[15.8cqw] shrink-0" />}
               <div className="min-w-0">
                 <h1
                   className="font-bold tracking-[-0.05em] leading-[1.08] text-[6.6cqw] truncate"
@@ -341,6 +346,8 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
                 </p>
               </div>
             </div>
+
+            {bubble && <DeskConversationBubble key={bubble.turnId} bubble={bubble} preferences={preferences} />}
 
             <div className="min-w-0 pt-[0.4cqw]">
               <div className="flex items-center gap-[0.95cqw] min-w-0">
@@ -369,6 +376,9 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             connectionStatus={state.connectionStatus}
             panelCommand={state.latestPanelCommand}
             nowMs={nowMs}
+            preferences={preferences}
+            detail={state.deskVoice.detail}
+            onDetailCommand={controlDeskDetail}
           />
         </main>
 

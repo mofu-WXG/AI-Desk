@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { cleanDisplayText, cleanModelToken } from "@ai-desk/shared";
+import { cleanDisplayText, cleanModelToken, defaultDeskPreferences } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail,
+  DeskPreferences,
+  DeskPreferencesPatch,
+  DeskRole,
   DeskFreshness,
   DeskPanelCommandEvent,
   DeskRightPanelId,
@@ -23,12 +26,17 @@ import type {
   VoiceTriggerSource,
   VoiceTtsVoiceId,
   VoiceTurnRecord,
+  VoiceTurnPresentation,
   VoiceTurnRequest,
   VoiceTurnResponse,
 } from "@ai-desk/shared";
-import { isSensitiveReminderContent, redactReminderUtterance } from "./safe-data.js";
+import { isSensitiveReminderContent, redactReminderUtterance, safeVoiceTurn } from "./safe-data.js";
 import type { DeskStore } from "./store.js";
-import { homeInventoryQueryDomains, matchHomeInventoryQuestion, queryHomeInventory, summarizeHomeInventory } from "./voice-home.js";
+import {
+  describeHomeEntities, describePhysicalHome, homeInventoryQueryDomains, matchHomeInventoryQuestion,
+  matchPhysicalHomeQuestion, queryHomeInventory, summarizeHomeInventory,
+} from "./voice-home.js";
+import type { HomeVoiceContext, HomeVoiceResult } from "./voice-home.js";
 import {
   isLoopbackLlmUrl,
   validateVoiceLlmApiKey,
@@ -37,6 +45,8 @@ import {
   VoiceLlmCredentialError,
 } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider, VoiceLlmCredentials } from "./voice-keychain.js";
+import { matchSpokenDeskPreference, parseDeskPreferencesPatch } from "./voice-preferences.js";
+import { matchDeskScrollCommand, summarizeVoiceBubble, turnRole } from "./voice-presentation.js";
 import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, parseLocalReminder } from "./voice-reminders.js";
 import { lookupWeather } from "./voice-weather.js";
 
@@ -117,6 +127,7 @@ const voiceToolDefinitions = [
         name: { type: "string", description: "设备或传感器名称，可传部分名称" },
         domain: { type: "string", enum: homeInventoryQueryDomains, description: "sensors 同时包含数值和二值传感器" },
         reading: { type: "string", enum: ["temperature", "humidity", "power", "battery"], description: "用户询问的测量类型" },
+        field: { type: "string", enum: ["当前温度", "目标温度", "当前和目标温度", "湿度", "亮度", "开度", "功率", "电量", "音量", "速度"], description: "已指定设备时，查询该设备的字段" },
         availability: { type: "string", enum: ["available", "unavailable"], description: "列举在线或不可用设备时使用" },
         listAreas: { type: "boolean", description: "用户询问 Home Assistant 的区域列表时传 true" },
         offset: { type: "integer", minimum: 0, description: "下一页使用工具返回的 nextOffset" },
@@ -357,6 +368,8 @@ export interface VoiceEngineContext {
   forgetMemoriesByQuery?: (query: string) => VoiceMemoryRecord[];
   getTtsVoice?: () => VoiceTtsVoiceId;
   setTtsVoice?: (voice: VoiceTtsVoiceId) => VoiceTtsVoiceId;
+  getDeskPreferences?: () => DeskPreferences;
+  updateDeskPreferences?: (patch: DeskPreferencesPatch) => boolean;
   reminders?: Pick<DeskStore,
     "createVoiceReminder" | "listVoiceReminders" | "cancelActiveVoiceReminders"
     | "acknowledgeAllRingingReminders" | "getVoiceReminderSnapshotSummary">;
@@ -574,6 +587,8 @@ export class VoiceEngine {
   #reason: string | undefined;
   #turns: VoiceTurnRecord[] = [];
   #turnInFlight = false;
+  #homeContext?: HomeVoiceContext;
+  #homeTurn?: { result?: HomeVoiceResult };
 
   constructor(options: VoiceEngineOptions) {
     this.#context = options.context;
@@ -610,6 +625,7 @@ export class VoiceEngine {
         toolCalls: turn.toolCalls.map((call) => ({ ...call })),
       })),
       ttsVoice: this.#readTtsVoice(),
+      deskPreferences: this.#readDeskPreferences(),
       memoryCount: this.#readMemoryCount(),
       ...this.#readReminderSummary(),
       ...(this.#reason ? { reason: this.#reason } : {}),
@@ -746,6 +762,9 @@ export class VoiceEngine {
 
   clearHistory(): VoiceSnapshot {
     this.#turns = [];
+    this.#homeContext = undefined;
+    // A turn already awaiting the model must not restore cleared history or device context.
+    this.#homeTurn = undefined;
     this.#lastUpdatedAt = this.#isoNow();
     return this.#emitUpdate();
   }
@@ -763,6 +782,8 @@ export class VoiceEngine {
 
     const startedAt = this.#now();
     this.#turnInFlight = true;
+    const homeTurn: { result?: HomeVoiceResult } = {};
+    this.#homeTurn = homeTurn;
     const previousState = this.#state;
     this.#state = "thinking";
     this.#liveTranscript = redactReminderUtterance(redactSecrets(userText, this.#extraSecrets));
@@ -775,8 +796,17 @@ export class VoiceEngine {
 
     try {
       const localAck = isReminderAcknowledgement(userText) && this.#readReminderSummary()?.ringingReminder;
-      const homeQuery = !localAck && matchHomeInventoryQuestion(userText, this.#context.getSmartHomeStatus().inventory);
-      const creds = localAck || homeQuery ? null : await this.refreshCredentials();
+      const lastPresentation = this.#turns.at(-1)?.presentation;
+      const detailInContext = Boolean(lastPresentation?.detail || lastPresentation?.scrollCommand === "pause"
+        || lastPresentation?.scrollCommand === "resume");
+      const scrollCommand = !localAck ? matchDeskScrollCommand(userText, detailInContext) : undefined;
+      const preference = !localAck && !scrollCommand
+        ? matchSpokenDeskPreference(userText, this.#readDeskPreferences().scrollSecondsPerRow) : undefined;
+      const inventory = this.#context.getSmartHomeStatus().inventory;
+      const homeQuery = !localAck && !scrollCommand && !preference
+        ? matchPhysicalHomeQuestion(userText, inventory, this.#homeContext) ?? matchHomeInventoryQuestion(userText, inventory)
+        : undefined;
+      const creds = localAck || scrollCommand || preference || homeQuery ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
 
@@ -793,11 +823,21 @@ export class VoiceEngine {
       }
 
       if (mode === "local_fallback") {
-        if (homeQuery) {
-          replyText = this.#summarizeSmartHome(this.#getSmartHomeStatus(homeQuery, toolCalls));
+        if (preference) {
+          const patch = parseDeskPreferencesPatch(preference.patch);
+          const result = this.#saveSpokenPreferences(patch, preference.summary);
+          toolCalls.push({ name: "set_desk_preferences", ...result });
+          replyText = `${result.summary}。`;
+        } else if (scrollCommand) {
+          const summaries = { pause: "已暂停滚动", resume: "已继续滚动", back: "已返回设备概览" };
+          toolCalls.push({ name: "desk_scroll", ok: true, summary: summaries[scrollCommand] });
+          replyText = `${summaries[scrollCommand]}。`;
+        } else if (homeQuery) {
+          replyText = this.#getSmartHomeStatus(homeQuery, toolCalls).summary;
         } else {
           // A failed completion after a tool round must not replay a committed mutation.
-          const committed = toolCalls.filter((call) => call.ok && reminderMutationTools.has(call.name));
+          const committed = toolCalls.filter((call) => call.ok && (reminderMutationTools.has(call.name)
+            || call.name === "control_smart_home" || call.name === "set_voice_persona"));
           replyText = committed.length > 0 ? committed.map((call) => call.summary).join("；")
             : await this.#runLocalFallback(userText, toolCalls, (cmd) => {
               panelCommand = cmd;
@@ -817,8 +857,24 @@ export class VoiceEngine {
       const speechText = formatSpeechText(safeReply);
       const createdAt = this.#isoNow();
       const latencyMs = Math.max(0, Math.round(this.#now() - startedAt));
+      const role = preference?.role ?? (scrollCommand ? "home" : turnRole(userText, toolCalls, panelCommand));
+      const legacyVoiceChanged = toolCalls.some((call) => call.name === "set_voice_persona" && call.ok);
+      const roleVoice = legacyVoiceChanged ? this.#readTtsVoice() : this.#readDeskPreferences().roles[role].voice;
+      const historyCleared = this.#homeTurn !== homeTurn;
+      const detail = historyCleared ? undefined : homeTurn.result?.detail;
+      const redact = (value: string) => redactSecrets(value, secretsToRedact);
+      const presentation: VoiceTurnPresentation = {
+        role,
+        bubbleAnswer: summarizeVoiceBubble(speechText),
+        ...(scrollCommand && { scrollCommand }),
+        ...(detail && { detail: {
+          title: redact(detail.title),
+          rows: detail.rows.map(({ label, value }) => ({ label: redact(label), value: redact(value) })),
+          sampledAt: detail.sampledAt,
+        } }),
+      };
 
-      const turn: VoiceTurnRecord = {
+      const turns = safeVoiceTurn({
         id: randomUUID(),
         source: request.source,
         userText: safeUser,
@@ -831,9 +887,22 @@ export class VoiceEngine {
         })),
         createdAt,
         latencyMs,
-      };
+        presentation,
+      });
+      const turn = turns[0]!;
 
-      this.#turns = [...this.#turns, turn].slice(-maxHistoryTurns);
+      if (!historyCleared) {
+        if (turn.presentation?.detail) {
+          this.#turns = this.#turns.map((previous) => {
+            if (!previous.presentation?.detail) return previous;
+            const { detail: _previousDetail, ...presentation } = previous.presentation;
+            return { ...previous, presentation };
+          });
+        }
+        const keepsHomeContext = preference || scrollCommand === "pause" || scrollCommand === "resume";
+        if (!keepsHomeContext) this.#homeContext = role === "home" ? homeTurn.result?.context : undefined;
+        this.#turns = [...this.#turns, turn].slice(-maxHistoryTurns);
+      }
       this.#lastUpdatedAt = createdAt;
       if (this.#state === "thinking") {
         this.#state = previousState === "muted" || previousState === "unavailable" ? previousState : "idle";
@@ -844,11 +913,13 @@ export class VoiceEngine {
       return {
         ok: true,
         turn,
-        replyText: safeReply,
-        speechText,
+        replyText: turn.replyText,
+        speechText: formatSpeechText(turn.replyText),
+        roleVoice,
         ...(panelCommand ? { panelCommand } : {}),
       };
     } finally {
+      this.#homeTurn = undefined;
       this.#turnInFlight = false;
       if (this.#state === "thinking") {
         this.#state = previousState === "muted" || previousState === "unavailable" ? previousState : "idle";
@@ -948,7 +1019,8 @@ export class VoiceEngine {
           messages.push({
             role: "tool",
             tool_call_id: callId,
-            content: JSON.stringify(result),
+            content: JSON.stringify(result, (_key, value: unknown) =>
+              typeof value === "string" ? redactSecrets(value, secrets) : value),
           });
         }
         continue;
@@ -1215,7 +1287,9 @@ export class VoiceEngine {
       }
       case "set_voice_persona": {
         const rawVoice = typeof args.voice === "string" ? args.voice.trim() : "";
-        const persona = voicePersonaMap[rawVoice] ?? voicePersonaMap[rawVoice.toLowerCase()];
+        const persona = Object.hasOwn(voicePersonaMap, rawVoice.toLowerCase())
+          ? voicePersonaMap[rawVoice.toLowerCase()]
+          : Object.hasOwn(voicePersonaMap, rawVoice) ? voicePersonaMap[rawVoice] : undefined;
         if (!persona) {
           const summary = "不支持的音色选项，目前支持晓晓和云希";
           toolCalls.push({ name: "set_voice_persona", ok: false, summary });
@@ -1345,7 +1419,7 @@ export class VoiceEngine {
       );
       return String(result.summary ?? "已锁定到模型用量面板。");
     }
-    if (/(?:切到|切换到|换到|锁定|显示|打开).*(?:智能家居|家居)|^(?:智能家居|家居面板|看家居)$/.test(text)) {
+    if (/^(?:(?:请|帮我))?(?:(?:切到|切换到|换到|锁定|显示|打开|看)(?:智能家居|家居)(?:面板)?|智能家居|家居面板)[。！？!?]*$/.test(text)) {
       const result = await this.#executeTool(
         "switch_desk_panel", { mode: "lock", panelId: "smart_home" }, toolCalls, onPanelCommand,
       );
@@ -1371,9 +1445,8 @@ export class VoiceEngine {
     }
 
     // 5. Smart home status
-    if (/(?:家居状态|家里设备|灯光状态|空调状态|窗帘状态)/.test(text)) {
-      const result = await this.#executeTool("get_smart_home_status", {}, toolCalls, onPanelCommand);
-      return this.#summarizeSmartHome(result as unknown as SmartHomePayload);
+    if (/^(?:(?:请问|帮我查一下|查一下|看看))?(?:家居状态|家里设备|灯光状态|空调状态|窗帘状态)[。！？!?]*$/.test(text)) {
+      return this.#getSmartHomeStatus({}, toolCalls).summary;
     }
 
     // 6. Current local time
@@ -1398,13 +1471,11 @@ export class VoiceEngine {
     }
 
     // 8. Voice persona switching
-    if (/(?:换|切换|改成|改用|用|声音换).*(?:云希|男声)|^(?:云希|男声)$/.test(text)) {
-      const result = await this.#executeTool("set_voice_persona", { voice: "yunxi" }, toolCalls, onPanelCommand);
-      return typeof result.summary === "string" ? `${result.summary}。` : "已切换到云希男声。";
-    }
-    if (/(?:换|切换|改成|改用|用|声音换).*(?:晓晓|女声)|^(?:晓晓|女声)$/.test(text)) {
-      const result = await this.#executeTool("set_voice_persona", { voice: "xiaoxiao" }, toolCalls, onPanelCommand);
-      return typeof result.summary === "string" ? `${result.summary}。` : "已切换到晓晓女声。";
+    const persona = /^(?:请帮我|帮我|请)?\s*(?:(?:把)?(?:全局)?(?:语音|声音|音色)\s*)?(?:(?:换|切换|改)(?:成|到|为|用)?|用)?\s*(云希(?:男声)?|晓晓(?:女声)?|男声|女声)(?:播报|说话)?[。！？!?]*$/u.exec(text);
+    if (persona) {
+      const voice = /云希|男声/u.test(persona[1]!) ? "yunxi" : "xiaoxiao";
+      const result = await this.#executeTool("set_voice_persona", { voice }, toolCalls, onPanelCommand);
+      return `${result.summary}。`;
     }
 
     // 9. Long-term memory lookup / forget / remember
@@ -1599,15 +1670,31 @@ export class VoiceEngine {
     return `${parts.join("，")}。`;
   }
 
-  #getSmartHomeStatus(args: Record<string, unknown>, toolCalls: VoiceToolCallRecord[]): SmartHomePayload {
-    const payload = this.#buildSmartHomePayload(args);
-    toolCalls.push({ name: "get_smart_home_status", ok: true, summary: this.#summarizeSmartHome(payload) });
-    return payload;
+  #getSmartHomeStatus(
+    args: Record<string, unknown>, toolCalls: VoiceToolCallRecord[],
+  ): SmartHomePayload & { summary: string; detail?: NonNullable<VoiceTurnPresentation["detail"]> & { total: number; nextOffset: number | null } } {
+    const snapshot = this.#context.getSmartHomeStatus();
+    const payload = this.#buildSmartHomePayload(snapshot, args);
+    const canRead = payload.configured && !payload.connectionIssue && Boolean(snapshot.sampledAt);
+    const physical = canRead ? describePhysicalHome(snapshot.inventory, args, snapshot.sampledAt) : undefined;
+    let summary = physical?.summary ?? this.#summarizeSmartHome(payload);
+    if (!canRead && args.field === "温度") summary += "当前温度、目标温度和采样时间均无法确认。";
+    const detail = physical?.detail ?? (canRead && !physical ? describeHomeEntities(snapshot.inventory, args, snapshot.sampledAt) : undefined);
+    if (this.#homeTurn) this.#homeTurn.result = { summary, detail, context: physical?.context };
+    toolCalls.push({ name: "get_smart_home_status", ok: canRead, summary });
+    if (!detail) return { ...payload, summary };
+    const offset = typeof args.offset === "number" && Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0;
+    const end = Math.min(detail.rows.length, offset + 20);
+    return {
+      ...payload,
+      summary,
+      detail: { ...detail, rows: detail.rows.slice(offset, end), total: detail.rows.length, nextOffset: end < detail.rows.length ? end : null },
+    };
   }
 
-  #buildSmartHomePayload(args: Record<string, unknown>): SmartHomePayload {
-    const home = this.#context.getSmartHomeStatus();
-    const connectionIssue = home.status === "offline" ? "ha_unreachable" : home.reason;
+  #buildSmartHomePayload(home: SmartHomeSnapshot, args: Record<string, unknown>): SmartHomePayload {
+    const connectionIssue = home.status === "offline" ? "ha_unreachable"
+      : home.reason ?? (!home.sampledAt && home.status !== "unconfigured" ? "ha_request_failed" : undefined);
     const cannotRead = connectionIssue === "ha_auth_failed" || connectionIssue === "ha_request_failed"
       || connectionIssue === "ha_invalid_response" || connectionIssue === "ha_unreachable"
       || connectionIssue === "ha_invalid_credentials" || connectionIssue === "ha_keychain_unavailable";
@@ -1660,6 +1747,25 @@ export class VoiceEngine {
       return this.#context.getTtsVoice?.() ?? defaultTtsVoice;
     } catch {
       return defaultTtsVoice;
+    }
+  }
+
+  #readDeskPreferences(): DeskPreferences {
+    try {
+      return this.#context.getDeskPreferences?.() ?? defaultDeskPreferences;
+    } catch {
+      return defaultDeskPreferences;
+    }
+  }
+
+  #saveSpokenPreferences(patch: DeskPreferencesPatch | undefined, summary: string): { ok: boolean; summary: string } {
+    if (!patch) return { ok: false, summary: "设置超出范围，请用 2 到 120 秒的气泡时长、5 到 300 秒的详情时长，或每行 0.5 到 10 秒的滚动速度" };
+    try {
+      if (!this.#context.updateDeskPreferences) return { ok: false, summary: "副屏设置存储未启用" };
+      if (!this.#context.updateDeskPreferences(patch)) return { ok: false, summary: "这个角色还没有已上传的自定义头像" };
+      return { ok: true, summary };
+    } catch {
+      return { ok: false, summary: "副屏设置暂时无法保存" };
     }
   }
 

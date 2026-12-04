@@ -4,14 +4,19 @@ import { readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { cleanPublicModelToken, defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
-import { cleanDisplayText, failureReasons, modelBrandEmoji, opaqueId, runKey, safeSummary, schemaVersion, source } from "@ai-desk/shared";
+import {
+  cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, modelBrandEmoji, opaqueId,
+  runKey, safeSummary, schemaVersion, source,
+} from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
+  ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
   HomeActionOutcome, RunIdentity, RunState, StoredEvent, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
-import { isDigest, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation } from "./safe-data.js";
+import { isDigest, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVoiceTurn } from "./safe-data.js";
+import type { VoiceAvatar } from "./voice-avatar.js";
+import { mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
 import { parseReminderFireAt } from "./voice-reminders.js";
 
 type Changes = Extract<WatchUpdate, { kind: "changes" }>;
@@ -76,6 +81,13 @@ const schema = `
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS voice_avatars (
+    role TEXT PRIMARY KEY CHECK (role IN ('resources', 'work', 'home', 'other')),
+    revision TEXT NOT NULL,
+    content_type TEXT NOT NULL CHECK (content_type IN ('image/png', 'image/webp')),
+    data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 262144)
   );
 
   CREATE TABLE IF NOT EXISTS voice_reminders (
@@ -560,7 +572,9 @@ export class DeskStore {
     if (event) this.events.emit("event", event);
   }
 
-  recordVoiceTurnEvent(turn: VoiceTurnRecord): StoredEvent | undefined {
+  recordVoiceTurnEvent(input: VoiceTurnRecord): StoredEvent | undefined {
+    const turn = safeVoiceTurn(input)[0];
+    if (!turn) return;
     const modeLabel = turn.mode === "llm" ? "大模型" : "本地";
     const userSnippet = cleanDisplayText(turn.userText, 40) ?? "语音指令";
     const tools = turn.toolCalls
@@ -821,6 +835,73 @@ export class DeskStore {
       `).run(voice, nowIso);
       return voice;
     });
+  }
+
+  #readDeskPreferences(): DeskPreferences {
+    const row = this.#db.prepare<[], { value: string }>(
+      "SELECT value FROM voice_settings WHERE key = 'desk_preferences'",
+    ).get();
+    if (row) {
+      try {
+        return safeDeskPreferences(JSON.parse(row.value));
+      } catch (error) {
+        if (!(error instanceof SyntaxError) && !(error instanceof TypeError)) throw error;
+      }
+    }
+    return mergeDeskPreferences(defaultDeskPreferences, {});
+  }
+
+  #writeDeskPreferences(preferences: DeskPreferences): void {
+    this.#db.prepare(`
+      INSERT INTO voice_settings (key, value, updated_at)
+      VALUES ('desk_preferences', ?, ?)
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(JSON.stringify(preferences), new Date(this.#now()).toISOString());
+  }
+
+  getDeskPreferences(): DeskPreferences {
+    return this.#access(() => this.#readDeskPreferences());
+  }
+
+  updateDeskPreferences(patch: DeskPreferencesPatch): boolean {
+    return this.#write(() => {
+      const next = mergeDeskPreferences(this.#readDeskPreferences(), patch);
+      for (const role of deskRoles) {
+        const binding = next.roles[role];
+        if (binding.avatar !== "custom" || binding.avatarRevision) continue;
+        const image = this.#db.prepare<[DeskRole], { revision: string }>(
+          "SELECT revision FROM voice_avatars WHERE role = ?",
+        ).get(role);
+        if (!image) return false;
+        binding.avatarRevision = image.revision;
+      }
+      this.#writeDeskPreferences(next);
+      return true;
+    });
+  }
+
+  saveVoiceAvatar(role: DeskRole, avatar: VoiceAvatar): void {
+    this.#write(() => {
+      const next = this.#readDeskPreferences();
+      this.#db.prepare(`
+        INSERT INTO voice_avatars (role, revision, content_type, data)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (role) DO UPDATE SET revision = excluded.revision,
+          content_type = excluded.content_type, data = excluded.data
+      `).run(role, avatar.revision, avatar.contentType, avatar.data);
+      next.roles[role] = { ...next.roles[role], avatar: "custom", avatarRevision: avatar.revision };
+      this.#writeDeskPreferences(next);
+    });
+  }
+
+  getVoiceAvatar(role: DeskRole): VoiceAvatar | undefined {
+    return this.#access(this.#db.transaction(() => {
+      const binding = this.#readDeskPreferences().roles[role];
+      if (binding.avatar !== "custom" || !binding.avatarRevision) return;
+      return this.#db.prepare<[DeskRole, string], VoiceAvatar>(
+        "SELECT revision, content_type AS contentType, data FROM voice_avatars WHERE role = ? AND revision = ?",
+      ).get(role, binding.avatarRevision);
+    }));
   }
 
   createVoiceReminder(

@@ -69,9 +69,31 @@ test("home health uses self-check keys and reports independent outages; WS sends
     capabilities: { supportsBrightness: true, accessToken: haToken },
     friendly_name: leakedPath, accessToken: haToken,
   };
+  const inventoryLight = { entityId: "light.desk", alias: "桌灯", area: "工作室", domain: "light", state: "on", available: true, measurements: [] };
+  const inventorySensor = {
+    entityId: "sensor.room", alias: "温度", area: "工作室", domain: "sensor", state: "measured", available: true, measurements: [],
+  };
+  const listedDevice = {
+    id: "ha-0123456789abcdef0123456789abcdef", alias: "桌灯组合", area: "工作室", entityIds: ["light.desk"],
+    available: true, activity: "working",
+  };
+  const partialDevice = {
+    ...listedDevice, id: "ha-1123456789abcdef0123456789abcdef", alias: leakedPath, area: leakedUrl,
+    entityIds: ["sensor.room", "sensor.pin"], activity: leakedUrl,
+  };
   const sample = {
     status: "healthy", devices: [fakeDevice], configuredCount: 1, onlineCount: 1, lastOkAt: at, sampledAt: at,
     credentials: haToken,
+    inventory: {
+      areas: ["工作室", "访问凭据", leakedPath],
+      entities: [inventoryLight, inventorySensor, { ...inventorySensor, entityId: "sensor.pin" }],
+      devices: [
+        { ...listedDevice, accessToken: haToken, deviceIdentifier: leakedPath }, partialDevice,
+        { ...listedDevice, id: "ha-2123456789abcdef0123456789abcdef", alias: "门锁" },
+        { ...listedDevice, id: "ha-3123456789abcdef0123456789abcdef", alias: "GuestPin" },
+        { ...listedDevice, id: leakedUrl },
+      ],
+    },
   };
   const lifecycle = [];
   let emit;
@@ -91,6 +113,8 @@ test("home health uses self-check keys and reports independent outages; WS sends
   equal(home.devices[0].alias, "家居设备");
   equal(home.devices[0].room, "未命名房间");
   deepEqual(home.devices[0].capabilities, { supportsBrightness: true });
+  const safePartial = { ...partialDevice, alias: "家居设备", area: null, entityIds: ["sensor.room"], available: false, activity: null };
+  deepEqual(home.inventory, { areas: ["工作室"], entities: [inventoryLight, inventorySensor], devices: [listedDevice, safePartial] });
   deepEqual(home, (await json(app, "/api/v1/desk")).home);
   deepEqual(home, updates()[0].home);
 
@@ -102,6 +126,7 @@ test("home health uses self-check keys and reports independent outages; WS sends
   equal(updates().length, 2);
   equal(second.home.sampledAt, latest.sampledAt);
   equal(second.home.devices[0].available, false);
+  deepEqual(second.home.inventory.devices, [{ ...listedDevice, available: false, activity: null }, safePartial]);
   equal(second.home.onlineCount, 0);
   const health = await until(() => json(app, healthPath), ({ status }) => status === "healthy");
   equal(health.components.overall, "healthy");

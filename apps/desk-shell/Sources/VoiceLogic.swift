@@ -497,6 +497,20 @@ struct VoiceTurnResponse: Codable, Equatable, Sendable {
     let speechText: String
     let panelCommand: VoicePanelCommand?
     let reason: String?
+    let roleVoice: String?
+
+    var playbackVoice: VoiceTurnPlaybackVoice {
+        if roleVoice == "macos" { return .local }
+        if let roleVoice, let edgeVoice = VoiceTtsVoice(rawValue: roleVoice) {
+            return .edge(edgeVoice)
+        }
+        return .edge(nil)
+    }
+}
+
+enum VoiceTurnPlaybackVoice: Equatable, Sendable {
+    case local
+    case edge(VoiceTtsVoice?)
 }
 
 struct VoiceTtsRequest: Codable, Equatable, Sendable {

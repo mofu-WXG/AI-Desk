@@ -7,8 +7,17 @@ import type {
   RunState,
   StoredEvent,
   StreamServerMessage,
+  VoiceSnapshot,
 } from "@ai-desk/shared";
 import { formatRunKey } from "./format.js";
+import {
+  INITIAL_DESK_VOICE_PRESENTATION,
+  deskPreferencesFor,
+  expireDeskVoiceBubble,
+  isOlderVoiceSnapshot,
+  updateDeskVoicePresentation,
+  type DeskVoicePresentation,
+} from "./desk-voice-presentation.js";
 
 export type ConnectionStatus = "connecting" | "live" | "disconnected";
 
@@ -29,6 +38,7 @@ export interface DeskClientState {
   lastClientSyncAt: number | null;
   needsResync: boolean;
   latestPanelCommand: DeskPanelCommandEvent | null;
+  deskVoice: DeskVoicePresentation;
 }
 
 export const MAX_CPU_HISTORY = 24;
@@ -49,7 +59,20 @@ export function createInitialDeskClientState(): DeskClientState {
     lastClientSyncAt: null,
     needsResync: false,
     latestPanelCommand: null,
+    deskVoice: INITIAL_DESK_VOICE_PRESENTATION,
   };
+}
+
+export function expireDeskBubble(state: DeskClientState, nowMs: number): DeskClientState {
+  const deskVoice = expireDeskVoiceBubble(state.deskVoice, deskPreferencesFor(state.snapshot?.voice).bubbleSeconds, nowMs);
+  return deskVoice === state.deskVoice ? state : { ...state, deskVoice };
+}
+
+function applyDeskVoiceSnapshot(state: DeskClientState, voice: VoiceSnapshot, nowMs: number, live: boolean): DeskVoicePresentation {
+  // The previous deadline still applies if the browser delayed the expiration timer.
+  const current = expireDeskVoiceBubble(state.deskVoice, deskPreferencesFor(state.snapshot?.voice).bubbleSeconds, nowMs);
+  const next = updateDeskVoicePresentation(current, voice, nowMs, live);
+  return expireDeskVoiceBubble(next, deskPreferencesFor(voice).bubbleSeconds, nowMs);
 }
 
 export function nextReconnectDelayMs(attempt: number): number {
@@ -160,7 +183,7 @@ export function applyDeskSnapshot(
     ...(snapshot.home === undefined && state.snapshot?.home !== undefined
       ? { home: state.snapshot.home }
       : {}),
-    ...(snapshot.voice === undefined && state.snapshot?.voice !== undefined
+    ...((snapshot.voice === undefined || isOlderVoiceSnapshot(state.snapshot?.voice, snapshot.voice)) && state.snapshot?.voice !== undefined
       ? { voice: state.snapshot.voice }
       : {}),
   };
@@ -193,6 +216,9 @@ export function applyDeskSnapshot(
   return {
     ...state,
     snapshot: effectiveSnapshot,
+    deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
+      ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
+      : state.deskVoice,
     events,
     cpuHistory: appendCpuSample(state.cpuHistory, effectiveSnapshot.metrics),
     frozenPresentation,
@@ -348,8 +374,10 @@ export function applyStreamMessage(
   }
 
   if (message.kind === "voice") {
+    if (isOlderVoiceSnapshot(state.snapshot.voice, message.voice)) return state;
     return {
       ...state,
+      deskVoice: applyDeskVoiceSnapshot(state, message.voice, nowMs, true),
       snapshot: {
         ...state.snapshot,
         voice: message.voice,

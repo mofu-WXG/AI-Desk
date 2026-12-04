@@ -1,13 +1,28 @@
 import { homeInventoryDomains, homeInventoryUnits } from "@ai-desk/shared";
-import type { HomeInventoryEntity, SmartHomeSnapshot } from "@ai-desk/shared";
+import type { HomeInventoryDevice, HomeInventoryEntity, SmartHomeSnapshot } from "@ai-desk/shared";
 import { asRecord, cleanHomeLabel } from "./device.js";
 import type { TemperatureUnit } from "./device.js";
+import type { HomeDeviceRegistry } from "./inventory-registry.js";
 import { isForbiddenHomeDevice, isHomeEntityId, normalizeHomeDeviceText } from "./policy.js";
 
 type Inventory = NonNullable<SmartHomeSnapshot["inventory"]>;
 type Domain = HomeInventoryEntity["domain"];
 type State = HomeInventoryEntity["state"];
 type Measurement = HomeInventoryEntity["measurements"][number];
+type Activity = HomeInventoryDevice["activity"];
+
+interface Observation {
+  entity: HomeInventoryEntity;
+  activity: Activity;
+  outlet: boolean;
+}
+
+export interface HomeInventorySample {
+  areas?: HomeAreas;
+  registry?: HomeDeviceRegistry;
+  excluded?: ReadonlySet<string>;
+  observations: Map<string, Observation>;
+}
 
 export interface HomeAreas {
   names: string[];
@@ -42,7 +57,7 @@ export function isPrivateHomeInventoryEntity(...identifiers: unknown[]): boolean
   });
 }
 
-function cleanInventoryLabel(value: unknown, max: number, accessToken: string): string | undefined {
+export function cleanInventoryLabel(value: unknown, max: number, accessToken: string): string | undefined {
   if (typeof value !== "string" || value.includes(accessToken)) return;
   const label = cleanHomeLabel(value, max);
   if (label && !label.includes(accessToken)) return label;
@@ -56,7 +71,7 @@ export function parseHomeAreas(value: unknown, accessToken: string): HomeAreas |
   for (const item of value) {
     const row = asRecord(item);
     if (!row || !Array.isArray(row.entities)) return;
-    const name = cleanInventoryLabel(row.name, 32, accessToken);
+    const name = isPrivateHomeInventoryEntity(row.name) ? undefined : cleanInventoryLabel(row.name, 32, accessToken);
     if (name) {
       if (names.has(name)) duplicateNames.add(name);
       names.add(name);
@@ -108,34 +123,105 @@ function deviceMeasurements(
   return result;
 }
 
-export function projectHomeInventory(
+const applianceDomains = new Set<string>(["light", "climate", "cover", "fan", "humidifier", "media_player", "vacuum"]);
+const hvacActiveActions = new Set<unknown>(["cooling", "defrosting", "drying", "fan", "heating", "preheating"]);
+
+function observeActivity(domain: Domain, state: State, hvacAction: unknown): Activity {
+  switch (domain) {
+    case "climate":
+      if (state === "off") return hvacActiveActions.has(hvacAction) ? null : "idle";
+      if (hvacActiveActions.has(hvacAction)) return "working";
+      if (hvacAction === "off" || hvacAction === "idle") return "idle";
+      return null;
+    case "cover":
+      return state === "opening" || state === "closing" ? "working" : "idle";
+    case "media_player":
+      if (state === "playing") return "working";
+      return state === "off" || state === "idle" || state === "standby" || state === "paused" ? "idle" : null;
+    case "vacuum":
+      if (state === "error") return "fault";
+      if (state === "cleaning" || state === "returning") return "working";
+      return state === "off" || state === "idle" || state === "docked" || state === "paused" ? "idle" : null;
+    case "light": case "fan": case "humidifier": case "switch":
+      return state === "on" ? "working" : "idle";
+    default: return null;
+  }
+}
+
+export function observeHomeInventory(
   values: unknown[], areas: HomeAreas | undefined, temperatureUnit: TemperatureUnit | undefined, accessToken: string,
-  isRestricted: (id: string) => boolean,
-): Inventory {
-  const entities = new Map<string, HomeInventoryEntity | undefined>();
+): Map<string, Observation> {
+  const observations = new Map<string, Observation>();
+  const seen = new Set<string>();
   for (const value of values) {
     const raw = asRecord(value);
     const id = raw?.entity_id;
     if (!raw || !isHomeEntityId(id) || id.includes(accessToken)) continue;
     const domain = homeInventoryDomains.find((allowed) => id.startsWith(allowed + "."));
-    if (!domain || isRestricted(id)) continue;
+    if (!domain) continue;
     const attributes = asRecord(raw.attributes) ?? {};
-    if (entities.has(id) || isForbiddenHomeDevice(id, attributes.device_class, attributes.friendly_name)
-      || isPrivateHomeInventoryEntity(id, attributes.friendly_name)) {
-      entities.set(id, undefined);
+    if (seen.has(id) || isForbiddenHomeDevice(id, attributes.device_class, attributes.friendly_name)
+      || isPrivateHomeInventoryEntity(id, attributes.device_class, attributes.friendly_name)) {
+      seen.add(id);
+      observations.delete(id);
       continue;
     }
+    seen.add(id);
 
     const reading = domain === "sensor" ? sensorReading(raw.state, attributes.unit_of_measurement) : undefined;
     const state = raw.state === "unavailable" ? "unavailable" : reading ? "measured"
       : statesByDomain[domain].find((allowed) => allowed === raw.state) ?? "unknown";
     const available = state !== "unknown" && state !== "unavailable";
-    entities.set(id, {
-      entityId: id, domain, state, available,
-      alias: cleanInventoryLabel(attributes.friendly_name, 48, accessToken) ?? domainLabels[domain],
-      area: areas?.byEntity.get(id) ?? null,
-      measurements: reading ? [reading] : available ? deviceMeasurements(domain, state, attributes, temperatureUnit) : [],
+    observations.set(id, {
+      entity: {
+        entityId: id, domain, state, available,
+        alias: cleanInventoryLabel(attributes.friendly_name, 48, accessToken) ?? domainLabels[domain],
+        area: areas?.byEntity.get(id) ?? null,
+        measurements: reading ? [reading] : available ? deviceMeasurements(domain, state, attributes, temperatureUnit) : [],
+      },
+      activity: available ? observeActivity(domain, state, attributes.hvac_action) : null,
+      outlet: domain === "switch" && attributes.device_class === "outlet",
     });
   }
-  return { areas: areas?.names ?? [], entities: [...entities.values()].filter((entity) => entity !== undefined) };
+  return observations;
+}
+
+export function projectHomeInventory(
+  { areas, registry, excluded, observations }: HomeInventorySample, isRestricted: (id: string) => boolean, offline = false,
+): Inventory {
+  const visible = new Map([...observations].filter(([id]) => !isRestricted(id) && !excluded?.has(id)));
+  const entities = [...visible.values()].map(({ entity }) => offline ? { ...entity, available: false } : entity);
+  if (!registry) return { areas: areas?.names ?? [], entities };
+
+  const devices: HomeInventoryDevice[] = [];
+  for (const device of registry.devices) {
+    const members = device.entityIds.flatMap((id) => {
+      const observed = visible.get(id);
+      return observed ? [observed] : [];
+    });
+    if (!members.length) continue;
+    const candidates = members.filter(({ entity }) => !device.hidden.has(entity.entityId));
+    const hasAppliance = device.entityIds.some((id) => applianceDomains.has(id.split(".", 1)[0]!));
+    const primary = candidates.filter(({ entity, outlet }) => hasAppliance ? applianceDomains.has(entity.domain) : outlet);
+    // Sensors and settings alone do not establish that an appliance's primary function is online.
+    const availabilityEvidence = hasAppliance || primary.length ? primary : candidates;
+    const activities = primary.map(({ activity }) => activity);
+    const available = !offline && availabilityEvidence.some(({ entity }) => entity.available);
+    const activity = !available ? null : activities.includes("fault") ? "fault"
+      : activities.includes("working") ? "working"
+      : activities.length && activities.every((value) => value === "idle") ? "idle" : null;
+    devices.push({
+      id: device.id, alias: device.alias ?? (members.length === 1 ? members[0]!.entity.alias : "家居设备"),
+      area: device.area && areas?.names.includes(device.area) ? device.area : null,
+      entityIds: members.map(({ entity }) => entity.entityId), available, activity,
+    });
+  }
+  for (const [entityId, id] of registry.standalone) {
+    const observed = visible.get(entityId);
+    if (!observed || !(applianceDomains.has(observed.entity.domain) || observed.outlet)) continue;
+    const { alias, area, available } = observed.entity;
+    devices.push({ id, alias, area, entityIds: [entityId], available: !offline && available,
+      activity: offline ? null : observed.activity });
+  }
+  return { areas: areas?.names ?? [], entities, devices };
 }

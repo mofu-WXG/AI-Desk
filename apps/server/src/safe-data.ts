@@ -1,18 +1,20 @@
 import { cleanPublicModelToken } from "@ai-desk/agent-watcher";
 import {
   cleanHomeLabel, emptyHomeSnapshot, homeOutcomeMessages, isForbiddenHomeDevice, isHomeEntityId,
-  isHomeHvacMode, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
+  isHomeHvacMode, isHomeInventoryDeviceId, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
 } from "@ai-desk/ha-client";
 import {
   cleanDisplayText, cleanModelToken, failureReasons, homeInventoryDomains, homeInventoryMeasurements,
   homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source,
 } from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryEntity, HostMetricsSnapshot,
+  ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
+  HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
   SmartHomeDevice, SmartHomeSnapshot, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
-  VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnRecord,
+  VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
 } from "@ai-desk/shared";
+import { deskRole, safeDeskPreferences } from "./voice-preferences.js";
 
 const digest = /^[0-9a-f]{64}$/;
 const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -250,7 +252,7 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
   const areas = new Set<string>();
   for (const value of inventory.areas.slice(0, 512)) {
     const area = cleanHomeLabel(value, 48);
-    if (area) areas.add(area);
+    if (area && !isPrivateHomeInventoryEntity(value)) areas.add(area);
   }
   const entities: HomeInventoryEntity[] = [];
   const seen = new Set<string>();
@@ -272,7 +274,30 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
       state: offline || (!available && state !== "unknown") ? "unavailable" : state, measurements,
     });
   }
-  return { areas: [...areas], entities };
+  if (!Array.isArray(inventory.devices)) return { areas: [...areas], entities };
+
+  const devices: HomeInventoryDevice[] = [];
+  const online = new Set(entities.filter(({ available }) => available).map(({ entityId }) => entityId));
+  const deviceIds = new Set<string>();
+  const grouped = new Set<string>();
+  for (const device of inventory.devices.slice(0, 2048)) {
+    if (!device || !isHomeInventoryDeviceId(device.id) || deviceIds.has(device.id)
+      || isForbiddenHomeDevice(device.alias) || isPrivateHomeInventoryEntity(device.alias)
+      || !Array.isArray(device.entityIds) || device.entityIds.length > 2048) continue;
+    const entityIds = [...new Set(device.entityIds.filter((id) => seen.has(id)))];
+    if (!entityIds.length || entityIds.some((id) => grouped.has(id))) continue;
+    const available = device.available === true && entityIds.some((id) => online.has(id))
+      && device.entityIds.every((id) => seen.has(id));
+    const area = cleanHomeLabel(device.area, 48);
+    const { activity } = device;
+    deviceIds.add(device.id);
+    for (const id of entityIds) grouped.add(id);
+    devices.push({
+      id: device.id, alias: cleanHomeLabel(device.alias, 48) ?? "家居设备", area: area && areas.has(area) ? area : null,
+      entityIds, available, activity: available && (activity === "idle" || activity === "working" || activity === "fault") ? activity : null,
+    });
+  }
+  return { areas: [...areas], entities, devices };
 }
 
 export function safeHomeSnapshot(snapshot: SmartHomeSnapshot): SmartHomeSnapshot {
@@ -362,6 +387,7 @@ const voiceToolNames = new Set([
   "switch_desk_panel", "control_smart_home", "get_weather", "get_current_time",
   "remember_memory", "forget_memory", "list_memories", "set_voice_persona",
   "set_reminder", "list_reminders", "cancel_reminder", "ack_reminder",
+  "set_desk_preferences", "desk_scroll",
 ]);
 
 const voiceSensitivePatterns: readonly RegExp[] = [
@@ -412,11 +438,12 @@ const voiceReasons = new Set([
 ]);
 
 function scrubVoiceText(value: unknown, maxLength: number): string | undefined {
-  const cleaned = cleanDisplayText(value, maxLength);
+  const cleaned = cleanDisplayText(value, Infinity);
   if (!cleaned) return;
   return cleanDisplayText(
     cleaned
       .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [已脱敏]")
+      .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_]+)/gi, "[已脱敏]")
       .replace(/(?<=^|[\s"'`（(：:])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g, "[本地路径]"),
     maxLength,
   );
@@ -436,11 +463,35 @@ function safeVoiceToolCall(call: VoiceToolCallRecord): VoiceToolCallRecord[] {
   return [{ name, ok: call.ok === true, summary }];
 }
 
-function safeVoiceTurn(turn: VoiceTurnRecord): VoiceTurnRecord[] {
+function safeVoicePresentation(input: VoiceTurnPresentation | undefined): VoiceTurnPresentation | undefined {
+  const role = deskRole(input?.role);
+  if (!input || !role) return;
+  const safeText = (value: unknown, max: number) => {
+    if (typeof value === "string" && isSensitiveReminderContent(value)) return "[已脱敏]";
+    return scrubVoiceText(value, max);
+  };
+  const bubbleAnswer = safeText(input.bubbleAnswer, 64);
+  if (!bubbleAnswer) return;
+  const { detail, scrollCommand } = input;
+  const title = safeText(detail?.title, 128);
+  const rows = Array.isArray(detail?.rows) ? detail.rows.flatMap((row) => {
+    const label = safeText(row?.label, 128);
+    const value = safeText(row?.value, 512);
+    return label && value ? [{ label, value }] : [];
+  }) : [];
+  return {
+    role, bubbleAnswer,
+    ...(detail && title && rows.length ? { detail: { title, rows, sampledAt: metricTime(detail.sampledAt) } } : {}),
+    ...(scrollCommand === "pause" || scrollCommand === "resume" || scrollCommand === "back" ? { scrollCommand } : {}),
+  };
+}
+
+export function safeVoiceTurn(turn: VoiceTurnRecord): VoiceTurnRecord[] {
   if (!turn || typeof turn !== "object") return [];
   const id = typeof turn.id === "string" && homeActionId.test(turn.id) ? turn.id : undefined;
   const createdAt = metricTime(turn.createdAt);
-  const userText = scrubVoiceText(turn.userText, 300);
+  const userText = typeof turn.userText === "string" && isSensitiveReminderContent(turn.userText)
+    ? "[已脱敏]" : scrubVoiceText(turn.userText, 300);
   const replyText = scrubVoiceText(turn.replyText, 800);
   const sourceValue = voiceTriggerSources.has(turn.source) ? turn.source : undefined;
   const mode = turn.mode === "llm" || turn.mode === "local_fallback" ? turn.mode : undefined;
@@ -448,7 +499,10 @@ function safeVoiceTurn(turn: VoiceTurnRecord): VoiceTurnRecord[] {
   const latencyMs = typeof turn.latencyMs === "number" && Number.isFinite(turn.latencyMs) && turn.latencyMs >= 0
     ? Math.round(turn.latencyMs) : 0;
   const toolCalls = Array.isArray(turn.toolCalls) ? turn.toolCalls.slice(0, 12).flatMap(safeVoiceToolCall) : [];
-  return [{ id, source: sourceValue, userText, replyText, mode, toolCalls, createdAt, latencyMs }];
+  const presentation = safeVoicePresentation(turn.presentation);
+  return [{ id, source: sourceValue, userText, replyText, mode, toolCalls, createdAt, latencyMs,
+    ...(presentation && { presentation }),
+  }];
 }
 
 function safeVoiceReminderSummary(
@@ -496,6 +550,7 @@ export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
     lastUpdatedAt: metricTime(snapshot.lastUpdatedAt),
     turns: Array.isArray(snapshot.turns) ? snapshot.turns.slice(-20).flatMap(safeVoiceTurn) : [],
     ...(ttsVoice ? { ttsVoice } : {}),
+    ...(snapshot.deskPreferences ? { deskPreferences: safeDeskPreferences(snapshot.deskPreferences) } : {}),
     ...(memoryCount !== undefined ? { memoryCount } : {}),
     ...(typeof activeRemindersCount === "number" && Number.isSafeInteger(activeRemindersCount)
       && activeRemindersCount >= 0 && activeRemindersCount <= 50 ? { activeRemindersCount } : {}),

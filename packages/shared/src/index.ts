@@ -208,6 +208,15 @@ export interface HomeInventoryEntity {
   }>;
 }
 
+export interface HomeInventoryDevice {
+  id: string;
+  alias: string;
+  area: string | null;
+  entityIds: string[];
+  available: boolean;
+  activity: "idle" | "working" | "fault" | null;
+}
+
 export interface SmartHomeSnapshot {
   status: "healthy" | "degraded" | "offline" | "unconfigured";
   sampledAt: string | null;
@@ -215,7 +224,7 @@ export interface SmartHomeSnapshot {
   configuredCount: number;
   onlineCount: number;
   devices: SmartHomeDevice[];
-  inventory?: { areas: string[]; entities: HomeInventoryEntity[] };
+  inventory?: { areas: string[]; entities: HomeInventoryEntity[]; devices?: HomeInventoryDevice[] };
   reason?: string;
 }
 
@@ -280,6 +289,52 @@ export type VoiceTriggerSource = "wake_word" | "hotkey" | "console";
 export type VoiceLlmStatus = "configured" | "unconfigured" | "auth_failed" | "error";
 export type VoiceTtsVoiceId = "zh-CN-XiaoxiaoNeural" | "zh-CN-YunxiNeural";
 export type VoiceMemoryCategory = "preference" | "fact" | "note";
+
+export const deskRoles = ["resources", "work", "home", "other"] as const;
+export type DeskRole = (typeof deskRoles)[number];
+export type DeskRoleVoice = VoiceTtsVoiceId | "macos";
+
+export interface DeskRolePreferences {
+  avatar: DeskRole | "custom";
+  voice: DeskRoleVoice;
+  avatarRevision?: string;
+}
+
+export interface DeskPreferences {
+  bubbleSeconds: number;
+  detailSeconds: number;
+  scrollSecondsPerRow: number;
+  bubbleMotion: boolean;
+  roles: Record<DeskRole, DeskRolePreferences>;
+}
+
+export type DeskPreferencesPatch = Partial<Omit<DeskPreferences, "roles">> & {
+  roles?: Partial<Record<DeskRole, Partial<Pick<DeskRolePreferences, "avatar" | "voice">>>>;
+};
+
+export const defaultDeskPreferences = {
+  bubbleSeconds: 8,
+  detailSeconds: 20,
+  scrollSecondsPerRow: 2,
+  bubbleMotion: true,
+  roles: {
+    resources: { avatar: "resources", voice: "macos" },
+    work: { avatar: "work", voice: "zh-CN-YunxiNeural" },
+    home: { avatar: "home", voice: "zh-CN-XiaoxiaoNeural" },
+    other: { avatar: "other", voice: "zh-CN-XiaoxiaoNeural" },
+  },
+} as const satisfies DeskPreferences;
+
+export interface VoiceTurnPresentation {
+  role: DeskRole;
+  bubbleAnswer: string;
+  detail?: {
+    title: string;
+    rows: Array<{ label: string; value: string }>;
+    sampledAt: string | null;
+  };
+  scrollCommand?: "pause" | "resume" | "back";
+}
 
 export type VoiceReminderKind = "alarm" | "reminder";
 
@@ -377,6 +432,7 @@ export interface VoiceTurnRecord {
   toolCalls: VoiceToolCallRecord[];
   createdAt: string;
   latencyMs: number;
+  presentation?: VoiceTurnPresentation;
 }
 
 export interface DeskPanelCommandEvent {
@@ -399,6 +455,7 @@ export interface VoiceSnapshot {
   lastUpdatedAt: string | null;
   turns: VoiceTurnRecord[];
   ttsVoice?: VoiceTtsVoiceId;
+  deskPreferences?: DeskPreferences;
   memoryCount?: number;
   activeRemindersCount?: number;
   nextReminder?: VoiceReminderSummary | null;
@@ -428,6 +485,7 @@ export interface VoiceTurnResponse {
   replyText: string;
   speechText: string;
   panelCommand?: DeskPanelCommandEvent;
+  roleVoice?: DeskRoleVoice;
   reason?: string;
 }
 

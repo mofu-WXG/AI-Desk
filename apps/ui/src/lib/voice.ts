@@ -120,6 +120,10 @@ export function voiceToolLabel(name: string): string {
       return "家居状态";
     case "switch_desk_panel":
       return "切换面板";
+    case "set_desk_preferences":
+      return "调整副屏设置";
+    case "desk_scroll":
+      return "控制副屏滚动";
     case "control_smart_home":
       return "家居控制";
     case "get_weather":

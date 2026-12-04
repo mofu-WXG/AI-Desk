@@ -1,5 +1,6 @@
 import type {
   DeskPanelCommandEvent,
+  DeskPreferences,
   DeskRightPanelId,
   HostMetricsSnapshot,
   ModelUsageEntry,
@@ -10,6 +11,7 @@ import type {
 import { Cpu, Gauge, Home, Lock, LockOpen } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ConnectionStatus } from "../lib/client-state";
+import type { ActiveDeskDetail } from "../lib/desk-voice-presentation";
 import {
   formatCompactTokens,
   formatCountdown,
@@ -36,6 +38,7 @@ import {
   type PanelDeckState,
 } from "../lib/panel-deck";
 import { DeskSmartHomePanel } from "./DeskSmartHomePanel";
+import { DeskVoiceDetailPanel, type DeskDetailCommand } from "./DeskVoiceDetailPanel";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { Sparkline } from "./Sparkline";
 
@@ -54,6 +57,9 @@ export interface RightPanelDeckProps {
   panelCommand?: DeskPanelCommandEvent | null;
   nowMs: number;
   rotateIntervalMs?: number;
+  preferences: DeskPreferences;
+  detail: ActiveDeskDetail | null;
+  onDetailCommand: (turnId: string, command: DeskDetailCommand) => void;
 }
 
 function HostMetricsPanelBody({
@@ -319,6 +325,9 @@ export function RightPanelDeck({
   panelCommand,
   nowMs,
   rotateIntervalMs = DEFAULT_ROTATE_INTERVAL_MS,
+  preferences,
+  detail,
+  onDetailCommand,
 }: RightPanelDeckProps) {
   const enabledPanels = useMemo(() => getEnabledPanels(RIGHT_PANELS), []);
   const enabledPanelIds = useMemo(() => enabledPanels.map((p) => p.id), [enabledPanels]);
@@ -329,6 +338,7 @@ export function RightPanelDeck({
   const deckStateRef = useRef(deckState);
   deckStateRef.current = deckState;
   const lastAppliedCommandIdRef = useRef<string | null>(null);
+  const detailActive = detail !== null;
 
   const commitState = useCallback(
     (updater: (prev: PanelDeckState) => PanelDeckState) => {
@@ -368,7 +378,7 @@ export function RightPanelDeck({
 
   // Auto-rotation timer (resets whenever activePanelId changes manually or automatically)
   useEffect(() => {
-    if (deckState.locked || !deckState.autoRotate || enabledPanelIds.length <= 1) {
+    if (detailActive || deckState.locked || !deckState.autoRotate || enabledPanelIds.length <= 1) {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -379,6 +389,7 @@ export function RightPanelDeck({
     deckState.activePanelId,
     deckState.autoRotate,
     deckState.locked,
+    detailActive,
     enabledPanelIds,
     rotateIntervalMs,
     commitState,
@@ -386,6 +397,7 @@ export function RightPanelDeck({
 
   // Keyboard shortcuts: ArrowLeft / ArrowRight switch panel, l / L toggle lock
   useEffect(() => {
+    if (detailActive) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
@@ -413,7 +425,7 @@ export function RightPanelDeck({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNext, handlePrev, handleToggleLock]);
+  }, [detailActive, handleNext, handlePrev, handleToggleLock]);
 
   // Expose safe native bridge for AI Desk.app menu bar control
   useEffect(() => {
@@ -461,13 +473,13 @@ export function RightPanelDeck({
 
   return (
     <aside
-      aria-label={`右侧信息面板：${headerTitle}`}
-      data-active-panel={activePanelId}
+      aria-label={detail ? "右侧信息面板：查询详情" : `右侧信息面板：${headerTitle}`}
+      data-active-panel={detail ? "voice_detail" : activePanelId}
       data-locked={deckState.locked ? "true" : "false"}
       className="rounded-[1.4cqw] border border-[#3c4940] bg-[#202a24] px-[2.2cqw] py-[1.8cqw] flex flex-col justify-between min-h-0"
     >
       {/* Header + Minimal Switcher Controls */}
-      <div className="flex items-center justify-between gap-[0.8cqw] shrink-0">
+      {!detail && <div className="flex items-center justify-between gap-[0.8cqw] shrink-0">
         <div className="flex items-center gap-[0.75cqw] text-[#e4ebdf] text-[2.15cqw] font-semibold min-w-0">
           <HeaderIcon className="w-[2.15cqw] h-[2.15cqw] text-[#a4b6a9] shrink-0" />
           <span className="truncate">{headerTitle}</span>
@@ -523,19 +535,27 @@ export function RightPanelDeck({
             )}
           </button>
         </div>
-      </div>
+      </div>}
 
       {/* Panel Body */}
-      {activePanelId === "host_metrics" ? (
+      {detail ? (
+        <DeskVoiceDetailPanel
+          active={detail}
+          connected={connectionStatus === "live"}
+          preferences={preferences}
+          onCommand={onDetailCommand}
+        />
+      ) : activePanelId === "host_metrics" ? (
         <HostMetricsPanelBody metrics={metrics} cpuHistory={cpuHistory} />
       ) : activePanelId === "model_usage" ? (
         <ModelUsagePanelBody modelUsage={modelUsage} nowMs={nowMs} />
+      ) : activePanelId === "smart_home" ? (
+        <DeskSmartHomePanel
+          home={home}
+          connectionStatus={connectionStatus}
+          secondsPerRow={preferences.scrollSecondsPerRow}
+        />
       ) : null}
-      <DeskSmartHomePanel
-        home={home}
-        visible={activePanelId === "smart_home"}
-        connectionStatus={connectionStatus}
-      />
     </aside>
   );
 }
