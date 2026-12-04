@@ -133,19 +133,19 @@ enum VoiceWakeFeedback: String, Equatable {
             : [rawValue]
         let compact = String(String.UnicodeScalarView(text.unicodeScalars.filter { !ignored.contains($0) }))
         guard !compact.isEmpty else { return "" }
-        for variant in variants {
-            if variant.contains(compact) { return "" }
-            if compact.hasPrefix(variant) {
-                var remaining = variant.unicodeScalars.count
-                var offset = text.unicodeScalars.startIndex
-                while remaining > 0 {
-                    if !ignored.contains(text.unicodeScalars[offset]) { remaining -= 1 }
-                    text.unicodeScalars.formIndex(after: &offset)
-                }
-                return String(text.unicodeScalars[offset...]).trimmingCharacters(in: ignored)
-            }
+        if variants.contains(where: { $0.contains(compact) }) { return "" }
+        let retryEcho = self == .retry
+            ? compact.range(of: #"^(?:(?:嗯|好的)?请?(?:(?:重新|重复|重)说|再说)(?:一遍|一下)?)+"#, options: .regularExpression)
+            : nil
+        var remaining = retryEcho.map { compact[$0].unicodeScalars.count }
+            ?? variants.first(where: compact.hasPrefix)?.unicodeScalars.count ?? 0
+        guard remaining > 0 else { return text }
+        var offset = text.unicodeScalars.startIndex
+        while remaining > 0 {
+            if !ignored.contains(text.unicodeScalars[offset]) { remaining -= 1 }
+            text.unicodeScalars.formIndex(after: &offset)
         }
-        return text
+        return String(text.unicodeScalars[offset...]).trimmingCharacters(in: ignored)
     }
 }
 

@@ -732,13 +732,16 @@ expect(oneShotWake.listeningFeedback == nil && oneShotWake.replyAcknowledgement 
        "acknowledges a one-shot question after receiving the entire question")
 expect(VoiceWakeFeedback.ready.commandText(from: "嗯，客厅几度") == "客厅几度", "keeps speech immediately after the ready prompt")
 expect(VoiceWakeFeedback.ready.commandText(from: "嗯") == "", "never submits a bare self acknowledgement")
-for echo in ["请重", "重说", "请重新", "重新说", "请再说", "再说一遍", "说一遍"] {
+for echo in ["请重", "重说", "请重新", "重新说", "请再说", "再说一遍", "说一遍",
+             "请重说一遍", "请重新说一遍", "重复说一遍", "嗯请重说", "好的请重说", "请重说，请重说"] {
     expect(VoiceWakeFeedback.retry.commandText(from: echo).isEmpty, "rejects a partial or variant retry echo")
 }
 expect(VoiceWakeFeedback.retry.commandText(from: "请重说，客厅几度") == "客厅几度",
        "keeps a new question immediately after the retry prompt")
 expect(VoiceWakeFeedback.retry.commandText(from: "重新说，客厅几度") == "客厅几度",
        "keeps a user question even when the retry prompt is transcribed differently")
+expect(VoiceWakeFeedback.retry.commandText(from: "嗯，请重说一遍，客厅几度") == "客厅几度",
+       "keeps the question after a longer variant of the retry echo")
 expect(VoiceWakeFeedback.retry.commandText(from: "客厅几度") == "客厅几度", "preserves speech without prompt echo")
 let sampleReply = "小桌停止说话。" + String(repeating: "这是一句普通播报。", count: 18) + "小桌暂停回复说话。"
 let headEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 1, duration: 30)
