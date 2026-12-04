@@ -12,7 +12,7 @@ export const state = (entity_id, value, attributes = {}) => ({
   entity_id, state: value, attributes, last_updated: updatedAt,
 });
 
-export async function mockHa(t, directory, { entries, states, handle, unit = "°C" } = {}) {
+export async function mockHa(t, directory, { entries, states, handle, unit = "°C", areas = [], tokens = [token] } = {}) {
   const entitiesPath = join(directory, "home-entities.json");
   await writeFile(entitiesPath, JSON.stringify(entries ?? [
     entity("light.desk", "桌灯", "light"),
@@ -36,8 +36,12 @@ export async function mockHa(t, directory, { entries, states, handle, unit = "°
     for await (const chunk of request) data.push(chunk);
     const body = data.length ? JSON.parse(Buffer.concat(data)) : undefined;
     calls.push({ method, path, body, authorization });
-    if (authorization !== `Bearer ${token}`) return send({}, 401);
-    if (handle?.({ method, path, body, response, send, devices })) return;
+    if (!tokens.some((value) => authorization === `Bearer ${value}`)) return send({}, 401);
+    if (handle?.({ method, path, body, authorization, response, send, devices })) return;
+    if (method === "POST" && path === "/api/template") {
+      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      return response.end(JSON.stringify(areas));
+    }
     if (path === "/api/config") return send({ unit_system: { temperature: unit }, config_dir: "/Users/private/.ha" });
     if (path === "/api/states") return send([...devices.values()]);
     if (path.startsWith("/api/states/")) {
@@ -82,6 +86,6 @@ export async function mockHa(t, directory, { entries, states, handle, unit = "°
   return {
     baseUrl, calls, devices, entitiesPath,
     credentialProvider: { async read() { return { baseUrl, accessToken: token }; } },
-    posts: () => calls.filter(({ method }) => method === "POST"),
+    posts: () => calls.filter(({ method, path }) => method === "POST" && path.startsWith("/api/services/")),
   };
 }

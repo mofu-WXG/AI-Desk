@@ -7,6 +7,7 @@ import WebSocket from "ws";
 import { addRun, secretPath } from "../adapters/agent-watcher/test/fixture.mjs";
 import { entity, mockHa, state } from "../adapters/ha-client/test/mock-ha.mjs";
 import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
+import { matchHomeInventoryQuestion, queryHomeInventory, summarizeHomeInventory } from "../dist/voice-home.js";
 import {
   isLoopbackLlmUrl,
   validateVoiceLlmApiKey,
@@ -378,7 +379,7 @@ test("voice control_smart_home enforces server L4 hard block and executes allowe
     method: "POST",
     url: "/api/v1/voice/turn",
     headers: { authorization: `Bearer ${bridgeToken}` },
-    payload: { text: "把前门门锁打开", source: "wake_word" },
+    payload: { text: "客厅门锁打开看看状态", source: "wake_word" },
   });
   equal(l4Turn.statusCode, 200);
   equal(observedToolOutputs[0].ok, false);
@@ -391,7 +392,7 @@ test("voice control_smart_home enforces server L4 hard block and executes allowe
     method: "POST",
     url: "/api/v1/voice/turn",
     headers: { authorization: `Bearer ${bridgeToken}` },
-    payload: { text: "打开书桌灯", source: "wake_word" },
+    payload: { text: "书桌灯打开看看状态", source: "wake_word" },
   });
   equal(l1Turn.statusCode, 200);
   equal(observedToolOutputs[1].ok, true);
@@ -404,6 +405,137 @@ test("voice control_smart_home enforces server L4 hard block and executes allowe
   equal(homeAudit.length, 2);
   match(homeAudit[0].summary, /已拦截/);
   match(homeAudit[1].summary, /状态已确认/);
+});
+
+test("voice answers area and sensor questions from the sanitized read-only inventory", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  const when = dateAt(Date.now());
+  const temperature = {
+    entityId: "sensor.living_room_temperature", alias: "客厅温度计", area: "客厅", domain: "sensor",
+    available: true, state: "measured", measurements: [{ kind: "reading", value: 23.25, unit: "°C" }],
+    credentials: fakeLlmApiKey,
+  };
+  const snapshot = {
+    status: "healthy", lastOkAt: when, sampledAt: when, devices: [], configuredCount: 0, onlineCount: 0,
+    inventory: { areas: ["客厅", "厨房"], entities: [temperature, {
+      ...temperature, entityId: "sensor.gas", alias: "燃气探头", area: "厨房",
+    }] },
+  };
+  let emit;
+  const app = await fixture.start({
+    homeProvider: {
+      start() {}, stop() {}, getSnapshot: () => snapshot, onUpdate(listener) { emit = listener; return () => {}; },
+      executeAction() { throw new Error("read-only question cannot control a device"); },
+    },
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: { async read() { return { apiKey: fakeLlmApiKey, baseUrl: fakeLlmBaseUrl, model: "deepseek-chat" }; } },
+    voiceFetch: async () => { throw new Error("known home inventory queries are answered locally"); },
+  });
+  const home = await json(app, "/api/v1/home");
+  equal(home.devices.length, 0);
+  deepEqual(home.inventory.areas, ["客厅", "厨房"]);
+  const { credentials: _credentials, ...publicTemperature } = temperature;
+  deepEqual(home.inventory.entities, [publicTemperature]);
+  const query = async (text) => (await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers: { authorization: `Bearer ${bridgeToken}` },
+    payload: { text, source: "wake_word" },
+  })).json();
+  const response = await query("客厅温度多少");
+  equal(response.ok, true);
+  match(response.replyText, /客厅温度计读数23\.25°C/);
+  match((await query("厨房有哪些设备")).replyText, /没有匹配/);
+  match((await query("家里有哪些区域")).replyText, /2 个区域，客厅、厨房/);
+
+  emit({ ...snapshot, status: "offline", reason: "ha_unreachable" });
+  const offline = await json(app, "/api/v1/home");
+  equal(offline.inventory.entities[0].available, false);
+  deepEqual(offline.inventory.entities[0].measurements, []);
+  const stale = await query("客厅温度多少");
+  match(stale.replyText, /离线/);
+  ok(!stale.replyText.includes("23.25"));
+
+  emit({ ...snapshot, status: "offline", reason: "ha_unreachable", inventory: undefined });
+  match((await query("家里有哪些区域")).replyText, /离线/);
+  emit({ ...snapshot, status: "degraded", reason: "ha_auth_failed" });
+  const authFailed = await query("家里有哪些区域");
+  match(authFailed.replyText, /连接异常/);
+  ok(!authFailed.replyText.includes("客厅"));
+});
+
+test("local home shortcuts accept exact status questions and preserve other intents", () => {
+  const inventory = {
+    areas: ["客厅", "卧室", "书房"],
+    entities: [
+      { entityId: "sensor.living_temperature", alias: "温度", area: "客厅", domain: "sensor", measurements: [] },
+      { entityId: "climate.bedroom", alias: "卧室空调", area: "卧室", domain: "climate", measurements: [
+        { kind: "temperature", value: 25, unit: "°C" },
+      ] },
+      { entityId: "sensor.living_meter", alias: "客厅温度计", area: null, domain: "sensor", measurements: [] },
+      { entityId: "sensor.cpu", alias: "CPU", area: "书房", domain: "sensor", measurements: [] },
+    ],
+  };
+  for (const text of [
+    "所有开着的灯都关掉", "客厅开着的灯关掉", "书房关着的窗帘打开", "客厅空调调低几度",
+    "客厅灯打开看看状态", "客厅灯关了，顺便看下状态", "我想打开客厅灯，看看现在状态", "客厅门锁打开看看状态",
+    "把开着的灯关了", "把关着的窗帘拉开", "把客厅空调关了，现在室内多少度", "客厅空调改成制热，看看几度",
+    "帮我开一下客厅灯看看状态", "上海有哪些区域今天下雨", "这个酒店有几个房间", "上海今天温度多少", "现在CPU多少",
+    "锁定智能家居面板，看看在线设备", "半小时后提醒我看看客厅温度多少",
+  ]) equal(matchHomeInventoryQuestion(text, inventory), undefined, text);
+  const bedroom = matchHomeInventoryQuestion("卧室温度多少", inventory);
+  deepEqual(bedroom, { area: "卧室", reading: "temperature" });
+  equal(queryHomeInventory(inventory, bedroom).results[0].alias, "卧室空调");
+  const unassigned = matchHomeInventoryQuestion("客厅温度计多少", inventory);
+  deepEqual(unassigned, { name: "客厅温度计", exactName: true });
+  equal(queryHomeInventory(inventory, unassigned).results[0].area, null);
+  deepEqual(matchHomeInventoryQuestion("客厅灯开了吗？", inventory), { area: "客厅", domain: "light" });
+  deepEqual(matchHomeInventoryQuestion("客厅有哪些设备在线？", inventory), { area: "客厅", availability: "available" });
+  const areaInventory = {
+    areas: ["客厅", "另一处 客厅"],
+    entities: [
+      { ...inventory.entities[0], available: false },
+      { ...inventory.entities[0], entityId: "light.living", alias: "客厅主灯", domain: "light", available: true, state: "off",
+        measurements: [{ kind: "brightness", value: 0, unit: "%" }] },
+      { ...inventory.entities[0], entityId: "media_player.living", alias: "客厅", domain: "media_player", available: true },
+      { ...inventory.entities[0], entityId: "binary_sensor.living_contact", alias: "窗户传感器", domain: "binary_sensor", available: true },
+      { ...inventory.entities[0], entityId: "light.other_living", alias: "另一处主灯", domain: "light", area: "另一处 客厅", available: true },
+    ],
+  };
+  const online = queryHomeInventory(areaInventory, matchHomeInventoryQuestion("客厅有哪些设备在线？", areaInventory));
+  equal(online.total, 3);
+  equal(online.results[0].alias, "客厅主灯");
+  ok(!summarizeHomeInventory(online).includes("亮度0%"));
+  for (const question of ["客厅有哪些传感器", "客厅传感器有哪些", "客厅有哪些在线传感器"]) {
+    const parameters = matchHomeInventoryQuestion(question, areaInventory);
+    equal(parameters.area, "客厅");
+    equal(parameters.domain, "sensors");
+    const sensors = queryHomeInventory(areaInventory, parameters);
+    deepEqual(sensors.results.map(({ domain }) => domain), question.includes("在线") ? ["binary_sensor"] : ["sensor", "binary_sensor"]);
+  }
+  deepEqual(matchHomeInventoryQuestion("客厅几度", areaInventory), { area: "客厅", reading: "temperature" });
+  deepEqual(matchHomeInventoryQuestion("客厅多少瓦", areaInventory), { area: "客厅", reading: "power" });
+
+  const withFallbackNames = { ...areaInventory, entities: [
+    ...areaInventory.entities,
+    { ...inventory.entities[0], entityId: "sensor.fallback", alias: "传感器", available: false },
+    { ...inventory.entities[0], entityId: "sensor.window_temperature", alias: "窗边温度计", available: true },
+    { ...inventory.entities[0], entityId: "light.fallback", domain: "light", alias: "灯光", available: false },
+    { ...inventory.entities[0], entityId: "light.other_named", domain: "light", alias: "客厅主灯", available: false },
+  ] };
+  for (const question of ["客厅传感器有哪些在线", "传感器有哪些在线"]) {
+    const filters = matchHomeInventoryQuestion(question, withFallbackNames);
+    equal(filters.domain, "sensors");
+    equal(filters.availability, "available");
+    deepEqual(queryHomeInventory(withFallbackNames, filters).results.map(({ alias }) => alias), ["窗户传感器", "窗边温度计"]);
+  }
+  deepEqual(matchHomeInventoryQuestion("客厅传感器有哪些", withFallbackNames), { area: "客厅", domain: "sensors" });
+  for (const question of ["客厅灯光有哪些在线", "客厅主灯有哪些在线"]) {
+    const filters = matchHomeInventoryQuestion(question, withFallbackNames);
+    equal(queryHomeInventory(withFallbackNames, filters).total, 1);
+    equal(queryHomeInventory(withFallbackNames, filters).results[0].alias, "客厅主灯");
+  }
 });
 
 test("unconfigured local fallback handles desk status, host metrics, model usage, panel switching, time, and honest chat; health satisfies self-check without degrading overall", async (t) => {

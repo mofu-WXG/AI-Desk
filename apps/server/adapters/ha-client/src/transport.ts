@@ -12,7 +12,9 @@ export interface HomeConnection {
   accessToken: string;
 }
 
-const maxResponseBytes = 4 * 1024 * 1024;
+const maxJsonResponseBytes = 4 * 1024 * 1024;
+const maxAreaResponseBytes = 256 * 1024;
+const areaTemplate = "{% set ns = namespace(result=[]) %}{% for a in areas() %}{% set ns.result = ns.result + [{'name': area_name(a), 'entities': area_entities(a)}] %}{% endfor %}{{ ns.result | to_json }}";
 
 export class HomeAssistantTransport {
   readonly #agent = new Agent({
@@ -34,9 +36,20 @@ export class HomeAssistantTransport {
     void this.#agent.destroy();
   }
 
-  async request(
+  request(
     connection: HomeConnection, path: string, timeoutMs: number, lifecycle: AbortSignal,
     data?: Record<string, string | number>,
+  ): Promise<Result> {
+    return this.#request(connection, path, timeoutMs, lifecycle, data);
+  }
+
+  readAreas(connection: HomeConnection, timeoutMs: number, lifecycle: AbortSignal): Promise<Result> {
+    return this.#request(connection, "/api/template", timeoutMs, lifecycle, { template: areaTemplate }, maxAreaResponseBytes);
+  }
+
+  async #request(
+    connection: HomeConnection, path: string, timeoutMs: number, lifecycle: AbortSignal,
+    data?: Record<string, string | number>, maxResponseBytes = data ? 0 : maxJsonResponseBytes,
   ): Promise<Result> {
     const { baseUrl, accessToken } = connection;
     const url = baseUrl.origin + baseUrl.pathname.replace(/\/+$/, "") + path;
@@ -49,7 +62,7 @@ export class HomeAssistantTransport {
         signal: AbortSignal.any([lifecycle, AbortSignal.timeout(timeoutMs)]),
         dispatcher: this.#agent,
       });
-      if (!response.ok || data) {
+      if (!response.ok || maxResponseBytes === 0) {
         void response.body?.cancel().catch(() => undefined);
         if (response.ok) return { ok: true };
         const reason = response.status === 401 || response.status === 403 ? "ha_auth_failed" : "ha_request_failed";
@@ -71,7 +84,8 @@ export class HomeAssistantTransport {
         chunks.push(value);
       }
       try {
-        return { ok: true, value: JSON.parse(Buffer.concat(chunks, size).toString("utf8")) as unknown };
+        const body = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
+        return { ok: true, value: JSON.parse(body) as unknown };
       } catch {
         return { ok: false, reason: "ha_invalid_response" };
       }

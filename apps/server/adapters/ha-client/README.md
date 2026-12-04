@@ -1,6 +1,6 @@
 # `@ai-desk/ha-client` · Home Assistant 接入指引（V1.0 Phase A）
 
-本适配器为 AI Desk 提供 **只读状态轮询 + L1/L2 受控动作 + 三阶段回读审计 + L4 硬红线防护**。未配置凭据或白名单时，服务保持诚实的 `unconfigured` 状态，不影响核心研发副屏与通知链路。
+本适配器为 AI Desk 提供 **全屋只读目录、L1/L2 受控动作、三阶段回读审计和 L4 硬红线防护**。未配置凭据时，适配器处于 `unconfigured`，核心研发副屏与通知链路可继续运行。
 
 ## 1. 安全边界（不可绕过）
 
@@ -26,7 +26,15 @@ printf '%s' "$HA_LONG_LIVED_TOKEN" | pnpm --filter @ai-desk/server ha:keychain -
 pnpm --filter @ai-desk/server ha:keychain -- --delete
 ```
 
-## 3. 配置本机设备白名单（`~/.ai-desk/home-entities.json`）
+## 3. 全屋只读目录（H02-01）
+
+配置有效凭据后，适配器通过 `/api/states` 自动发现 §8.2 允许的实体。缺少控制白名单或白名单无效时，目录仍可读取。`devices`、`configuredCount` 和 `onlineCount` 继续只统计经过控制白名单及 L4 策略筛选的设备。
+
+区域归属来自 HA 内设置的区域和成员关系。适配器通过固定的 `/api/template` 请求读入最多 256 KiB，按地址和凭据缓存成功映射 30 秒，失败后最早 5 秒重试。无法读取、名称无法安全展示或成员归属有歧义时，实体以 `area: null` 发布。HA 状态读取失败时保留当前连接的上次观测，并将实体标为不可用。地址或凭据变更会清除上次观测和区域缓存。
+
+目录仅展示清洗后的设备名、区域、枚举状态及允许的数值。HA 未提供单位的有限数值按无单位显示，提供单位时只展示白名单单位的读数。温控温度沿用 `/api/config` 报告的单位。设备名无法安全展示时采用设备类型名称。
+
+## 4. 配置本机设备白名单（`~/.ai-desk/home-entities.json`）
 
 新建非符号链接文件 `~/.ai-desk/home-entities.json`（权限建议 `0600`，上限 128 KiB），仅声明允许的 `light`（L1）、`climate`（L2）、`cover`（L2）实体：
 

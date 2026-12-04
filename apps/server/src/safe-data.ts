@@ -1,11 +1,14 @@
 import { cleanPublicModelToken } from "@ai-desk/agent-watcher";
 import {
   cleanHomeLabel, emptyHomeSnapshot, homeOutcomeMessages, isForbiddenHomeDevice, isHomeEntityId,
-  isHomeHvacMode, newHomeActionResponse, safeHomeState,
+  isHomeHvacMode, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
 } from "@ai-desk/ha-client";
-import { cleanDisplayText, cleanModelToken, failureReasons, resolveModelBrand, safeSummary, source } from "@ai-desk/shared";
+import {
+  cleanDisplayText, cleanModelToken, failureReasons, homeInventoryDomains, homeInventoryMeasurements,
+  homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source,
+} from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HostMetricsSnapshot,
+  ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryEntity, HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
   SmartHomeDevice, SmartHomeSnapshot, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
   VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnRecord,
@@ -242,6 +245,36 @@ function safeHomeDevice(device: SmartHomeDevice): SmartHomeDevice | undefined {
   }
 }
 
+function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: boolean): SmartHomeSnapshot["inventory"] {
+  if (!inventory || !Array.isArray(inventory.areas) || !Array.isArray(inventory.entities)) return;
+  const areas = new Set<string>();
+  for (const value of inventory.areas.slice(0, 512)) {
+    const area = cleanHomeLabel(value, 48);
+    if (area) areas.add(area);
+  }
+  const entities: HomeInventoryEntity[] = [];
+  const seen = new Set<string>();
+  for (const entity of inventory.entities.slice(0, 2048)) {
+    if (!entity || !isHomeEntityId(entity.entityId) || !homeInventoryDomains.includes(entity.domain)
+      || !entity.entityId.startsWith(`${entity.domain}.`) || seen.has(entity.entityId)
+      || isForbiddenHomeDevice(entity.entityId, entity.alias) || isPrivateHomeInventoryEntity(entity.entityId, entity.alias)) continue;
+    const state = homeInventoryStates.includes(entity.state) ? entity.state : "unknown";
+    const available = !offline && entity.available === true && state !== "unavailable" && state !== "unknown";
+    const measurements = Array.isArray(entity.measurements) && available
+      ? entity.measurements.slice(0, 10).flatMap((item) => item && homeInventoryMeasurements.includes(item.kind)
+        && homeInventoryUnits.includes(item.unit) && Number.isFinite(item.value)
+        ? [{ kind: item.kind, value: item.value, unit: item.unit }] : []) : [];
+    const area = cleanHomeLabel(entity.area, 48);
+    seen.add(entity.entityId);
+    entities.push({
+      entityId: entity.entityId, domain: entity.domain, alias: cleanHomeLabel(entity.alias, 48) ?? "家居设备",
+      area: area && areas.has(area) ? area : null, available,
+      state: offline || (!available && state !== "unknown") ? "unavailable" : state, measurements,
+    });
+  }
+  return { areas: [...areas], entities };
+}
+
 export function safeHomeSnapshot(snapshot: SmartHomeSnapshot): SmartHomeSnapshot {
   const { status } = snapshot;
   if (status !== "healthy" && status !== "degraded" && status !== "offline") return emptyHomeSnapshot;
@@ -252,10 +285,12 @@ export function safeHomeSnapshot(snapshot: SmartHomeSnapshot): SmartHomeSnapshot
       return status === "offline" ? [{ ...safe, available: false }] : [safe];
     }) : [];
   const reason = safeHomeReason(snapshot.reason);
+  const inventory = safeHomeInventory(snapshot.inventory, status === "offline");
   return {
     status, sampledAt: metricTime(snapshot.sampledAt), lastOkAt: metricTime(snapshot.lastOkAt), devices,
     configuredCount: devices.length, onlineCount: devices.filter(({ available }) => available).length,
     ...(reason && { reason }),
+    ...(inventory && { inventory }),
   };
 }
 

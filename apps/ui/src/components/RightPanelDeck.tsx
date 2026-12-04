@@ -9,13 +9,13 @@ import type {
 } from "@ai-desk/shared";
 import { Cpu, Gauge, Home, Lock, LockOpen } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ConnectionStatus } from "../lib/client-state";
 import {
   formatCompactTokens,
   formatCountdown,
   formatGiB,
   formatPercent,
   formatQuotaWindowLabel,
-  formatTimeWithSeconds,
   isQuotaWindowExpired,
   modelUsageCoverageLabel,
 } from "../lib/format";
@@ -35,13 +35,7 @@ import {
   type AiDeskPanelControlBridge,
   type PanelDeckState,
 } from "../lib/panel-deck";
-import {
-  formatHomeDeviceReading,
-  homeStatusLabel,
-  isDeviceUnconfirmed,
-  sortHomeDevicesForDesk,
-} from "../lib/smart-home";
-import { HomeDeviceIcon } from "./HomeDeviceIcon";
+import { DeskSmartHomePanel } from "./DeskSmartHomePanel";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { Sparkline } from "./Sparkline";
 
@@ -56,6 +50,7 @@ export interface RightPanelDeckProps {
   cpuHistory: readonly number[];
   modelUsage?: ModelUsageSnapshot;
   home?: SmartHomeSnapshot;
+  connectionStatus: ConnectionStatus;
   panelCommand?: DeskPanelCommandEvent | null;
   nowMs: number;
   rotateIntervalMs?: number;
@@ -315,171 +310,12 @@ function ModelUsagePanelBody({
   );
 }
 
-function SmartHomePanelBody({ home }: { home?: SmartHomeSnapshot }) {
-  const status = home?.status ?? "unconfigured";
-  const statusBadgeStyle =
-    status === "healthy"
-      ? {
-          pill: "border-[#4b6852] bg-[#243227] text-[#c7ee99]",
-          dot: "bg-[#c7ee99]",
-        }
-      : status === "degraded"
-        ? {
-            pill: "border-[#7c5838] bg-[#3b2e24] text-[#ffc18a]",
-            dot: "bg-[#ffc18a]",
-          }
-        : status === "offline"
-          ? {
-              pill: "border-[#8a4d3b] bg-[#3b2620] text-[#ffb694]",
-              dot: "bg-[#ff9c70]",
-            }
-          : {
-              pill: "border-[#415146] bg-[#1a231e] text-[#b4c4b7]",
-              dot: "bg-[#7f9486]",
-            };
-
-  const sortedDevices = useMemo(
-    () => (home?.devices ? sortHomeDevicesForDesk(home.devices) : []),
-    [home?.devices],
-  );
-  const visibleDevices = sortedDevices.slice(0, 4);
-  const overflowCount = Math.max(0, sortedDevices.length - visibleDevices.length);
-  const isUnconfigured = !home || status === "unconfigured";
-
-  return (
-    <div className="flex flex-col flex-1 min-h-0 overflow-hidden pt-[0.8cqw] gap-[0.65cqw]">
-      {/* Top Status Strip */}
-      <div className="flex items-center justify-between gap-[0.6cqw] shrink-0">
-        <span
-          className={`inline-flex items-center gap-[0.45cqw] rounded-[0.48cqw] border px-[0.6cqw] py-[0.16cqw] text-[1.25cqw] font-medium shrink-0 ${statusBadgeStyle.pill}`}
-        >
-          <i className={`inline-block w-[0.55cqw] h-[0.55cqw] rounded-full ${statusBadgeStyle.dot}`} />
-          <span>{homeStatusLabel(status)}</span>
-        </span>
-
-        <div className="flex items-center gap-[0.75cqw] font-mono-tabular text-[1.25cqw] text-[#9eb0a2] min-w-0 truncate">
-          {!isUnconfigured && (
-            <span className="text-[#d4dfd3] shrink-0">
-              在线 {home.onlineCount}/{home.configuredCount}
-            </span>
-          )}
-          <span className="truncate">
-            {home?.sampledAt ? formatTimeWithSeconds(home.sampledAt) : "—"}
-          </span>
-        </div>
-      </div>
-
-      {/* Body: Honest Unconfigured / Empty State or Compact Device Cards */}
-      {isUnconfigured ? (
-        <div className="flex flex-col items-center justify-center flex-1 min-h-0 rounded-[0.95cqw] border border-[#324036] bg-[#1a231e] px-[1.4cqw] py-[1.6cqw] text-center gap-[0.7cqw]">
-          <Home className="w-[2.9cqw] h-[2.9cqw] text-[#6d8274] shrink-0" />
-          <p className="text-[1.75cqw] font-semibold text-[#dfe8dd] leading-snug">
-            未接入 Home Assistant · 待部署
-          </p>
-          <p className="text-[1.3cqw] text-[#93a799] leading-relaxed">
-            待本机完成 Keychain 凭据与白名单配置后自动显示
-          </p>
-        </div>
-      ) : visibleDevices.length === 0 ? (
-        <div className="flex flex-col items-center justify-center flex-1 min-h-0 rounded-[0.95cqw] border border-[#324036] bg-[#1a231e] px-[1.4cqw] py-[1.6cqw] text-center gap-[0.7cqw]">
-          <Home className="w-[2.9cqw] h-[2.9cqw] text-[#6d8274] shrink-0" />
-          <p className="text-[1.75cqw] font-semibold text-[#dfe8dd] leading-snug">
-            {status === "offline" ? "Home Assistant 已离线" : "暂无白名单设备"}
-          </p>
-          <p className="text-[1.3cqw] text-[#93a799] leading-relaxed">
-            {status === "offline"
-              ? "保留状态监控，恢复连接后自动同步"
-              : "待本机完成 Keychain 凭据与白名单配置后自动显示"}
-          </p>
-        </div>
-      ) : (
-        <div className="flex flex-col flex-1 min-h-0 justify-between gap-[0.5cqw] overflow-hidden">
-          <div className="flex flex-col gap-[0.5cqw] min-h-0 overflow-hidden">
-            {visibleDevices.map((device) => {
-              const reading = formatHomeDeviceReading(device);
-              const unconfirmed = isDeviceUnconfirmed(device);
-
-              return (
-                <div
-                  key={device.entityId}
-                  className={`rounded-[0.8cqw] border px-[0.95cqw] py-[0.52cqw] flex flex-col gap-[0.22cqw] min-w-0 shrink-0 ${
-                    reading.unavailable
-                      ? "border-[#634836] bg-[#261f1a]"
-                      : reading.active
-                        ? "border-[#435b49] bg-[#1b2720]"
-                        : "border-[#324036] bg-[#1a231e]"
-                  }`}
-                >
-                  {/* Row 1: Category SVG + Room · Alias + L1/L2 badge */}
-                  <div className="flex items-center justify-between gap-[0.6cqw] min-w-0 leading-tight">
-                    <div className="flex items-center gap-[0.5cqw] min-w-0">
-                      <HomeDeviceIcon
-                        category={device.category}
-                        className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${
-                          reading.unavailable
-                            ? "text-[#e5a97b]"
-                            : reading.active
-                              ? "text-[#c7ee99]"
-                              : "text-[#8ea395]"
-                        }`}
-                      />
-                      <span className="text-[1.42cqw] font-medium text-[#e4ebdf] truncate">
-                        {device.room} · {device.alias}
-                      </span>
-                    </div>
-
-                    <span
-                      className={`shrink-0 rounded-[0.38cqw] border px-[0.42cqw] py-[0.06cqw] font-mono-tabular text-[1.08cqw] font-semibold leading-tight ${
-                        device.permissionLevel === "L1"
-                          ? "border-[#3f5947] bg-[#213026] text-[#b7e29a]"
-                          : "border-[#435660] bg-[#212c32] text-[#b2d8e4]"
-                      }`}
-                    >
-                      {device.permissionLevel}
-                    </span>
-                  </div>
-
-                  {/* Row 2: Live Primary Reading + Unconfirmed IR badge */}
-                  <div className="flex items-center justify-between gap-[0.6cqw] min-w-0 leading-tight">
-                    <span
-                      className={`font-mono-tabular text-[1.48cqw] font-semibold truncate ${
-                        reading.unavailable
-                          ? "text-[#ffc18a]"
-                          : reading.active
-                            ? "text-[#f2f7ee]"
-                            : "text-[#a4b6a9]"
-                      }`}
-                    >
-                      {reading.primary}
-                    </span>
-
-                    {unconfirmed && (
-                      <span className="shrink-0 rounded-[0.38cqw] border border-[#6e5237] bg-[#30251c] px-[0.45cqw] py-[0.06cqw] text-[1.05cqw] font-medium text-[#f5c08b] leading-tight">
-                        单向未确认
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {overflowCount > 0 && (
-            <div className="shrink-0 text-right text-[1.18cqw] text-[#95a99b] font-mono-tabular truncate pt-[0.1cqw]">
-              +{overflowCount} 台设备（前往 /console 控制）
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function RightPanelDeck({
   metrics,
   cpuHistory,
   modelUsage,
   home,
+  connectionStatus,
   panelCommand,
   nowMs,
   rotateIntervalMs = DEFAULT_ROTATE_INTERVAL_MS,
@@ -694,9 +530,12 @@ export function RightPanelDeck({
         <HostMetricsPanelBody metrics={metrics} cpuHistory={cpuHistory} />
       ) : activePanelId === "model_usage" ? (
         <ModelUsagePanelBody modelUsage={modelUsage} nowMs={nowMs} />
-      ) : (
-        <SmartHomePanelBody home={home} />
-      )}
+      ) : null}
+      <DeskSmartHomePanel
+        home={home}
+        visible={activePanelId === "smart_home"}
+        connectionStatus={connectionStatus}
+      />
     </aside>
   );
 }

@@ -52,7 +52,7 @@ export function parseHomeActionRequest(input: unknown): HomeActionRequest | unde
   }
 }
 
-function normalizeL4Text(raw: string): string {
+export function normalizeHomeDeviceText(raw: string): string {
   return raw
     .normalize("NFKC")
     .replace(/[\p{Cc}\p{Cf}]/gu, "")
@@ -63,7 +63,7 @@ export function isForbiddenHomeDevice(entityId: unknown, ...names: unknown[]): b
   if (typeof entityId === "string" && forbiddenDomains.test(entityId.trim())) return true;
   return [entityId, ...names].some((name) => {
     if (typeof name !== "string") return false;
-    const normalized = normalizeL4Text(name);
+    const normalized = normalizeHomeDeviceText(name);
     if (forbiddenAsciiKeywords.test(normalized)) return true;
     const compact = normalized.replace(/[\s_-]+/g, "");
     return forbiddenCjkKeywords.test(compact);

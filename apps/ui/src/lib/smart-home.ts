@@ -2,6 +2,7 @@ import type {
   HomeActionOutcome,
   HomeDeviceCapabilities,
   HomeDeviceCategory,
+  HomeInventoryEntity,
   HomeReadbackMode,
   SmartHomeDevice,
   SmartHomeSnapshot,
@@ -265,4 +266,136 @@ export function sortHomeDevicesForDesk(devices: readonly SmartHomeDevice[]): Sma
     if (aliasCmp !== 0) return aliasCmp;
     return a.entityId.localeCompare(b.entityId);
   });
+}
+
+const INVENTORY_STATE_LABELS: Record<HomeInventoryEntity["state"], string> = {
+  on: "开",
+  off: "关",
+  open: "已开",
+  opening: "开启中",
+  closed: "已关",
+  closing: "关闭中",
+  heat: "制热",
+  cool: "制冷",
+  heat_cool: "自动",
+  auto: "自动",
+  dry: "除湿",
+  fan_only: "送风",
+  idle: "空闲",
+  playing: "播放中",
+  paused: "已暂停",
+  standby: "待机",
+  buffering: "缓冲中",
+  cleaning: "清扫中",
+  docked: "已归位",
+  returning: "返回中",
+  error: "故障",
+  measured: "读数未知",
+  unknown: "状态未知",
+  unavailable: "不可用",
+};
+
+type MeasurementKind = HomeInventoryEntity["measurements"][number]["kind"];
+
+const PRIMARY_MEASUREMENTS: Partial<Record<HomeInventoryEntity["domain"], MeasurementKind>> = {
+  light: "brightness",
+  climate: "temperature",
+  cover: "position",
+  switch: "power",
+  fan: "speed",
+  humidifier: "humidity",
+  media_player: "volume",
+  vacuum: "battery",
+};
+
+const MEASUREMENT_LABELS: Record<MeasurementKind, string> = {
+  reading: "",
+  brightness: "亮度",
+  temperature: "室温",
+  target_temperature: "目标",
+  position: "开度",
+  humidity: "湿度",
+  battery: "电量",
+  power: "功率",
+  volume: "音量",
+  speed: "速度",
+};
+
+const measurementNumber = new Intl.NumberFormat("zh-CN", {
+  maximumSignificantDigits: 5,
+  useGrouping: false,
+});
+
+function formatInventoryReading(entity: HomeInventoryEntity): string {
+  const measurements = entity.measurements.filter(
+    ({ kind }) => !(entity.domain === "light" && entity.state === "off" && kind === "brightness"),
+  );
+  const preferredKind = PRIMARY_MEASUREMENTS[entity.domain];
+  const measurement = measurements.find(({ kind }) => kind === "reading")
+    ?? measurements.find(({ kind }) => kind === preferredKind)
+    ?? measurements[0];
+  const state = INVENTORY_STATE_LABELS[entity.state];
+  if (!measurement) return state;
+
+  const { kind, value, unit } = measurement;
+  const magnitude = Math.abs(value);
+  const number = magnitude >= 1e7 || (magnitude > 0 && magnitude < 0.001)
+    ? value.toExponential(2)
+    : measurementNumber.format(value);
+  const separator = unit && unit !== "%" && !unit.startsWith("°") ? " " : "";
+  const reading = `${number}${separator}${unit}`;
+  if (entity.state === "measured") return reading;
+
+  const label = kind !== preferredKind || entity.domain === "climate" ? MEASUREMENT_LABELS[kind] : "";
+  return `${state} · ${label ? `${label} ` : ""}${reading}`;
+}
+
+interface DeskHomeEntity {
+  entityId: string;
+  alias: string;
+  area: string | null;
+  reading: string;
+}
+
+export function getDeskHomeDirectory(home?: SmartHomeSnapshot): {
+  entities: DeskHomeEntity[];
+  totalCount: number;
+} {
+  if (!home || home.status === "unconfigured") return { entities: [], totalCount: 0 };
+
+  const inventory = home.inventory?.entities;
+  const totalCount = inventory?.length ?? home.devices.length;
+  if (home.status === "offline") return { entities: [], totalCount };
+
+  if (!inventory) {
+    const devices = sortHomeDevicesForDesk(home.devices.filter((device) => !isDeviceUnavailable(device)));
+    return {
+      totalCount,
+      entities: devices.map((device) => {
+        const { primary } = formatHomeDeviceReading(device);
+        return {
+          entityId: device.entityId,
+          alias: device.alias,
+          area: device.room || null,
+          reading: isDeviceUnconfirmed(device) ? `${primary} · 未确认` : primary,
+        };
+      }),
+    };
+  }
+
+  const entities = inventory
+    .filter((entity) => !isDeviceUnavailable(entity))
+    .sort((a, b) =>
+      Number(a.area === null) - Number(b.area === null) ||
+      (a.area ?? "").localeCompare(b.area ?? "", "zh-CN") ||
+      a.alias.localeCompare(b.alias, "zh-CN") ||
+      a.entityId.localeCompare(b.entityId),
+    )
+    .map((entity) => ({
+      entityId: entity.entityId,
+      alias: entity.alias,
+      area: entity.area,
+      reading: formatInventoryReading(entity),
+    }));
+  return { entities, totalCount };
 }

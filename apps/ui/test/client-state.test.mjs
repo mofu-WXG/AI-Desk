@@ -77,6 +77,7 @@ import {
   clampPercent,
   formatHomeDeviceReading,
   getClimateTempBounds,
+  getDeskHomeDirectory,
   homeActionOutcomeLabel,
   homeStatusLabel,
   isDeviceUnconfirmed,
@@ -778,6 +779,112 @@ function makeHomeSnapshot(overrides = {}) {
     ...overrides,
   };
 }
+
+const inventorySensor = {
+  entityId: "sensor.study_temperature",
+  alias: "温度",
+  area: "书房",
+  domain: "sensor",
+  available: true,
+  state: "measured",
+  measurements: [{ kind: "reading", value: 23.4, unit: "°C" }],
+};
+
+test("desk HTTP and WebSocket accept optional home inventory and reject malformed entities and measurements", async (t) => {
+  const inventory = { areas: ["书房"], entities: [inventorySensor] };
+  const home = makeHomeSnapshot({ inventory });
+  const socketHome = (value) => parseStreamMessage(JSON.stringify({ kind: "home", home: value }));
+  assert.deepEqual(socketHome(home), { kind: "home", home });
+  assert.ok(socketHome(makeHomeSnapshot()));
+
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json(makeSnapshot({ home })));
+  assert.deepEqual((await fetchDesk()).home, home);
+
+  const measurement = inventorySensor.measurements[0];
+  for (const invalidInventory of [
+    null,
+    { ...inventory, areas: [12] },
+    { ...inventory, entities: null },
+    ...[
+      { area: false },
+      { domain: "lock" },
+      { available: "true" },
+      { state: "raw device text" },
+      { measurements: [{ ...measurement, kind: "raw" }] },
+      { measurements: [{ ...measurement, value: Number.POSITIVE_INFINITY }] },
+      { measurements: [{ ...measurement, unit: "secret" }] },
+    ].map((override) => ({ ...inventory, entities: [{ ...inventorySensor, ...override }] })),
+  ]) {
+    const invalidHome = { ...home, inventory: invalidInventory };
+    assert.equal(isSmartHomeSnapshot(invalidHome), false);
+    assert.equal(socketHome(invalidHome), null);
+    fetchMock.mock.mockImplementation(async () => Response.json(makeSnapshot({ home: invalidHome })));
+    assert.deepEqual(await fetchDesk(), makeSnapshot());
+  }
+});
+
+test("desk directory includes all available inventory entities with their real areas and primary readings", () => {
+  const entities = [
+    { ...inventorySensor, entityId: "sensor.living_temperature", area: "客厅" },
+    inventorySensor,
+    {
+      ...inventorySensor,
+      entityId: "sensor.unassigned",
+      area: null,
+      measurements: [{ kind: "reading", value: 0, unit: "%" }],
+    },
+    {
+      entityId: "light.living",
+      alias: "主灯",
+      area: "客厅",
+      domain: "light",
+      available: true,
+      state: "on",
+      measurements: [{ kind: "brightness", value: 50, unit: "%" }],
+    },
+    {
+      ...inventorySensor,
+      entityId: "sensor.unknown",
+      area: null,
+      state: "unknown",
+      measurements: [],
+    },
+    { ...inventorySensor, entityId: "sensor.offline", available: false },
+    { ...inventorySensor, entityId: "sensor.unavailable", state: "unavailable" },
+  ];
+  const home = makeHomeSnapshot({ inventory: { areas: ["客厅", "书房"], entities } });
+  assert.deepEqual(getDeskHomeDirectory(home), {
+    totalCount: 7,
+    entities: [
+      { entityId: "sensor.living_temperature", alias: "温度", area: "客厅", reading: "23.4°C" },
+      { entityId: "light.living", alias: "主灯", area: "客厅", reading: "开 · 50%" },
+      { entityId: "sensor.study_temperature", alias: "温度", area: "书房", reading: "23.4°C" },
+      { entityId: "sensor.unassigned", alias: "温度", area: null, reading: "0%" },
+    ],
+  });
+  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 7, entities: [] });
+});
+
+test("desk directory falls back to available allowlisted devices only when inventory is absent", () => {
+  const home = makeHomeSnapshot();
+  const [light, climate, cover] = home.devices;
+  home.devices = [{ ...light, available: false }, climate, { ...cover, state: "unknown" }];
+  assert.deepEqual(getDeskHomeDirectory(home), {
+    totalCount: 3,
+    entities: [
+      {
+        entityId: climate.entityId,
+        alias: climate.alias,
+        area: climate.room,
+        reading: "制冷 · 25.5°→24° · 未确认",
+      },
+    ],
+  });
+  assert.deepEqual(getDeskHomeDirectory({ ...home, inventory: { areas: [], entities: [] } }), {
+    totalCount: 0,
+    entities: [],
+  });
+});
 
 test("parseStreamMessage strictly validates home messages and applyStreamMessage updates home without altering seq or disconnect freeze", () => {
   const validHome = makeHomeSnapshot();
