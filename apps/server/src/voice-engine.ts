@@ -517,8 +517,67 @@ function redactSecrets(text: string, secrets: readonly string[]): string {
   return result;
 }
 
+const toolCallMarkupMarker = /<[|｜]{2}\s*DSML\s*[|｜]{2}/i;
+const toolCallMarkupBlock = /<[|｜]{2}\s*DSML\s*[|｜]{2}\s*calls>[\s\S]*?<\/[|｜]{2}\s*DSML\s*[|｜]{2}\s*calls>/gi;
+const toolCallMarkupInvoke = /<[|｜]{2}\s*DSML\s*[|｜]{2}\s*invoke\b[\s\S]*?<\/[|｜]{2}\s*DSML\s*[|｜]{2}\s*invoke>/gi;
+const toolCallMarkupToken = /<[|｜]{2}\s*DSML\s*[|｜]{2}[^>]*>|<\/[|｜]{2}\s*DSML\s*[|｜]{2}[^>]*>/gi;
+const specialToken = /<\/?[|｜]{1,2}[A-Za-z][A-Za-z0-9_]{0,40}[|｜]{1,2}[^>]*>/g;
+
+/** Remove provider-specific tool-call markup (e.g. DeepSeek "<||DSML|| calls>") from model text. */
+export function stripToolCallMarkup(text: string): string {
+  return text
+    .replace(toolCallMarkupBlock, " ")
+    .replace(toolCallMarkupInvoke, " ")
+    .replace(toolCallMarkupToken, " ")
+    .replace(specialToken, " ");
+}
+
+export interface ParsedToolCallMarkup {
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/**
+ * Parse tool calls that some OpenAI-compatible models emit as DSML markup inside
+ * `message.content` instead of the structured `tool_calls` field.
+ */
+export function parseToolCallMarkup(text: string): ParsedToolCallMarkup[] {
+  if (!toolCallMarkupMarker.test(text)) return [];
+  const calls: ParsedToolCallMarkup[] = [];
+  const invokePattern = /<[|｜]{2}\s*DSML\s*[|｜]{2}\s*invoke\s+name="([^"]{1,64})"\s*>([\s\S]*?)<\/[|｜]{2}\s*DSML\s*[|｜]{2}\s*invoke>/gi;
+  const parameterPattern = /<[|｜]{2}\s*DSML\s*[|｜]{2}\s*parameter\s+name="([^"]{1,64})"(?:\s+string="(true|false)")?\s*>([\s\S]*?)<\/[|｜]{2}\s*DSML\s*[|｜]{2}\s*parameter>/gi;
+  for (const invoke of text.matchAll(invokePattern)) {
+    const args: Record<string, unknown> = {};
+    for (const parameter of (invoke[2] ?? "").matchAll(parameterPattern)) {
+      const [, name, stringFlag, rawValue] = parameter;
+      if (!name) continue;
+      const value = (rawValue ?? "").trim();
+      if (stringFlag === "false") {
+        try {
+          args[name] = JSON.parse(value);
+          continue;
+        } catch {
+          // Fall through to the raw string when the value is not valid JSON.
+        }
+      }
+      args[name] = value;
+    }
+    calls.push({ name: invoke[1] ?? "", args });
+    if (calls.length >= maxToolCallsPerRound) break;
+  }
+  return calls;
+}
+
+function normalizeToolCalls(calls: LlmToolCall[]): LlmToolCall[] {
+  return calls.slice(0, maxToolCallsPerRound).map((call) => ({
+    ...call,
+    id: typeof call.id === "string" && call.id ? call.id : randomUUID(),
+    type: typeof call.type === "string" && call.type ? call.type : "function",
+  }));
+}
+
 export function formatSpeechText(replyText: string): string {
-  const cleaned = replyText
+  const cleaned = stripToolCallMarkup(replyText)
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
@@ -950,7 +1009,8 @@ export class VoiceEngine {
     const messages: ChatMessage[] = [{ role: "system", content: this.#buildSystemPrompt() }];
     for (const past of this.#turns.slice(-maxHistoryTurns)) {
       messages.push({ role: "user", content: past.userText });
-      messages.push({ role: "assistant", content: past.replyText });
+      // Never replay leaked tool-call markup: it teaches the model to keep printing it.
+      messages.push({ role: "assistant", content: stripToolCallMarkup(past.replyText).trim() || "好的。" });
     }
     messages.push({ role: "user", content: userText });
 
@@ -960,10 +1020,10 @@ export class VoiceEngine {
         messages,
         temperature: 0.4,
       };
-      if (step < maxToolRounds) {
-        body.tools = voiceToolDefinitions;
-        body.tool_choice = "auto";
-      }
+      // Always advertise tools. Omitting them on the last round made DeepSeek
+      // fall back to printing its DSML tool-call markup as plain content.
+      body.tools = voiceToolDefinitions;
+      body.tool_choice = "auto";
 
       let response: Response;
       try {
@@ -1005,30 +1065,33 @@ export class VoiceEngine {
         return null;
       }
 
-      const requestedCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-      if (requestedCalls.length > 0 && step < maxToolRounds) {
-        const boundedCalls = requestedCalls.slice(0, maxToolCallsPerRound);
-        messages.push({
-          role: "assistant",
-          content: typeof message.content === "string" ? message.content : null,
-          tool_calls: boundedCalls,
-        });
-        for (const call of boundedCalls) {
-          const toolName = typeof call.function?.name === "string" ? call.function.name : "";
-          const callId = typeof call.id === "string" && call.id ? call.id : randomUUID();
-          const args = parseToolArgs(call.function?.arguments);
-          const result = await this.#executeTool(toolName, args, toolCalls, onPanelCommand, secrets);
+      const rawContent = typeof message.content === "string" ? message.content : "";
+      const structuredCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+      const markupCalls = structuredCalls.length > 0 ? [] : parseToolCallMarkup(rawContent);
+      const requestedCalls = normalizeToolCalls(structuredCalls.length > 0
+        ? structuredCalls
+        : markupCalls.map((call) => ({
+            id: "",
+            type: "function",
+            function: { name: call.name, arguments: JSON.stringify(call.args) },
+          })));
+
+      if (requestedCalls.length > 0) {
+        if (step < maxToolRounds) {
           messages.push({
-            role: "tool",
-            tool_call_id: callId,
-            content: JSON.stringify(result, (_key, value: unknown) =>
-              typeof value === "string" ? redactSecrets(value, secrets) : value),
+            role: "assistant",
+            content: markupCalls.length > 0 ? null : rawContent || null,
+            tool_calls: requestedCalls,
           });
+          await this.#appendToolResults(requestedCalls, messages, toolCalls, onPanelCommand, secrets);
+          continue;
         }
-        continue;
+        // Final round: run the remaining calls, then answer from their summaries.
+        await this.#appendToolResults(requestedCalls, messages, toolCalls, onPanelCommand, secrets);
+        return toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "已完成处理。";
       }
 
-      const content = typeof message.content === "string" ? message.content.trim() : "";
+      const content = stripToolCallMarkup(rawContent).trim();
       this.#llmStatus = "configured";
       this.#llmModel = cleanModelToken(creds.model, 128) ?? null;
       this.#lastOkAt = this.#isoNow();
@@ -1039,6 +1102,27 @@ export class VoiceEngine {
     }
 
     return toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "已完成处理。";
+  }
+
+  async #appendToolResults(
+    calls: LlmToolCall[],
+    messages: ChatMessage[],
+    toolCalls: VoiceToolCallRecord[],
+    onPanelCommand: (command: DeskPanelCommandEvent) => void,
+    secrets: readonly string[],
+  ): Promise<void> {
+    for (const call of calls) {
+      const toolName = typeof call.function?.name === "string" ? call.function.name : "";
+      const callId = typeof call.id === "string" && call.id ? call.id : randomUUID();
+      const args = parseToolArgs(call.function?.arguments);
+      const result = await this.#executeTool(toolName, args, toolCalls, onPanelCommand, secrets);
+      messages.push({
+        role: "tool",
+        tool_call_id: callId,
+        content: JSON.stringify(result, (_key, value: unknown) =>
+          typeof value === "string" ? redactSecrets(value, secrets) : value),
+      });
+    }
   }
 
   async #executeTool(
