@@ -154,7 +154,6 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognitionGeneration: UInt64 = 0
-    private var recognitionSessionStartedAt: Date?
     private var consecutiveRecognitionErrors = 0
 
     private var activeTriggerSource: VoiceTriggerSource = .wakeWord
@@ -164,7 +163,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var shouldOpenFollowUpAfterSpeech = false
     private var wakeExchange: VoiceWakeExchange?
     private var wakeFeedbackUtteranceID: ObjectIdentifier?
-    private var wakeFeedbackPlayer: AVAudioPlayer?
+    private var wakeFeedbackPlayback: (player: AVAudioPlayer, audio: Data)?
     private var wakePlaybackVoice: VoiceTurnPlaybackVoice = .local
     private var wakeAudio: Data?
 
@@ -839,13 +838,16 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             if let player = try? AVAudioPlayer(data: wakeAudio) {
                 player.volume = 0.7
                 player.delegate = self
-                wakeFeedbackPlayer = player
+                wakeFeedbackPlayback = (player, wakeAudio)
                 if player.prepareToPlay(), player.play(atTime: player.deviceCurrentTime + 0.06) { return }
-                player.delegate = nil
-                wakeFeedbackPlayer = nil
+                stopWakeFeedbackPlayer()
             }
             self.wakeAudio = nil
         }
+        speakLocalWakeFeedback()
+    }
+
+    private func speakLocalWakeFeedback() {
         let utterance = AVSpeechUtterance(string: VoiceWakeFeedback.ready.rawValue)
         utterance.voice = Self.preferredChineseVoice()
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
@@ -854,14 +856,19 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         wakeFeedbackSynthesizer.speak(utterance)
     }
 
+    private func stopWakeFeedbackPlayer() {
+        let player = wakeFeedbackPlayback?.player
+        wakeFeedbackPlayback = nil
+        player?.delegate = nil
+        player?.stop()
+    }
+
     private func stopWakeFeedback() {
         pendingWakeAckTask?.cancel()
         pendingWakeAckTask = nil
         let wasSpeakingLocally = wakeFeedbackUtteranceID != nil
         wakeFeedbackUtteranceID = nil
-        wakeFeedbackPlayer?.delegate = nil
-        wakeFeedbackPlayer?.stop()
-        wakeFeedbackPlayer = nil
+        stopWakeFeedbackPlayer()
         if wasSpeakingLocally { wakeFeedbackSynthesizer.stopSpeaking(at: .immediate) }
     }
 
@@ -1130,8 +1137,13 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func handleAudioPlayerEnded(playerID: ObjectIdentifier, successfully: Bool) {
-        if let wakeFeedbackPlayer, ObjectIdentifier(wakeFeedbackPlayer) == playerID {
-            stopWakeFeedback()
+        if let playback = wakeFeedbackPlayback, ObjectIdentifier(playback.player) == playerID {
+            stopWakeFeedbackPlayer()
+            guard !successfully else { return }
+            if wakeAudio == playback.audio { wakeAudio = nil }
+            if !isShutDown, state == .listening, wakeExchange?.canFallbackToLocal() == true {
+                speakLocalWakeFeedback()
+            }
             return
         }
         guard let currentPlayer = audioPlayer, ObjectIdentifier(currentPlayer) == playerID else {
@@ -1287,18 +1299,12 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
         speechRecognizer = recognizer
 
-        clearPlaybackCommandCandidate()
+        stopRecognitionSession()
         if state == .idle {
             pendingWakeAckTask?.cancel()
             pendingWakeAckTask = nil
         }
-        recognitionGeneration &+= 1
         let generation = recognitionGeneration
-
-        audioTapBridge.setRequest(nil)
-        recognitionRequest?.endAudio()
-        recognitionTask?.cancel()
-        recognitionTask = nil
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -1307,19 +1313,18 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         request.requiresOnDeviceRecognition = true
 
         recognitionRequest = request
-        recognitionSessionStartedAt = Date()
         audioTapBridge.setRequest(request)
 
         recognitionTask = Self.makeRecognitionTask(
             recognizer: recognizer, request: request, playbackCommandsOnly: playbackCommandsOnly
-        ) { [weak self] transcript, isFinal, errorDescription in
+        ) { [weak self] transcript, isFinal, hadError in
             // Keep callback delivery ordered so a later revision can invalidate an earlier partial.
             DispatchQueue.main.async { [weak self] in
                 self?.handleRecognitionCallback(
                     generation: generation,
                     transcript: transcript,
                     isFinal: isFinal,
-                    errorDescription: errorDescription
+                    hadError: hadError
                 )
             }
         }
@@ -1327,8 +1332,6 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func stopAudioCapture() {
-        clearPlaybackCommandCandidate()
-        recognitionGeneration &+= 1
         rolloverTask?.cancel()
         rolloverTask = nil
         pendingWakeAckTask?.cancel()
@@ -1345,13 +1348,21 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         restartRetryTask?.cancel()
         restartRetryTask = nil
 
+        stopRecognitionSession()
+        stopAudioEngine()
+    }
+
+    private func stopRecognitionSession() {
+        clearPlaybackCommandCandidate()
+        recognitionGeneration &+= 1
         audioTapBridge.setRequest(nil)
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
         recognitionTask = nil
-        recognitionSessionStartedAt = nil
+    }
 
+    private func stopAudioEngine() {
         if let engine = audioEngine {
             if isTapInstalled {
                 engine.inputNode.removeTap(onBus: 0)
@@ -1366,22 +1377,23 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func handleRecognitionCallback(
         generation: UInt64,
-        transcript: String,
+        transcript: String?,
         isFinal: Bool,
-        errorDescription: String?
+        hadError: Bool
     ) {
         guard !isShutDown, generation == recognitionGeneration else { return }
 
-        if errorDescription == nil && !transcript.isEmpty {
+        if !hadError, let transcript, !transcript.isEmpty {
             consecutiveRecognitionErrors = 0
         }
 
         switch state {
         case .idle:
+            let transcript = transcript ?? ""
             let playbackCommand = VoicePlaybackCommand.match(transcript)
             let match = VoiceWakeMatcher.matchAddress(transcript: transcript, wakeWords: wakeWords)
             if let match, playbackCommand == nil, !hasRingingReminder || !match.remainder.isEmpty {
-                if !isFinal && errorDescription == nil && match.remainder.isEmpty
+                if !isFinal && !hadError && match.remainder.isEmpty
                     && match.matchedWord.count == 2 && match.matchedWord.hasPrefix("小") {
                     // A bare name can still grow into an ordinary noun in the next ASR revision.
                     if pendingWakeAckTask == nil {
@@ -1398,7 +1410,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                     }
                     return
                 }
-                guard errorDescription == nil || isFinal else {
+                guard !hadError || isFinal else {
                     scheduleRecognitionRestart(hadError: true)
                     return
                 }
@@ -1407,7 +1419,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 }
                 enterListening(
                     source: .wakeWord, initialRemainder: match.remainder,
-                    keepExistingSession: !isFinal && errorDescription == nil,
+                    keepExistingSession: !isFinal && !hadError,
                     allowEmbeddedWake: VoiceWakeMatcher.matchAddress(
                         transcript: transcript, wakeWords: wakeWords, allowNonLeading: false
                     ) == nil
@@ -1424,7 +1436,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                     dismissActiveReminders(reason: match != nil ? "wake_word" : "voice_ack")
                     return
                 }
-                if (ackMatch == .short || (match != nil && playbackCommand == nil)) && errorDescription == nil {
+                if (ackMatch == .short || (match != nil && playbackCommand == nil)) && !hadError {
                     if pendingReminderShortAckTask == nil {
                         pendingReminderShortAckTask = Task { [weak self] in
                             try? await Task.sleep(for: .milliseconds(280))
@@ -1440,63 +1452,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 pendingReminderShortAckTask = nil
             }
 
-            if isFinal || errorDescription != nil {
-                scheduleRecognitionRestart(hadError: errorDescription != nil)
+            if isFinal || hadError {
+                scheduleRecognitionRestart(hadError: hadError)
             }
 
         case .listening:
-            let wakeEcho = wakeExchange?.acknowledged == true ? VoiceWakeFeedback.ready.rawValue : ""
-            if errorDescription != nil && !isFinal && wakeExchange != nil {
-                applyListeningRevision(nil)
-                finishListening(timedOut: true)
-                return
-            }
-            if VoicePlaybackCommand.match(transcript, audibleText: wakeEcho) != nil {
-                // A short partial may still become a request mentioning this command.
-                applyListeningRevision(nil)
-                stopWakeFeedback()
-                if isFinal { enterStandby(reportImmediately: true) }
-                return
-            }
-            let wakeMatch = VoiceWakeMatcher.matchAddress(
-                transcript: transcript, wakeWords: wakeWords, allowNonLeading: allowEmbeddedWakeInCurrentSession
-            )
-            if let wakeMatch, wakeExchange == nil {
-                enterListening(
-                    source: .wakeWord, initialRemainder: wakeMatch.remainder,
-                    keepExistingSession: !isFinal && errorDescription == nil
-                )
-                if isFinal && liveTranscript != nil { finishListening(timedOut: false) }
-                return
-            }
-
-            if wakeExchange != nil {
-                wakeExchange?.revise(
-                    transcript: transcript, wakeMatch: wakeMatch, includesAcceptedWake: recognitionIncludesAcceptedWake
-                )
-                applyListeningRevision(wakeExchange?.command)
-            } else {
-                let text = VoiceTextCleaner.clean(transcript)
-                applyListeningRevision(VoiceTextCleaner.isNoiseFragment(text) ? nil : text)
-            }
-
-            if isFinal || errorDescription != nil {
-                if liveTranscript != nil {
-                    finishListening(timedOut: false)
-                } else if wakeExchange != nil {
-                    // A final wake-only result closes the recognizer, but keeps this exchange open.
-                    recognitionIncludesAcceptedWake = false
-                    allowEmbeddedWakeInCurrentSession = false
-                    if !startRecognitionSession() { finishListening(timedOut: true) }
-                } else {
-                    finishListening(timedOut: errorDescription != nil)
-                }
-            }
+            handleListeningUpdate(transcript: transcript, isFinal: isFinal, hadError: hadError)
 
         case .thinking, .speaking:
             guard state == .thinking || outgoingSpeechText != nil else { return }
             if let command = VoicePlaybackCommand.match(
-                transcript, audibleText: audibleSpeechText()
+                transcript ?? "", audibleText: audibleSpeechText()
             ), command == .stop || (command == .pause && canPauseSpeech && !isSpeechPaused)
                 || (command == .resume && isSpeechPaused) {
                 if isFinal {
@@ -1518,13 +1484,97 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 return
             }
             clearPlaybackCommandCandidate()
-            if isFinal || errorDescription != nil {
-                scheduleRecognitionRestart(hadError: errorDescription != nil)
+            if isFinal || hadError {
+                scheduleRecognitionRestart(hadError: hadError)
             }
 
         default:
             break
         }
+    }
+
+    private func handleListeningUpdate(transcript: String?, isFinal: Bool, hadError: Bool) {
+        if let transcript {
+            let wakeEcho = wakeExchange?.acknowledged == true ? VoiceWakeFeedback.ready.rawValue : ""
+            if VoicePlaybackCommand.match(transcript, audibleText: wakeEcho) != nil {
+                // A short partial may still become a request mentioning this command.
+                wakeExchange?.revise(transcript: "", wakeMatch: nil)
+                applyListeningRevision(nil)
+                stopWakeFeedback()
+                if isFinal {
+                    enterStandby(reportImmediately: true)
+                } else if hadError {
+                    finishRecognitionUpdate(hadError: true)
+                }
+                return
+            }
+        }
+
+        let wakeMatch = transcript.flatMap {
+            VoiceWakeMatcher.matchAddress(transcript: $0, wakeWords: wakeWords, allowNonLeading: allowEmbeddedWakeInCurrentSession)
+        }
+        if let wakeMatch, wakeExchange == nil {
+            enterListening(
+                source: .wakeWord, initialRemainder: wakeMatch.remainder,
+                keepExistingSession: !isFinal && !hadError
+            )
+            if isFinal && liveTranscript != nil { finishListening(timedOut: false) }
+            return
+        }
+
+        if wakeExchange != nil {
+            wakeExchange?.revise(
+                transcript: transcript, wakeMatch: wakeMatch, includesAcceptedWake: recognitionIncludesAcceptedWake
+            )
+            applyListeningRevision(wakeExchange?.command)
+        } else if let transcript {
+            let text = VoiceTextCleaner.clean(transcript)
+            applyListeningRevision(VoiceTextCleaner.isNoiseFragment(text) ? nil : text)
+        }
+
+        if isFinal || hadError { finishRecognitionUpdate(hadError: hadError) }
+    }
+
+    private func finishRecognitionUpdate(hadError: Bool) {
+        if audioEngine?.isRunning == true {
+            handleListeningInterruption(hadError: hadError)
+        } else {
+            interruptListeningCapture()
+        }
+    }
+
+    private func handleListeningInterruption(hadError: Bool) {
+        switch VoiceListeningInterruption.resolve(command: liveTranscript, wakeDeadline: wakeExchange?.quietDeadline) {
+        case .submit:
+            finishListening(timedOut: false)
+        case .finishWithoutCommand:
+            finishListening(timedOut: hadError)
+        case .resumeWakeCapture:
+            // Keep the exchange and its timers while replacing the input session.
+            recognitionIncludesAcceptedWake = false
+            allowEmbeddedWakeInCurrentSession = false
+            stopRecognitionSession()
+            if hadError {
+                pendingWakeAckTask?.cancel()
+                pendingWakeAckTask = nil
+                scheduleRecognitionRestart(hadError: true)
+            } else {
+                resumeWakeCapture()
+            }
+        }
+    }
+
+    private func resumeWakeCapture() {
+        guard let wakeExchange else { return }
+        guard ContinuousClock.now < wakeExchange.quietDeadline else {
+            finishListening(timedOut: true)
+            return
+        }
+        guard ensureAudioEngineRunning(), startRecognitionSession() else {
+            scheduleRecognitionRestart(hadError: true)
+            return
+        }
+        scheduleWakeFeedback()
     }
 
     private func applyListeningRevision(_ command: String?) {
@@ -1612,6 +1662,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled, let self, !self.isShutDown,
                   self.recognitionGeneration == capturedGeneration else { return }
+            if self.state == .listening {
+                self.resumeWakeCapture()
+                return
+            }
             if self.state == .speaking || self.state == .thinking {
                 self.startPlaybackCommandCapture()
                 return
@@ -1654,11 +1708,13 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func scheduleNoSpeechTimeout(seconds: TimeInterval) {
         noSpeechTimeoutTask?.cancel()
+        let clock = ContinuousClock()
+        let deadline = wakeExchange?.quietDeadline ?? clock.now.advanced(by: .seconds(seconds))
         noSpeechTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(seconds))
+            try? await clock.sleep(until: deadline)
             guard !Task.isCancelled, let self, !self.isShutDown else { return }
             if self.audioTapBridge.heardAudio(within: .milliseconds(350)) {
-                try? await Task.sleep(for: .seconds(1))
+                try? await clock.sleep(until: deadline.advanced(by: .seconds(1)))
             }
             guard !Task.isCancelled, !self.isShutDown else { return }
             guard self.state == .listening, (self.liveTranscript ?? "").isEmpty else { return }
@@ -1681,19 +1737,35 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             forName: .AVAudioEngineConfigurationChange,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            guard let engine = notification.object as? AVAudioEngine else { return }
+            let engineID = ObjectIdentifier(engine)
             Task { @MainActor [weak self] in
-                self?.handleAudioConfigurationChanged()
+                self?.handleAudioConfigurationChanged(engineID: engineID)
             }
         }
     }
 
-    private func handleAudioConfigurationChanged() {
-        guard !isShutDown else { return }
+    private func interruptListeningCapture() {
+        refreshSystemStatus()
+        stopWakeFeedback()
+        stopAudioEngine()
+        audioEngine = nil
+        handleListeningInterruption(hadError: true)
+        if state == .listening { scheduleStateReport(immediate: true) }
+    }
+
+    private func handleAudioConfigurationChanged(engineID: ObjectIdentifier) {
+        guard !isShutDown, audioEngine.map(ObjectIdentifier.init) == engineID else { return }
         configChangeTask?.cancel()
+        if state == .listening {
+            interruptListeningCapture()
+            return
+        }
         configChangeTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, let self, !self.isShutDown else { return }
+            guard !Task.isCancelled, let self, !self.isShutDown,
+                  self.audioEngine.map(ObjectIdentifier.init) == engineID else { return }
             let previousDevice = self.inputDeviceName
             self.refreshSystemStatus()
             let captureNeedsRestart = self.inputDeviceName != previousDevice || self.audioEngine?.isRunning != true
@@ -1701,11 +1773,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 self.stopAudioCapture()
                 self.enterStandby(reportImmediately: true)
             } else if self.state == .listening && captureNeedsRestart {
-                if self.wakeExchange == nil, self.liveTranscript != nil {
-                    self.finishListening(timedOut: false)
-                } else {
-                    self.enterStandby(reportImmediately: true)
-                }
+                self.interruptListeningCapture()
             } else if captureNeedsRestart && self.wakeWordEnabled
                         && (self.state == .thinking || (self.state == .speaking && self.outgoingSpeechText != nil)) {
                 self.stopAudioCapture()
@@ -2035,19 +2103,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         recognizer: SFSpeechRecognizer,
         request: SFSpeechAudioBufferRecognitionRequest,
         playbackCommandsOnly: Bool,
-        onUpdate: @escaping @Sendable (String, Bool, String?) -> Void
+        onUpdate: @escaping @Sendable (String?, Bool, Bool) -> Void
     ) -> SFSpeechRecognitionTask {
         recognizer.recognitionTask(with: request) { result, error in
-            var transcript = result?.bestTranscription.formattedString ?? ""
-            if playbackCommandsOnly, let segments = result?.bestTranscription.segments {
+            var transcript = result?.bestTranscription.formattedString
+            if playbackCommandsOnly, let text = transcript, let segments = result?.bestTranscription.segments {
                 transcript = VoicePlaybackCommand.latestPhrase(
-                    transcript,
+                    text,
                     segments: segments.map { ($0.substring, $0.timestamp, $0.duration) }
                 )
             }
-            let isFinal = result?.isFinal ?? false
-            let errorText = error?.localizedDescription
-            onUpdate(transcript, isFinal, errorText)
+            onUpdate(transcript, result?.isFinal ?? false, error != nil)
         }
     }
 }

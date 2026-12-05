@@ -161,10 +161,16 @@ enum VoiceWakeFeedback: String, Equatable {
 }
 
 struct VoiceWakeExchange {
+    let quietDeadline: ContinuousClock.Instant
     private(set) var command: String?
     private(set) var acknowledged = false
 
-    mutating func revise(transcript: String, wakeMatch: VoiceWakeMatch?, includesAcceptedWake: Bool = false) {
+    init(startedAt: ContinuousClock.Instant = .now) {
+        quietDeadline = startedAt.advanced(by: .seconds(VoiceEndpointTimings.noSpeechTimeoutSeconds))
+    }
+
+    mutating func revise(transcript: String?, wakeMatch: VoiceWakeMatch?, includesAcceptedWake: Bool = false) {
+        guard let transcript else { return }
         let remainder = wakeMatch?.remainder ?? transcript
         let text = VoiceTextCleaner.clean(includesAcceptedWake
             ? VoiceWakeMatcher.stripAddressRevisionPrefix(remainder) : remainder)
@@ -177,10 +183,28 @@ struct VoiceWakeExchange {
 
     var shouldAcknowledge: Bool { command == nil && !acknowledged }
 
-    mutating func takeAcknowledgement() -> Bool {
-        guard shouldAcknowledge else { return false }
+    mutating func takeAcknowledgement(now: ContinuousClock.Instant = .now) -> Bool {
+        guard shouldAcknowledge, now < quietDeadline else { return false }
         acknowledged = true
         return true
+    }
+
+    func canFallbackToLocal(now: ContinuousClock.Instant = .now) -> Bool {
+        acknowledged && command == nil && now < quietDeadline
+    }
+}
+
+enum VoiceListeningInterruption: Equatable {
+    case submit
+    case resumeWakeCapture
+    case finishWithoutCommand
+
+    static func resolve(
+        command: String?, wakeDeadline: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now
+    ) -> Self {
+        if let command, !VoiceTextCleaner.isNoiseFragment(command) { return .submit }
+        if let wakeDeadline, now < wakeDeadline { return .resumeWakeCapture }
+        return .finishWithoutCommand
     }
 }
 

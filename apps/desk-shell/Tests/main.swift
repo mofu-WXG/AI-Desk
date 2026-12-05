@@ -783,6 +783,50 @@ expect(oneShotWake.command == "查状态", "a revision can omit the accepted add
 reviseWake("小猪小", exchange: &oneShotWake)
 expect(oneShotWake.command == nil && oneShotWake.takeAcknowledgement(),
        "a first revision back to wake-only retracts the request and still permits one acknowledgement")
+
+let wakeStartedAt = ContinuousClock.now
+var interruptedWake = VoiceWakeExchange(startedAt: wakeStartedAt)
+let nearWakeDeadline = wakeStartedAt.advanced(by: .milliseconds(7_999))
+let wakeDeadline = wakeStartedAt.advanced(by: .seconds(8))
+expect(interruptedWake.quietDeadline == wakeDeadline, "anchors the wake timeout to first acceptance")
+expect(!interruptedWake.canFallbackToLocal(now: wakeStartedAt), "fallback requires an acknowledgement already started")
+expect(interruptedWake.takeAcknowledgement(now: wakeStartedAt), "starts the wake acknowledgement once")
+expect(interruptedWake.canFallbackToLocal(now: nearWakeDeadline), "permits local fallback during the active wake window")
+expect(!interruptedWake.canFallbackToLocal(now: wakeDeadline), "does not start local fallback at the wake deadline")
+
+reviseWake("你好小桌，客厅几度", exchange: &interruptedWake)
+interruptedWake.revise(transcript: nil, wakeMatch: nil)
+expect(interruptedWake.command == "客厅几度", "an ASR error without a result preserves the last real revision")
+expect(!interruptedWake.canFallbackToLocal(now: wakeStartedAt), "a valid request supersedes wake acknowledgement playback")
+expect(VoiceListeningInterruption.resolve(command: interruptedWake.command, wakeDeadline: interruptedWake.quietDeadline,
+                                           now: nearWakeDeadline) == .submit,
+       "an interruption submits the valid candidate even if ASR supplied no final result")
+expect(VoiceListeningInterruption.resolve(command: interruptedWake.command, wakeDeadline: interruptedWake.quietDeadline,
+                                           now: wakeDeadline) == .submit,
+       "the no-speech deadline never discards a captured request")
+reviseWake("书房几度", exchange: &interruptedWake)
+expect(interruptedWake.command == "书房几度", "an ASR error carrying a real command still supplies a revision")
+
+for revision in ["", "小猪小", "我在，请说"] {
+    reviseWake("客厅几度", exchange: &interruptedWake)
+    reviseWake(revision, exchange: &interruptedWake)
+    expect(interruptedWake.command == nil, "a real empty, wake-only or echo revision retracts the old command: \(revision)")
+    expect(VoiceListeningInterruption.resolve(command: interruptedWake.command, wakeDeadline: interruptedWake.quietDeadline,
+                                               now: nearWakeDeadline) == .resumeWakeCapture,
+           "a terminal callback without a command recovers capture only during the original wake window")
+    expect(!interruptedWake.takeAcknowledgement(now: nearWakeDeadline), "recovering capture never replays the wake acknowledgement")
+    expect(interruptedWake.quietDeadline == wakeDeadline, "repeated recovery uses one fixed deadline")
+}
+expect(VoiceListeningInterruption.resolve(command: nil, wakeDeadline: interruptedWake.quietDeadline,
+                                           now: wakeDeadline) == .finishWithoutCommand,
+       "capture recovery stops at the original wake deadline")
+var expiredWake = VoiceWakeExchange(startedAt: wakeStartedAt)
+expect(!expiredWake.takeAcknowledgement(now: wakeDeadline), "does not start a pending acknowledgement after the window expires")
+expect(VoiceListeningInterruption.resolve(command: "客厅几度", wakeDeadline: nil, now: wakeStartedAt) == .submit,
+       "interrupted hotkey or follow-up capture still submits its command")
+expect(VoiceListeningInterruption.resolve(command: "嗯", wakeDeadline: nil, now: wakeStartedAt) == .finishWithoutCommand,
+       "an interruption with no usable hotkey or follow-up input ends without a turn")
+
 for (transcript, expected) in [
     ("你好小桌，小猪怎么养", "小猪怎么养"),
     ("小酌一杯怎么样", "小酌一杯怎么样"),
