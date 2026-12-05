@@ -15,6 +15,7 @@ import {
   Server,
 } from "lucide-react";
 import { useState } from "react";
+import { ConsoleHomeScenes } from "../components/ConsoleHomeScenes";
 import { ConsoleNotificationReview } from "../components/ConsoleNotificationReview";
 import { ConsoleSmartHomeSection } from "../components/ConsoleSmartHomeSection";
 import { ConsoleVoiceSection } from "../components/ConsoleVoiceSection";
@@ -703,6 +704,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           adminToken={adminToken}
           onActionComplete={refreshSnapshot}
         />
+        <ConsoleHomeScenes adminToken={adminToken.trim()} onComplete={refreshSnapshot} />
 
         {/* Event Timeline */}
         <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-3">

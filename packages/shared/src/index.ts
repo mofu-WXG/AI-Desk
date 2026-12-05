@@ -264,6 +264,20 @@ export interface HomeActionResponse {
   reason?: string;
 }
 
+export type HomeSceneId = "work" | "sleep";
+
+export interface HomeSceneStepResult {
+  step: number;
+  status: "confirmed" | "accepted_unconfirmed" | "skipped" | "failed";
+  message: string;
+  reason?: string;
+  outcome?: HomeActionOutcome;
+}
+
+export type HomeSceneResult =
+  | { status: "busy" | "unconfigured" | "preflight_rejected"; message: string }
+  | { status: "finished"; message: string; steps: HomeSceneStepResult[] };
+
 export interface HomeAllowlistEntry {
   entityId: string;
   alias: string;

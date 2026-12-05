@@ -24,6 +24,8 @@ import { SourceCollector } from "./collector.js";
 import { defaultTiming, deskFreshness, deskState, worstHealth } from "./desk-state.js";
 import type { DeskTiming } from "./desk-state.js";
 import type { FeishuFetch } from "./feishu.js";
+import { HomeScenes } from "./home-scenes.js";
+import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
 import { FeishuNotifier } from "./notifier.js";
@@ -78,6 +80,7 @@ export interface ServerOptions {
   metricsProvider?: HostMetricsProvider;
   modelUsageProvider?: ModelUsageProvider;
   homeProvider?: SmartHomeProvider;
+  homeSceneConfig?: HomeSceneConfig;
   sourceAppProvider?: SourceAppProvider;
   adminToken?: string;
   uiDistDir?: string;
@@ -262,7 +265,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   }>().setMaxListeners(0);
   let lastKnownSeq = 0;
 
-  async function executeHomeAction(input: unknown): Promise<{
+  async function executeHomeAction(input: unknown, ownsSceneLock = false): Promise<{
     result: HomeActionResponse;
     invalid?: boolean;
     auditFailed?: boolean;
@@ -280,8 +283,11 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       result = rejectHomeAction(fallback, "home_unavailable");
     } else {
       try {
-        const executed = await homeProvider.executeAction(action);
-        result = safeHomeActionResponse({ ...executed, entityId: action.entityId });
+        const provider = homeProvider;
+        const executed = ownsSceneLock ? await provider.executeAction(action)
+          : await homeScenes.runExclusive(() => provider.executeAction(action));
+        result = executed ? safeHomeActionResponse({ ...executed, entityId: action.entityId })
+          : rejectHomeAction(fallback, "home_busy");
       } catch {
         result = { ...fallback, outcome: "failed", reason: "ha_request_failed", message: homeOutcomeMessages.failed };
       }
@@ -294,6 +300,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     return { result };
   }
 
+  const homeScenes = new HomeScenes(options.homeSceneConfig ?? {}, {
+    readHome: () => home,
+    execute: (action) => executeHomeAction(action, true),
+    isForbidden: (entityId) => restrictedHomeIds.has(entityId),
+  });
+
   const voiceEngine = new VoiceEngine({
     credentialProvider: options.voiceLlmCredentialProvider
       ?? (options.voiceEnabled ? createMacKeychainVoiceLlmCredentialProvider() : undefined),
@@ -302,6 +314,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     now,
     extraSecrets: voiceSecrets,
     context: {
+      runHomeScene: (scene) => homeScenes.run(scene),
       getDeskStatus() {
         const checkedAt = now();
         const freshness = deskFreshness(checkedAt, collector.lastObservedAt, collector.sourceKnown, timing);
@@ -681,6 +694,21 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     );
 
     routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
+
+    routes.get("/api/v1/home/scenes", () => ({
+      work: homeScenes.isConfigured("work"),
+      sleep: homeScenes.isConfigured("sleep"),
+    }));
+
+    routes.post<{ Body: { scene?: unknown } }>("/api/v1/home/scenes/run", {
+      onRequest: guardConsoleSettingsWrite,
+    }, (request, reply) => {
+      const scene = request.body?.scene;
+      if (scene !== "work" && scene !== "sleep") {
+        return reply.code(400).send({ ok: false, reason: "invalid_scene" });
+      }
+      return homeScenes.run(scene);
+    });
 
     routes.get("/api/v1/home/allowlist", async (request, reply) => {
       const denied = writeAccess(request, true);

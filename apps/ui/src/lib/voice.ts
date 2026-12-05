@@ -124,6 +124,8 @@ export function voiceToolLabel(name: string): string {
       return "调整副屏设置";
     case "desk_scroll":
       return "控制副屏滚动";
+    case "run_home_scene":
+      return "执行家居场景";
     case "control_smart_home":
       return "家居控制";
     case "get_weather":

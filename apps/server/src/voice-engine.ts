@@ -12,6 +12,8 @@ import type {
   DeskRunCard,
   DeskVisualState,
   HomeActionResponse,
+  HomeSceneId,
+  HomeSceneResult,
   HostMetricsSnapshot,
   ModelUsageSnapshot,
   SmartHomeSnapshot,
@@ -30,6 +32,7 @@ import type {
   VoiceTurnRequest,
   VoiceTurnResponse,
 } from "@ai-desk/shared";
+import { matchSpokenHomeScene } from "./home-scenes.js";
 import { isSensitiveReminderContent, redactReminderUtterance, safeVoiceTurn } from "./safe-data.js";
 import type { DeskStore } from "./store.js";
 import {
@@ -366,6 +369,7 @@ export interface VoiceEngineContext {
   getModelUsage: () => ModelUsageSnapshot | undefined;
   getSmartHomeStatus: () => SmartHomeSnapshot;
   executeSmartHomeAction: (input: unknown) => Promise<HomeActionResponse>;
+  runHomeScene?: (scene: HomeSceneId) => Promise<HomeSceneResult>;
   listMemories?: (category?: VoiceMemoryCategory) => VoiceMemoryRecord[];
   addMemory?: (
     category: VoiceMemoryCategory,
@@ -932,12 +936,13 @@ export class VoiceEngine {
       const scrollCommand = !localAck ? matchDeskScrollCommand(userText, detailInContext) : undefined;
       const preference = !localAck && !scrollCommand
         ? matchSpokenDeskPreference(userText, this.#readDeskPreferences().scrollSecondsPerRow) : undefined;
+      const scene = !localAck && !scrollCommand && !preference ? matchSpokenHomeScene(userText) : undefined;
       homeTurn.snapshot = this.#context.getSmartHomeStatus();
       const inventory = homeTurn.snapshot.inventory;
-      const homeQuery = !localAck && !scrollCommand && !preference
+      const homeQuery = !localAck && !scrollCommand && !preference && !scene
         ? matchPhysicalHomeQuestion(userText, inventory, this.#homeContext) ?? matchHomeInventoryQuestion(userText, inventory)
         : undefined;
-      const creds = localAck || scrollCommand || preference || homeQuery ? null : await this.refreshCredentials();
+      const creds = localAck || scrollCommand || preference || scene || homeQuery ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
 
@@ -964,6 +969,11 @@ export class VoiceEngine {
           const summaries = { pause: "已暂停滚动", resume: "已继续滚动", back: "已返回设备概览" };
           toolCalls.push({ name: "desk_scroll", ok: true, summary: summaries[scrollCommand] });
           replyText = `${summaries[scrollCommand]}。`;
+        } else if (scene) {
+          const result = await this.#context.runHomeScene?.(scene)
+            ?? { status: "unconfigured", message: "家居场景还没有配置。" };
+          replyText = result.message;
+          toolCalls.push({ name: "run_home_scene", ok: result.status === "finished", summary: replyText });
         } else if (homeQuery) {
           replyText = this.#getSmartHomeStatus(homeQuery, toolCalls).summary;
         } else if (!homeTurn.result) {

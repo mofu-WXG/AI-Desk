@@ -4,6 +4,7 @@ import test from "node:test";
 import { createHomeAssistantProvider, emptyHomeSnapshot } from "@ai-desk/ha-client";
 import WebSocket from "ws";
 import { entity, mockHa, state, token as haToken } from "../adapters/ha-client/test/mock-ha.mjs";
+import { HomeScenes, parseHomeSceneConfig } from "../dist/home-scenes.js";
 import { dateAt, json, setup, until } from "./support.mjs";
 
 const token = "synthetic-home-admin";
@@ -16,6 +17,97 @@ const response = (app, payload, requestHeaders = headers) => app.inject({
   method: "POST", url: `${homePath}/action`, payload, headers: requestHeaders,
 });
 const componentStatuses = ["healthy", "stale", "offline", "degraded", "unknown"];
+
+test("scene preflight makes zero writes for an unauthorized step and voice uses the same runner", async (t) => {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, { entries: [entity("light.desk", "桌灯", "light")] });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  const homeSceneConfig = parseHomeSceneConfig({
+    work: [requested, { entityId: "light.removed", action: "turn_off" }],
+    sleep: [{ ...requested, action: "turn_off" }, requested],
+  });
+  const app = await fixture.start({ adminToken: token, homeProvider, homeSceneConfig });
+  await until(() => json(app, homePath), ({ status }) => status === "healthy");
+  deepEqual(await json(app, `${homePath}/scenes`), { work: true, sleep: true });
+  const run = (scene, requestHeaders = headers) => app.inject({
+    method: "POST", url: `${homePath}/scenes/run`, payload: { scene }, headers: requestHeaders,
+  });
+  equal((await run("work", {})).statusCode, 403);
+  equal((await run("work")).json().status, "preflight_rejected");
+  equal(ha.posts().length, 0);
+  const turn = await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers,
+    payload: { source: "console", text: "开启睡眠场景" },
+  });
+  equal(turn.statusCode, 200, turn.body);
+  match(turn.json().replyText, /睡眠场景.*第 1 步.*第 2 步/);
+  equal(ha.posts().length, 2);
+  const { events } = await json(app, eventsPath);
+  equal(events.filter(({ type }) => type === "home.action").length, 2);
+});
+
+test("a scene preserves actual readback when audit fails and releases the action lock", async () => {
+  const device = { ...requested, category: "light", available: true, alias: "桌灯", capabilities: {} };
+  let writes = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const scene = new HomeScenes({ work: [requested, requested] }, {
+    readHome: () => ({ ...emptyHomeSnapshot, status: "healthy", devices: [device] }),
+    isForbidden: () => false,
+    async execute() {
+      writes++;
+      await gate;
+      return { result: { outcome: "confirmed", message: "设备状态已确认" }, auditFailed: true };
+    },
+  });
+  const pending = scene.run("work");
+  equal((await scene.run("work")).status, "busy");
+  equal(await scene.runExclusive(async () => "would interleave"), undefined);
+  release();
+  const result = await pending;
+  deepEqual(result.steps.map(({ status, reason, outcome }) => [status, reason, outcome]), [
+    ["confirmed", "audit_unavailable", "confirmed"],
+    ["skipped", "audit_unavailable", undefined],
+  ]);
+  equal(writes, 1);
+  equal(await scene.runExclusive(async () => "lock released"), "lock released");
+});
+
+test("a scene reports single-way infrared, revoked authorization and loss of connection per step", async () => {
+  const config = parseHomeSceneConfig({
+    sleep: [
+      { entityId: "climate.ac", action: "set_temperature", temperature: 26 },
+      requested, requested,
+    ],
+  });
+  equal(parseHomeSceneConfig({ work: [{ entityId: "lock.front", action: "turn_on" }] }), undefined);
+  const devices = [
+    { entityId: "climate.ac", category: "climate", alias: "空调", available: true, capabilities: {} },
+    { entityId: requested.entityId, category: "light", alias: "桌灯", available: true, capabilities: {} },
+  ];
+  let online = true;
+  const calls = [];
+  const scene = new HomeScenes(config, {
+    readHome: () => ({ ...emptyHomeSnapshot, status: online ? "healthy" : "offline", devices }),
+    isForbidden: () => false,
+    execute: async ({ entityId }) => {
+      calls.push(entityId);
+      if (entityId === "climate.ac") {
+        return { result: { outcome: "accepted_unconfirmed", message: "已发送，设备状态未确认" } };
+      }
+      online = false;
+      return { result: { outcome: "rejected", reason: "entity_not_allowed", message: "家居动作已拦截" } };
+    },
+  });
+  equal((await scene.run("work")).status, "unconfigured");
+  const result = await scene.run("sleep");
+  deepEqual(result.steps.map(({ status, reason }) => [status, reason]), [
+    ["accepted_unconfirmed", undefined], ["skipped", "entity_not_allowed"], ["skipped", "home_unavailable"],
+  ]);
+  deepEqual(calls, ["climate.ac", requested.entityId]);
+});
 
 function watch(t, app) {
   const socket = new WebSocket(`ws://127.0.0.1:${app.server.address().port}/api/v1/stream?after=0`);

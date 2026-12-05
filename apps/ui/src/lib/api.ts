@@ -9,6 +9,8 @@ import type {
   HomeActionOutcome,
   HomeActionRequest,
   HomeActionResponse,
+  HomeSceneId,
+  HomeSceneResult,
   NotifyTestResponse,
   PermissionLevel,
   SmartHomeDevice,
@@ -198,6 +200,32 @@ export async function reviewUncertainNotification(eventKey: string, adminToken: 
   if (body?.ok !== true || typeof body.reviewedAt !== "string" || !Number.isFinite(Date.parse(body.reviewedAt))) {
     throw notificationReviewError(res.status);
   }
+}
+
+export async function fetchHomeSceneAvailability(signal: AbortSignal): Promise<Record<HomeSceneId, boolean>> {
+  const res = await fetch("/api/v1/home/scenes", { cache: "no-store", signal });
+  const result = res.ok && await res.json();
+  if (typeof result?.work !== "boolean" || typeof result?.sleep !== "boolean") {
+    throw new Error("无法读取场景配置");
+  }
+  return result;
+}
+
+export async function runHomeScene(scene: HomeSceneId, adminToken: string): Promise<HomeSceneResult> {
+  const res = await fetch("/api/v1/home/scenes/run", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ scene }),
+  });
+  if (res.status === 401 || res.status === 403) throw new Error("请检查本地管理会话");
+  if (res.status === 429) throw new Error("场景操作过于频繁，请稍后再试");
+  const result = res.ok && await res.json();
+  if (typeof result?.message !== "string" || !["busy", "unconfigured", "preflight_rejected", "finished"].includes(result.status)
+    || (result.status === "finished" && (!Array.isArray(result.steps) || !result.steps.every(
+      (step: unknown) => step && typeof step === "object" && "step" in step && typeof step.step === "number"
+        && "message" in step && typeof step.message === "string",
+    )))) throw new Error("场景执行结果未知，请核对设备");
+  return result;
 }
 
 const VALID_HOME_STATUSES = new Set(["healthy", "degraded", "offline", "unconfigured"]);

@@ -1,7 +1,9 @@
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { readMacAdminToken } from "./admin-keychain.js";
+import { parseHomeSceneConfig } from "./home-scenes.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startServer } from "./server.js";
@@ -10,6 +12,18 @@ import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js
 import { defaultTtsCacheDir, EdgeTtsService } from "./voice-tts.js";
 
 const defaultUiDist = fileURLToPath(new URL("../../ui/dist", import.meta.url));
+
+function readSceneConfig() {
+  const configPath = process.env.AI_DESK_HOME_SCENES?.trim();
+  if (!configPath) return;
+  try {
+    const config = parseHomeSceneConfig(JSON.parse(readFileSync(configPath, "utf8")));
+    if (config) return config;
+  } catch {
+    // Report a fixed error without exposing paths or file contents.
+  }
+  process.stderr.write("家居场景配置无法载入，工作与睡眠场景暂不可用。\n");
+}
 
 try {
   const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
@@ -24,6 +38,7 @@ try {
     metricsProvider: createMacHostMetricsProvider(),
     modelUsageProvider: createT3ModelUsageProvider(),
     homeProvider: createHomeAssistantProvider(),
+    homeSceneConfig: readSceneConfig(),
     sourceAppProvider: createT3CodeAppProvider(),
     voiceEnabled: true,
     voiceBridgeTokenPath: process.env.AI_DESK_VOICE_BRIDGE_TOKEN?.trim() || defaultVoiceBridgeTokenPath,
