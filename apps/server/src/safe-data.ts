@@ -436,6 +436,7 @@ const voiceReasons = new Set([
   "voice_llm_unconfigured", "voice_llm_auth_failed", "voice_llm_error", "voice_llm_invalid_credentials",
   "voice_keychain_unavailable", "voice_mic_denied", "voice_speech_denied", "voice_unavailable", "voice_muted",
   "voice_playback_paused", "voice_playback_stopped",
+  "voice_not_heard", "voice_reply_timeout", "voice_reply_failed",
 ]);
 
 function scrubVoiceText(value: unknown, maxLength: number): string | undefined {

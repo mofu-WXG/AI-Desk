@@ -31,6 +31,10 @@ const resyncSummaries: Record<ResyncReason, string> = {
   anchor_changed: "来源已重新同步（游标锚点变更）",
 };
 const unfinished = "('pending', 'sending', 'failed_retryable', 'uncertain')";
+const feishuTime = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
 const schema = `
   CREATE TABLE IF NOT EXISTS runs (
     source TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
@@ -429,9 +433,20 @@ export class DeskStore {
       const enqueue = this.#db.prepare(`
         INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state,
           state, next_try_at, payload_json)
-        VALUES (@eventKey, 'feishu', @source, @projectId, @runId, @attempt, @state,
-          'pending', @updatedAt, @payloadJson)
+        SELECT @eventKey, 'feishu', @source, @projectId, @runId, @attempt, @state,
+          'pending', @updatedAt, @payloadJson
+        WHERE NOT EXISTS (
+          SELECT 1 FROM outbox
+          WHERE source = @source AND project_id = @projectId AND run_id = @runId AND channel = 'feishu'
+        )
         ON CONFLICT DO NOTHING
+      `);
+      const discardSupersededDelivery = this.#db.prepare(`
+        DELETE FROM outbox
+        WHERE source = @source AND project_id = @projectId AND run_id = @runId AND channel = 'feishu'
+          AND state IN ('pending', 'failed_retryable')
+          AND (attempt < @attempt OR (attempt = @attempt
+            AND @state IN ('completed', 'failed') AND terminal_state <> @state))
       `);
       const existingRun = this.#db.prepare<
         [string, string, string, number], Pick<DeskRunCard, "state" | "sourceTime">
@@ -473,10 +488,19 @@ export class DeskStore {
           modelId: run.modelId ?? null,
           updatedAt,
         });
+        // Keep the audit events. An unclaimed or explicitly retryable delivery can
+        // be superseded, but a request in flight or possibly received cannot.
+        if (notifiable || task.type === "task.started") discardSupersededDelivery.run(run);
         if (notifiable) {
+          const counts = task.subtaskCounts;
+          const subtaskCounts = counts && [counts.completed, counts.failed, counts.other]
+            .every((count) => Number.isSafeInteger(count) && count >= 0)
+            ? { completed: counts.completed, failed: counts.failed, other: counts.other }
+            : undefined;
           const payloadJson = JSON.stringify({
             runId: run.runId,
             summary: run.summary,
+            ...(subtaskCounts ? { subtaskCounts } : {}),
             ...(run.projectName ? { projectName: run.projectName } : {}),
             ...(run.taskTitle ? { taskTitle: run.taskTitle } : {}),
             ...(run.modelProvider ? { modelProvider: run.modelProvider } : {}),
@@ -531,7 +555,7 @@ export class DeskStore {
     if (event) this.events.emit("event", event);
   }
 
-  outboxMessage(row: ClaimedOutbox): string | undefined {
+  outboxMessage(row: ClaimedOutbox, attemptedAt = this.#now()): string | undefined {
     let payload: unknown;
     try {
       payload = JSON.parse(row.payloadJson);
@@ -555,7 +579,25 @@ export class DeskStore {
     const modelId = "modelId" in payload ? cleanPublicModelToken(payload.modelId, true) : undefined;
     const modelProvider = "modelProvider" in payload ? cleanPublicModelToken(payload.modelProvider) : undefined;
     const emoji = modelBrandEmoji(modelId, modelProvider);
-    return `AI Desk · 【${state === "completed" ? "完成" : "失败"}】${delayed}${emoji} ${summary}`;
+    const lines = [`AI Desk · 【${state === "completed" ? "完成" : "失败"}】${delayed}${emoji} ${summary}`];
+    const counts = "subtaskCounts" in payload ? payload.subtaskCounts : undefined;
+    if (counts && typeof counts === "object" && "completed" in counts && "failed" in counts && "other" in counts) {
+      const { completed, failed, other } = counts;
+      if (typeof completed === "number" && typeof failed === "number" && typeof other === "number"
+        && [completed, failed, other, completed + failed + other].every((count) => Number.isSafeInteger(count) && count >= 0)) {
+        lines.push(`子任务 ${completed + failed + other} 个 · 完成 ${completed} · 失败 ${failed}${other ? ` · 其他状态 ${other}` : ""}`);
+      }
+    }
+    if (delayed) {
+      const eventTime = this.#db.prepare<[string], { sourceTime: string | null }>(
+        "SELECT source_time AS sourceTime FROM events WHERE event_key = ?",
+      ).get(row.eventKey)?.sourceTime;
+      if (typeof eventTime === "string" && isTimestamp(eventTime)) {
+        lines.push(`任务结束 ${feishuTime.format(new Date(eventTime))}（北京时间）`);
+      }
+    }
+    lines.push(`推送于 ${feishuTime.format(new Date(attemptedAt))}（北京时间）`);
+    return lines.join("\n");
   }
 
   recordNotifierDiagnostic(result: "accepted" | "auth_failed", at: string): void {

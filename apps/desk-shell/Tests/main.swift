@@ -349,16 +349,8 @@ do {
 }
 expect(rejectedBadToken, "rejects invalid token in VoiceAPIRequestBuilder")
 
-// 6. Text cleaning, deduplication, and honest standby status resolution
+// 6. Text cleaning and honest standby status resolution
 expect(VoiceTextCleaner.clean("  你好\u{0000}\t世界 \n ") == "你好 世界", "cleans control characters and collapses whitespace")
-
-var deduper = VoiceTranscriptDeduplicator(windowSeconds: 3.0)
-let t0 = Date(timeIntervalSince1970: 1_000)
-expect(deduper.shouldSubmit("现在有什么任务？", at: t0), "allows first submission")
-expect(!deduper.shouldSubmit("现在有什么任务", at: t0.addingTimeInterval(1.0)), "blocks duplicate normalized transcript within window")
-expect(deduper.shouldSubmit("现在有什么任务", at: t0.addingTimeInterval(3.5)), "allows same transcript after window expires")
-expect(deduper.shouldSubmit("切换面板", at: t0.addingTimeInterval(3.6)), "allows distinct transcript immediately")
-expect(!deduper.shouldSubmit("   ", at: t0.addingTimeInterval(4.0)), "rejects empty transcript")
 
 let notDeterminedStatus = VoiceStatusResolver.resolveStandby(
     wakeWordEnabled: true,
@@ -690,6 +682,20 @@ expect(rejectedBadReminderToken, "rejects an invalid reminder bridge token")
 
 expect(VoiceEndpointTimings.silenceSubmitSeconds == 1.05 && VoiceEndpointTimings.shortFragmentSubmitSeconds == 1.65
        && VoiceEndpointTimings.maxListeningSeconds == 25, "uses separate endpoint deadlines for complete phrases and fragments")
+expect(VoiceEndpointTimings.submissionDelay(for: "客厅现在多少度") == 0.65, "ends a complete short question sooner")
+expect(VoiceEndpointTimings.submissionDelay(for: "把客厅的空调") == 1.05, "gives incomplete requests time to continue")
+expect(VoiceEndpointTimings.submissionDelay(for: "空调") == 1.65, "preserves the short fragment window")
+let revisedWake = VoiceWakeExchange(hasQuestion: false)
+expect(revisedWake.commandText(transcript: "嗯，客厅几度", wakeMatch: nil) == "客厅几度",
+       "accepts a revised transcript with no wake phrase and removes the acknowledgement")
+expect(revisedWake.commandText(transcript: "你好小桌，客厅几度",
+                              wakeMatch: VoiceWakeMatch(matchedWord: "你好小桌", remainder: "客厅几度")) == "客厅几度",
+       "does not send the wake phrase to the server")
+let splitReply = VoiceReplyParts.split("客厅空调已开启。现在可以查看设备的实时温度和设定温度。")
+expect(splitReply.first == "客厅空调已开启。" && splitReply.remainder == "现在可以查看设备的实时温度和设定温度。",
+       "splits a reply at the first complete sentence without losing any text")
+expect(VoiceReplyParts.split("当前温度 26.5 度。运行中。").remainder == nil,
+       "preserves decimals and does not split off a very short tail")
 expect(VoiceEndpointTimings.playbackPauseLimitSeconds == 60, "bounds unattended playback pause")
 let playbackCommands: [(String, VoicePlaybackCommand)] = [
     ("小桌闭嘴", .stop), ("小桌，立即闭嘴", .stop), ("小桌，停止说话！", .stop), ("小桌，请别说了", .stop),

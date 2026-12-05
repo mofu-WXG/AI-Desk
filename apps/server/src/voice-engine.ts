@@ -538,6 +538,10 @@ export function formatSpeechText(replyText: string): string {
   return cleanDisplayText(cleaned, 240) ?? "已处理完成。";
 }
 
+export function clarifyMandarinPronunciation(text: string): string {
+  return text.replace(/^请(?:重复说|重说)一遍([。！？.!?]?)$/u, "请再说一遍$1");
+}
+
 function safeDeviceName(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
@@ -748,7 +752,9 @@ export class VoiceEngine {
     }
     if (request.reason !== undefined) {
       this.#reason = /^[a-z0-9_.-]{1,64}$/.test(request.reason) ? request.reason : undefined;
-    } else if (this.#reason === "voice_playback_paused" || this.#reason === "voice_playback_stopped") {
+    } else if (this.#reason && [
+      "voice_playback_paused", "voice_playback_stopped", "voice_not_heard", "voice_reply_timeout", "voice_reply_failed",
+    ].includes(this.#reason)) {
       this.#reason = undefined;
     } else if (request.state === "idle" || request.state === "listening" || request.state === "speaking") {
       if (this.#reason === "voice_unavailable" || this.#reason === "voice_muted") {
@@ -916,7 +922,7 @@ export class VoiceEngine {
         ok: true,
         turn,
         replyText: turn.replyText,
-        speechText: formatSpeechText(turn.replyText),
+        speechText: clarifyMandarinPronunciation(formatSpeechText(turn.replyText)),
         roleVoice,
         ...(panelCommand ? { panelCommand } : {}),
       };
