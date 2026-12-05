@@ -843,7 +843,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         let utterance = AVSpeechUtterance(string: feedback.rawValue)
         utterance.voice = Self.preferredChineseVoice()
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        utterance.volume = feedback == .ready ? 0.55 : 0.85
+        utterance.volume = feedback == .ready ? 0.7 : 0.85
         let utteranceID = ObjectIdentifier(utterance)
         wakeFeedbackUtteranceID = utteranceID
         playingWakeFeedback = feedback

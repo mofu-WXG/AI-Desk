@@ -133,17 +133,20 @@ enum VoicePlaybackCommand: Equatable, Sendable {
 }
 
 enum VoiceWakeFeedback: String, Equatable {
-    case ready = "嗯"
+    case ready = "我在，请说"
     case received = "收到了"
     case retry = "请再说一遍"
 
     func commandText(from transcript: String) -> String {
         let ignored = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        func compact(_ value: String) -> String {
+            String(String.UnicodeScalarView(value.unicodeScalars.filter { !ignored.contains($0) }))
+        }
         let text = VoiceTextCleaner.clean(transcript)
         let variants = self == .retry
             ? ["请重新说", "请重复说", "请重说", "重新说", "重复说", "再说一遍", rawValue, "重说"]
-            : [rawValue]
-        let compact = String(String.UnicodeScalarView(text.unicodeScalars.filter { !ignored.contains($0) }))
+            : [compact(rawValue)]
+        let compact = compact(text)
         guard !compact.isEmpty else { return "" }
         if variants.contains(where: { $0.contains(compact) }) { return "" }
         let retryEcho = self == .retry

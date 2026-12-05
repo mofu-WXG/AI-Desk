@@ -539,7 +539,14 @@ export function formatSpeechText(replyText: string): string {
 }
 
 export function clarifyMandarinPronunciation(text: string): string {
-  return text.replace(/^请(?:重复说|重说)一遍([。！？.!?]?)$/u, "请再说一遍$1");
+  const cleaned = text.replace(/^嗯+(?:[，、。！？,.!?\s]+|$)/u, "").trim();
+  if (!cleaned) return "我在，请说。";
+  // Pass unambiguous homophones only to synthesis. The displayed reply keeps its original words.
+  return cleaned
+    .replace(/^请(?:重复说|重说)一遍([。！？.!?]?)$/u, "请再说一遍$1")
+    .replace(/重(?=复|新|试|启)/gu, "崇")
+    .replace(/重量/gu, "仲亮")
+    .replace(/重(?=要)|(?<=严)重/gu, "仲");
 }
 
 function safeDeviceName(value: unknown): string | null | undefined {

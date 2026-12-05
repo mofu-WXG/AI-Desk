@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,7 +18,7 @@ export const EDGE_TTS_USER_AGENT =
   ` (KHTML, like Gecko) Chrome/${CHROMIUM_MAJOR_VERSION}.0.0.0 Safari/537.36` +
   ` Edg/${CHROMIUM_MAJOR_VERSION}.0.0.0`;
 
-export const WAKE_PHRASES = ["我在呢", "嗯，请说", "来啦"] as const;
+export const WAKE_PHRASES = ["我在呢", "我在，请说", "来啦"] as const;
 export type WakeAudioIndex = 0 | 1 | 2;
 export const defaultTtsCacheDir = resolve(homedir(), ".ai-desk", "tts-cache");
 
@@ -580,7 +580,8 @@ export class EdgeTtsService implements VoiceTtsService {
   }
 
   #wakeFilePath(voice: VoiceTtsVoiceId, index: WakeAudioIndex): string {
-    return join(this.#cacheDir, `${voice}-wake-${index}.mp3`);
+    const phraseHash = createHash("sha256").update(WAKE_PHRASES[index]).digest("hex").slice(0, 12);
+    return join(this.#cacheDir, `${voice}-wake-${index}-${phraseHash}.mp3`);
   }
 
   #readWakeCacheFromDisk(voice: VoiceTtsVoiceId, index: WakeAudioIndex): Buffer | null {

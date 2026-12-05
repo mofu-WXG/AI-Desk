@@ -686,7 +686,7 @@ expect(VoiceEndpointTimings.submissionDelay(for: "客厅现在多少度") == 0.6
 expect(VoiceEndpointTimings.submissionDelay(for: "把客厅的空调") == 1.05, "gives incomplete requests time to continue")
 expect(VoiceEndpointTimings.submissionDelay(for: "空调") == 1.65, "preserves the short fragment window")
 let revisedWake = VoiceWakeExchange(hasQuestion: false)
-expect(revisedWake.commandText(transcript: "嗯，客厅几度", wakeMatch: nil) == "客厅几度",
+expect(revisedWake.commandText(transcript: "我在，请说，客厅几度", wakeMatch: nil) == "客厅几度",
        "accepts a revised transcript with no wake phrase and removes the acknowledgement")
 expect(revisedWake.commandText(transcript: "你好小桌，客厅几度",
                               wakeMatch: VoiceWakeMatch(matchedWord: "你好小桌", remainder: "客厅几度")) == "客厅几度",
@@ -736,8 +736,11 @@ expect(wakeOnly.retryAfterMiss() && wakeOnly.listeningFeedback == .retry && !wak
 let oneShotWake = VoiceWakeExchange(hasQuestion: true)
 expect(oneShotWake.listeningFeedback == nil && oneShotWake.replyAcknowledgement == .received,
        "acknowledges a one-shot question after receiving the entire question")
-expect(VoiceWakeFeedback.ready.commandText(from: "嗯，客厅几度") == "客厅几度", "keeps speech immediately after the ready prompt")
-expect(VoiceWakeFeedback.ready.commandText(from: "嗯") == "", "never submits a bare self acknowledgement")
+expect(VoiceWakeFeedback.ready.rawValue == "我在，请说", "uses an audible multi-character ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说，客厅几度") == "客厅几度", "keeps speech immediately after the ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说").isEmpty, "never submits its own ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在家里，客厅几度") == "我在家里，客厅几度",
+       "keeps a real command that begins like the ready prompt")
 for echo in ["请重", "重说", "请重新", "重新说", "请再说", "再说一遍", "说一遍",
              "请重说一遍", "请重新说一遍", "重复说一遍", "嗯请重说", "好的请重说", "请重说，请重说"] {
     expect(VoiceWakeFeedback.retry.commandText(from: echo).isEmpty, "rejects a partial or variant retry echo")
