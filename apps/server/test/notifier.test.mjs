@@ -100,6 +100,65 @@ test("a newer attempt that is already running cancels an older pending result", 
   equal(store.readEvents(0, 10).events.filter(({ type }) => type === "task.failed").length, 1);
 });
 
+test("an administrator can archive an uncertain notification once, without retrying it", async (t) => {
+  const f = setup(t);
+  const now = () => fixedTime;
+  const at = dateAt(fixedTime);
+  const store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
+  store.writeSnapshot(new T3CodeWatcher({ databasePath: f.sourcePath }).snapshot());
+  const cursor = store.readCheckpoint().cursor;
+  const event = task("reviewed-notice", "completed", cursor.sequence + 1, at);
+  store.commitBatch(batch(cursor, [event]));
+  store.completeOutboxDelivery(store.claimNextOutbox(at), {
+    state: "uncertain", errorClass: "delivery_uncertain", at,
+  });
+  store.close();
+
+  const db = f.reader();
+  db.exec("ALTER TABLE outbox DROP COLUMN reviewed_at");
+  const token = "review-fixture-admin";
+  const app = await f.start({ now, adminToken: token, voiceBridgeToken: "review-fixture-native" });
+  const url = "/api/v1/notify/uncertain";
+  const authorization = `Bearer ${token}`;
+  const mark = (headers, eventKey = event.eventKey) => app.inject({
+    method: "POST", url: `${url}/review`, headers, payload: { eventKey },
+  });
+  equal((await app.inject(url)).statusCode, 401);
+  equal((await app.inject({ url, headers: { authorization, origin: "https://example.test" } })).statusCode, 403);
+  equal((await mark({ authorization })).statusCode, 403);
+  const headers = { authorization, origin: "http://localhost" };
+  equal((await mark({ ...headers, authorization: "Bearer review-fixture-native" })).statusCode, 401);
+  equal((await mark(headers, "bad-key")).statusCode, 400);
+  equal((await mark(headers, "0".repeat(64))).statusCode, 404);
+  const list = await app.inject({ url, headers: { authorization } });
+  equal(list.headers["cache-control"], "no-store");
+  const [row] = list.json().notifications;
+  equal(row.eventKey, event.eventKey);
+  equal(row.recordedAt, at);
+  deepEqual(Object.keys(row).sort(), ["eventKey", "recordedAt", "summary"]);
+  assertSanitized(list.body);
+
+  deepEqual((await mark(headers)).json(), { ok: true, reviewedAt: at });
+  deepEqual((await mark(headers)).json(), { ok: true, reviewedAt: at });
+  deepEqual((await app.inject({ url, headers: { authorization } })).json(), { ok: true, notifications: [] });
+  equal((await app.inject("/api/v1/desk")).json().health.notifier.uncertainCount, 0);
+
+  const reopened = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
+  t.after(() => reopened.close());
+  reopened.pruneRetention(fixedTime + 31 * 86_400_000);
+  deepEqual(reopened.listUncertainNotifications(), []);
+  const next = reopened.readCheckpoint().cursor;
+  reopened.commitBatch(batch(next, [
+    task("reviewed-notice", "failed", next.sequence + 1, dateAt(fixedTime + 60_000), { attempt: 2 }),
+  ]));
+  equal(reopened.claimNextOutbox(dateAt(fixedTime + 60_000)), undefined);
+  const [archived, ...extras] = outboxRows(db);
+  equal(extras.length, 0);
+  equal(archived.state, "uncertain");
+  equal(archived.attempts, 1);
+  equal(archived.provider_ack_at, null);
+});
+
 async function safeGet(app, url) {
   const response = await app.inject(url);
   assertSanitized(response.body);

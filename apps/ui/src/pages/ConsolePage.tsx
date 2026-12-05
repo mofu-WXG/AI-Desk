@@ -15,6 +15,7 @@ import {
   Server,
 } from "lucide-react";
 import { useState } from "react";
+import { ConsoleNotificationReview } from "../components/ConsoleNotificationReview";
 import { ConsoleSmartHomeSection } from "../components/ConsoleSmartHomeSection";
 import { ConsoleVoiceSection } from "../components/ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../components/ModelBrandIcon";
@@ -679,6 +680,12 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                 </div>
               )}
             </div>
+            <ConsoleNotificationReview
+              key={adminToken}
+              adminToken={adminToken.trim()}
+              count={health?.notifier.uncertainCount}
+              onReviewed={refreshSnapshot}
+            />
           </aside>
         </div>
 

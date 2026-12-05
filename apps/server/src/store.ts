@@ -10,7 +10,7 @@ import {
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  HomeActionOutcome, RunIdentity, RunState, StoredEvent, VoiceMemoryCategory, VoiceMemoryRecord,
+  HomeActionOutcome, RunIdentity, RunState, StoredEvent, UncertainNotification, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
@@ -66,7 +66,7 @@ const schema = `
     terminal_state TEXT NOT NULL CHECK (terminal_state IN ('completed', 'failed')),
     state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'failed_retryable', 'failed_permanent', 'uncertain')),
     attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, provider_ack_at TEXT, error_class TEXT,
-    payload_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL, reviewed_at TEXT,
     PRIMARY KEY (event_key, channel),
     UNIQUE (source, project_id, run_id, attempt, terminal_state, channel)
   );
@@ -326,7 +326,7 @@ export class DeskStore {
       this.#db.pragma("synchronous = FULL");
       this.#db.pragma("foreign_keys = ON");
       this.#db.exec(schema);
-      this.#migrateDisplayColumns();
+      this.#migrateColumns();
       this.#markHealthy();
     } catch (error) {
       this.#db.close();
@@ -553,6 +553,23 @@ export class DeskStore {
   completeOutboxDelivery(row: ClaimedOutbox, completion: OutboxCompletion): void {
     const event = this.#write(() => this.#completeOutbox(row, completion));
     if (event) this.events.emit("event", event);
+  }
+
+  listUncertainNotifications(): UncertainNotification[] {
+    return this.#access(() => this.#db.prepare<[], UncertainNotification>(`
+      SELECT outbox.event_key AS eventKey, events.summary, events.observed_at AS recordedAt
+      FROM outbox JOIN events ON events.event_key = outbox.event_key
+      WHERE outbox.channel = 'feishu' AND outbox.state = 'uncertain' AND outbox.reviewed_at IS NULL
+      ORDER BY events.seq DESC LIMIT 50
+    `).all());
+  }
+
+  reviewUncertainNotification(eventKey: string): string | undefined {
+    return this.#write(() => this.#db.prepare<[string, string], { reviewedAt: string }>(`
+      UPDATE outbox SET reviewed_at = COALESCE(reviewed_at, ?)
+      WHERE event_key = ? AND channel = 'feishu' AND state = 'uncertain'
+      RETURNING reviewed_at AS reviewedAt
+    `).get(new Date(this.#now()).toISOString(), eventKey)?.reviewedAt);
   }
 
   outboxMessage(row: ClaimedOutbox, attemptedAt = this.#now()): string | undefined {
@@ -1185,13 +1202,16 @@ export class DeskStore {
     `).run({ source, cursorJson: JSON.stringify(cursor), snapshotAt: snapshotAt ?? null, observedAt });
   }
 
-  #migrateDisplayColumns(): void {
+  #migrateColumns(): void {
     this.#db.transaction(() => {
-      for (const table of ["runs", "events"] as const) {
+      const displayColumns = ["project_name", "task_title", "model_provider", "model_id"];
+      for (const [table, columns] of [
+        ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at"]],
+      ] as const) {
         const existing = new Set(
           (this.#db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()).map((col) => col.name),
         );
-        for (const column of ["project_name", "task_title", "model_provider", "model_id"]) {
+        for (const column of columns) {
           if (!existing.has(column)) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
         }
       }
@@ -1264,7 +1284,7 @@ export class DeskStore {
   #outboxCounts(): NotifierStoreStatus {
     const counts = this.#db.prepare<[], Pick<NotifierStoreStatus, "pendingCount" | "uncertainCount" | "providerAckAt">>(`
       SELECT COUNT(CASE WHEN state IN ('pending', 'sending', 'failed_retryable') THEN 1 END) AS pendingCount,
-        COUNT(CASE WHEN state = 'uncertain' THEN 1 END) AS uncertainCount,
+        COUNT(CASE WHEN state = 'uncertain' AND reviewed_at IS NULL THEN 1 END) AS uncertainCount,
         MAX(CASE WHEN state = 'accepted' THEN provider_ack_at END) AS providerAckAt
       FROM outbox WHERE channel = 'feishu'
     `).get()!;

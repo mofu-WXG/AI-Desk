@@ -14,6 +14,7 @@ import type {
   SmartHomeDevice,
   SmartHomeSnapshot,
   StreamServerMessage,
+  UncertainNotification,
   VoiceLifecycleState,
   VoiceLlmStatus,
   VoiceMemoryCategory,
@@ -152,6 +153,47 @@ export async function sendTestNotification(
             ? "触发限流，请稍后再试"
             : "测试通知请求被拒绝"),
   };
+}
+
+function notificationReviewError(status: number): Error {
+  if (status === 401) return new Error("需要输入正确的本地管理员令牌");
+  if (status === 403) return new Error("请求来源未通过同源校验");
+  if (status === 404) return new Error("未找到对应记录，请刷新列表");
+  if (status === 429) return new Error("核对操作过于频繁，请稍后再试");
+  return new Error("暂时无法读取或更新通知核对记录");
+}
+
+function isUncertainNotification(value: unknown): value is UncertainNotification {
+  if (!value || typeof value !== "object") return false;
+  const { eventKey, summary, recordedAt } = value as Partial<UncertainNotification>;
+  return typeof eventKey === "string" && /^[0-9a-f]{64}$/.test(eventKey) && typeof summary === "string"
+    && typeof recordedAt === "string" && Number.isFinite(Date.parse(recordedAt));
+}
+
+export async function fetchUncertainNotifications(adminToken: string): Promise<UncertainNotification[]> {
+  const res = await fetch("/api/v1/notify/uncertain", {
+    cache: "no-store",
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  if (!res.ok) throw notificationReviewError(res.status);
+  const body = await res.json();
+  if (body?.ok !== true || !Array.isArray(body.notifications) || !body.notifications.every(isUncertainNotification)) {
+    throw notificationReviewError(res.status);
+  }
+  return body.notifications;
+}
+
+export async function reviewUncertainNotification(eventKey: string, adminToken: string): Promise<void> {
+  const res = await fetch("/api/v1/notify/uncertain/review", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ eventKey }),
+  });
+  if (!res.ok) throw notificationReviewError(res.status);
+  const body = await res.json();
+  if (body?.ok !== true || typeof body.reviewedAt !== "string" || !Number.isFinite(Date.parse(body.reviewedAt))) {
+    throw notificationReviewError(res.status);
+  }
 }
 
 const VALID_HOME_STATUSES = new Set(["healthy", "degraded", "offline", "unconfigured"]);

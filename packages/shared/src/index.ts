@@ -597,6 +597,12 @@ export interface NotifyTestResponse {
   message: string;
 }
 
+export interface UncertainNotification {
+  eventKey: string;
+  summary: string;
+  recordedAt: string;
+}
+
 export type StreamServerMessage =
   | { kind: "event"; event: StoredEvent }
   | { kind: "metrics"; metrics: HostMetricsSnapshot }

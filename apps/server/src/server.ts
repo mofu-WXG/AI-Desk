@@ -28,7 +28,7 @@ import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
 import { FeishuNotifier } from "./notifier.js";
 import {
-  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
+  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
   safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
 import { streamEvents } from "./stream.js";
@@ -444,6 +444,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const guardVoiceReminderWrite = rateLimitedVoiceWrite(voiceWriteAccess);
   const guardVoicePresentationWrite = rateLimitedVoiceWrite(writeAccess);
   const guardConsoleSettingsWrite = rateLimitedVoiceWrite(writeAccess);
+  const guardNotificationReview = rateLimitedVoiceWrite(writeAccess);
 
   function updateVoice(snapshot: VoiceSnapshot, force = false) {
     let safe = emptyVoiceSnapshot;
@@ -1101,6 +1102,33 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       if (invalid) return reply.code(400).send(result);
       if (auditFailed) return reply.code(503).send({ ...result, reason: "audit_unavailable" });
       return reply.code(homeActionStatus(result)).send(result);
+    });
+
+    routes.get("/api/v1/notify/uncertain", (request, reply) => {
+      const denied = writeAccess(request, true);
+      reply.header("Cache-Control", "no-store");
+      if (denied) return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+      try {
+        return { ok: true, notifications: store.listUncertainNotifications() };
+      } catch {
+        return reply.code(503).send({ ok: false, reason: "storage_unavailable" });
+      }
+    });
+
+    routes.post<{ Body: { eventKey?: unknown } }>("/api/v1/notify/uncertain/review", {
+      onRequest: guardNotificationReview,
+    }, (request, reply) => {
+      const eventKey = request.body?.eventKey;
+      if (typeof eventKey !== "string" || !isDigest(eventKey)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_event_key" });
+      }
+      try {
+        const reviewedAt = store.reviewUncertainNotification(eventKey);
+        if (!reviewedAt) return reply.code(404).send({ ok: false, reason: "notification_not_found" });
+        return { ok: true, reviewedAt };
+      } catch {
+        return reply.code(503).send({ ok: false, reason: "storage_unavailable" });
+      }
     });
 
     routes.post<{ Body: { confirmed?: boolean } }>("/api/v1/notify/test", {
