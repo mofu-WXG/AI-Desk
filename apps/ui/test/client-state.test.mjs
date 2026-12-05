@@ -1554,6 +1554,10 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
     micActive: true,
     pulse: true,
   });
+  assert.equal(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "listening", reason: "voice_not_heard" }), true).label,
+    "没听清，请再说一次");
+  assert.equal(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "muted", reason: "voice_reply_timeout" }), true).label,
+    "回复超时");
   assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "thinking" }), true), {
     tone: "thinking",
     label: "思考中",

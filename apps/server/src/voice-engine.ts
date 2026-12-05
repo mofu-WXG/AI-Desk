@@ -538,6 +538,40 @@ export function formatSpeechText(replyText: string): string {
   return cleanDisplayText(cleaned, 240) ?? "已处理完成。";
 }
 
+const mandarinWords = new Intl.Segmenter("zh-CN", { granularity: "word" });
+const spokenHomophones = new Map([
+  ["重复", "崇复"], ["重新", "崇新"], ["重试", "崇试"], ["重启", "崇启"],
+  ["重要", "仲要"], ["重量", "仲亮"], ["严重", "严仲"],
+]);
+const precedingHeavyWord = /^(?:尊|侧|体|加|严|看|注|倚|着|偏|比|举|自|权|沉|保|敬|慎|珍)$/u;
+const precedingAction = /^(?:请|再|然后|后|立即|尝试|可以|自动|将|需要|已|正在)$/u;
+
+export function clarifyMandarinPronunciation(text: string): string {
+  const cleaned = text.replace(/^嗯+(?:[\s，、。！？；：,…—,.!?;:]+|$)/u, "").trim();
+  if (!cleaned) return "好的。";
+  const prompt = cleaned.replace(/^请(?:重复说|重说)一遍([。！？.!?]?)$/u, "请再说一遍$1");
+  if (!prompt.includes("重")) return prompt;
+
+  const words = Array.from(mandarinWords.segment(prompt), ({ segment }) => segment);
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index]!;
+    if (!word.includes("重")) continue;
+    const previous = words[index - 1] ?? "";
+    // Avoid changing a character that may finish a preceding word even when
+    // the segmenter favors the next word, for example 看重 + 新用户.
+    if (precedingHeavyWord.test(previous)) continue;
+    const wholeWord = spokenHomophones.get(word);
+    if (wholeWord) {
+      words[index] = wholeWord;
+    } else if (word === "重" && /^(?:试|启)$/u.test(words[index + 1] ?? "")
+      && (!previous || /^[\s\p{P}]+$/u.test(previous) || precedingAction.test(previous))) {
+      // ICU may split 重试 and 重启. Only join exact characters at clear command boundaries.
+      words[index] = "崇";
+    }
+  }
+  return words.join("");
+}
+
 function safeDeviceName(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
@@ -748,7 +782,9 @@ export class VoiceEngine {
     }
     if (request.reason !== undefined) {
       this.#reason = /^[a-z0-9_.-]{1,64}$/.test(request.reason) ? request.reason : undefined;
-    } else if (this.#reason === "voice_playback_paused" || this.#reason === "voice_playback_stopped") {
+    } else if (this.#reason && [
+      "voice_playback_paused", "voice_playback_stopped", "voice_not_heard", "voice_reply_timeout", "voice_reply_failed",
+    ].includes(this.#reason)) {
       this.#reason = undefined;
     } else if (request.state === "idle" || request.state === "listening" || request.state === "speaking") {
       if (this.#reason === "voice_unavailable" || this.#reason === "voice_muted") {
@@ -916,7 +952,7 @@ export class VoiceEngine {
         ok: true,
         turn,
         replyText: turn.replyText,
-        speechText: formatSpeechText(turn.replyText),
+        speechText: clarifyMandarinPronunciation(formatSpeechText(turn.replyText)),
         roleVoice,
         ...(panelCommand ? { panelCommand } : {}),
       };

@@ -42,6 +42,7 @@ struct VoiceWakeMatch: Equatable, Sendable {
 }
 
 enum VoiceEndpointTimings {
+    static let completeQuestionSubmitSeconds: TimeInterval = 0.65
     static let silenceSubmitSeconds: TimeInterval = 1.05
     static let shortFragmentSubmitSeconds: TimeInterval = 1.65
     static let noSpeechTimeoutSeconds: TimeInterval = 8.0
@@ -55,6 +56,17 @@ enum VoiceEndpointTimings {
     static let transcriptThrottleMilliseconds: Int = 250
     static let playbackCommandSettleMilliseconds = 300
     static let playbackPauseLimitSeconds = 60
+
+    static func submissionDelay(for text: String) -> TimeInterval {
+        let cleaned = VoiceTextCleaner.clean(text).trimmingCharacters(in: .punctuationCharacters)
+        if cleaned.count <= 2 { return shortFragmentSubmitSeconds }
+        if text.hasSuffix("？") || text.hasSuffix("?")
+            || cleaned.range(of: #"(?:(?:多少|几)(?:度|点|个|台|次|条|分钟|秒)|怎么样|在哪里|在哪儿|是什么|了吗|了吗呢|对不对|好不好)$"#,
+                             options: .regularExpression) != nil {
+            return completeQuestionSubmitSeconds
+        }
+        return silenceSubmitSeconds
+    }
 }
 
 enum VoicePlaybackCommand: Equatable, Sendable {
@@ -121,17 +133,20 @@ enum VoicePlaybackCommand: Equatable, Sendable {
 }
 
 enum VoiceWakeFeedback: String, Equatable {
-    case ready = "嗯"
+    case ready = "我在，请说"
     case received = "收到了"
-    case retry = "请重说"
+    case retry = "请再说一遍"
 
     func commandText(from transcript: String) -> String {
         let ignored = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        func compact(_ value: String) -> String {
+            String(String.UnicodeScalarView(value.unicodeScalars.filter { !ignored.contains($0) }))
+        }
         let text = VoiceTextCleaner.clean(transcript)
         let variants = self == .retry
-            ? ["请重新说", "请重复说", "请再说一遍", "重新说", "重复说", "再说一遍", rawValue, "重说"]
-            : [rawValue]
-        let compact = String(String.UnicodeScalarView(text.unicodeScalars.filter { !ignored.contains($0) }))
+            ? ["请重新说", "请重复说", "请重说", "重新说", "重复说", "再说一遍", rawValue, "重说"]
+            : [compact(rawValue)]
+        let compact = compact(text)
         guard !compact.isEmpty else { return "" }
         if variants.contains(where: { $0.contains(compact) }) { return "" }
         let retryEcho = self == .retry
@@ -161,10 +176,26 @@ struct VoiceWakeExchange {
 
     mutating func markAcknowledged() { acknowledged = true }
 
+    func commandText(transcript: String, wakeMatch: VoiceWakeMatch?) -> String {
+        let text = wakeMatch?.remainder ?? VoiceTextCleaner.clean(transcript)
+        return listeningFeedback?.commandText(from: text) ?? text
+    }
+
     mutating func retryAfterMiss() -> Bool {
         guard listeningFeedback != .retry else { return false }
         listeningFeedback = .retry
         return true
+    }
+}
+
+enum VoiceReplyParts {
+    static func split(_ text: String) -> (first: String, remainder: String?) {
+        guard let boundary = text.firstIndex(where: { "。！？!?；".contains($0) }),
+              (4...60).contains(text.distance(from: text.startIndex, to: boundary)) else { return (text, nil) }
+        let startOfTail = text.index(after: boundary)
+        let tail = String(text[startOfTail...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard tail.count >= 12 else { return (text, nil) }
+        return (String(text[...boundary]), tail)
     }
 }
 
@@ -918,47 +949,6 @@ enum VoiceAPIRequestBuilder {
     }
 }
 
-struct VoiceTranscriptDeduplicator: Sendable {
-    private let windowSeconds: TimeInterval
-    private var lastNormalizedText: String?
-    private var lastSubmittedAt: Date?
-
-    init(windowSeconds: TimeInterval = 3.0) {
-        self.windowSeconds = windowSeconds
-    }
-
-    mutating func shouldSubmit(_ rawText: String, at now: Date) -> Bool {
-        let cleaned = VoiceTextCleaner.clean(rawText)
-        guard !cleaned.isEmpty else { return false }
-        let normalized = Self.canonicalKey(cleaned)
-        guard !normalized.isEmpty else { return false }
-
-        if let lastNormalizedText,
-           let lastSubmittedAt,
-           lastNormalizedText == normalized,
-           now.timeIntervalSince(lastSubmittedAt) >= 0,
-           now.timeIntervalSince(lastSubmittedAt) < windowSeconds {
-            return false
-        }
-
-        self.lastNormalizedText = normalized
-        self.lastSubmittedAt = now
-        return true
-    }
-
-    mutating func reset() {
-        lastNormalizedText = nil
-        lastSubmittedAt = nil
-    }
-
-    private static func canonicalKey(_ text: String) -> String {
-        let ignored = Set("，。！？、；：,.!? ".unicodeScalars)
-        return String(
-            text.lowercased().unicodeScalars.filter { !ignored.contains($0) }
-        )
-    }
-}
-
 struct VoiceStandbyResolution: Equatable, Sendable {
     let state: VoiceLifecycleState
     let reason: String?
@@ -1021,8 +1011,12 @@ enum VoiceStatusResolver {
     ) -> String {
         switch state {
         case .idle:
+            if reason == "voice_not_heard" { return "状态：没听清，请再说一次" }
+            if reason == "voice_reply_timeout" { return "状态：回复超时" }
+            if reason == "voice_reply_failed" { return "状态：暂时无法回复" }
             return "状态：待命监听（\(wakeWord)）"
         case .listening:
+            if reason == "voice_not_heard" { return "状态：没听清，请再说一次" }
             return "状态：正在聆听…"
         case .thinking:
             return "状态：思考中…"
