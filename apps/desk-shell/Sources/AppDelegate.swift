@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let voiceDismissReminderItem = NSMenuItem()
     private let voiceStatusItem = NSMenuItem()
     private let voiceTalkItem = NSMenuItem()
+    private let voiceMemoItem = NSMenuItem()
     private let voiceStopSpeakingItem = NSMenuItem()
     private let voicePauseSpeakingItem = NSMenuItem()
     private let voiceWakeToggleItem = NSMenuItem()
@@ -300,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         configure(voiceTalkItem, title: "立即说话", action: #selector(triggerVoiceTalk))
         voiceTalkItem.keyEquivalent = " "
         voiceTalkItem.keyEquivalentModifierMask = [.command, .shift]
+        configure(voiceMemoItem, title: "口述备忘", action: #selector(triggerVoiceMemo))
         configure(voiceStopSpeakingItem, title: "停止播报", action: #selector(stopVoiceSpeaking))
         configure(voicePauseSpeakingItem, title: "暂停播报", action: #selector(toggleVoiceSpeechPause))
         configure(
@@ -323,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceMenu.addItem(voiceStatusItem)
         voiceMenu.addItem(.separator())
         voiceMenu.addItem(voiceTalkItem)
+        voiceMenu.addItem(voiceMemoItem)
         voiceMenu.addItem(voiceStopSpeakingItem)
         voiceMenu.addItem(voicePauseSpeakingItem)
         voiceMenu.addItem(voiceWakeToggleItem)
@@ -420,6 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         voiceStatusItem.title = voice.statusMenuTitle
         voiceTalkItem.isEnabled = voice.state != .thinking
+        voiceMemoItem.isEnabled = voice.state != .thinking && voice.state != .listening
         voiceStopSpeakingItem.isEnabled = voice.state == .speaking || voice.state == .thinking
         voicePauseSpeakingItem.title = voice.isSpeechPaused ? "继续播报" : "暂停播报"
         voicePauseSpeakingItem.isEnabled = voice.canPauseSpeech
@@ -500,6 +504,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func triggerVoiceTalk() {
         voice.triggerTalkNow()
+        refreshVoiceMenu()
+    }
+
+    @objc private func triggerVoiceMemo() {
+        voice.triggerTalkNow(memo: true)
         refreshVoiceMenu()
     }
 

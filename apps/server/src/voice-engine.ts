@@ -880,6 +880,7 @@ export class VoiceEngine {
       this.#reason = /^[a-z0-9_.-]{1,64}$/.test(request.reason) ? request.reason : undefined;
     } else if (this.#reason && [
       "voice_playback_paused", "voice_playback_stopped", "voice_not_heard", "voice_reply_timeout", "voice_reply_failed",
+      "memo_listening", "memo_mode_required", "memo_saved_as_draft", "memo_capture_failed",
     ].includes(this.#reason)) {
       this.#reason = undefined;
     } else if (request.state === "idle" || request.state === "listening" || request.state === "speaking") {

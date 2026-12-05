@@ -330,6 +330,18 @@ expect(stateReq.httpMethod == "POST", "uses POST for voice state")
 expect(stateReq.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)", "sets Bearer bridge token")
 expect(stateReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header for native bridge request")
 
+let publishedState = try JSONSerialization.jsonObject(with: stateReq.httpBody!) as? [String: Any]
+expect(publishedState?["liveTranscript"] is NSNull, "never publishes an unclassified native transcript")
+expect(VoiceMemoCapture.matches("  记一条备忘：私密内容"), "recognizes the explicit memo prefix")
+expect(VoiceMemoCapture.body("记一条备忘：私密内容。") == "私密内容。", "removes the command and retains final punctuation")
+expect(VoiceMemoCapture.body("记录一条备忘") == nil, "private capture requires the exact command")
+expect(VoiceMemoCapture.body("记一条备忘：") == nil, "requires a body after the command")
+let memoRequest = try VoiceAPIRequestBuilder.memoDraftRequest(origin: defaults.origin, token: validHexToken, body: "私密内容")
+expect(memoRequest.url?.absoluteString == "http://127.0.0.1:4170/api/v1/memos/voice", "memo uses the private loopback draft route")
+expect(memoRequest.value(forHTTPHeaderField: "Origin") == nil, "uses native authentication only")
+let memoPayload = try JSONDecoder().decode([String: String].self, from: memoRequest.httpBody!)
+expect(memoPayload == ["body": "私密内容"], "memo request carries only the private draft body")
+
 let turnURLReq = try VoiceAPIRequestBuilder.turnRequest(
     origin: defaults.origin,
     token: validHexToken,

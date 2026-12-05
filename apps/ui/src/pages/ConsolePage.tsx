@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { ConsoleHomeScenes } from "../components/ConsoleHomeScenes";
+import { ConsoleMemos } from "../components/ConsoleMemos";
 import { ConsoleNotificationReview } from "../components/ConsoleNotificationReview";
 import { ConsoleSmartHomeSection } from "../components/ConsoleSmartHomeSection";
 import { ConsoleVoiceSection } from "../components/ConsoleVoiceSection";
@@ -697,6 +698,8 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           nowMs={nowMs}
           onTurnComplete={refreshSnapshot}
         />
+
+        <ConsoleMemos key={adminToken} adminToken={adminToken.trim()} />
 
         {/* Smart Home Hub (L0-L2 Controlled Panel) */}
         <ConsoleSmartHomeSection

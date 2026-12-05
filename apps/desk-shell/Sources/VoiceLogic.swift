@@ -52,7 +52,6 @@ enum VoiceEndpointTimings {
     static let wakeCommandGraceMilliseconds = 280
     static let postReminderEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
-    static let transcriptThrottleMilliseconds: Int = 250
     static let playbackCommandSettleMilliseconds = 300
     static let playbackPauseLimitSeconds = 60
 
@@ -671,6 +670,34 @@ struct VoiceStateUpdateRequest: Codable, Equatable, Sendable {
     }
 }
 
+enum VoiceMemoCapture {
+    private static let command = "记一条备忘"
+
+    static func matches(_ text: String) -> Bool {
+        VoiceTextCleaner.clean(text).hasPrefix(command)
+    }
+
+    static func body(_ text: String) -> String? {
+        let cleaned = VoiceTextCleaner.clean(text)
+        guard cleaned.hasPrefix(command) else { return nil }
+        let delimiters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。"))
+        let body = String(cleaned.dropFirst(command.count).drop { character in
+            character.unicodeScalars.allSatisfy { delimiters.contains($0) }
+        })
+        return body.isEmpty ? nil : body
+    }
+
+    static func status(_ reason: String?) -> String? {
+        switch reason {
+        case "memo_listening": return "请说「记一条备忘」和正文"
+        case "memo_mode_required": return "请从语音菜单选择「口述备忘」"
+        case "memo_saved_as_draft": return "草稿已录入，请到控制台确认"
+        case "memo_capture_failed": return "备忘草稿录入失败"
+        default: return nil
+        }
+    }
+}
+
 struct VoiceTurnRequest: Codable, Equatable, Sendable {
     let text: String
     let source: VoiceTriggerSource
@@ -864,12 +891,17 @@ enum VoiceAPIRequestBuilder {
         token: String,
         payload: VoiceStateUpdateRequest
     ) throws -> URLRequest {
-        try makePostRequest(
+        let status = VoiceStateUpdateRequest(
+            state: payload.state, wakeWordEnabled: payload.wakeWordEnabled, wakeWord: payload.wakeWord,
+            micPermission: payload.micPermission, speechPermission: payload.speechPermission,
+            inputDeviceName: payload.inputDeviceName, liveTranscript: nil, reason: payload.reason
+        )
+        return try makePostRequest(
             origin: origin,
             path: "/api/v1/voice/state",
             token: token,
             timeout: 5,
-            body: JSONEncoder().encode(payload)
+            body: JSONEncoder().encode(status)
         )
     }
 
@@ -889,6 +921,16 @@ enum VoiceAPIRequestBuilder {
             token: token,
             timeout: 35,
             body: JSONEncoder().encode(sanitized)
+        )
+    }
+
+    static func memoDraftRequest(origin: LoopbackOrigin, token: String, body: String) throws -> URLRequest {
+        try makePostRequest(
+            origin: origin,
+            path: "/api/v1/memos/voice",
+            token: token,
+            timeout: 5,
+            body: JSONEncoder().encode(["body": body])
         )
     }
 
