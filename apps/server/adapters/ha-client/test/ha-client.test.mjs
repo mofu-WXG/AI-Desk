@@ -160,7 +160,9 @@ test("device inventory groups physical devices and uses current primary state as
     registry: { devices: groups, standalone: ["cover.office", "sensor.unlinked", "switch.unlinked", "switch.plug"] },
     areas: [{ name: "客厅", entities: ["cover.office", "sensor.ac_temp"] }, { name: "书房", entities: ["climate.ac"] }],
     states: [
-      state("climate.ac", "cool", { hvac_action: "idle", ai_desk_aliases: ["大空调", "GuestPin", token] }),
+      state("climate.ac", "cool", {
+        hvac_action: "idle", ai_desk_aliases: ["大空调", "GuestPin", "password1", "pin1234", "mysecret12", token],
+      }),
       state("sensor.ac_temp", "23"), state("switch.ac_display", "on"),
       state("binary_sensor.ac_connection", "off", { device_class: "connectivity" }),
       state("sensor.ac_pin", "123456"), state("climate.guest", "heat"), state("sensor.guest_temp", "19"),
@@ -183,7 +185,7 @@ test("device inventory groups physical devices and uses current primary state as
     { alias: "清扫机器人", area: null, entityIds: ["vacuum.office", "switch.vacuum_sound"], available: true, activity: "fault" },
     { alias: "吊灯组合", area: null, entityIds: ["light.pendant", "light.sconce"], available: true, activity: "idle" },
     { alias: "设备主机", area: null, entityIds: ["switch.mode"], available: true, activity: null },
-    { alias: "备用空调", area: null, entityIds: ["climate.stale", "sensor.stale_temp"], available: false, activity: null },
+    { alias: "备用空调", area: null, entityIds: ["climate.stale", "sensor.stale_temp"], available: false, availabilityUnknown: false, activity: null },
     { alias: "窗帘", area: "客厅", entityIds: ["cover.office"], available: true, activity: "working" },
     { alias: "插座", area: null, entityIds: ["switch.plug"], available: true, activity: "working" },
   ]);
@@ -194,7 +196,8 @@ test("device inventory groups physical devices and uses current primary state as
   equal(entities.find(({ entityId }) => entityId === "light.pendant").connected, undefined);
   for (const id of ["switch.unlinked", "sensor.unlinked", "sensor.cloud"]) ok(entities.some(({ entityId }) => entityId === id));
   const payload = JSON.stringify(inventory);
-  for (const value of [token, groups[0].id, "hvac_action", "GuestPin", "ai_desk_aliases", "light.secret", "light.desk", "sensor.device_secret", "sensor.ac_pin"]) {
+  for (const value of [token, groups[0].id, "hvac_action", "GuestPin", "password1", "pin1234", "mysecret12",
+    "ai_desk_aliases", "light.secret", "light.desk", "sensor.device_secret", "sensor.ac_pin"]) {
     ok(!payload.includes(value));
   }
   const requests = calls.filter(isRegistryRead);
@@ -265,7 +268,7 @@ test("readback refreshes device activity and a missing appliance remains unavail
   deepEqual(provider.getSnapshot().inventory.devices, [{ ...initial, activity: "working" }]);
   devices.delete("climate.ac");
   rejected(await execute(provider, "climate.ac", "set_hvac_mode", { hvacMode: "off" }), "device_unavailable", "L2");
-  deepEqual(provider.getSnapshot().inventory.devices, [{ ...initial, available: false, activity: null }]);
+  deepEqual(provider.getSnapshot().inventory.devices, [{ ...initial, available: false, availabilityUnknown: false, activity: null }]);
   equal(calls.filter(isRegistryRead).length, 1);
 });
 
