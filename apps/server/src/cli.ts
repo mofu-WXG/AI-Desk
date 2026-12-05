@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { readMacAdminToken } from "./admin-keychain.js";
+import { readFeishuQueryPolicy } from "./feishu-query/policy.js";
 import { parseHomeSceneConfig } from "./home-scenes.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
@@ -32,6 +33,10 @@ try {
   }
   const ttsCacheDir = process.env.AI_DESK_TTS_CACHE?.trim() || defaultTtsCacheDir;
   const { AI_DESK_MEMO_VAULT, AI_DESK_MEMO_DIR, AI_DESK_MEMO_STAGING } = process.env;
+  const feishuQueryPolicy = readFeishuQueryPolicy(process.env);
+  if (process.env.AI_DESK_FEISHU_QUERY_ENABLED === "1" && !feishuQueryPolicy) {
+    process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
+  }
   const app = await startServer({
     memoDirectories: AI_DESK_MEMO_VAULT && AI_DESK_MEMO_DIR && AI_DESK_MEMO_STAGING
       ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
@@ -50,6 +55,10 @@ try {
     ttsCacheDir,
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken(),
+    feishuQuery: feishuQueryPolicy && {
+      policy: feishuQueryPolicy,
+      report: (failure) => { process.stderr.write(`飞书任务查询异常（${failure}）\n`); },
+    },
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();

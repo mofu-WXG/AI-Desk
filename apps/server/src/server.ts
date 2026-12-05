@@ -23,6 +23,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { SourceCollector } from "./collector.js";
 import { defaultTiming, deskFreshness, deskState, worstHealth } from "./desk-state.js";
 import type { DeskTiming } from "./desk-state.js";
+import { FeishuTaskQuery } from "./feishu-query/index.js";
+import type { FeishuTaskQueryOptions } from "./feishu-query/index.js";
 import type { FeishuFetch } from "./feishu.js";
 import { HomeScenes } from "./home-scenes.js";
 import type { HomeSceneConfig } from "./home-scenes.js";
@@ -93,6 +95,7 @@ export interface ServerOptions {
   feishuFetch?: FeishuFetch;
   feishuAllowLoopback?: boolean;
   feishuTimeoutMs?: number;
+  feishuQuery?: FeishuTaskQueryOptions;
   voiceEnabled?: boolean;
   voiceBridgeTokenPath?: string;
   voiceLlmCredentialProvider?: VoiceLlmCredentialProvider;
@@ -223,6 +226,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     credentialProvider: options.feishuCredentialProvider ?? createMacKeychainFeishuCredentialProvider(),
     fetch: options.feishuFetch, allowLoopback: options.feishuAllowLoopback, timeoutMs: options.feishuTimeoutMs, now,
   });
+  const feishuQuery = options.feishuQuery && new FeishuTaskQuery(
+    options.feishuQuery,
+    () => store.openFeishuQueryInbox(),
+    () => deskFreshness(now(), collector.lastObservedAt, collector.sourceKnown, timing).status === "fresh"
+      ? store.readDesk().runs : null,
+  );
   const adminDigest = options.adminToken ? tokenDigest(options.adminToken) : undefined;
   const ttsService = options.voiceTtsService;
   const voiceHealthEnabled = Boolean(
@@ -592,6 +601,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     }
     collector.start();
     await notifier.start();
+    void feishuQuery?.start();
   });
 
   app.addHook("onClose", async () => {
@@ -602,6 +612,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       const stopped = await Promise.allSettled([
         collector.stop(),
         notifier.stop(),
+        feishuQuery?.stop(),
         Promise.resolve().then(() => ttsService?.stop()),
       ]);
       try {

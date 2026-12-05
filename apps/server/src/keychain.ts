@@ -41,7 +41,7 @@ export function validFeishuCredentials(credentials: FeishuCredentials, allowLoop
     && loopbackHosts.has(url.hostname) && !url.username && !url.password && !url.search && !url.hash);
 }
 
-function runSecurity(args: string[], input?: string, allowMissing = false): Promise<string | null> {
+export function runSecurity(args: string[], input?: string, allowMissing = false): Promise<string | null> {
   return new Promise((resolve, reject) => {
     const child = execFile(securityPath, args, {
       encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 8_192,
