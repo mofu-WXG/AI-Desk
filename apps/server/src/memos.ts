@@ -15,7 +15,7 @@ const maxRecords = 128;
 const maxTitleBytes = 240;
 const maxBodyBytes = 16_384;
 const idPattern = /^[a-f0-9]{32}$/;
-const memoCommand = /^\s*记一条备忘/u;
+const memoCommand = /^[\s\x00-\x1f\x7f]*记一条备忘/u;
 const publisher = fileURLToPath(new URL("./memo-publish", import.meta.url));
 
 export interface MemoDirectories {

@@ -114,7 +114,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var pendingWakeWords: [String]?
     var primaryWakeWord: String { wakeWords.first ?? "你好小桌" }
 
-    private(set) var state: VoiceLifecycleState = .unavailable
+    private(set) var state: VoiceLifecycleState = .unavailable {
+        didSet { capturePrivacy.stateChanged(to: state) }
+    }
     private(set) var wakeWordEnabled = true
     private(set) var micPermission: VoicePermissionState = .notDetermined
     private(set) var speechPermission: VoicePermissionState = .notDetermined
@@ -131,7 +133,6 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     var statusMenuTitle: String {
         if isSpeechPaused { return "播报已暂停" }
-        if let memoStatus = VoiceMemoCapture.status(reason) { return "状态：\(memoStatus)" }
         return VoiceStatusResolver.menuStatusTitle(
             state: state,
             wakeWord: primaryWakeWord,
@@ -158,8 +159,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var consecutiveRecognitionErrors = 0
 
     private var activeTriggerSource: VoiceTriggerSource = .wakeWord
-    private var isMemoCapture = false
-    private var heardMemoCommand = false
+    private var capturePrivacy = VoiceCapturePrivacy()
     private var recognitionIncludesAcceptedWake = false
     private var allowEmbeddedWakeInCurrentSession = false
     private var inFollowUpWindow = false
@@ -210,8 +210,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var wakeResumeTask: Task<Void, Never>?
     private var configChangeTask: Task<Void, Never>?
 
+    private var transcriptThrottleTask: Task<Void, Never>?
+    private var nextTranscriptReportAt: ContinuousClock.Instant = .now
     private var statePostTask: Task<Void, Never>?
-    private var pendingStatePayload: VoiceStateUpdateRequest?
+    private var pendingStatePayloads: [VoiceStateUpdateRequest] = []
 
     private var audioConfigObserver: NSObjectProtocol?
     private var isShutDown = false
@@ -636,8 +638,6 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func enterStandby(transientReason: String? = nil) {
         guard !isShutDown else { return }
-        isMemoCapture = false
-        heardMemoCommand = false
         if let pendingWakeWords {
             wakeWords = pendingWakeWords
             self.pendingWakeWords = nil
@@ -731,15 +731,16 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         maxListeningTask = nil
 
         activeTriggerSource = source
-        isMemoCapture = memo
-        heardMemoCommand = (state == .listening && heardMemoCommand) || VoiceMemoCapture.matches(initialRemainder)
+        capturePrivacy.begin(memo: memo)
         inFollowUpWindow = followUp
         state = .listening
-        reason = memo ? "memo_listening" : nil
 
         wakeExchange = source == .wakeWord && !followUp ? VoiceWakeExchange() : nil
         wakeExchange?.revise(transcript: initialRemainder, wakeMatch: nil)
         liveTranscript = wakeExchange?.command
+        capturePrivacy.observe(liveTranscript)
+        reason = capturePrivacy.isMemoMode ? "memo_listening"
+            : capturePrivacy.heardMemoCommand ? "memo_mode_required" : nil
 
         if keepExistingSession && audioEngine?.isRunning == true && recognitionTask != nil {
             recognitionIncludesAcceptedWake = source == .wakeWord && !followUp
@@ -791,7 +792,6 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         let wasFollowUp = inFollowUpWindow
         inFollowUpWindow = false
 
-        let capturedText = VoiceTextCleaner.clean(liveTranscript ?? "")
         let source = activeTriggerSource
         let wasWakeExchange = wakeExchange != nil
         stopWakeFeedback()
@@ -799,15 +799,16 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         // Stop microphone capture immediately before thinking / speaking.
         stopAudioCapture()
 
-        if isMemoCapture {
-            finishMemoCapture(capturedText)
+        if capturePrivacy.isMemoMode {
+            finishMemoCapture(liveTranscript ?? "")
             return
         }
-        if heardMemoCommand || VoiceMemoCapture.matches(capturedText) {
+        if capturePrivacy.heardMemoCommand {
             enterStandby(transientReason: "memo_mode_required")
             return
         }
 
+        let capturedText = VoiceTextCleaner.clean(liveTranscript ?? "")
         guard !capturedText.isEmpty, !VoiceTextCleaner.isNoiseFragment(capturedText) else {
             if !wasFollowUp && !wasWakeExchange && !timedOut {
                 NSSound(named: "Pop")?.play()
@@ -841,12 +842,18 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func finishMemoCapture(_ text: String) {
         liveTranscript = nil
-        guard let body = VoiceMemoCapture.body(text) else {
+        let body: String
+        do {
+            body = try VoiceMemoCapture.body(text)
+        } catch VoiceAPIError.textTooLong {
+            enterStandby(transientReason: "memo_capture_too_long")
+            return
+        } catch {
             enterStandby(transientReason: "memo_capture_failed")
             return
         }
         state = .thinking
-        reason = nil
+        reason = "memo_submitting"
         onStateChanged?()
         scheduleStateReport()
         turnTask?.cancel()
@@ -1529,9 +1536,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func handleListeningUpdate(transcript: String?, isFinal: Bool, hadError: Bool) {
-        if isMemoCapture {
+        if capturePrivacy.isMemoMode {
             if let transcript {
-                let text = VoiceTextCleaner.clean(transcript)
+                let text = VoiceTextCleaner.clean(transcript, maxLength: nil)
                 applyListeningRevision(text.isEmpty ? nil : text)
             }
             if isFinal || hadError { finishRecognitionUpdate(hadError: hadError) }
@@ -1622,7 +1629,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func applyListeningRevision(_ command: String?) {
         guard liveTranscript != command else { return }
-        if let command, VoiceMemoCapture.matches(command) { heardMemoCommand = true }
+        let wasPrivate = capturePrivacy.suppressesTranscript
+        capturePrivacy.observe(command)
         liveTranscript = command
         if let command {
             stopWakeFeedback()
@@ -1635,6 +1643,13 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             scheduleWakeFeedback()
             scheduleNoSpeechTimeout(seconds: inFollowUpWindow
                 ? VoiceEndpointTimings.followUpListeningSeconds : VoiceEndpointTimings.noSpeechTimeoutSeconds)
+        }
+        if !capturePrivacy.suppressesTranscript {
+            scheduleStateReport(immediate: false)
+        } else if !wasPrivate {
+            reason = "memo_mode_required"
+            onStateChanged?()
+            scheduleStateReport()
         }
     }
 
@@ -1842,6 +1857,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         permissionTask?.cancel()
         wakeResumeTask?.cancel()
         configChangeTask?.cancel()
+        transcriptThrottleTask?.cancel()
         statePostTask?.cancel()
         reminderPollTask?.cancel()
         reminderAckTask?.cancel()
@@ -1859,10 +1875,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         permissionTask = nil
         wakeResumeTask = nil
         configChangeTask = nil
+        transcriptThrottleTask = nil
         statePostTask = nil
         reminderPollTask = nil
         reminderAckTask = nil
-        pendingStatePayload = nil
+        pendingStatePayloads.removeAll()
     }
 
     // MARK: - Reminder Polling & Acknowledgement
@@ -1967,25 +1984,46 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             micPermission: micPermission,
             speechPermission: speechPermission,
             inputDeviceName: inputDeviceName,
-            liveTranscript: nil,
+            liveTranscript: capturePrivacy.publicTranscript(liveTranscript),
             reason: reason
         )
     }
 
-    private func scheduleStateReport() {
+    private func scheduleStateReport(immediate: Bool = true) {
         guard !isShutDown else { return }
-        enqueueStatePayload(currentStatePayload())
+        let now = ContinuousClock.now
+        let interval = Duration.milliseconds(VoiceEndpointTimings.transcriptThrottleMilliseconds)
+        if immediate || now >= nextTranscriptReportAt {
+            transcriptThrottleTask?.cancel()
+            transcriptThrottleTask = nil
+            nextTranscriptReportAt = now.advanced(by: interval)
+            enqueueStatePayload(currentStatePayload())
+            return
+        }
+
+        guard transcriptThrottleTask == nil else { return }
+        let deadline = nextTranscriptReportAt
+        transcriptThrottleTask = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled, let self else { return }
+            self.transcriptThrottleTask = nil
+            self.scheduleStateReport()
+        }
     }
 
     private func enqueueStatePayload(_ payload: VoiceStateUpdateRequest) {
-        pendingStatePayload = payload
+        if payload.state == .listening {
+            // Keep a pending exit from listening ahead of the latest capture update.
+            if pendingStatePayloads.last?.state == .listening { pendingStatePayloads.removeLast() }
+            pendingStatePayloads.append(payload)
+        } else {
+            pendingStatePayloads = [payload]
+        }
         guard statePostTask == nil else { return }
         statePostTask = Task { [weak self] in
             guard let self else { return }
-            while let next = self.pendingStatePayload {
-                self.pendingStatePayload = nil
-                guard !self.isShutDown else { break }
-                await self.sendStatePayload(next)
+            while !self.isShutDown && !self.pendingStatePayloads.isEmpty {
+                await self.sendStatePayload(self.pendingStatePayloads.removeFirst())
             }
             self.statePostTask = nil
         }
