@@ -26,6 +26,8 @@ import type { DeskTiming } from "./desk-state.js";
 import type { FeishuFetch } from "./feishu.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
+import { MemoDrafts, isMemoCommand, memoCleanupIntervalMs, memoPath, memoRequestLimit, parseMemoInput, voiceMemoPath } from "./memos.js";
+import type { MemoDirectories } from "./memos.js";
 import { FeishuNotifier } from "./notifier.js";
 import {
   emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
@@ -96,6 +98,7 @@ export interface ServerOptions {
   voiceTtsService?: VoiceTtsService;
   reminderTickMs?: number;
   ttsCacheDir?: string;
+  memoDirectories?: MemoDirectories;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -187,10 +190,8 @@ function parseVoiceStateUpdate(body: unknown): VoiceStateUpdateRequest | undefin
     if (input.inputDeviceName !== null && (typeof input.inputDeviceName !== "string" || input.inputDeviceName.length > 128)) return;
     update.inputDeviceName = input.inputDeviceName;
   }
-  if (input.liveTranscript !== undefined) {
-    if (input.liveTranscript !== null && (typeof input.liveTranscript !== "string" || input.liveTranscript.length > 500)) return;
-    update.liveTranscript = input.liveTranscript;
-  }
+  // Legacy ASR revisions can arrive without the memo prefix. No native state update may publish text.
+  update.liveTranscript = null;
   if (input.reason !== undefined) {
     if (typeof input.reason !== "string" || input.reason.length > 64) return;
     update.reason = input.reason;
@@ -231,6 +232,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       ? ensureVoiceBridgeToken(defaultVoiceBridgeTokenPath)
       : randomBytes(32).toString("hex");
   const voiceBridgeDigest = tokenDigest(voiceBridgeToken);
+  const memos = new MemoDrafts(options.memoDirectories, now);
+  let memoTimer: ReturnType<typeof setInterval> | undefined;
   const voiceSecrets = [voiceBridgeToken, ...(options.adminToken ? [options.adminToken] : [])];
   let lastNotifyAt = -Infinity;
   let metrics = emptyMetrics;
@@ -445,6 +448,21 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const guardVoicePresentationWrite = rateLimitedVoiceWrite(writeAccess);
   const guardConsoleSettingsWrite = rateLimitedVoiceWrite(writeAccess);
   const guardNotificationReview = rateLimitedVoiceWrite(writeAccess);
+  const guardMemoWrite = rateLimitedVoiceWrite(writeAccess);
+  const guardMemoIngest = rateLimitedVoiceWrite((request) => {
+    if (request.headers.origin !== undefined) return 403;
+    const authorization = request.headers.authorization;
+    if (!authorization?.startsWith("Bearer ")
+      || !timingSafeEqual(voiceBridgeDigest, tokenDigest(authorization.slice(7)))) return 401;
+  });
+
+  function cleanMemos() {
+    try {
+      memos.clean();
+    } catch {
+      // An unavailable private journal can be retried without disrupting other services.
+    }
+  }
 
   function updateVoice(snapshot: VoiceSnapshot, force = false) {
     let safe = emptyVoiceSnapshot;
@@ -540,6 +558,11 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         // Source app status probe is advisory and must not block core startup.
       }
     }
+    if (options.memoDirectories) {
+      cleanMemos();
+      memoTimer = setInterval(cleanMemos, memoCleanupIntervalMs);
+      memoTimer.unref();
+    }
     detachVoice = voiceEngine.onUpdate(updateVoice);
     tickReminders();
     reminderTimer = setInterval(tickReminders, options.reminderTickMs ?? 1_000);
@@ -560,6 +583,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
   app.addHook("onClose", async () => {
     clearInterval(reminderTimer);
+    clearInterval(memoTimer);
+    memos.close();
     try {
       const stopped = await Promise.allSettled([
         collector.stop(),
@@ -1002,6 +1027,52 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       return reply.code(200).send({ ok: true, ttsVoice: saved, voice });
     });
 
+    routes.get(memoPath, (request, reply) => {
+      const denied = writeAccess(request, true);
+      if (denied) return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+      return { ok: true, ...memos.list() };
+    });
+
+    routes.post<{ Body: unknown }>(memoPath, { onRequest: guardMemoWrite }, (request, reply) => {
+      if (request.body !== undefined && (!request.body || typeof request.body !== "object"
+        || Array.isArray(request.body) || Object.keys(request.body).length !== 0)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_memo" });
+      }
+      cleanMemos();
+      const result = memos.create();
+      if ("reason" in result) return reply.code(result.reason === "memo_limit" ? 409 : 503).send({ ok: false, ...result });
+      return reply.code(201).send({ ok: true, draft: result });
+    });
+
+    routes.post<{ Body: unknown }>(voiceMemoPath, {
+      onRequest: guardMemoIngest,
+      bodyLimit: memoRequestLimit,
+    }, (request, reply) => {
+      const body = request.body;
+      const input = body && typeof body === "object" && Object.keys(body).length === 1 && "body" in body
+        ? parseMemoInput({ title: "语音备忘", body: body.body }) : undefined;
+      if (!input) return reply.code(400).send({ ok: false, reason: "invalid_memo" });
+      cleanMemos();
+      const result = memos.create(input);
+      if ("reason" in result) return reply.code(result.reason === "memo_limit" ? 409 : 503).send({ ok: false, ...result });
+      return reply.code(201).send({ ok: true });
+    });
+
+    routes.post<{ Body: unknown; Params: { id: string } }>(`${memoPath}/:id/save`, {
+      onRequest: guardMemoWrite,
+      bodyLimit: memoRequestLimit,
+    }, (request, reply) => {
+      const input = parseMemoInput(request.body);
+      if (!input) return reply.code(400).send({ ok: false, reason: "invalid_memo" });
+      const result = memos.save(request.params.id, input);
+      if ("reason" in result) {
+        const code = result.reason === "memo_not_found" ? 404 : result.reason === "memo_conflict" ? 409 : 503;
+        return reply.code(code).send({ ok: false, ...result });
+      }
+      cleanMemos();
+      return { ok: true, ...result };
+    });
+
     routes.post<{ Body: unknown }>(voiceTurnPath, {
       onRequest: async (request, reply) => {
         const denied = voiceWriteAccess(request);
@@ -1034,6 +1105,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         : undefined;
       if (!text || !text.trim() || text.length > 1_000 || !triggerSource) {
         return rejectedVoiceTurn(reply, 400, "invalid_voice_turn", "语音请求格式无效。");
+      }
+
+      if (isMemoCommand(text)) {
+        return rejectedVoiceTurn(reply, 400, "memo_mode_required", "请通过语音菜单的「口述备忘」录入。");
       }
 
       voiceTurnCount++;

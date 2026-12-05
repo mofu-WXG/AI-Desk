@@ -17,7 +17,11 @@ try {
     throw new RangeError("invalid_port");
   }
   const ttsCacheDir = process.env.AI_DESK_TTS_CACHE?.trim() || defaultTtsCacheDir;
+  const { AI_DESK_MEMO_VAULT, AI_DESK_MEMO_DIR, AI_DESK_MEMO_STAGING } = process.env;
   const app = await startServer({
+    memoDirectories: AI_DESK_MEMO_VAULT && AI_DESK_MEMO_DIR && AI_DESK_MEMO_STAGING
+      ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
+      : undefined,
     port,
     storePath: process.env.AI_DESK_STORE,
     watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
