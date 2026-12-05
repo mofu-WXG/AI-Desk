@@ -130,7 +130,7 @@ test("home health uses self-check keys and reports independent outages; WS sends
   };
   const listedDevice = {
     id: "ha-0123456789abcdef0123456789abcdef", alias: "桌灯组合", area: "工作室", entityIds: ["light.desk"],
-    available: true, activity: "working",
+    available: true, activity: "working", aliases: ["小台灯"],
   };
   const partialDevice = {
     ...listedDevice, id: "ha-1123456789abcdef0123456789abcdef", alias: leakedPath, area: leakedUrl,
@@ -143,7 +143,8 @@ test("home health uses self-check keys and reports independent outages; WS sends
       areas: ["工作室", "访问凭据", leakedPath],
       entities: [inventoryLight, inventorySensor, { ...inventorySensor, entityId: "sensor.pin" }],
       devices: [
-        { ...listedDevice, accessToken: haToken, deviceIdentifier: leakedPath }, partialDevice,
+        { ...listedDevice, aliases: [...listedDevice.aliases, "password1", "pin1234", "mysecret12"],
+          accessToken: haToken, deviceIdentifier: leakedPath }, partialDevice,
         { ...listedDevice, id: "ha-2123456789abcdef0123456789abcdef", alias: "门锁" },
         { ...listedDevice, id: "ha-3123456789abcdef0123456789abcdef", alias: "GuestPin" },
         { ...listedDevice, id: leakedUrl },
@@ -169,7 +170,8 @@ test("home health uses self-check keys and reports independent outages; WS sends
   equal(home.devices[0].room, "未命名房间");
   deepEqual(home.devices[0].capabilities, { supportsBrightness: true });
   const safePartial = { ...partialDevice, alias: "家居设备", area: null, entityIds: ["sensor.room"], available: false, activity: null };
-  deepEqual(home.inventory, { areas: ["工作室"], entities: [inventoryLight, inventorySensor], devices: [listedDevice, safePartial] });
+  deepEqual(home.inventory, { areas: ["工作室"], entities: [inventoryLight, inventorySensor],
+    devices: [listedDevice, { ...safePartial, availabilityUnknown: true }] });
   deepEqual(home, (await json(app, "/api/v1/desk")).home);
   deepEqual(home, updates()[0].home);
 
@@ -201,7 +203,7 @@ test("home health uses self-check keys and reports independent outages; WS sends
   }
   equal((await json(app, "/api/v1/desk")).seq, 0);
   deepEqual((await json(app, eventsPath)).events, []);
-  for (const secret of [leakedPath, leakedUrl, haToken, "accessToken", "friendly_name", "credentials"]) {
+  for (const secret of [leakedPath, leakedUrl, haToken, "accessToken", "friendly_name", "credentials", "password1", "pin1234", "mysecret12"]) {
     ok(!JSON.stringify([home, messages, health, degraded]).includes(secret));
   }
   await app.close();

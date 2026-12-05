@@ -491,16 +491,21 @@ test("home counts, HP search, disambiguation and printer follow-ups stay grounde
   const online = { ...entity("binary_sensor.bridge_connection", "连接", room, "on"), connected: true };
   const lamp = entity("light.lamp", "关着的台灯", room, "off");
   const offline = { ...entity("light.spare", "备用灯", room, "unavailable"), available: false };
+  const climate = { ...entity("climate.ac", "空调", room, "unavailable"), available: false };
+  const temperature = entity("sensor.ac_temp", "空调温度", room, "measured", [m("temperature", 23, "°C")]);
+  const water = entity("sensor.drinking_water", "饮水机水量", room, "measured", [m("reading", 80, "%")]);
   const snapshot = {
     status: "healthy", lastOkAt: dateAt(now), sampledAt: dateAt(now),
     devices: [{ entityId: lamp.entityId, room, available: true }], configuredCount: 1, onlineCount: 1,
     inventory: {
-      areas: [room], entities: [toner, jams, status, online, lamp, offline],
+      areas: [room], entities: [toner, jams, status, online, lamp, offline, climate, temperature, water],
       devices: [
         physical("书房打印机", room, [toner.entityId, jams.entityId], { aliases: ["HP LaserJet 2606dw", "办公打印机"], activity: null }),
         physical("HP LaserJet 260x", room, [status.entityId], { available: false, activity: null }),
         physical("桥接器", room, [online.entityId]), physical("关着的台灯", room, [lamp.entityId]),
         physical("备用灯", room, [offline.entityId], { available: false, activity: null }),
+        physical("空调", room, [climate.entityId, temperature.entityId], { available: false, activity: null }),
+        physical("饮水机", room, [water.entityId]),
       ],
     },
   };
@@ -515,22 +520,45 @@ test("home counts, HP search, disambiguation and printer follow-ups stay grounde
     equal(samples - before, 1, text);
     return reply;
   };
-  match((await ask("家里多少台智能设备在线")).replyText, /共 5 台.*在线 1 台.*在线状态未知 4 台.*符合筛选条件 1 台/);
+  match((await ask("家里多少台智能设备在线")).replyText, /共 7 台.*在线 1 台.*在线状态未知 6 台.*符合筛选条件 1 台/);
   const devices = await ask("所有设备哪些可用、哪些不可用");
-  match(devices.replyText, /共 5 台，3 台有可用数据、1 台不可用、1 台状态未知/);
-  equal(devices.turn.presentation.detail.rows.length, 5);
-  match((await ask("家里有多少个实体")).replyText, /共 6 个，4 个有可用数据、1 个不可用、1 个状态未知/);
+  match(devices.replyText, /共 7 台，4 台有可用数据、2 台不可用、1 台状态未知/);
+  equal(devices.turn.presentation.detail.rows.length, 7);
+  match((await ask("家里有多少个实体")).replyText, /共 9 个，6 个有可用数据、2 个不可用、1 个状态未知/);
   match((await ask("白名单里有多少个实体")).replyText, /共 1 个授权实体/);
+  match((await ask("哪些设备可用")).replyText, /符合筛选条件 4 台/);
+  const unavailable = await ask("哪些设备不可用");
+  match(unavailable.replyText, /符合筛选条件 2 台/);
+  deepEqual(unavailable.turn.presentation.detail.rows.find(({ label }) => label === "书房的空调"),
+    { label: "书房的空调", value: "当前不可用" });
+  match((await ask("书房空调温度多少")).replyText, /空调当前不可用.*当前温度 23°C/);
+  for (const text of ["有几台打印机", "打印机有几台", "家里书房有几台打印机"]) {
+    match((await ask(text)).replyText, /打印机共 2 台/);
+  }
+  match((await ask("哪些打印机在线")).replyText, /打印机共 2 台.*在线状态未知 2 台.*符合筛选条件 0 台/);
+  match((await ask("有多少台惠普打印机")).replyText, /惠普打印机共 2 台/);
   for (const text of ["打印机在线吗", "惠普的呢", "HP 的呢"]) {
     const result = await ask(text);
     match(result.replyText, /2 条匹配记录.*打印机.*260x.*哪一条/);
   }
-  match((await ask("第一条")).replyText, /暂时无法确认在线状态.*有可用数据/);
+  match((await ask("第一个")).replyText, /暂时无法确认在线状态.*有可用数据/);
   match((await ask("它还有多少墨粉")).replyText, /墨粉余量 42%/);
   match((await ask("刚才那台卡纸了吗")).replyText, /当前卡纸 无法确认.*卡纸次数 3/);
   match((await ask("2606 还有多少墨粉")).replyText, /墨粉余量 42%/);
   match((await ask("书房的办公打印机在线吗")).replyText, /暂时无法确认在线状态/);
   match((await ask("260x还有多少墨粉")).replyText, /墨粉余量 暂无可靠读数/);
+  const nonPrinter = await ask("饮水机还有多少墨粉");
+  match(nonPrinter.replyText, /墨粉余量 暂无可靠读数/);
+  ok(!nonPrinter.replyText.includes("80%"));
+  for (const model of ["2700", "2800"]) {
+    const newToner = entity(`sensor.hp_${model}_toner`, "墨粉", room, "measured", [m("reading", Number(model) / 100, "%")]);
+    snapshot.inventory.entities.push(newToner);
+    snapshot.inventory.devices.push(physical(`HP LaserJet ${model}`, room, [newToner.entityId]));
+  }
+  const manyPrinters = await ask("惠普打印机的墨粉");
+  match(manyPrinters.replyText, /4 条匹配记录.*完整候选已显示在副屏/);
+  equal(manyPrinters.turn.presentation.detail.rows.length, 4);
+  match((await ask("第四条")).replyText, /2800.*墨粉余量 28%/);
   now += 36_000;
   const stale = await ask("2606还有多少墨粉");
   match(stale.replyText, /暂无新鲜采样/);

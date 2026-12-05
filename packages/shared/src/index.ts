@@ -219,6 +219,8 @@ export interface HomeInventoryDevice {
   area: string | null;
   entityIds: string[];
   available: boolean;
+  /** For an unavailable record, whether its primary state lacks sufficient evidence. */
+  availabilityUnknown?: boolean;
   activity: "idle" | "working" | "fault" | null;
 }
 

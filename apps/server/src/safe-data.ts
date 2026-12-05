@@ -288,8 +288,10 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
       || !Array.isArray(device.entityIds) || device.entityIds.length > 2048) continue;
     const entityIds = [...new Set(device.entityIds.filter((id) => seen.has(id)))];
     if (!entityIds.length || entityIds.some((id) => grouped.has(id))) continue;
-    const available = device.available === true && entityIds.some((id) => online.has(id))
-      && device.entityIds.every((id) => seen.has(id));
+    const allMembersVisible = device.entityIds.every((id) => seen.has(id));
+    const available = !offline && device.available === true && allMembersVisible && entityIds.some((id) => online.has(id));
+    const availabilityUnknown = !allMembersVisible
+      ? true : typeof device.availabilityUnknown === "boolean" ? device.availabilityUnknown : undefined;
     const area = cleanHomeLabel(device.area, 48);
     const { activity } = device;
     deviceIds.add(device.id);
@@ -301,6 +303,7 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
     devices.push({
       id: device.id, alias: cleanHomeLabel(device.alias, 48) ?? "家居设备", area: area && areas.has(area) ? area : null,
       ...(aliases.length && { aliases }),
+      ...(!offline && !available && availabilityUnknown !== undefined && { availabilityUnknown }),
       entityIds, available, activity: available && (activity === "idle" || activity === "working" || activity === "fault") ? activity : null,
     });
   }

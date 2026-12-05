@@ -111,12 +111,30 @@ function availabilityFilter(question: string): Record<string, unknown> {
 }
 
 function matchInventoryOverview(question: string, inventory: Inventory | undefined): Record<string, unknown> | undefined {
-  const area = inventory?.areas.filter((candidate) => question.startsWith(normalize(candidate)))
+  const place = question.replace(homeScope, "");
+  const area = inventory?.areas.filter((candidate) => place.startsWith(normalize(candidate)))
     .sort((a, b) => normalize(b).length - normalize(a).length)[0];
   const scoped = homeScope.test(question) || Boolean(area);
+  const subject = area ? place.slice(normalize(area).length).replace(/^(?:里)?的?/u, "") : place;
+  const queryFirst = /^(?:有)?(?<query>几台|多少台|哪些|有什么)(?:不?在线|离线|可用|不可用)?(?<category>.+?)(?:不?在线|离线|可用|不可用)?$/u;
+  const categoryFirst = /^(?<category>.+?)(?:有)?(?<query>几台|多少台|哪些|有什么)(?:不?在线|离线|可用|不可用)?$/u;
+  const categoryQuery = queryFirst.exec(subject)?.groups ?? categoryFirst.exec(subject)?.groups;
+  if (categoryQuery) {
+    const { query, category = "" } = categoryQuery;
+    const domain = matchDomain(category);
+    const printer = printerSearchTerm.test(category);
+    if (printer || (domain && domain !== "sensors" && domain !== "binary_sensor")) {
+      return {
+        ...(area && { area }), scope: "devices", ...(printer ? { name: category } : { domain }),
+        ...availabilityFilter(subject),
+        ...(query === "几台" || query === "多少台" ? { countOnly: true } : { listDevices: true }),
+      };
+    }
+  }
   const listOrCount = /多少|有几[台个]|哪些|哪几台|多少[台个]|几台|列表|概况/u.test(question);
   const aboutInventory = /设备|实体|传感器|白名单|可控制|能控制/u.test(question);
-  if (!listOrCount || !aboutInventory || (!scoped && !/^(?:所有|全部|在线|离线|可用|不可用|能控制|可控制|白名单|有多少)/u.test(question))) return;
+  const generalQuery = /^(?:所有|全部|在线|离线|可用|不可用|能控制|可控制|白名单|有多少)|^(?:有)?哪些(?:在线|离线|可用|不可用)?(?:智能设备|设备|实体|传感器)/u;
+  if (!listOrCount || !aboutInventory || (!scoped && !generalQuery.test(question))) return;
   const scope = /白名单|可控制|能控制/u.test(question) ? "controllable"
     : /实体|传感器/u.test(question) ? "entities" : "devices";
   return {
@@ -192,12 +210,10 @@ export function matchPhysicalHomeQuestion(
   const ambiguity = previous?.ambiguity;
   if (ambiguity) {
     const selection = normalized.replace(/(?:里?的)?(?:那个|这个|这台|那台|那一个|呢)?$/u, "").replace(/的$/u, "");
-    const ordinal = ["一", "二", "三"].findIndex((value, index) => {
-      const number = selection.replace(/[台条]$/u, "");
-      return number === `第${value}` || number === `第${index + 1}`;
-    });
-    const matches = inventory?.devices?.filter((device) => ordinal >= 0
-      ? device.id === ambiguity.candidateIds[ordinal]
+    const ordinal = /^第([一二三四五六七八九十]|[1-9]\d{0,3})[台条个]?$/u.exec(selection)?.[1];
+    const index = ordinal ? (/^\d/u.test(ordinal) ? Number(ordinal) - 1 : "一二三四五六七八九十".indexOf(ordinal)) : -1;
+    const matches = inventory?.devices?.filter((device) => index >= 0
+      ? device.id === ambiguity.candidateIds[index]
       : Boolean(selection) && ambiguity.candidateIds.includes(device.id)
         && ((device.area && normalize(device.area) === selection) || matchesDeviceName(device, selection)));
     if (matches?.length === 1) return { ...ambiguity.args, name: undefined, exactName: undefined, deviceId: matches[0]!.id };
@@ -295,8 +311,8 @@ function displayEntity(entity: Omit<HomeInventoryEntity, "entityId">): string {
   return values.join("，");
 }
 
-function deviceActivity(device: HomeInventoryDevice): string {
-  if (!device.available) return "当前不可用";
+function deviceActivity(device: HomeInventoryDevice, unknown: boolean): string {
+  if (!device.available) return unknown ? "状态未知" : "当前不可用";
   return device.activity ? activityNames[device.activity] : "状态待确认";
 }
 
@@ -333,7 +349,8 @@ function printerReadings(
   entities: HomeInventoryEntity[], field: "墨粉" | "卡纸",
 ): Detail["rows"] {
   const matches = entities.filter((entity) => (field === "墨粉"
-    ? /toner|墨粉|碳粉|ink|black[ _.]+level/iu : /paper[ _.-]*jam|卡纸/iu)
+    ? /(?:^|[^a-z0-9])(?:toner|ink|black[ _.-]+level)(?=$|[^a-z0-9])|墨粉|碳粉|墨水/iu
+    : /(?:^|[^a-z0-9])paper[ _.-]*jams?(?=$|[^a-z0-9])|卡纸/iu)
     .test(`${entity.alias} ${entity.entityId}`));
   const readings = matches.flatMap((entity) => {
     if (!entity.available) return [];
@@ -450,39 +467,45 @@ export function describePhysicalHome(
     const connected = online === offline ? undefined : online;
     return {
       device, members, available: device.available, connected,
-      unknown: !members.length || members.some(({ state }) => state === "unknown") || members.some(({ available }) => available),
+      unknown: device.availabilityUnknown ?? !members.some(({ state }) => state === "unavailable"),
     };
   });
   const matching = candidates.filter(({ available, connected, unknown }) => matchesConnection(connected, args)
     && (args.availability === "available" ? available : args.availability !== "unavailable" || (!available && !unknown)));
   const connectionStatus = args.connectionStatus === true || args.connection === "online" || args.connection === "offline";
-  if (matching.length > 1 && (name || field) && args.countOnly !== true) {
-    const shown = matching.slice(0, 3).map(({ device }) => device);
-    const candidateAreas = [...new Set(shown.flatMap(({ area }) => area ? [area] : []))];
-    const sameName = new Set(shown.map(({ alias }) => alias)).size === 1;
-    const byArea = sameName && candidateAreas.length === shown.length && shown.length === matching.length;
-    const labels = shown.map((device) => {
+  if (matching.length > 1 && (name || field) && args.countOnly !== true && args.listDevices !== true) {
+    const options = matching.map(({ device }) => device);
+    const candidateAreas = [...new Set(options.flatMap(({ area }) => area ? [area] : []))];
+    const sameName = new Set(options.map(({ alias }) => alias)).size === 1;
+    const byArea = sameName && candidateAreas.length === options.length && options.length <= 3;
+    const nameCounts = new Map<string, number>();
+    for (const device of options) {
+      for (const name of new Set(deviceNames(device))) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+    const labels = options.map((device) => {
       const label = withArea(device.area, device.alias);
       const alternate = device.aliases?.find((alias) => /\d/u.test(alias) && !normalize(label).includes(normalize(alias))
-        && shown.every((other) => other.id === device.id || !matchesDeviceName(other, normalize(alias), true)));
+        && nameCounts.get(normalize(alias)) === 1);
       return alternate ? `${label}（${alternate}）` : label;
     });
     const clarify = byArea ? `找到 ${matching.length} 条匹配记录，分别在${candidateAreas.join("、")}，你指哪个区域？`
-      : `找到 ${matching.length} 条匹配记录，${labels.map((label, index) => `第 ${index + 1} 条是${label}`).join("，")}。你指哪一条？`;
+      : `找到 ${options.length} 条匹配记录，${labels.slice(0, 3).map((label, index) => `第 ${index + 1} 条是${label}`).join("，")}。`
+        + (options.length > 3 ? "完整候选已显示在副屏。" : "") + "你指哪一条？";
     return {
       summary: clarify,
-      context: { ambiguity: { candidateIds: shown.map(({ id }) => id), args } },
+      context: { ambiguity: { candidateIds: options.map(({ id }) => id), args } },
       detail: {
         title: "选择设备", sampledAt,
         rows: (byArea ? candidateAreas : labels).map((label, index) => ({ label, value: `第 ${index + 1} 条匹配记录` })),
       },
     };
   }
-  const match = matching.length === 1 && args.countOnly !== true && (name || args.deviceId || field || args.domain) ? matching[0] : undefined;
+  const match = matching.length === 1 && args.countOnly !== true && args.listDevices !== true
+    && (name || args.deviceId || field || args.domain) ? matching[0] : undefined;
   if (match) {
-    const { device, connected, members } = match;
+    const { device, connected, members, unknown } = match;
     const title = withArea(device.area, device.alias);
-    const result = describeDevice(title, deviceActivity(device), members, field, sampledAt);
+    const result = describeDevice(title, deviceActivity(device, unknown), members, field, sampledAt);
     if (connectionStatus) {
       const status = describeConnection(connected);
       result.summary = `${title}，${status}${device.available ? "，有可用数据" : ""}。`;
@@ -490,16 +513,18 @@ export function describePhysicalHome(
     }
     return { ...result, context: { deviceId: device.id } };
   }
-  if (!devices.length && (name || args.deviceId)) {
+  if (!devices.length && (name || args.deviceId) && args.countOnly !== true) {
     if (args.scope === "devices" || args.deviceId) return { summary: "Home Assistant 整机目录中没有匹配的设备记录。" };
     return; // A standalone component may match.
   }
-  const title = area && areas.length === 1 ? `${areas[0]}设备` : "家居设备";
+  const category = /^(?:惠普|hp)$/u.test(name) ? "惠普设备"
+    : printerSearchTerm.test(name) ? (/惠普|hp/u.test(name) ? "惠普打印机" : "打印机") : "设备";
+  const title = area && areas.length === 1 ? `${areas[0]}${category}` : category === "设备" ? "家居设备" : category;
   let summary = inventorySummary(title, "台", inventoryCounts(candidates), matching.length, connectionStatus);
   if (!matching.length || args.countOnly === true) return { summary };
   const rows = matching.map(({ device, connected, unknown }) => ({
     label: withArea(device.area, device.alias),
-    value: connectionStatus ? describeConnection(connected) : device.available ? deviceActivity(device) : unknown ? "状态未知" : "当前不可用",
+    value: connectionStatus ? describeConnection(connected) : deviceActivity(device, unknown),
   }));
   if (args.listDevices === true) {
     const byAvailability = (label: string, group: typeof matching) => group.length
