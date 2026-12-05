@@ -223,7 +223,8 @@ export async function runHomeScene(scene: HomeSceneId, adminToken: string): Prom
   if (typeof result?.message !== "string" || !["busy", "unconfigured", "preflight_rejected", "finished"].includes(result.status)
     || (result.status === "finished" && (!Array.isArray(result.steps) || !result.steps.every(
       (step: unknown) => step && typeof step === "object" && "step" in step && typeof step.step === "number"
-        && "message" in step && typeof step.message === "string",
+        && "message" in step && typeof step.message === "string"
+        && (!("device" in step) || isSmartHomeDevice(step.device)),
     )))) throw new Error("场景执行结果未知，请核对设备");
   return result;
 }

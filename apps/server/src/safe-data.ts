@@ -324,6 +324,7 @@ export function safeHomeSnapshot(snapshot: SmartHomeSnapshot): SmartHomeSnapshot
   return {
     status, sampledAt: metricTime(snapshot.sampledAt), lastOkAt: metricTime(snapshot.lastOkAt), devices,
     configuredCount: devices.length, onlineCount: devices.filter(({ available }) => available).length,
+    ...(snapshot.temperatureControlAvailable === false && { temperatureControlAvailable: false }),
     ...(reason && { reason }),
     ...(inventory && { inventory }),
   };

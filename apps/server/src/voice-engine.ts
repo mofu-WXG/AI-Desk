@@ -974,7 +974,10 @@ export class VoiceEngine {
           const result = await this.#context.runHomeScene?.(scene)
             ?? { status: "unconfigured", message: "家居场景还没有配置。" };
           replyText = result.message;
-          toolCalls.push({ name: "run_home_scene", ok: result.status === "finished", summary: replyText });
+          const completed = result.status === "finished" && result.steps.length > 0
+            && result.steps.every(({ status, reason }) =>
+              (status === "confirmed" || status === "accepted_unconfirmed") && reason !== "audit_unavailable");
+          toolCalls.push({ name: "run_home_scene", ok: completed, summary: replyText });
         } else if (homeQuery) {
           replyText = this.#getSmartHomeStatus(homeQuery, toolCalls).summary;
         } else if (!homeTurn.result) {

@@ -92,6 +92,13 @@ export class HomeScenes {
       };
     }
     for (const [index, action] of actions.entries()) {
+      if (action.action === "set_temperature"
+        && (initial.temperatureControlAvailable === false || initial.reason === "ha_temperature_unit_unavailable")) {
+        return {
+          status: "preflight_rejected",
+          message: `${sceneNames[id]}未执行，第 ${index + 1} 步：Home Assistant 未提供温度单位。`,
+        };
+      }
       const device = initial.devices.find(({ entityId }) => entityId === action.entityId);
       const decision = evaluateHomeActionPolicy(action, {
         category: device?.category,
@@ -128,6 +135,7 @@ export class HomeScenes {
         step, status: outcome === "rejected" ? "skipped" : outcome, outcome,
         reason: auditFailed ? "audit_unavailable" : reason,
         message: `${label}${resultMessage}${auditFailed ? "，审计写入失败" : ""}`,
+        ...(outcome === "confirmed" && execution.result.device && { device: execution.result.device }),
       });
     }
     const summary = steps.map(({ step, message }) => `第 ${step} 步${message}`).join("；");

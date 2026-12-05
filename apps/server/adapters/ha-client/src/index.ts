@@ -429,7 +429,9 @@ class HomeAssistantProvider implements SmartHomeProvider {
     const inventory = session.inventory && projectHomeInventory(session.inventory, (id) => this.#isForbidden(id));
     this.#publish({
       status: reason ? "degraded" : "healthy", sampledAt: at, lastOkAt: at,
-      configuredCount: devices.length, onlineCount, devices, inventory, ...(reason && { reason }),
+      configuredCount: devices.length, onlineCount,
+      ...(unitMissing && { temperatureControlAvailable: false }),
+      devices, inventory, ...(reason && { reason }),
     });
   }
 

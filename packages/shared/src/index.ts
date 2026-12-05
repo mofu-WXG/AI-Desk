@@ -230,6 +230,7 @@ export interface SmartHomeSnapshot {
   lastOkAt: string | null;
   configuredCount: number;
   onlineCount: number;
+  temperatureControlAvailable?: boolean;
   devices: SmartHomeDevice[];
   inventory?: { areas: string[]; entities: HomeInventoryEntity[]; devices?: HomeInventoryDevice[] };
   reason?: string;
@@ -272,6 +273,7 @@ export interface HomeSceneStepResult {
   message: string;
   reason?: string;
   outcome?: HomeActionOutcome;
+  device?: SmartHomeDevice;
 }
 
 export type HomeSceneResult =

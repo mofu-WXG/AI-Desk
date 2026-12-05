@@ -20,13 +20,18 @@ const componentStatuses = ["healthy", "stale", "offline", "degraded", "unknown"]
 
 test("scene preflight makes zero writes for an unauthorized step and voice uses the same runner", async (t) => {
   const fixture = setup(t);
-  const ha = await mockHa(t, fixture.directory, { entries: [entity("light.desk", "桌灯", "light")] });
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [entity("light.desk", "桌灯", "light"), entity("cover.office", "窗帘", "cover", "unconfirmed_ir")],
+  });
   const homeProvider = createHomeAssistantProvider({
     entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
   });
   const homeSceneConfig = parseHomeSceneConfig({
     work: [requested, { entityId: "light.removed", action: "turn_off" }],
-    sleep: [{ ...requested, action: "turn_off" }, requested],
+    sleep: [
+      { ...requested, action: "set_brightness", brightnessPercent: 50 },
+      { entityId: "cover.office", action: "set_position", positionPercent: 42 },
+    ],
   });
   const app = await fixture.start({ adminToken: token, homeProvider, homeSceneConfig });
   await until(() => json(app, homePath), ({ status }) => status === "healthy");
@@ -43,9 +48,57 @@ test("scene preflight makes zero writes for an unauthorized step and voice uses 
   });
   equal(turn.statusCode, 200, turn.body);
   match(turn.json().replyText, /睡眠场景.*第 1 步.*第 2 步/);
+  equal(turn.json().turn.toolCalls.find(({ name }) => name === "run_home_scene").ok, true);
   equal(ha.posts().length, 2);
+  const { steps } = (await run("sleep")).json();
+  equal(steps[0].status, "confirmed");
+  equal(steps[0].device.brightnessPercent, 50);
+  equal(steps[1].status, "accepted_unconfirmed");
+  equal(steps[1].device, undefined);
   const { events } = await json(app, eventsPath);
-  equal(events.filter(({ type }) => type === "home.action").length, 2);
+  equal(events.filter(({ type }) => type === "home.action").length, 4);
+});
+
+test("scene preflight blocks all writes when the temperature unit is missing alongside an offline device", async (t) => {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, {
+    unit: null,
+    states: [
+      state("light.desk", "off"),
+      state("climate.ac", "off"),
+      state("cover.office", "unavailable"),
+    ],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  const app = await fixture.start({
+    adminToken: token,
+    homeProvider,
+    homeSceneConfig: { work: [requested, { entityId: "climate.ac", action: "set_temperature", temperature: 26 }] },
+  });
+  const home = await until(() => json(app, homePath), ({ status }) => status === "degraded");
+  equal(home.reason, "home_devices_unavailable");
+  equal(home.temperatureControlAvailable, false);
+  const result = await app.inject({
+    method: "POST", url: `${homePath}/scenes/run`, payload: { scene: "work" }, headers,
+  });
+  equal(result.json().status, "preflight_rejected");
+  match(result.json().message, /未提供温度单位/);
+  equal(ha.posts().length, 0);
+});
+
+test("voice does not report a scene as successful when every action was skipped", async (t) => {
+  const fixture = setup(t);
+  const app = await fixture.start({ adminToken: token, homeSceneConfig: { work: [requested] } });
+  const response = await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers,
+    payload: { source: "console", text: "开启工作场景" },
+  });
+  equal(response.statusCode, 200, response.body);
+  const turn = response.json().turn;
+  match(turn.replyText, /未执行/);
+  equal(turn.toolCalls.find(({ name }) => name === "run_home_scene").ok, false);
 });
 
 test("a scene preserves actual readback when audit fails and releases the action lock", async () => {

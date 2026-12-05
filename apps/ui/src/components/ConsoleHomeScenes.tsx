@@ -1,6 +1,7 @@
 import type { HomeSceneId, HomeSceneResult } from "@ai-desk/shared";
 import { useEffect, useState } from "react";
 import { fetchHomeSceneAvailability, runHomeScene } from "../lib/api";
+import { formatHomeDeviceReading } from "../lib/smart-home";
 
 const scenes = [
   { id: "work", label: "工作场景" },
@@ -58,7 +59,15 @@ export function ConsoleHomeScenes({ adminToken, onComplete }: {
       {feedback && <p role="status" className="text-xs">{feedback}</p>}
       {result?.status === "finished" ? (
         <ol aria-label="场景执行结果" className="list-decimal pl-5 space-y-1 text-sm">
-          {result.steps.map(({ step, message }) => <li key={step}>{message}</li>)}
+          {result.steps.map(({ step, message, device }) => {
+            const reading = device && formatHomeDeviceReading(device);
+            return (
+              <li key={step}>
+                {message}
+                {reading && <p className="text-xs text-[#5b6864]">{[reading.primary, reading.secondary].filter(Boolean).join(" · ")}</p>}
+              </li>
+            );
+          })}
         </ol>
       ) : result && <p role="status" className="text-sm">{result.message}</p>}
     </section>
