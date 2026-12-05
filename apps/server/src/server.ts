@@ -547,7 +547,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     updateVoice(voiceEngine.getSnapshot());
     if (ttsService) {
       try {
-        ttsService.start(store.getVoiceTtsVoice());
+        const defaultVoice = store.getWakeTtsVoice();
+        ttsService.start(defaultVoice === "macos" ? store.getVoiceTtsVoice() : defaultVoice);
       } catch {
         // TTS prewarm is advisory and must not block core startup.
       }
@@ -692,7 +693,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       return sendAllowlistResult(reply, await homeProvider?.editAllowlist?.(change) ?? { reason: "allowlist_unavailable" });
     });
 
-    routes.get("/api/v1/voice", (): VoiceSnapshot => voice);
+    routes.get("/api/v1/voice", () => ({ ...voice, wakeTtsVoice: store.getWakeTtsVoice() }));
 
     routes.get("/api/v1/voice/wake-words", () => ({ words: store.getConsoleWakeWords() }));
 
@@ -710,6 +711,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       const patch = parseDeskPreferencesPatch(request.body);
       if (!patch || !store.updateDeskPreferences(patch)) {
         return reply.code(400).send({ ok: false, reason: "invalid_desk_preferences" });
+      }
+      const defaultVoice = patch.roles?.other?.voice;
+      if (defaultVoice && defaultVoice !== "macos") {
+        void ttsService?.ensureWakeCache(defaultVoice).catch(() => {});
       }
       voiceEngine.syncMetadata(true);
       return reply.code(200).send({ ok: true });

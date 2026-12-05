@@ -62,6 +62,7 @@ test("desk preferences merge per field, use console authentication, and preserve
   socket.on("message", (data) => messages.push(JSON.parse(data)));
   fixture.onClose(() => socket.terminate());
   deepEqual((await json(app, voicePath)).deskPreferences, defaultDeskPreferences);
+  equal((await json(app, voicePath)).wakeTtsVoice, "zh-CN-XiaoxiaoNeural");
   const patch = { bubbleSeconds: 120, detailSeconds: 5, scrollSecondsPerRow: 0.5, roles: { home: { voice: "macos" } } };
   equal((await post(app, prefsPath, patch, { ...consoleHeaders, origin: "http://another.example" })).statusCode, 403);
   equal((await post(app, prefsPath, patch, { origin: "http://localhost" })).statusCode, 401);
@@ -85,6 +86,7 @@ test("desk preferences merge per field, use console authentication, and preserve
   equal(legacy.statusCode, 200);
   equal(legacy.json().ttsVoice, "zh-CN-YunxiNeural");
   deepEqual(legacy.json().voice.deskPreferences, expected);
+  equal((await json(app, voicePath)).wakeTtsVoice, "zh-CN-YunxiNeural");
   socket.terminate();
   await app.close();
 
@@ -92,6 +94,17 @@ test("desk preferences merge per field, use console authentication, and preserve
   const state = await json(restarted, voicePath);
   deepEqual(state.deskPreferences, expected);
   equal(state.ttsVoice, "zh-CN-YunxiNeural");
+  equal(state.wakeTtsVoice, "zh-CN-YunxiNeural");
+  equal((await post(restarted, prefsPath, { roles: { other: { voice: "macos" } } })).statusCode, 200);
+  equal((await post(restarted, prefsPath, { roles: { work: { voice: "zh-CN-XiaoxiaoNeural" } } })).statusCode, 200);
+  const local = await json(restarted, voicePath);
+  equal(local.wakeTtsVoice, "macos");
+  equal(local.ttsVoice, "zh-CN-YunxiNeural");
+  equal(local.deskPreferences.roles.other.voice, "macos");
+  equal((await post(restarted, "/api/v1/voice/settings", { ttsVoice: "zh-CN-XiaoxiaoNeural" })).statusCode, 200);
+  const neural = await json(restarted, voicePath);
+  equal(neural.wakeTtsVoice, "zh-CN-XiaoxiaoNeural");
+  equal(neural.deskPreferences.roles.other.voice, "macos");
 });
 
 test("avatar upload verifies bounded raster data, atomically selects a role, and supports revisioned reads", async (t) => {

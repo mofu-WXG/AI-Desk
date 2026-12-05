@@ -587,6 +587,13 @@ test("HTTP TTS, wake-audio, memories, settings routes enforce auth, loopback, ra
   equal(settingsRes.statusCode, 200);
   equal(settingsRes.json().ttsVoice, "zh-CN-YunxiNeural");
   equal((await json(app, "/api/v1/voice")).ttsVoice, "zh-CN-YunxiNeural");
+  await until(() => existsSync(wakeCacheFile(cacheDir, "zh-CN-YunxiNeural", 1)));
+  const cachedReady = await app.inject({ method: "GET", url: "/api/v1/voice/wake-audio?index=1&voice=zh-CN-YunxiNeural" });
+  equal(cachedReady.statusCode, 200);
+  equal(cachedReady.headers["content-type"], "audio/mpeg");
+  equal(cachedReady.headers["x-voice-id"], "zh-CN-YunxiNeural");
+  equal(cachedReady.rawPayload.toString("utf8"), "ID3-MOCK:zh-CN-YunxiNeural:我在，请说");
+  equal((await app.inject({ method: "GET", url: "/api/v1/voice/wake-audio?index=1&voice=macos" })).statusCode, 400);
 
   // POST /api/v1/voice/tts uses persisted voice by default & supports explicit override
   const ttsRes = await app.inject({

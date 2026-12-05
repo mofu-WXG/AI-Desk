@@ -9,14 +9,14 @@ import {
   runKey, safeSummary, schemaVersion, source,
 } from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
+  ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
   HomeActionOutcome, RunIdentity, RunState, StoredEvent, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
 import { isDigest, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVoiceTurn } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
-import { mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
+import { deskRoleVoice, mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
 import { parseReminderFireAt } from "./voice-reminders.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
 
@@ -873,10 +873,22 @@ export class DeskStore {
       const nowIso = new Date(this.#now()).toISOString();
       this.#db.prepare(`
         INSERT INTO voice_settings (key, value, updated_at)
-        VALUES ('tts_voice', ?, ?)
+        VALUES ('tts_voice', @voice, @nowIso), ('wake_tts_voice', @voice, @nowIso)
         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `).run(voice, nowIso);
+      `).run({ voice, nowIso });
       return voice;
+    });
+  }
+
+  getWakeTtsVoice(): DeskRoleVoice {
+    return this.#access(() => {
+      const row = this.#db.prepare<[], { value: string }>(
+        "SELECT value FROM voice_settings WHERE key = 'wake_tts_voice'",
+      ).get();
+      const saved = deskRoleVoice(row?.value);
+      if (saved) return saved;
+      const other = this.#readDeskPreferences().roles.other.voice;
+      return other === defaultDeskPreferences.roles.other.voice ? this.getVoiceTtsVoice() : other;
     });
   }
 
@@ -942,6 +954,14 @@ export class DeskStore {
         binding.avatarRevision = image.revision;
       }
       this.#writeDeskPreferences(next);
+      const wakeVoice = patch.roles?.other?.voice;
+      if (wakeVoice !== undefined) {
+        this.#db.prepare(`
+          INSERT INTO voice_settings (key, value, updated_at)
+          VALUES ('wake_tts_voice', ?, ?)
+          ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        `).run(wakeVoice, new Date(this.#now()).toISOString());
+      }
       return true;
     });
   }
