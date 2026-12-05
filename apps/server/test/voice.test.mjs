@@ -484,7 +484,7 @@ test("voice answers area and sensor questions from the sanitized read-only inven
   const response = await query("客厅温度多少");
   equal(response.ok, true);
   match(response.replyText, /客厅温度计读数23\.25°C/);
-  match((await query("厨房有哪些设备")).replyText, /没有匹配/);
+  match((await query("厨房有哪些设备")).replyText, /没有读到.*整机目录/);
   match((await query("家里有哪些区域")).replyText, /2 个区域，客厅、厨房/);
 
   emit({ ...snapshot, status: "offline", reason: "ha_unreachable" });
@@ -529,7 +529,7 @@ test("local home shortcuts accept exact status questions and preserve other inte
   deepEqual(unassigned, { name: "客厅温度计", exactName: true });
   equal(queryHomeInventory(inventory, unassigned).results[0].area, null);
   deepEqual(matchHomeInventoryQuestion("客厅灯开了吗？", inventory), { area: "客厅", domain: "light" });
-  deepEqual(matchHomeInventoryQuestion("客厅有哪些设备在线？", inventory), { area: "客厅", availability: "available" });
+  equal(matchHomeInventoryQuestion("客厅有哪些设备在线？", inventory).connection, "online");
   const areaInventory = {
     areas: ["客厅", "另一处 客厅"],
     entities: [
@@ -537,14 +537,16 @@ test("local home shortcuts accept exact status questions and preserve other inte
       { ...inventory.entities[0], entityId: "light.living", alias: "客厅主灯", domain: "light", available: true, state: "off",
         measurements: [{ kind: "brightness", value: 0, unit: "%" }] },
       { ...inventory.entities[0], entityId: "media_player.living", alias: "客厅", domain: "media_player", available: true },
-      { ...inventory.entities[0], entityId: "binary_sensor.living_contact", alias: "窗户传感器", domain: "binary_sensor", available: true },
+      { ...inventory.entities[0], entityId: "binary_sensor.living_contact", alias: "窗户传感器", domain: "binary_sensor", available: true, state: "on", connected: true },
       { ...inventory.entities[0], entityId: "light.other_living", alias: "另一处主灯", domain: "light", area: "另一处 客厅", available: true },
     ],
   };
   const online = queryHomeInventory(areaInventory, matchHomeInventoryQuestion("客厅有哪些设备在线？", areaInventory));
-  equal(online.total, 3);
-  equal(online.results[0].alias, "客厅主灯");
-  ok(!summarizeHomeInventory(online).includes("亮度0%"));
+  equal(online.total, 1);
+  equal(online.counts.total, 4);
+  equal(online.results[0].alias, "窗户传感器");
+  const available = queryHomeInventory(areaInventory, matchHomeInventoryQuestion("客厅有哪些设备可用？", areaInventory));
+  ok(!summarizeHomeInventory(available).includes("亮度0%"));
   for (const question of ["客厅有哪些传感器", "客厅传感器有哪些", "客厅有哪些在线传感器"]) {
     const parameters = matchHomeInventoryQuestion(question, areaInventory);
     equal(parameters.area, "客厅");
@@ -565,11 +567,11 @@ test("local home shortcuts accept exact status questions and preserve other inte
   for (const question of ["客厅传感器有哪些在线", "传感器有哪些在线"]) {
     const filters = matchHomeInventoryQuestion(question, withFallbackNames);
     equal(filters.domain, "sensors");
-    equal(filters.availability, "available");
-    deepEqual(queryHomeInventory(withFallbackNames, filters).results.map(({ alias }) => alias), ["窗户传感器", "窗边温度计"]);
+    equal(filters.connection, "online");
+    deepEqual(queryHomeInventory(withFallbackNames, filters).results.map(({ alias }) => alias), ["窗户传感器"]);
   }
-  deepEqual(matchHomeInventoryQuestion("客厅传感器有哪些", withFallbackNames), { area: "客厅", domain: "sensors" });
-  for (const question of ["客厅灯光有哪些在线", "客厅主灯有哪些在线"]) {
+  equal(matchHomeInventoryQuestion("客厅传感器有哪些", withFallbackNames).domain, "sensors");
+  for (const question of ["客厅灯光有哪些可用", "客厅主灯有哪些可用"]) {
     const filters = matchHomeInventoryQuestion(question, withFallbackNames);
     equal(queryHomeInventory(withFallbackNames, filters).total, 1);
     equal(queryHomeInventory(withFallbackNames, filters).results[0].alias, "客厅主灯");

@@ -202,6 +202,8 @@ export interface HomeInventoryEntity {
   area: string | null;
   domain: (typeof homeInventoryDomains)[number];
   available: boolean;
+  /** Only HA's explicit connectivity sensor, never inferred from availability. */
+  connected?: boolean;
   state: (typeof homeInventoryStates)[number];
   measurements: Array<{
     kind: (typeof homeInventoryMeasurements)[number];
@@ -213,6 +215,7 @@ export interface HomeInventoryEntity {
 export interface HomeInventoryDevice {
   id: string;
   alias: string;
+  aliases?: string[];
   area: string | null;
   entityIds: string[];
   available: boolean;

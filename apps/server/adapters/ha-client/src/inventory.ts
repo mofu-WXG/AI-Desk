@@ -13,6 +13,7 @@ type Activity = HomeInventoryDevice["activity"];
 
 interface Observation {
   entity: HomeInventoryEntity;
+  aliases: string[];
   activity: Activity;
   outlet: boolean;
 }
@@ -172,13 +173,20 @@ export function observeHomeInventory(
     const state = raw.state === "unavailable" ? "unavailable" : reading ? "measured"
       : statesByDomain[domain].find((allowed) => allowed === raw.state) ?? "unknown";
     const available = state !== "unknown" && state !== "unavailable";
+    const aliases = Array.isArray(attributes.ai_desk_aliases) ? attributes.ai_desk_aliases.slice(0, 8).flatMap((value) => {
+      if (isPrivateHomeInventoryEntity(value) || isForbiddenHomeDevice(value)) return [];
+      return cleanInventoryLabel(value, 48, accessToken) ?? [];
+    }) : [];
     observations.set(id, {
       entity: {
         entityId: id, domain, state, available,
         alias: cleanInventoryLabel(attributes.friendly_name, 48, accessToken) ?? domainLabels[domain],
         area: areas?.byEntity.get(id) ?? null,
         measurements: reading ? [reading] : available ? deviceMeasurements(domain, state, attributes, temperatureUnit) : [],
+        ...(domain === "binary_sensor" && attributes.device_class === "connectivity"
+          && (state === "on" || state === "off") && { connected: state === "on" }),
       },
+      aliases,
       activity: available ? observeActivity(domain, state, attributes.hvac_action) : null,
       outlet: domain === "switch" && attributes.device_class === "outlet",
     });
@@ -190,7 +198,11 @@ export function projectHomeInventory(
   { areas, registry, excluded, observations }: HomeInventorySample, isRestricted: (id: string) => boolean, offline = false,
 ): Inventory {
   const visible = new Map([...observations].filter(([id]) => !isRestricted(id) && !excluded?.has(id)));
-  const entities = [...visible.values()].map(({ entity }) => offline ? { ...entity, available: false } : entity);
+  const entities = [...visible.values()].map(({ entity }) => {
+    if (!offline) return entity;
+    const { connected: _connected, ...lastKnown } = entity;
+    return { ...lastKnown, available: false };
+  });
   if (!registry) return { areas: areas?.names ?? [], entities };
 
   const devices: HomeInventoryDevice[] = [];
@@ -210,8 +222,11 @@ export function projectHomeInventory(
     const activity = !available ? null : activities.includes("fault") ? "fault"
       : activities.includes("working") ? "working"
       : activities.length && activities.every((value) => value === "idle") ? "idle" : null;
+    const alias = device.alias ?? (members.length === 1 ? members[0]!.entity.alias : "家居设备");
+    const aliases = [...new Set([...(device.aliases ?? []), ...candidates.flatMap((member) => member.aliases)])]
+      .filter((name) => name !== alias).slice(0, 8);
     devices.push({
-      id: device.id, alias: device.alias ?? (members.length === 1 ? members[0]!.entity.alias : "家居设备"),
+      id: device.id, alias, ...(aliases.length && { aliases }),
       area: device.area && areas?.names.includes(device.area) ? device.area : null,
       entityIds: members.map(({ entity }) => entity.entityId), available, activity,
     });
@@ -221,6 +236,7 @@ export function projectHomeInventory(
     if (!observed || !(applianceDomains.has(observed.entity.domain) || observed.outlet)) continue;
     const { alias, area, available } = observed.entity;
     devices.push({ id, alias, area, entityIds: [entityId], available: !offline && available,
+      ...(observed.aliases.length && { aliases: observed.aliases }),
       activity: offline ? null : observed.activity });
   }
   return { areas: areas?.names ?? [], entities, devices };

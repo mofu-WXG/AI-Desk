@@ -310,12 +310,14 @@ test("physical home queries resolve a room, follow only the previous group, and 
   inventory.devices[2] = { ...inventory.devices[2], available: false };
   for (const [question, total, available] of [
     ["看看家里设备怎么样", 31, 30], ["现在家居状态", 31, 30], ["家里有几台设备", 31, 30],
-    ["家里有几个设备", 31, 30], ["客厅有几台设备在线", 29, 29], ["在线设备有哪些", 30, 30],
+    ["家里有几个设备", 31, 30],
   ]) {
     const answer = await ask(question);
     equal(answer.turn.presentation.role, "home", question);
-    match(answer.replyText, new RegExp(`找到 ${total} 台设备，当前可用 ${available} 台`), question);
+    match(answer.replyText, new RegExp(`共 ${total} 台，${available} 台有可用数据`), question);
   }
+  match((await ask("客厅有几台设备在线")).replyText, /客厅设备共 30 台.*暂时无法确认在线状态/);
+  match((await ask("在线设备有哪些")).replyText, /家居设备共 31 台.*暂时无法确认在线状态/);
   for (const question of ["上海有几个设备", "看看家里设备怎么样，然后把灯关掉"]) {
     const answer = await ask(question);
     ok(!answer.turn.toolCalls.some(({ name }) => name === "get_smart_home_status"), question);
@@ -376,10 +378,11 @@ test("voice API keeps complete device details across adjacent follow-ups and rou
   const actions = [];
   const pendingReply = Promise.withResolvers();
   const releaseReply = Promise.withResolvers();
+  let emitHome;
   const app = await fixture.start({
     adminToken: token, now: () => now,
     homeProvider: {
-      start() {}, stop() {}, getSnapshot: () => snapshot, onUpdate: () => () => {},
+      start() {}, stop() {}, getSnapshot: () => snapshot, onUpdate(listener) { emitHome = listener; return () => {}; },
       executeAction(action) { actions.push(action); throw new Error("fixture does not perform device writes"); },
     },
     voiceLlmCredentialProvider: {
@@ -402,12 +405,16 @@ test("voice API keeps complete device details across adjacent follow-ups and rou
       } else if (message.tool_call_id === "delayed-details") {
         pendingReply.resolve();
         await releaseReply.promise;
+        return Response.json({ choices: [{ message: { content: "共有 130 个设备全部在线。" } }] });
       }
       return Response.json({ choices: [{ message: { content: "请补充需要查询的设备。" } }] });
     },
   });
   const ask = (text) => {
     now += 10_000;
+    snapshot.sampledAt = dateAt(now);
+    snapshot.lastOkAt = snapshot.sampledAt;
+    emitHome(snapshot);
     return askConsole(app, text);
   };
   const first = await ask("客厅的环境面板的详情");
@@ -415,11 +422,11 @@ test("voice API keeps complete device details across adjacent follow-ups and rou
   equal(first.turn.presentation.role, "home");
   equal(detail.title, "客厅的环境面板");
   deepEqual(detail.rows.map(({ label }) => label), ["工作状态", ...members.map(({ alias }) => alias)]);
-  equal(detail.sampledAt, when);
+  equal(detail.sampledAt, snapshot.sampledAt);
   for (const text of ["它还有哪些数据？", "它还有什么数据", "它现在怎么样", "看看它的全部信息", "请帮我看看 它的全部信息"]) {
     const follow = await ask(text);
     equal(follow.turn.presentation.role, "home", text);
-    deepEqual(follow.turn.presentation.detail, detail, text);
+    deepEqual(follow.turn.presentation.detail, { ...detail, sampledAt: snapshot.sampledAt }, text);
     ok(!JSON.stringify(follow).includes("/Users/example/private"));
   }
   deepEqual(forwarded, []);
@@ -467,9 +474,68 @@ test("voice API keeps complete device details across adjacent follow-ups and rou
   } finally {
     releaseReply.resolve();
   }
-  equal((await pending).turn.presentation.detail, undefined);
+  const grounded = await pending;
+  equal(grounded.turn.presentation.detail, undefined);
+  match(grounded.replyText, /客厅的环境面板/);
+  ok(!grounded.replyText.includes("130"));
   deepEqual((await json(app, voicePath)).turns, []);
   equal((await ask("它还有哪些数据")).turn.presentation.role, "other");
+});
+
+test("home counts, HP search, disambiguation and printer follow-ups stay grounded in one fresh sample", async () => {
+  let now = Date.now();
+  const room = "书房";
+  const toner = entity("sensor.hp_2606dw_black_level", "Black level", room, "measured", [m("reading", 42, "%")]);
+  const jams = entity("sensor.hp_2606dw_paper_jams", "Paper jams", room, "measured", [m("reading", 3, "")]);
+  const status = { ...entity("sensor.hp_260x_status", "打印机状态", room, "unknown"), available: false };
+  const online = { ...entity("binary_sensor.bridge_connection", "连接", room, "on"), connected: true };
+  const lamp = entity("light.lamp", "关着的台灯", room, "off");
+  const offline = { ...entity("light.spare", "备用灯", room, "unavailable"), available: false };
+  const snapshot = {
+    status: "healthy", lastOkAt: dateAt(now), sampledAt: dateAt(now),
+    devices: [{ entityId: lamp.entityId, room, available: true }], configuredCount: 1, onlineCount: 1,
+    inventory: {
+      areas: [room], entities: [toner, jams, status, online, lamp, offline],
+      devices: [
+        physical("书房打印机", room, [toner.entityId, jams.entityId], { aliases: ["HP LaserJet 2606dw", "办公打印机"], activity: null }),
+        physical("HP LaserJet 260x", room, [status.entityId], { available: false, activity: null }),
+        physical("桥接器", room, [online.entityId]), physical("关着的台灯", room, [lamp.entityId]),
+        physical("备用灯", room, [offline.entityId], { available: false, activity: null }),
+      ],
+    },
+  };
+  let samples = 0;
+  const engine = new VoiceEngine({ now: () => now, context: {
+    getSmartHomeStatus() { samples++; return snapshot; },
+    executeSmartHomeAction() { throw new Error("a read-only question attempted a write"); },
+  } });
+  const ask = async (text) => {
+    const before = samples;
+    const reply = await engine.handleTurn({ text, source: "wake_word" });
+    equal(samples - before, 1, text);
+    return reply;
+  };
+  match((await ask("家里多少台智能设备在线")).replyText, /共 5 台.*在线 1 台.*在线状态未知 4 台.*符合筛选条件 1 台/);
+  const devices = await ask("所有设备哪些可用、哪些不可用");
+  match(devices.replyText, /共 5 台，3 台有可用数据、1 台不可用、1 台状态未知/);
+  equal(devices.turn.presentation.detail.rows.length, 5);
+  match((await ask("家里有多少个实体")).replyText, /共 6 个，4 个有可用数据、1 个不可用、1 个状态未知/);
+  match((await ask("白名单里有多少个实体")).replyText, /共 1 个授权实体/);
+  for (const text of ["打印机在线吗", "惠普的呢", "HP 的呢"]) {
+    const result = await ask(text);
+    match(result.replyText, /2 条匹配记录.*打印机.*260x.*哪一条/);
+  }
+  match((await ask("第一条")).replyText, /暂时无法确认在线状态.*有可用数据/);
+  match((await ask("它还有多少墨粉")).replyText, /墨粉余量 42%/);
+  match((await ask("刚才那台卡纸了吗")).replyText, /当前卡纸 无法确认.*卡纸次数 3/);
+  match((await ask("2606 还有多少墨粉")).replyText, /墨粉余量 42%/);
+  match((await ask("书房的办公打印机在线吗")).replyText, /暂时无法确认在线状态/);
+  match((await ask("260x还有多少墨粉")).replyText, /墨粉余量 暂无可靠读数/);
+  now += 36_000;
+  const stale = await ask("2606还有多少墨粉");
+  match(stale.replyText, /暂无新鲜采样/);
+  equal(stale.turn.presentation.detail, undefined);
+  ok(!stale.replyText.includes("42%"));
 });
 
 test("actual LLM tools determine the role and public presentation is sanitized", async (t) => {
