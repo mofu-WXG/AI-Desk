@@ -1109,7 +1109,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       reply.header("Cache-Control", "no-store");
       if (denied) return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
       try {
-        return { ok: true, notifications: store.listUncertainNotifications() };
+        return { ok: true, ...store.listUncertainNotifications() };
       } catch {
         return reply.code(503).send({ ok: false, reason: "storage_unavailable" });
       }

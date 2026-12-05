@@ -600,7 +600,14 @@ export interface NotifyTestResponse {
 export interface UncertainNotification {
   eventKey: string;
   summary: string;
-  recordedAt: string;
+  terminalState: "completed" | "failed";
+  uncertainAt: string | null;
+  errorClass: "delivery_uncertain" | "process_interrupted" | null;
+}
+
+export interface UncertainNotificationList {
+  notifications: UncertainNotification[];
+  total: number;
 }
 
 export type StreamServerMessage =

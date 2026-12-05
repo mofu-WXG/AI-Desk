@@ -10,7 +10,7 @@ import {
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  HomeActionOutcome, RunIdentity, RunState, StoredEvent, UncertainNotification, VoiceMemoryCategory, VoiceMemoryRecord,
+  HomeActionOutcome, RunIdentity, RunState, StoredEvent, UncertainNotification, UncertainNotificationList, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
@@ -66,7 +66,7 @@ const schema = `
     terminal_state TEXT NOT NULL CHECK (terminal_state IN ('completed', 'failed')),
     state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'failed_retryable', 'failed_permanent', 'uncertain')),
     attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, provider_ack_at TEXT, error_class TEXT,
-    payload_json TEXT NOT NULL, reviewed_at TEXT,
+    payload_json TEXT NOT NULL, reviewed_at TEXT, uncertain_at TEXT,
     PRIMARY KEY (event_key, channel),
     UNIQUE (source, project_id, run_id, attempt, terminal_state, channel)
   );
@@ -555,13 +555,28 @@ export class DeskStore {
     if (event) this.events.emit("event", event);
   }
 
-  listUncertainNotifications(): UncertainNotification[] {
-    return this.#access(() => this.#db.prepare<[], UncertainNotification>(`
-      SELECT outbox.event_key AS eventKey, events.summary, events.observed_at AS recordedAt
-      FROM outbox JOIN events ON events.event_key = outbox.event_key
-      WHERE outbox.channel = 'feishu' AND outbox.state = 'uncertain' AND outbox.reviewed_at IS NULL
-      ORDER BY events.seq DESC LIMIT 50
-    `).all());
+  listUncertainNotifications(): UncertainNotificationList {
+    return this.#access(() => {
+      const rows = this.#db.prepare<[string, string], UncertainNotification & { total: number }>(`
+        WITH recent AS (
+          SELECT outbox.*, events.summary, events.seq, events.run_key, COUNT(*) OVER () AS total
+          FROM outbox JOIN events ON events.event_key = outbox.event_key
+          WHERE outbox.channel = 'feishu' AND outbox.state = 'uncertain' AND outbox.reviewed_at IS NULL
+          ORDER BY events.seq DESC LIMIT 50
+        )
+        SELECT total, event_key AS eventKey, summary, terminal_state AS terminalState,
+          CASE WHEN error_class IN ('delivery_uncertain', 'process_interrupted') THEN error_class END AS errorClass,
+          COALESCE(uncertain_at, (
+            SELECT observed_at FROM events AS delivery
+            WHERE delivery.run_key = recent.run_key AND delivery.seq > recent.seq
+              AND delivery.state = recent.terminal_state AND delivery.type = 'notify.delivery'
+              AND delivery.summary = CASE recent.error_class WHEN 'delivery_uncertain' THEN ? WHEN 'process_interrupted' THEN ? END
+            ORDER BY delivery.seq LIMIT 1
+          )) AS uncertainAt
+        FROM recent ORDER BY seq DESC
+      `).all(deliverySummaries.delivery_uncertain, deliverySummaries.process_interrupted);
+      return { total: rows[0]?.total ?? 0, notifications: rows.map(({ total: _total, ...notification }) => notification) };
+    });
   }
 
   reviewUncertainNotification(eventKey: string): string | undefined {
@@ -1206,7 +1221,7 @@ export class DeskStore {
     this.#db.transaction(() => {
       const displayColumns = ["project_name", "task_title", "model_provider", "model_id"];
       for (const [table, columns] of [
-        ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at"]],
+        ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at", "uncertain_at"]],
       ] as const) {
         const existing = new Set(
           (this.#db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()).map((col) => col.name),
@@ -1243,7 +1258,7 @@ export class DeskStore {
   #completeOutbox(row: ClaimedOutbox, completion: OutboxCompletion): StoredEvent | undefined {
     const accepted = completion.state === "accepted";
     const changed = this.#db.prepare(`
-      UPDATE outbox SET state = @state, provider_ack_at = @providerAckAt, next_try_at = @nextTryAt,
+      UPDATE outbox SET state = @state, provider_ack_at = @providerAckAt, next_try_at = @nextTryAt, uncertain_at = @uncertainAt,
         error_class = @errorClass
       WHERE event_key = @eventKey AND channel = @channel AND state = 'sending' AND attempts = @attempts
     `).run({
@@ -1251,6 +1266,7 @@ export class DeskStore {
       state: completion.state, providerAckAt: accepted ? completion.at : null,
       nextTryAt: completion.state === "failed_retryable" ? completion.nextTryAt : null,
       errorClass: accepted ? null : completion.errorClass,
+      uncertainAt: completion.state === "uncertain" ? completion.at : null,
     }).changes;
     if (changed) {
       return this.#deliveryEvent(completion.at, deliverySummaries[accepted ? "accepted" : completion.errorClass], row);

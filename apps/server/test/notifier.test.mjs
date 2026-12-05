@@ -104,18 +104,19 @@ test("an administrator can archive an uncertain notification once, without retry
   const f = setup(t);
   const now = () => fixedTime;
   const at = dateAt(fixedTime);
+  const uncertainAt = dateAt(fixedTime + 120_000);
   const store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
   store.writeSnapshot(new T3CodeWatcher({ databasePath: f.sourcePath }).snapshot());
   const cursor = store.readCheckpoint().cursor;
   const event = task("reviewed-notice", "completed", cursor.sequence + 1, at);
   store.commitBatch(batch(cursor, [event]));
   store.completeOutboxDelivery(store.claimNextOutbox(at), {
-    state: "uncertain", errorClass: "delivery_uncertain", at,
+    state: "uncertain", errorClass: "delivery_uncertain", at: uncertainAt,
   });
   store.close();
 
   const db = f.reader();
-  db.exec("ALTER TABLE outbox DROP COLUMN reviewed_at");
+  db.exec("ALTER TABLE outbox DROP COLUMN reviewed_at; ALTER TABLE outbox DROP COLUMN uncertain_at");
   const token = "review-fixture-admin";
   const app = await f.start({ now, adminToken: token, voiceBridgeToken: "review-fixture-native" });
   const url = "/api/v1/notify/uncertain";
@@ -134,19 +135,22 @@ test("an administrator can archive an uncertain notification once, without retry
   equal(list.headers["cache-control"], "no-store");
   const [row] = list.json().notifications;
   equal(row.eventKey, event.eventKey);
-  equal(row.recordedAt, at);
-  deepEqual(Object.keys(row).sort(), ["eventKey", "recordedAt", "summary"]);
+  equal(list.json().total, 1);
+  equal(row.uncertainAt, uncertainAt);
+  equal(row.errorClass, "delivery_uncertain");
+  equal(row.terminalState, "completed");
+  deepEqual(Object.keys(row).sort(), ["errorClass", "eventKey", "summary", "terminalState", "uncertainAt"]);
   assertSanitized(list.body);
 
   deepEqual((await mark(headers)).json(), { ok: true, reviewedAt: at });
   deepEqual((await mark(headers)).json(), { ok: true, reviewedAt: at });
-  deepEqual((await app.inject({ url, headers: { authorization } })).json(), { ok: true, notifications: [] });
+  deepEqual((await app.inject({ url, headers: { authorization } })).json(), { ok: true, notifications: [], total: 0 });
   equal((await app.inject("/api/v1/desk")).json().health.notifier.uncertainCount, 0);
 
   const reopened = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
   t.after(() => reopened.close());
   reopened.pruneRetention(fixedTime + 31 * 86_400_000);
-  deepEqual(reopened.listUncertainNotifications(), []);
+  deepEqual(reopened.listUncertainNotifications(), { notifications: [], total: 0 });
   const next = reopened.readCheckpoint().cursor;
   reopened.commitBatch(batch(next, [
     task("reviewed-notice", "failed", next.sequence + 1, dateAt(fixedTime + 60_000), { attempt: 2 }),

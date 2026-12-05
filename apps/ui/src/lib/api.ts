@@ -15,6 +15,7 @@ import type {
   SmartHomeSnapshot,
   StreamServerMessage,
   UncertainNotification,
+  UncertainNotificationList,
   VoiceLifecycleState,
   VoiceLlmStatus,
   VoiceMemoryCategory,
@@ -165,22 +166,25 @@ function notificationReviewError(status: number): Error {
 
 function isUncertainNotification(value: unknown): value is UncertainNotification {
   if (!value || typeof value !== "object") return false;
-  const { eventKey, summary, recordedAt } = value as Partial<UncertainNotification>;
+  const { eventKey, summary, terminalState, uncertainAt, errorClass } = value as Partial<UncertainNotification>;
   return typeof eventKey === "string" && /^[0-9a-f]{64}$/.test(eventKey) && typeof summary === "string"
-    && typeof recordedAt === "string" && Number.isFinite(Date.parse(recordedAt));
+    && (terminalState === "completed" || terminalState === "failed")
+    && (uncertainAt === null || (typeof uncertainAt === "string" && Number.isFinite(Date.parse(uncertainAt))))
+    && (errorClass === null || errorClass === "delivery_uncertain" || errorClass === "process_interrupted");
 }
 
-export async function fetchUncertainNotifications(adminToken: string): Promise<UncertainNotification[]> {
+export async function fetchUncertainNotifications(adminToken: string): Promise<UncertainNotificationList> {
   const res = await fetch("/api/v1/notify/uncertain", {
     cache: "no-store",
     headers: { Authorization: `Bearer ${adminToken}` },
   });
   if (!res.ok) throw notificationReviewError(res.status);
   const body = await res.json();
-  if (body?.ok !== true || !Array.isArray(body.notifications) || !body.notifications.every(isUncertainNotification)) {
+  if (body?.ok !== true || !Array.isArray(body.notifications) || !body.notifications.every(isUncertainNotification)
+    || !Number.isSafeInteger(body.total) || body.total < body.notifications.length) {
     throw notificationReviewError(res.status);
   }
-  return body.notifications;
+  return { notifications: body.notifications, total: body.total };
 }
 
 export async function reviewUncertainNotification(eventKey: string, adminToken: string): Promise<void> {
