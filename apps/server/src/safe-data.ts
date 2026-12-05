@@ -272,6 +272,8 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
       entityId: entity.entityId, domain: entity.domain, alias: cleanHomeLabel(entity.alias, 48) ?? "家居设备",
       area: area && areas.has(area) ? area : null, available,
       state: offline || (!available && state !== "unknown") ? "unavailable" : state, measurements,
+      ...(available && entity.domain === "binary_sensor" && (state === "on" || state === "off")
+        && entity.connected === (state === "on") && { connected: entity.connected }),
     });
   }
   if (!Array.isArray(inventory.devices)) return { areas: [...areas], entities };
@@ -292,8 +294,13 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
     const { activity } = device;
     deviceIds.add(device.id);
     for (const id of entityIds) grouped.add(id);
+    const aliases = Array.isArray(device.aliases) ? device.aliases.slice(0, 8).flatMap((item) => {
+      const label = cleanHomeLabel(item, 48);
+      return label && !isForbiddenHomeDevice(item) && !isPrivateHomeInventoryEntity(item) ? [label] : [];
+    }) : [];
     devices.push({
       id: device.id, alias: cleanHomeLabel(device.alias, 48) ?? "家居设备", area: area && areas.has(area) ? area : null,
+      ...(aliases.length && { aliases }),
       entityIds, available, activity: available && (activity === "idle" || activity === "working" || activity === "fault") ? activity : null,
     });
   }

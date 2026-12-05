@@ -30,6 +30,7 @@ export const deviceRegistryTemplate = `
       null
     {%- else -%}
       {{ {'id': d, 'name': device_attr(d, 'name'), 'userName': device_attr(d, 'name_by_user'),
+           'manufacturer': device_attr(d, 'manufacturer'), 'model': device_attr(d, 'model'),
            'area': area_name(d), 'physical': device_attr(d, 'entry_type') is none,
            'entities': members, 'hidden': members | select('is_hidden_entity') | list} | to_json }}
     {%- endif -%}
@@ -41,6 +42,7 @@ export const deviceRegistryTemplate = `
 interface RegisteredDevice {
   id: string;
   alias?: string;
+  aliases?: string[];
   area?: string;
   entityIds: string[];
   hidden: Set<string>;
@@ -90,9 +92,15 @@ export function parseHomeDeviceRegistry(value: unknown, baseUrl: URL, token: str
     } else if (isPrivateHomeInventoryEntity(...names) || names.some((name) => typeof name === "string" && name.includes(token))) {
       for (const id of entityIds) registry.excluded.add(id);
     } else if (row.physical && !entityIds.some((id) => isForbiddenHomeDevice(id))) {
+      const alias = cleanInventoryLabel(row.userName, 48, token) ?? cleanInventoryLabel(row.name, 48, token);
+      const aliases = [...new Set([row.name, row.manufacturer, row.model].flatMap((value) => {
+        if (isPrivateHomeInventoryEntity(value) || isForbiddenHomeDevice(value)) return [];
+        const label = cleanInventoryLabel(value, 48, token);
+        return label && label !== alias ? [label] : [];
+      }))];
       registry.devices.push({
         id: opaqueId("registry", row.id), entityIds, hidden: new Set(row.hidden),
-        alias: cleanInventoryLabel(row.userName, 48, token) ?? cleanInventoryLabel(row.name, 48, token),
+        alias, ...(aliases.length && { aliases }),
         area: isPrivateHomeInventoryEntity(row.area) ? undefined : cleanInventoryLabel(row.area, 32, token),
       });
     }

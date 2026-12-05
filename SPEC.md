@@ -238,3 +238,10 @@
 - `GET /api/v1/voice/wake-words` 返回 `{words:string[]}`。`POST` 同一路径接受 `{words:string[]}`，以 SQLite 持久化并返回保存后的同一结构。写入口须使用控制台同源与管理员令牌。侧边应用在空闲时同步生效。最多 16 条，单条 2～32 个字母、数字、组合符或空格，去重。空列表恢复 App 自带及启动配置的词表。自定义词追加到该词表，播报控制口令使用 §9.1 的固定前缀。
 - `GET /api/v1/home/allowlist` 返回 `{entries: HomeAllowlistEntry[]}`。`POST` 同一路径接受 `{operation:"add", entityId, alias, room, readback}` 或 `{operation:"remove", entityId}`，成功返回 `{entries}`。两个入口使用控制台同源鉴权和管理员令牌（GET 可过同源校验的浏览器请求）。`HomeAllowlistEntry = {entityId:string, alias:string, room:string, category:HomeDeviceCategory, readback:HomeReadbackMode, blocked?:true}`。界面从已发现目录选择实体，以名称、区域和回读方式确认。旧授权被实时安全策略封禁时，管理员可通过占位条目撤销授权。
 - 使用现有本机授权 JSON，保留旧条目。添加仅接受当前 HA 目录中可用且经过安全检查的 `light`、`climate`、`cover`，类别由服务端确定。L4 拒绝添加。撤销在写成功后即生效，配置修改与控制动作不得交叠。原文件失效时报告错误，保存使用同目录原子替换。授权操作本身只更新配置，一切设备动作走 §8.2。
+
+### 9.9 家居语音统计与设备检索（H02-04）
+
+- 单轮使用同一份 Home Assistant 快照。整机、实体与控制白名单分开统计，响应区分范围总数、符合筛选条件的项数、有可用数据、不可用和未知。使用 HA 明确的连接证据判断在线或离线。无证据、证据冲突、采样超过 35 秒或 HA 读取失败时说明无法确认当前状态。
+- 设备检索使用 HA 区域、登记的原名、用户命名、品牌、型号及清洗后的 `ai_desk_aliases` 属性。目录可选字段 `inventory.devices[].aliases` 最多 8 条。只有明确报告连接状态的二值传感器才投影可选 `inventory.entities[].connected`。不同 HA 设备登记保持独立。打印机可通过类别、品牌和型号简称查询。
+- 多个候选时播报可区分的名称或区域。用户可回复型号、区域或序号，选定后继续用「它」「刚才那台」查询同一条记录。墨粉余量取该设备的读数，累计卡纸数与当前是否卡纸分别回答。
+- 本地能匹配时直接查询。其他家居查询可由模型生成工具筛选条件，播报和副屏的设备名、数量、状态和读数取自工具结果。沿用 §8.2 的只读数据策略和控制白名单。

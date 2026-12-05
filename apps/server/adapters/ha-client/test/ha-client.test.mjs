@@ -142,8 +142,8 @@ test("read-only discovery works without a control file and projects only allowed
 
 test("device inventory groups physical devices and uses current primary state as activity evidence", async (t) => {
   const groups = [
-    registeredDevice(1, ["climate.ac", "sensor.ac_temp", "switch.ac_display", "sensor.ac_pin"],
-      { name: "原空调名", userName: "客厅空调", area: "客厅" }),
+    registeredDevice(1, ["climate.ac", "sensor.ac_temp", "switch.ac_display", "sensor.ac_pin", "binary_sensor.ac_connection"],
+      { name: "原空调名", userName: "客厅空调", manufacturer: "Example", model: "AC 5000", area: "客厅" }),
     registeredDevice(2, ["climate.guest", "sensor.guest_temp"], { name: "客卧空调" }),
     registeredDevice(3, ["sensor.room_temp", "sensor.room_battery"], { name: "室内传感器" }),
     registeredDevice(4, ["vacuum.office", "switch.vacuum_sound"], { name: "清扫机器人", area: "未登记区域" }),
@@ -160,7 +160,9 @@ test("device inventory groups physical devices and uses current primary state as
     registry: { devices: groups, standalone: ["cover.office", "sensor.unlinked", "switch.unlinked", "switch.plug"] },
     areas: [{ name: "客厅", entities: ["cover.office", "sensor.ac_temp"] }, { name: "书房", entities: ["climate.ac"] }],
     states: [
-      state("climate.ac", "cool", { hvac_action: "idle" }), state("sensor.ac_temp", "23"), state("switch.ac_display", "on"),
+      state("climate.ac", "cool", { hvac_action: "idle", ai_desk_aliases: ["大空调", "GuestPin", token] }),
+      state("sensor.ac_temp", "23"), state("switch.ac_display", "on"),
+      state("binary_sensor.ac_connection", "off", { device_class: "connectivity" }),
       state("sensor.ac_pin", "123456"), state("climate.guest", "heat"), state("sensor.guest_temp", "19"),
       state("sensor.room_temp", "20"), state("sensor.room_battery", "80"), state("vacuum.office", "error"),
       state("switch.vacuum_sound", "on"), state("light.pendant", "off"), state("light.sconce", "on"),
@@ -174,7 +176,8 @@ test("device inventory groups physical devices and uses current primary state as
   const { inventory } = await start(provider);
   const { devices, entities } = inventory;
   deepEqual(devices.map(({ id, ...item }) => item), [
-    { alias: "客厅空调", area: "客厅", entityIds: ["climate.ac", "sensor.ac_temp", "switch.ac_display"], available: true, activity: "idle" },
+    { alias: "客厅空调", aliases: ["原空调名", "Example", "AC 5000", "大空调"], area: "客厅",
+      entityIds: ["climate.ac", "sensor.ac_temp", "switch.ac_display", "binary_sensor.ac_connection"], available: true, activity: "idle" },
     { alias: "客卧空调", area: null, entityIds: ["climate.guest", "sensor.guest_temp"], available: true, activity: null },
     { alias: "室内传感器", area: null, entityIds: ["sensor.room_temp", "sensor.room_battery"], available: true, activity: null },
     { alias: "清扫机器人", area: null, entityIds: ["vacuum.office", "switch.vacuum_sound"], available: true, activity: "fault" },
@@ -187,9 +190,11 @@ test("device inventory groups physical devices and uses current primary state as
   equal(new Set(devices.map(({ id }) => id)).size, devices.length);
   for (const device of devices) match(device.id, /^ha-[a-f0-9]{32}$/);
   equal(entities.find(({ entityId }) => entityId === "climate.ac").area, "书房");
+  equal(entities.find(({ entityId }) => entityId === "binary_sensor.ac_connection").connected, false);
+  equal(entities.find(({ entityId }) => entityId === "light.pendant").connected, undefined);
   for (const id of ["switch.unlinked", "sensor.unlinked", "sensor.cloud"]) ok(entities.some(({ entityId }) => entityId === id));
   const payload = JSON.stringify(inventory);
-  for (const value of [token, groups[0].id, "hvac_action", "light.secret", "light.desk", "sensor.device_secret", "sensor.ac_pin"]) {
+  for (const value of [token, groups[0].id, "hvac_action", "GuestPin", "ai_desk_aliases", "light.secret", "light.desk", "sensor.device_secret", "sensor.ac_pin"]) {
     ok(!payload.includes(value));
   }
   const requests = calls.filter(isRegistryRead);
@@ -236,7 +241,8 @@ test("the registry cache expires independently and retries without guessing devi
     now += 1;
   }
   registry = { devices: [{ ...firstGroup, userName: "阅读灯", area: "书房" }, privateGroup], standalone: [] };
-  deepEqual((await nextSnapshot(provider)).inventory.devices, [{ ...first.inventory.devices[0], alias: "阅读灯", area: "书房" }]);
+  deepEqual((await nextSnapshot(provider)).inventory.devices,
+    [{ ...first.inventory.devices[0], alias: "阅读灯", aliases: ["桌灯"], area: "书房" }]);
   equal(calls.filter(isAreaRead).length, 2);
 });
 
