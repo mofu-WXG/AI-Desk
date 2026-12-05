@@ -7,6 +7,7 @@ import WebSocket from "ws";
 import { addRun, secretPath } from "../adapters/agent-watcher/test/fixture.mjs";
 import { entity, mockHa, state } from "../adapters/ha-client/test/mock-ha.mjs";
 import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
+import { clarifyMandarinPronunciation } from "../dist/voice-engine.js";
 import { matchHomeInventoryQuestion, queryHomeInventory, summarizeHomeInventory } from "../dist/voice-home.js";
 import {
   isLoopbackLlmUrl,
@@ -22,6 +23,20 @@ const fakeLlmBaseUrl = "https://api.deepseek.com/v1";
 const componentStatuses = new Set(["healthy", "stale", "offline", "degraded", "unknown"]);
 const safeReasonPattern = /^[a-z0-9_.-]{1,64}$/;
 const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+test("speech disambiguates known phrases without changing the displayed reply or playback meaning", () => {
+  equal(clarifyMandarinPronunciation("请重复说一遍。"), "请再说一遍。");
+  equal(clarifyMandarinPronunciation("请重说一遍！"), "请再说一遍！");
+  equal(clarifyMandarinPronunciation("嗯，请重复播放三次。"), "请崇复播放三次。");
+  equal(clarifyMandarinPronunciation("嗯。"), "我在，请说。");
+  equal(clarifyMandarinPronunciation("重新连接后重试，如果有严重错误就检查重量。"),
+    "崇新连接后崇试，如果有严仲错误就检查仲亮。");
+  equal(clarifyMandarinPronunciation("这个步骤请重复。"), "这个步骤请崇复。");
+  equal(clarifyMandarinPronunciation("这里很重要。"), "这里很仲要。");
+  for (const text of [
+    "重庆", "重阳节", "这个物品很重。", "重听一下。", "请重说一下结果",
+  ]) equal(clarifyMandarinPronunciation(text), text);
+});
 
 function watchStream(fixture, app) {
   const socket = new WebSocket(`ws://127.0.0.1:${app.server.address().port}/api/v1/stream?after=0`);
@@ -153,14 +168,17 @@ test("voice bridge token creates 0600 file, reuses across restarts, rejects syml
   equal(nativeTurn.statusCode, 200);
   equal(nativeTurn.json().ok, true);
 
-  for (const reason of ["voice_playback_paused", "voice_playback_stopped"]) {
+  for (const [state, reason] of [
+    ["speaking", "voice_playback_paused"], ["speaking", "voice_playback_stopped"],
+    ["listening", "voice_not_heard"], ["idle", "voice_reply_timeout"], ["idle", "voice_reply_failed"],
+  ]) {
     const publishState = (payload) => app.inject({
       method: "POST",
       url: "/api/v1/voice/state",
       headers: { authorization: `Bearer ${firstToken}` },
       payload,
     });
-    equal((await publishState({ state: "speaking", reason })).json().voice.reason, reason);
+    equal((await publishState({ state, reason })).json().voice.reason, reason);
     equal((await json(app, "/api/v1/voice")).reason, reason);
     equal((await publishState({ state: "idle" })).json().voice.reason, undefined);
   }
@@ -226,7 +244,7 @@ test("mock LLM multi-turn dialogue calls get_desk_status and switch_desk_panel, 
         content: `**当前有 1 个活动任务**，已切到\`模型用量\`面板。调试回显：${fakeLlmApiKey} ${fakeLlmBaseUrl} ${bridgeToken} ${secretPath}`,
       });
     }
-    return makeChatResponse({ content: "第二轮对话正常收到上下文。" });
+    return makeChatResponse({ content: "嗯，第二轮对话正常收到上下文。请重复播放三次。" });
   };
 
   const app = await fixture.start({
@@ -303,6 +321,8 @@ test("mock LLM multi-turn dialogue calls get_desk_status and switch_desk_panel, 
     payload: { text: "继续刚才的话题", source: "hotkey" },
   });
   equal(secondTurn.statusCode, 200);
+  equal(secondTurn.json().replyText, "嗯，第二轮对话正常收到上下文。请重复播放三次。");
+  equal(secondTurn.json().speechText, "第二轮对话正常收到上下文。请崇复播放三次。");
   const thirdReqMessages = llmRequests[2].body.messages;
   ok(thirdReqMessages.some((m) => m.role === "user" && m.content.includes("查一下研发状态")));
   ok(thirdReqMessages.some((m) => m.role === "assistant" && m.content.includes("当前有 1 个活动任务")));

@@ -173,7 +173,7 @@ export class FeishuNotifier {
       return Math.min(untilRefresh, at === "" ? 0 : Math.max(0, Date.parse(at) - this.#now()));
     }
 
-    const message = this.store.outboxMessage(row);
+    const message = this.store.outboxMessage(row, this.#now());
     const result: FeishuDeliveryResult = message === undefined
       ? { kind: "failed_permanent" }
       : await this.#deliver(this.#credentials, message);

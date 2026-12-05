@@ -75,7 +75,7 @@
 | **主控端（PM / 项目经理 / Orchestrator）** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`，项目默认主控） | Neon 达上限时用 **Antigravity · Claude Opus 5.5**（`antigravity / claude-opus-5-5`, `thought_level: high`）或 **Claude Sonnet 5.5**（`antigravity / claude-sonnet-5-5`, `thought_level: high`）；与 **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high`）交替 | 需求拆解、维护 `SPEC.md`/`TASKS.md`、拆分任务契约、通过 `delegate_task` 调度并行子任务、仲裁审查意见、组织集成与向项目负责人汇报阻塞 | 协调文档与小修；大块功能按不同厂家交替原则派发专业角色 |
 | **主力架构与核心开发 / 系统集成** | **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`） | 无特殊需求**仅使用 Codex 6.2 Sol**（取消 Astra / Astra Max 自动接管；Codex 达配额上限时，Codex 负责的开发暂停并待恢复后继续） | 工程骨架搭建、`apps/server` 核心服务、SQLite schema 与事务状态机、`agent-watcher` 勘验与实现、主机指标、outbox 推送投递器、多分支集成与回归 | 完整写权限（独立 worktree） |
 | **图形交互与 UI 验收** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`） | Neon 达上限时用 **Antigravity · Claude Opus 5.5**（`antigravity / claude-opus-5-5`）或 **Claude Sonnet 5.5**（`antigravity / claude-sonnet-5-5`）替代 | `/desk` 副屏（800×480、1280×720、三态像素形象、远距可读性、断线/过期态）与 `/console` 前端实现；使用 T3 Code `preview_*` / `html_preview` 做视觉验收、交互检查与截图留证 | 前端 `apps/ui` 写权限 + 视觉验收签收 |
-| **独立审查（只读 Reviewer）** | **不同厂家模型交替只读审查**：**Codex 6.2 Sol** 与 **Antigravity（Gemini 4 Neon，达上限时由 Claude Opus 5.5 / Sonnet 5.5 替代）**（按 §7 根据实现方分派） | 按 §4.2 提档复审（不打破不同厂家交替原则） | 独立审查代码质量、状态机边界（重复终态/乱序/重启/日志轮转）、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
+| **独立审查（只读 Reviewer）** | **不同厂家模型交替只读审查**：**Grok 4.7**、**Codex 6.2 Sol** 与 **Antigravity（Gemini 4 Neon，达上限时由 Claude Opus 5.5 / Sonnet 5.5 替代）**（按 §7 根据实现方分派） | 按 §4.2 提档复审（不打破不同厂家交替原则） | 独立审查代码质量、状态机边界（重复终态/乱序/重启/日志轮转）、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
 | **规格清晰的独立子任务** | **OpenCode · DeepSeek V4.1 Flash**（`opencode / deepseek/deepseek-flash`, `variant: high`） | `opencode / opencode/deepseek-v4.1-flash-free`<br>`opencode / deepseek/deepseek-v4-pro` | 契约已锁定的独立模块：纯函数工具、Schema 校验、单测/边界测试、合成日志 fixture、脚本与文档整理 | 限定在任务明确指定的目录/文件内（独立 worktree） |
 
 ### 4.1 并行多线程开发规则
@@ -94,7 +94,7 @@
         ↓
    自测通过（typecheck + build + unit test）
         ↓
-   Codex 与 Antigravity 按 §7 不同厂家交替只读审查 + Antigravity 副屏视口 UI 验收（前端变更）
+   按 §7 分配不同厂家执行只读审查 + Antigravity 副屏视口 UI 验收（前端变更）
         ↓
    修复 P0/P1 问题（小改动直接修；重大变更按 §7 重新开 delegate_task 复审）
         ↓
@@ -165,7 +165,7 @@
 [可选正文：说明变更原因、关键设计取舍、测试与审查结果]
 
 Refs: <P1-xx / W1-xx>
-Reviewed-by: <Codex-6.2-Sol / Gemini-4-Neon / Claude-Opus-5.5 / Claude-Sonnet-5.5 / Human（如适用）>
+Reviewed-by: <Grok-4.7 / Codex-6.2-Sol / Gemini-4-Neon / Claude-Opus-5.5 / Claude-Sonnet-5.5 / Human（如适用）>
 ```
 
 - **允许的 `<type>`**：
@@ -214,7 +214,7 @@ Reviewed-by: <Codex-6.2-Sol / Gemini-4-Neon / Claude-Opus-5.5 / Claude-Sonnet-5.
 - **Antigravity 侧配额替代**：默认使用 **Gemini 4 Neon**（`antigravity / gemini-4-neon`）；当 Neon 达到配额上限时，使用 **Claude Opus 5.5**（`antigravity / claude-opus-5-5`）和 **Claude Sonnet 5.5**（`antigravity / claude-sonnet-5-5`）替代。
 - **GitHub 提交流程**：仓库绑定 `https://github.com/mofu-WXG/AI-Desk.git`，提交身份 `mofu-WXG <144998571+mofu-WXG@users.noreply.github.com>`；功能开发采用短生命周期分支 + PR（推荐 Squash Merge），合入前通过自动验证与独立审查。
 - **OpenCode DeepSeek 渠道**：优先 `deepseek/deepseek-flash`，额度受限时降级 `opencode/deepseek-v4.1-flash-free`；连续失败 ≥ 3 次严格触发 4.2 升级机制。
-- **不同厂家模型交替开发与独立审查基线（重要原则）**：**Antigravity 与 Codex 交替**推进并执行交叉只读审查，审查者必须来自与实现者**不同厂家**，严禁自审；Grok 退出审查排班。
-  - **Codex 实现**（`codex / gpt-6.2-sol`）→ **Antigravity 审查**（优先 `antigravity / gemini-4-neon`, `thought_level: xhigh`；Neon 达上限时用 `antigravity / claude-opus-5-5` 或 `antigravity / claude-sonnet-5-5`, `thought_level: high`）。
+- **不同厂家模型交替开发与独立审查基线（重要原则）**：审查者必须来自与实现者**不同厂家**，严禁自审。项目负责人已恢复 Grok 的独立只读审查角色。
+  - **Codex 实现**（`codex / gpt-6.2-sol`）→ **Grok 4.7 独立只读审查**（`grok / grok-4.7`, `reasoningEffort: high`）。Antigravity 仍承担前端视口验收和项目负责人指定的审查。
   - **Antigravity 实现**（`gemini-4-neon` / `claude-opus-5-5` / `claude-sonnet-5-5`）→ **Codex 6.2 Sol 审查**（`codex / gpt-6.2-sol`, `reasoningEffort: high`；若 Codex 达配额上限，待恢复后完成跨厂家复审）。
   - **OpenCode · DeepSeek 实现** → 由主控端按变更范围从 Antigravity 或 Codex 6.2 Sol 中指派一位不同厂家模型审查。

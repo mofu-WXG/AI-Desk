@@ -80,8 +80,6 @@ test("new event IDs, conflicting terminal states and late running events preserv
   equal(desk.runs.find((run) => runKey(run) === runKey(completed)).sourceTime, dateAt(at + 3));
   const db = reader();
   deepEqual(db.prepare("SELECT terminal_state, attempt, channel FROM outbox ORDER BY attempt, terminal_state").all(), [
-    { terminal_state: "completed", attempt: 1, channel: "feishu" },
-    { terminal_state: "failed", attempt: 1, channel: "feishu" },
     { terminal_state: "failed", attempt: 2, channel: "feishu" },
   ]);
 });

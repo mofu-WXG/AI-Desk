@@ -47,6 +47,8 @@ export interface TaskEvent extends RunObservation {
   eventKey: string;
   sourceSequence: number;
   shouldNotify: boolean;
+  /** Consumed by the local outbox. Child identities remain in the source database. */
+  subtaskCounts?: { completed: number; failed: number; other: number };
 }
 
 export type NormalizedTaskEvent = TaskEvent & { seq: number };
