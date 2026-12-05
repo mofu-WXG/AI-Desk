@@ -28,14 +28,20 @@ test("speech disambiguates known phrases without changing the displayed reply or
   equal(clarifyMandarinPronunciation("请重复说一遍。"), "请再说一遍。");
   equal(clarifyMandarinPronunciation("请重说一遍！"), "请再说一遍！");
   equal(clarifyMandarinPronunciation("嗯，请重复播放三次。"), "请崇复播放三次。");
-  equal(clarifyMandarinPronunciation("嗯。"), "我在，请说。");
+  equal(clarifyMandarinPronunciation("嗯。"), "好的。");
+  equal(clarifyMandarinPronunciation("嗯……"), "好的。");
+  equal(clarifyMandarinPronunciation("嗯；请重启电脑。"), "请崇启电脑。");
   equal(clarifyMandarinPronunciation("重新连接后重试，如果有严重错误就检查重量。"),
     "崇新连接后崇试，如果有严仲错误就检查仲亮。");
   equal(clarifyMandarinPronunciation("这个步骤请重复。"), "这个步骤请崇复。");
   equal(clarifyMandarinPronunciation("这里很重要。"), "这里很仲要。");
   for (const text of [
     "重庆", "重阳节", "这个物品很重。", "重听一下。", "请重说一下结果",
+    "尊重新用户的选择。", "侧重新闻价值。", "体重新高。", "加重新的负担。",
+    "尊重试探边界。", "注重新闻和看重新用户。", "尊重要点。",
   ]) equal(clarifyMandarinPronunciation(text), text);
+  equal(clarifyMandarinPronunciation("严重复发。严重复查。严重启动失败。"),
+    "严仲复发。严仲复查。严仲启动失败。");
 });
 
 function watchStream(fixture, app) {
