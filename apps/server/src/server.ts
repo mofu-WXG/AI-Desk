@@ -196,8 +196,11 @@ function parseVoiceStateUpdate(body: unknown): VoiceStateUpdateRequest | undefin
     if (input.inputDeviceName !== null && (typeof input.inputDeviceName !== "string" || input.inputDeviceName.length > 128)) return;
     update.inputDeviceName = input.inputDeviceName;
   }
-  // Legacy ASR revisions can arrive without the memo prefix. No native state update may publish text.
-  update.liveTranscript = null;
+  if (input.liveTranscript !== undefined) {
+    if (input.liveTranscript !== null && (typeof input.liveTranscript !== "string"
+      || (input.liveTranscript.length > 500 && !isMemoCommand(input.liveTranscript)))) return;
+    update.liveTranscript = input.liveTranscript;
+  }
   if (input.reason !== undefined) {
     if (typeof input.reason !== "string" || input.reason.length > 64) return;
     update.reason = input.reason;
@@ -446,6 +449,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     if (!bridgeMatch && !adminMatch) return 401;
   }
 
+  function hasVoiceBridgeToken(request: FastifyRequest): boolean {
+    const authorization = request.headers.authorization;
+    return authorization?.startsWith("Bearer ") === true
+      && timingSafeEqual(voiceBridgeDigest, tokenDigest(authorization.slice(7)));
+  }
+
   function rateLimitedVoiceWrite(authorize: typeof voiceWriteAccess) {
     let windowStart = -Infinity;
     let count = 0;
@@ -473,9 +482,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const guardMemoWrite = rateLimitedVoiceWrite(writeAccess);
   const guardMemoIngest = rateLimitedVoiceWrite((request) => {
     if (request.headers.origin !== undefined) return 403;
-    const authorization = request.headers.authorization;
-    if (!authorization?.startsWith("Bearer ")
-      || !timingSafeEqual(voiceBridgeDigest, tokenDigest(authorization.slice(7)))) return 401;
+    if (!hasVoiceBridgeToken(request)) return 401;
   });
 
   function cleanMemos() {
@@ -849,6 +856,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       });
     });
 
+    let privateVoiceReport: "listening" | "thinking" | undefined;
     routes.post<{ Body: unknown }>("/api/v1/voice/state", {
       onRequest: async (request, reply) => {
         const denied = voiceWriteAccess(request);
@@ -857,6 +865,16 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     }, (request, reply) => {
       const update = parseVoiceStateUpdate(request.body);
       if (!update) return reply.code(400).send({ error: "invalid_voice_state" });
+      // Older clients send the final revision again as a thinking update.
+      const continuesPrivateCapture = privateVoiceReport !== undefined
+        && !(privateVoiceReport === "thinking" && update.state === "listening");
+      const privateCapture = continuesPrivateCapture || update.reason === "memo_listening"
+        || update.reason === "memo_submitting"
+        || (update.state === "listening" && update.reason === "memo_mode_required")
+        || (typeof update.liveTranscript === "string" && isMemoCommand(update.liveTranscript));
+      privateVoiceReport = privateCapture && (update.state === "listening" || update.state === "thinking")
+        ? update.state : undefined;
+      if (privateCapture) update.liveTranscript = null;
       voiceEngine.updateState(update);
       if (update.state === "listening") {
         ttsService?.prewarm();
@@ -1146,7 +1164,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         return rejectedVoiceTurn(reply, 400, "invalid_voice_turn", "语音请求格式无效。");
       }
 
-      if (isMemoCommand(text)) {
+      const privateNativeTurn = privateVoiceReport !== undefined && hasVoiceBridgeToken(request);
+      if (privateNativeTurn || isMemoCommand(text)) {
         return rejectedVoiceTurn(reply, 400, "memo_mode_required", "请通过语音菜单的「口述备忘」录入。");
       }
 

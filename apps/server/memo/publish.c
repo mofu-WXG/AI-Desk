@@ -33,9 +33,10 @@ static bool private_fd(int fd, const struct stat *info, mode_t mode) {
     acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
     if (acl == NULL) return errno == ENOENT;
     acl_entry_t entry;
-    int result = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+    // Darwin returns 0 for an existing entry and EINVAL for a missing first entry in a valid ACL.
+    bool empty = acl_valid(acl) == 0 && acl_get_entry(acl, ACL_FIRST_ENTRY, &entry) == -1 && errno == EINVAL;
     acl_free(acl);
-    return result == 0;
+    return empty;
 #else
     (void)fd;
     return true;

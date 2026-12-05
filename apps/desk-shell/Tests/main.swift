@@ -331,16 +331,74 @@ expect(stateReq.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHex
 expect(stateReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header for native bridge request")
 
 let publishedState = try JSONSerialization.jsonObject(with: stateReq.httpBody!) as? [String: Any]
-expect(publishedState?["liveTranscript"] is NSNull, "never publishes an unclassified native transcript")
+expect(publishedState?["liveTranscript"] as? String == "现在有什么任务", "publishes a normal native subtitle")
+expect(VoiceEndpointTimings.transcriptThrottleMilliseconds == 250, "keeps the normal incremental subtitle interval")
+
+func subtitlePayload(_ transcript: String?, privacy: VoiceCapturePrivacy) throws -> [String: Any]? {
+    let payload = VoiceStateUpdateRequest(
+        state: .listening, wakeWordEnabled: true, wakeWord: "你好小桌",
+        micPermission: .granted, speechPermission: .granted, inputDeviceName: nil,
+        liveTranscript: privacy.publicTranscript(transcript), reason: nil
+    )
+    let request = try VoiceAPIRequestBuilder.stateRequest(origin: defaults.origin, token: validHexToken, payload: payload)
+    return try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+}
+
+var capturePrivacy = VoiceCapturePrivacy()
+capturePrivacy.begin(memo: false)
+for subtitle in ["帮我看", "帮我看现在的任务"] {
+    capturePrivacy.observe(subtitle)
+    let payload = try subtitlePayload(subtitle, privacy: capturePrivacy)
+    expect(payload?["liveTranscript"] as? String == subtitle, "retains ordinary recognition revisions")
+}
+for revision in ["  记一条备忘：私密内容", "去掉口令后的私密内容"] {
+    capturePrivacy.observe(revision)
+    let payload = try subtitlePayload(revision, privacy: capturePrivacy)
+    expect(payload?["liveTranscript"] is NSNull, "hides the command and its later recognition revisions")
+    expect(capturePrivacy.heardMemoCommand, "blocks a memo revision from the ordinary turn")
+}
+capturePrivacy.stateChanged(to: .listening)
+expect(capturePrivacy.heardMemoCommand, "retains the memo latch through listening restarts")
+capturePrivacy.stateChanged(to: .idle)
+capturePrivacy.begin(memo: false)
+let nextSubtitle = try subtitlePayload("下一轮普通字幕", privacy: capturePrivacy)
+expect(nextSubtitle?["liveTranscript"] as? String == "下一轮普通字幕", "restores subtitles after leaving listening")
+capturePrivacy.stateChanged(to: .speaking)
+capturePrivacy.begin(memo: true)
+let privateSubtitle = try subtitlePayload("尚未识别出口令的私密内容", privacy: capturePrivacy)
+expect(privateSubtitle?["liveTranscript"] is NSNull, "hides all dedicated memo recognition")
+
 expect(VoiceMemoCapture.matches("  记一条备忘：私密内容"), "recognizes the explicit memo prefix")
-expect(VoiceMemoCapture.body("记一条备忘：私密内容。") == "私密内容。", "removes the command and retains final punctuation")
-expect(VoiceMemoCapture.body("记录一条备忘") == nil, "private capture requires the exact command")
-expect(VoiceMemoCapture.body("记一条备忘：") == nil, "requires a body after the command")
+let spokenMemo = try VoiceMemoCapture.body("记一条备忘：私密内容。")
+expect(spokenMemo == "私密内容。", "removes the command and retains final punctuation")
+expect((try? VoiceMemoCapture.body("记录一条备忘")) == nil, "private capture requires the exact command")
+expect((try? VoiceMemoCapture.body("记一条备忘：")) == nil, "requires a body after the command")
+let maxSpokenBody = String(repeating: "字", count: VoiceMemoCapture.maxTranscriptCharacters - "记一条备忘：".count)
+let maxSpokenMemo = try VoiceMemoCapture.body("记一条备忘：" + maxSpokenBody)
+expect(maxSpokenMemo == maxSpokenBody, "accepts the entire body at the spoken transcript limit")
+do {
+    _ = try VoiceMemoCapture.body("记一条备忘：" + maxSpokenBody + " 字")
+    expect(false, "rejects an overlong spoken memo without truncating it")
+} catch VoiceAPIError.textTooLong {
+    expect(true, "rejects an overlong spoken memo without truncating it")
+}
+expect(VoiceMemoCapture.status("memo_submitting") == "正在录入备忘草稿…", "displays a generic draft submission status")
+expect(VoiceMemoCapture.status("memo_capture_too_long") == "口述备忘太长，请分段录入", "shows the native transcript limit failure")
+
 let memoRequest = try VoiceAPIRequestBuilder.memoDraftRequest(origin: defaults.origin, token: validHexToken, body: "私密内容")
 expect(memoRequest.url?.absoluteString == "http://127.0.0.1:4170/api/v1/memos/voice", "memo uses the private loopback draft route")
 expect(memoRequest.value(forHTTPHeaderField: "Origin") == nil, "uses native authentication only")
+expect(memoRequest.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)", "authenticates draft submission")
 let memoPayload = try JSONDecoder().decode([String: String].self, from: memoRequest.httpBody!)
 expect(memoPayload == ["body": "私密内容"], "memo request carries only the private draft body")
+let maxMemoBody = String(repeating: "😀", count: VoiceMemoCapture.maxBodyBytes / 4)
+_ = try VoiceAPIRequestBuilder.memoDraftRequest(origin: defaults.origin, token: validHexToken, body: maxMemoBody)
+do {
+    _ = try VoiceAPIRequestBuilder.memoDraftRequest(origin: defaults.origin, token: validHexToken, body: maxMemoBody + "字")
+    expect(false, "rejects a draft body beyond the server UTF-8 byte limit")
+} catch VoiceAPIError.textTooLong {
+    expect(true, "rejects a draft body beyond the server UTF-8 byte limit")
+}
 
 let turnURLReq = try VoiceAPIRequestBuilder.turnRequest(
     origin: defaults.origin,

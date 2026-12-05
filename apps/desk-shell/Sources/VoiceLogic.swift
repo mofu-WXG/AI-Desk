@@ -52,6 +52,7 @@ enum VoiceEndpointTimings {
     static let wakeCommandGraceMilliseconds = 280
     static let postReminderEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
+    static let transcriptThrottleMilliseconds = 250
     static let playbackCommandSettleMilliseconds = 300
     static let playbackPauseLimitSeconds = 60
 
@@ -339,7 +340,7 @@ enum VoiceTextCleaner {
         return dismissalPhrases.contains(where: { cleaned.contains($0) })
     }
 
-    static func clean(_ raw: String, maxLength: Int = 500) -> String {
+    static func clean(_ raw: String, maxLength: Int? = 500) -> String {
         var normalized = String()
         normalized.reserveCapacity(raw.count)
         var lastWasSpace = true
@@ -363,7 +364,7 @@ enum VoiceTextCleaner {
             normalized.removeLast()
         }
 
-        if normalized.count <= maxLength {
+        guard let maxLength, normalized.count > maxLength else {
             return normalized
         }
         return String(normalized.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -672,29 +673,58 @@ struct VoiceStateUpdateRequest: Codable, Equatable, Sendable {
 
 enum VoiceMemoCapture {
     private static let command = "记一条备忘"
+    static let maxTranscriptCharacters = 500
+    static let maxBodyBytes = 16_384
 
     static func matches(_ text: String) -> Bool {
         VoiceTextCleaner.clean(text).hasPrefix(command)
     }
 
-    static func body(_ text: String) -> String? {
-        let cleaned = VoiceTextCleaner.clean(text)
-        guard cleaned.hasPrefix(command) else { return nil }
+    static func body(_ text: String) throws -> String {
+        let cleaned = VoiceTextCleaner.clean(text, maxLength: nil)
+        guard cleaned.count <= maxTranscriptCharacters else { throw VoiceAPIError.textTooLong }
+        guard cleaned.hasPrefix(command) else { throw VoiceAPIError.emptyText }
         let delimiters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。"))
         let body = String(cleaned.dropFirst(command.count).drop { character in
             character.unicodeScalars.allSatisfy { delimiters.contains($0) }
         })
-        return body.isEmpty ? nil : body
+        guard !body.isEmpty else { throw VoiceAPIError.emptyText }
+        guard body.utf8.count <= maxBodyBytes else { throw VoiceAPIError.textTooLong }
+        return body
     }
 
     static func status(_ reason: String?) -> String? {
         switch reason {
         case "memo_listening": return "请说「记一条备忘」和正文"
+        case "memo_submitting": return "正在录入备忘草稿…"
         case "memo_mode_required": return "请从语音菜单选择「口述备忘」"
         case "memo_saved_as_draft": return "草稿已录入，请到控制台确认"
         case "memo_capture_failed": return "备忘草稿录入失败"
+        case "memo_capture_too_long": return "口述备忘太长，请分段录入"
         default: return nil
         }
+    }
+}
+
+struct VoiceCapturePrivacy {
+    private(set) var isMemoMode = false
+    private(set) var heardMemoCommand = false
+    var suppressesTranscript: Bool { isMemoMode || heardMemoCommand }
+
+    mutating func begin(memo: Bool) {
+        isMemoMode = isMemoMode || memo
+    }
+
+    mutating func stateChanged(to state: VoiceLifecycleState) {
+        if state != .listening { self = VoiceCapturePrivacy() }
+    }
+
+    mutating func observe(_ transcript: String?) {
+        if let transcript, VoiceMemoCapture.matches(transcript) { heardMemoCommand = true }
+    }
+
+    func publicTranscript(_ transcript: String?) -> String? {
+        suppressesTranscript ? nil : transcript
     }
 }
 
@@ -864,6 +894,7 @@ enum VoiceAPIError: Error, Equatable, Sendable {
     case invalidEndpoint
     case invalidToken
     case emptyText
+    case textTooLong
 }
 
 enum VoiceAPIRequestBuilder {
@@ -891,17 +922,12 @@ enum VoiceAPIRequestBuilder {
         token: String,
         payload: VoiceStateUpdateRequest
     ) throws -> URLRequest {
-        let status = VoiceStateUpdateRequest(
-            state: payload.state, wakeWordEnabled: payload.wakeWordEnabled, wakeWord: payload.wakeWord,
-            micPermission: payload.micPermission, speechPermission: payload.speechPermission,
-            inputDeviceName: payload.inputDeviceName, liveTranscript: nil, reason: payload.reason
-        )
-        return try makePostRequest(
+        try makePostRequest(
             origin: origin,
             path: "/api/v1/voice/state",
             token: token,
             timeout: 5,
-            body: JSONEncoder().encode(status)
+            body: JSONEncoder().encode(payload)
         )
     }
 
@@ -925,7 +951,9 @@ enum VoiceAPIRequestBuilder {
     }
 
     static func memoDraftRequest(origin: LoopbackOrigin, token: String, body: String) throws -> URLRequest {
-        try makePostRequest(
+        guard body.utf8.count <= VoiceMemoCapture.maxBodyBytes else { throw VoiceAPIError.textTooLong }
+        guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw VoiceAPIError.emptyText }
+        return try makePostRequest(
             origin: origin,
             path: "/api/v1/memos/voice",
             token: token,
@@ -1132,6 +1160,7 @@ enum VoiceStatusResolver {
         speechPermission: VoicePermissionState,
         reason: String?
     ) -> String {
+        if let memoStatus = VoiceMemoCapture.status(reason) { return "状态：\(memoStatus)" }
         switch state {
         case .idle:
             if reason == "voice_not_heard" { return "状态：没听清，请再说一次" }

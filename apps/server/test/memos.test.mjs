@@ -1,4 +1,5 @@
 import { deepEqual, doesNotMatch, equal, match, ok, throws } from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync, copyFileSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync,
   statSync, symlinkSync, unlinkSync, writeFileSync,
@@ -70,7 +71,7 @@ test("memo API isolates voice drafts and allows admin editing, manual entry and 
   equal(initial.headers["cache-control"], "no-store");
   deepEqual(initial.json(), { ok: true, available: true, drafts: [] });
 
-  for (const liveTranscript of [secret, `记一条备忘：${secret}`]) {
+  for (const liveTranscript of [`记一条备忘：${secret}`, secret]) {
     const report = await inject("POST", "/api/v1/voice/state", bridge, { state: "listening", liveTranscript });
     equal(report.statusCode, 200);
     equal(report.json().voice.liveTranscript, null);
@@ -122,6 +123,109 @@ test("memo API isolates voice drafts and allows admin editing, manual entry and 
   deepEqual(modelCalls, []);
   deepEqual(feishuCalls, []);
   equal(fixture.reader().prepare("SELECT COUNT(*) AS count FROM outbox").get().count, 0);
+});
+
+test("voice state keeps ordinary subtitles and drops private revisions across HTTP and WebSocket", async (t) => {
+  const fixture = setup(t);
+  const bridgePath = join(fixture.directory, "voice.token");
+  let now = Date.now();
+  const modelCalls = [];
+  const app = await fixture.start({
+    adminToken, voiceBridgeTokenPath: bridgePath, now: () => now,
+    voiceLlmCredentialProvider: { async read() { return { apiKey: "fake-model-key", baseUrl: "https://example.test/v1", model: "fake" }; } },
+    voiceFetch: async (...args) => {
+      modelCalls.push(args);
+      return Response.json({ choices: [{ message: { content: "普通对话已处理。" } }] });
+    },
+  });
+  const bridge = { authorization: `Bearer ${readFileSync(bridgePath, "utf8").trim()}` };
+  const origin = `http://127.0.0.1:${app.server.address().port}`;
+  const stream = `${origin.replace("http:", "ws:")}/api/v1/stream?after=0`;
+  const foreignSocket = new WebSocket(stream, { origin: "http://foreign.test" });
+  fixture.onClose(() => foreignSocket.terminate());
+  const upgradeStatus = await new Promise((resolve, reject) => {
+    foreignSocket.once("unexpected-response", (request, response) => {
+      response.resume();
+      resolve(response.statusCode);
+      request.destroy();
+    });
+    foreignSocket.once("error", reject);
+    foreignSocket.once("open", () => reject(new Error("foreign WebSocket Origin accepted")));
+  });
+  equal(upgradeStatus, 403);
+
+  const socket = new WebSocket(stream, { origin });
+  fixture.onClose(() => socket.terminate());
+  const messages = [];
+  socket.on("message", (data) => messages.push(JSON.parse(data)));
+  await until(() => messages.some(({ kind }) => kind === "voice"));
+
+  const postState = (payload, headers = bridge) => app.inject({
+    method: "POST", url: "/api/v1/voice/state", headers, payload,
+  });
+  const ordinary = "现在有";
+  const revised = "现在有什么任务";
+  const first = { state: "listening", liveTranscript: ordinary };
+  for (const [headers, status] of [
+    [{}, 401],
+    [{ authorization: "Bearer wrong-token" }, 401],
+    [{ ...bridge, origin: header.origin }, 401],
+    [{ ...header, origin: "http://foreign.test" }, 403],
+  ]) {
+    equal((await postState(first, headers)).statusCode, status);
+  }
+  equal((await app.inject("/api/v1/voice")).json().state, "idle");
+
+  async function report(payload, expected) {
+    now++;
+    const response = await postState(payload);
+    equal(response.statusCode, 200, response.body);
+    const { voice } = response.json();
+    equal(voice.liveTranscript, expected);
+    equal((await app.inject("/api/v1/voice")).json().liveTranscript, expected);
+    equal((await app.inject("/api/v1/desk")).json().voice.liveTranscript, expected);
+    const frame = await until(() => messages.find((message) =>
+      message.kind === "voice" && message.voice.lastUpdatedAt === voice.lastUpdatedAt));
+    equal(frame.voice.state, payload.state);
+    equal(frame.voice.liveTranscript, expected);
+  }
+
+  await report(first, ordinary);
+  await report({ state: "listening", liveTranscript: revised }, revised);
+  await report({ state: "listening", wakeWordEnabled: true }, revised);
+  equal((await postState({ state: "listening", liveTranscript: true })).statusCode, 400);
+  equal((await postState({ state: "listening", liveTranscript: "x".repeat(501) })).statusCode, 400);
+  await report({ state: "listening", liveTranscript: null }, null);
+  const secret = "withheld-memo-fixture";
+  await report({ state: "listening", liveTranscript: ` \t记一条备忘：${secret}${"字".repeat(500)}` }, null);
+  await report({ state: "listening", liveTranscript: secret }, null);
+  await report({ state: "listening" }, null);
+  await report({ state: "thinking", liveTranscript: secret }, null);
+  await report({ state: "thinking", liveTranscript: secret }, null);
+
+  const postTurn = (text, headers = bridge, source = "hotkey") => app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers, payload: { text, source },
+  });
+  equal((await postTurn(secret)).json().reason, "memo_mode_required");
+  equal((await postTurn(secret, bridge, "console")).json().reason, "memo_mode_required");
+  await report({ state: "idle", liveTranscript: secret }, null);
+  equal((await postTurn(`　记一条备忘：${secret}`, header, "console")).json().reason, "memo_mode_required");
+  equal((await postTurn(`  记一条备忘：${secret}`, {})).statusCode, 401);
+  deepEqual((await app.inject("/api/v1/voice")).json().turns, []);
+  equal(fixture.reader().prepare("SELECT COUNT(*) AS count FROM events WHERE type = 'voice.turn'").get().count, 0);
+  await report({ state: "listening", liveTranscript: "下一轮普通字幕" }, "下一轮普通字幕");
+  await report({ state: "idle", liveTranscript: null }, null);
+
+  await report({ state: "listening", reason: "memo_listening", liveTranscript: secret }, null);
+  await report({ state: "listening", liveTranscript: secret }, null);
+  await report({ state: "thinking", reason: "memo_submitting", liveTranscript: secret }, null);
+  await report({ state: "listening", liveTranscript: "下一轮已经开始" }, "下一轮已经开始");
+  deepEqual(modelCalls, []);
+  const resumedTurn = await postTurn("下一轮已经开始");
+  equal(resumedTurn.statusCode, 200);
+  equal(resumedTurn.json().turn.userText, "下一轮已经开始");
+  equal(modelCalls.length, 1);
+  doesNotMatch(JSON.stringify([messages, modelCalls]), /withheld-memo-fixture/);
 });
 
 test("recovers across restart after publishing but before recording success", (t) => {
@@ -215,6 +319,52 @@ test("requires private outside-vault staging and rejects replacing it before a s
   equal(drafts.save(id, { title: "备忘", body: "暂存目录替换" }).reason, "memo_unavailable");
   deepEqual(readdirSync(config.destination), []);
   deepEqual(readdirSync(config.staging), []);
+});
+
+test("macOS rejects extended ACLs on staging, an existing body file and the private journal", {
+  skip: process.platform !== "darwin" && "requires macOS extended ACLs",
+}, (t) => {
+  const { config } = privateWorkspace(t);
+  const addAcl = (path, rights, mode) => {
+    execFileSync("/bin/chmod", ["+a", `everyone allow ${rights}`, path]);
+    equal(statSync(path).mode & 0o777, mode);
+  };
+  const clearAcl = (path) => execFileSync("/bin/chmod", ["-N", path]);
+
+  addAcl(config.staging, "list,search", 0o700);
+  let drafts = new MemoDrafts(config, Date.now);
+  t.after(() => drafts.close());
+  equal(drafts.list().available, false);
+  deepEqual(readdirSync(config.staging), []);
+  drafts.close();
+  clearAcl(config.staging);
+
+  drafts = new MemoDrafts(config, Date.now);
+  equal(drafts.list().available, true);
+  const { id } = drafts.create();
+  const filename = `${id}.md`;
+  const staged = join(config.staging, `${id}.tmp`);
+  const input = { title: "备忘", body: "临时正文" };
+  writeFileSync(staged, "partial body fixture", { mode: 0o600 });
+  addAcl(staged, "read", 0o600);
+  equal(drafts.save(id, input).reason, "memo_write_failed");
+  equal(readFileSync(staged, "utf8"), "partial body fixture");
+  deepEqual(readdirSync(config.destination), []);
+  clearAcl(staged);
+  deepEqual(drafts.save(id, input), { filename });
+  equal(readFileSync(join(config.destination, filename), "utf8"), "# 备忘\n\n临时正文\n");
+
+  drafts.close();
+  const journal = join(config.staging, "memos.sqlite");
+  addAcl(journal, "read", 0o600);
+  drafts = new MemoDrafts(config, Date.now);
+  equal(drafts.list().available, false);
+  equal(drafts.create().reason, "memo_unavailable");
+  drafts.close();
+  clearAcl(journal);
+  drafts = new MemoDrafts(config, Date.now);
+  equal(drafts.list().available, true);
+  deepEqual(drafts.save(id, input), { filename });
 });
 
 test("bounds input and draft count, expires frozen drafts and cleans partial staging", (t) => {
