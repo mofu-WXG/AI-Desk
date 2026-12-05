@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { readMacAdminToken } from "./admin-keychain.js";
+import { readFeishuQueryPolicy } from "./feishu-query/policy.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startServer } from "./server.js";
@@ -17,6 +18,10 @@ try {
     throw new RangeError("invalid_port");
   }
   const ttsCacheDir = process.env.AI_DESK_TTS_CACHE?.trim() || defaultTtsCacheDir;
+  const feishuQueryPolicy = readFeishuQueryPolicy(process.env);
+  if (process.env.AI_DESK_FEISHU_QUERY_ENABLED === "1" && !feishuQueryPolicy) {
+    process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
+  }
   const app = await startServer({
     port,
     storePath: process.env.AI_DESK_STORE,
@@ -31,6 +36,10 @@ try {
     ttsCacheDir,
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken(),
+    feishuQuery: feishuQueryPolicy && {
+      policy: feishuQueryPolicy,
+      report: (failure) => { process.stderr.write(`飞书任务查询异常（${failure}）\n`); },
+    },
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();

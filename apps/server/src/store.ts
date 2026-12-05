@@ -14,6 +14,7 @@ import type {
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
+import { FeishuQueryInbox } from "./feishu-query/inbox.js";
 import { isDigest, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVoiceTurn } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { deskRoleVoice, mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
@@ -340,6 +341,10 @@ export class DeskStore {
 
   close(): void {
     this.#db.close();
+  }
+
+  openFeishuQueryInbox(): FeishuQueryInbox {
+    return new FeishuQueryInbox(this.#db);
   }
 
   readCheckpoint(): { cursor: WatchCursor; lastObservedAt: string } | null {
