@@ -15,6 +15,7 @@ export interface FeishuTaskQueryOptions {
   credentialProvider?: FeishuAppCredentialProvider;
   createClient?: (credentials: FeishuAppCredentials) => FeishuQueryClient;
   report?: (failure: Failure) => void;
+  now?: () => number;
 }
 
 export function taskQueryReply(runs: readonly RunObservation[] | null): string {
@@ -78,7 +79,7 @@ export class FeishuTaskQuery {
     let inbox: FeishuQueryInbox;
     try {
       inbox = this.openInbox();
-      inbox.discardOtherPolicies(policyKey);
+      inbox.initialize(policyKey, this.#now());
     } catch {
       this.options.report?.("inbox_unavailable");
       return;
@@ -91,10 +92,12 @@ export class FeishuTaskQuery {
       await client.start({
         receive: (data) => {
           if (this.#client !== client) return;
-          const messageId = authorizedTaskQuery(data, appId, policy);
-          if (!messageId) return;
+          const now = this.#now();
+          const query = authorizedTaskQuery(data, appId, policy, now);
+          if (!query) return;
+          const { messageId, expiresAt } = query;
           try {
-            inbox.enqueue(queryFingerprint(policy.tenantKey, messageId), policyKey, messageId);
+            inbox.enqueue(queryFingerprint(policy.tenantKey, messageId), policyKey, messageId, expiresAt, now);
           } catch {
             this.options.report?.("inbox_unavailable");
             throw new Error("feishu_query_inbox_unavailable");
@@ -141,7 +144,7 @@ export class FeishuTaskQuery {
   async #processNext(inbox: FeishuQueryInbox, policyKey: string, client: FeishuQueryClient): Promise<boolean> {
     let messageId: string | undefined;
     try {
-      messageId = inbox.claim(policyKey);
+      messageId = inbox.claim(policyKey, this.#now());
     } catch {
       this.options.report?.("inbox_unavailable");
       return false;
@@ -160,5 +163,9 @@ export class FeishuTaskQuery {
       this.options.report?.("reply_failed");
     }
     return true;
+  }
+
+  #now(): number {
+    return (this.options.now ?? Date.now)();
   }
 }

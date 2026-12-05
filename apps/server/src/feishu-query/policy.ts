@@ -7,6 +7,8 @@ const messageIdPattern = /^om_[A-Za-z0-9_-]{1,128}$/;
 const mentionKeyPattern = /^@_user_[1-9]\d{0,2}$/;
 
 export const receiveMessageEvent = "im.message.receive_v1";
+export const queryReplayWindowMs = 7 * 24 * 60 * 60 * 1_000;
+export const queryClockSkewMs = 5 * 60 * 1_000;
 
 export interface FeishuQueryPolicy {
   tenantKey: string;
@@ -59,7 +61,9 @@ function withoutGroupMention(text: string, mentions: unknown, policy: FeishuQuer
   if (text.endsWith(mention.key)) return text.slice(0, -mention.key.length).trim();
 }
 
-export function authorizedTaskQuery(data: unknown, appId: string, policy: FeishuQueryPolicy): string | undefined {
+export function authorizedTaskQuery(
+  data: unknown, appId: string, policy: FeishuQueryPolicy, now: number,
+): { messageId: string; expiresAt: number } | undefined {
   const envelope = record(data);
   const header = record(envelope?.header);
   if (envelope?.schema !== "2.0" || header?.event_type !== receiveMessageEvent || header.app_id !== appId
@@ -72,7 +76,11 @@ export function authorizedTaskQuery(data: unknown, appId: string, policy: Feishu
   const message = record(event?.message);
   if (!message || !matches(message.message_id, messageIdPattern) || typeof message.chat_id !== "string"
     || !policy.chatIds.includes(message.chat_id) || message.message_type !== "text"
-    || typeof message.content !== "string" || message.content.length > 2_048) return;
+    || typeof message.content !== "string" || message.content.length > 2_048
+    || !matches(message.create_time, /^\d{13}$/)) return;
+  const createdAt = Number(message.create_time);
+  const expiresAt = createdAt + queryReplayWindowMs;
+  if (createdAt > now + queryClockSkewMs || expiresAt <= now) return;
 
   // Feishu supplies the text as a JSON string, separately from trusted mention metadata.
   let text: unknown;
@@ -84,7 +92,7 @@ export function authorizedTaskQuery(data: unknown, appId: string, policy: Feishu
   if (typeof text !== "string" || text.length > 128) return;
   const command = message.chat_type === "group" ? withoutGroupMention(text.trim(), message.mentions, policy)
     : message.chat_type === "p2p" ? text.trim() : undefined;
-  if (command === "查任务" || command === "/tasks") return message.message_id;
+  if (command === "查任务" || command === "/tasks") return { messageId: message.message_id, expiresAt };
 }
 
 export function queryFingerprint(...values: unknown[]): string {

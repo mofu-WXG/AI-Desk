@@ -7,7 +7,7 @@ import { defaultHttpInstance } from "@larksuiteoapi/node-sdk";
 import { addRun, secretPath, secretPrompt, secretToken } from "../adapters/agent-watcher/test/fixture.mjs";
 import { FeishuTaskQuery } from "../dist/feishu-query/index.js";
 import { FeishuQueryInbox } from "../dist/feishu-query/inbox.js";
-import { readFeishuQueryPolicy } from "../dist/feishu-query/policy.js";
+import { queryReplayWindowMs, readFeishuQueryPolicy } from "../dist/feishu-query/policy.js";
 import { createFeishuQueryClient, FeishuQueryDispatcher } from "../dist/feishu-query/transport.js";
 import { dateAt, json, project, runId, setup, until } from "./support.mjs";
 
@@ -27,7 +27,7 @@ const completeEnv = {
 };
 const credentialProvider = { async read() { return credentials; } };
 
-function event(messageId, chatType = "p2p") {
+function event(messageId, chatType = "p2p", createdAt = Date.now()) {
   const group = chatType === "group";
   return {
     schema: "2.0",
@@ -38,6 +38,7 @@ function event(messageId, chatType = "p2p") {
       sender: { sender_type: "user", tenant_key: policy.tenantKey, sender_id: { open_id: "ou_allowed" } },
       message: {
         message_id: messageId, chat_id: group ? "oc_group" : "oc_direct", chat_type: chatType, message_type: "text",
+        create_time: String(createdAt),
         content: JSON.stringify({ text: group ? "@_user_1 查任务" : "/tasks" }),
         ...(group && { mentions: [{ key: "@_user_1", id: { open_id: policy.botOpenId } }] }),
       },
@@ -163,6 +164,33 @@ test("SDK dispatch checks the wire envelope and finishes after durable enqueue",
   equal(queries, 1);
   deepEqual(client.replies, [{ messageId: "om_accepted", text: "暂无任务记录。" }]);
   deepEqual(db.prepare("SELECT policy_key, message_id FROM feishu_query_inbox").all(), [{ policy_key: null, message_id: null }]);
+});
+
+test("expired dedup records are removed and an expired replay cannot reply again", async (t) => {
+  const client = fakeClient();
+  const createdAt = Date.now();
+  let now = createdAt;
+  const { started, db } = startQuery(setup(t), client, { now: () => now });
+  await started;
+  const acknowledged = event("om_acknowledged", "p2p", createdAt);
+  client.receive(acknowledged);
+  await until(() => client.replies.length === 1);
+  client.disconnect();
+  client.receive(event("om_pending_expiry", "p2p", createdAt));
+  const rowCount = () => db.prepare("SELECT count(*) AS count FROM feishu_query_inbox").get().count;
+  equal(rowCount(), 2);
+  now = createdAt + queryReplayWindowMs - 1;
+  client.receive(acknowledged);
+  equal(rowCount(), 2);
+  now++;
+  client.receive(acknowledged);
+  client.receive(event("om_future", "p2p", now + 600_000));
+  client.connect();
+  await until(() => rowCount() === 0);
+  equal(client.replies.length, 1);
+  client.receive(event("om_new", "p2p", now));
+  await until(() => client.replies.length === 2);
+  equal(client.replies[1].messageId, "om_new");
 });
 
 test("the SDK reply uses the accepted message ID and app token with no fallback delivery", async (t) => {
