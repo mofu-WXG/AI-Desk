@@ -1689,11 +1689,6 @@ export class VoiceEngine {
       return typeof result.summary === "string" ? `${result.summary}。` : "无法获取当前时间。";
     }
 
-    // 7. Live weather questions that need clarification
-    if (/(?:天气|气温|下雨|空气质量|pm2\.?5|aqi)/i.test(text)) {
-      return "这句没能确定要查询的城市。你可以直接说「查烟台天气」，或说「今天天气怎么样」查询默认城市。";
-    }
-
     // 8. Voice persona switching
     const persona = /^(?:请帮我|帮我|请)?\s*(?:(?:把)?(?:全局)?(?:语音|声音|音色)\s*)?(?:(?:换|切换|改)(?:成|到|为|用)?|用)?\s*(云希(?:男声)?|晓晓(?:女声)?|男声|女声)(?:播报|说话)?[。！？!?]*$/u.exec(text);
     if (persona) {
@@ -1734,7 +1729,8 @@ export class VoiceEngine {
       }
     }
 
-    // 10. Honest unconfigured / error reply for general chat
+    // For unsupported requests, keep other intents and compound instructions
+    // on their normal fallback path rather than estimating a default location.
     if (this.#llmStatus === "unconfigured") {
       return "尚未配置语音对话大模型密钥，请通过 voice:keychain 配置 DeepSeek 或 OpenAI 兼容 API；本地查状态、看主机指标和切面板仍可直接使用。";
     }

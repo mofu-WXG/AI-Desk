@@ -1,4 +1,5 @@
 import { cleanDisplayText } from "@ai-desk/shared";
+import { actionOrCompound } from "./voice-home.js";
 import { weatherCities } from "./weather-cities.js";
 
 export interface WeatherForecastDay {
@@ -89,18 +90,25 @@ export async function resolveWeatherLocation(
 }
 
 export function matchWeatherQuestion(text: string): { city?: string } | undefined {
-  const question = text.trim().replace(/[。！？!?]+$/u, "")
-    .replace(/^(?:请问|请帮我|帮我|给我|我想知道|我想查|请)?\s*(?:(?:看看|查查|查询|查|看)(?:一下)?)?\s*/u, "")
+  const trimmed = text.trim().replace(/[。！？!?]+$/u, "");
+  if (actionOrCompound.test(trimmed) || /叫我|等我|记一下|报个时|哪些区域|哪些地方|哪些城市/u.test(trimmed)) return;
+  const question = trimmed
+    .replace(/^(?:请问|请帮我|帮我|给我|我想知道|我想|请)?\s*(?:(?:查看|查询|看看|查查|查|看)(?:一下)?)?\s*/u, "")
     .replace(/^(?:今天|明天|现在|当前|最近|实时)\s*/u, "");
   const match = /^(.*?)\s*(?:天气(?:预报)?|气温|空气质量|AQI)(?:怎么样|怎样|如何|多少(?:度)?|好不好|是什么|预报|情况)?(?:啊|吧|呢|吗)?$/iu.exec(question);
-  const rain = !match && /^(.*?)\s*(?:会|有|要|在)?下雨(?:吗|么|吧)?$/u.exec(question);
+  const rain = !match && /^(.*?)\s*(?:会不会|有没有|要不要|会|有|要|在)?下雨(?:吗|么|吧)?$/u.exec(question);
   const candidate = match?.[1] ?? (rain ? rain[1] : undefined);
   if (candidate === undefined) return;
   const prefix = candidate.trim().replace(/的$/u, "").replace(/(?:今天|明天|现在|当前|最近|实时)$/u, "");
   if (!prefix || /^(?:本地|当地|这里|这边|外面)$/u.test(prefix)) return {};
-  if (/天气|气温|空气质量|下雨|室内|家里|客厅|卧室|书房|开灯|关灯|打开|关闭|设置|提醒|继续|顺便|然后|记住|忘掉|会影响|为什么|什么是|怎么查|换城市/u.test(prefix)) return;
+  if (/天气|气温|空气质量|下雨|室内|家里|家中|客厅|卧室|书房|空调|窗帘|传感器|开灯|关灯|继续|会影响|为什么|什么是|怎么查|换城市/u.test(prefix)) return;
   const city = cleanWeatherCity(prefix);
-  return city ? { city } : undefined;
+  if (!city) return;
+  // An unrecognized prefix is not automatically a city. Accept a named city in
+  // the local directory or a short, explicitly delimited place for lookup.
+  if (localWeatherLocation(city) || (/^[\p{Script=Han}·]{2,8}$/u.test(city) && /[市城的]$/u.test(candidate.trim()))) {
+    return { city };
+  }
 }
 
 function parseForecastDay(raw: unknown): WeatherForecastDay | undefined {
@@ -185,7 +193,7 @@ export async function lookupWeather(
 
     const parts = [
       `${location.city}当前${weather}，气温 ${temperatureC} 度`,
-      today ? `今天 ${today.minTempC} 到 ${today.maxTempC} 度` : null,
+      today ? `今天${today.dayWeather}，${today.minTempC} 到 ${today.maxTempC} 度` : null,
       aqiName ? `空气质量${aqiName}${aqiNum !== null ? `（AQI ${aqiNum}）` : ""}` : null,
       wind ? `${wind}` : null,
       tomorrow ? `明天${tomorrow.dayWeather} ${tomorrow.minTempC} 到 ${tomorrow.maxTempC} 度` : null,

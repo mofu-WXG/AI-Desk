@@ -795,8 +795,10 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   const bridgeTokenPath = join(fixture.directory, "voice-bridge.token");
   const bridgeToken = ensureVoiceBridgeToken(bridgeTokenPath);
   const requested = [];
+  let now = Date.now();
   const app = await fixture.start({
     adminToken, voiceBridgeTokenPath: bridgeTokenPath,
+    now: () => now,
     voiceLlmCredentialProvider: { async read() { throw new Error("simple weather should stay local"); } },
     voiceFetch: async (url) => {
       const target = new URL(url);
@@ -812,6 +814,7 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   const headers = { authorization: `Bearer ${adminToken}`, origin: "http://localhost" };
   const change = (city, customHeaders = headers) => app.inject({ method: "POST", url, headers: customHeaders, payload: { city } });
   const ask = async (text) => {
+    now += 10_001;
     const res = await app.inject({
       method: "POST", url: "/api/v1/voice/turn", headers: { authorization: `Bearer ${bridgeToken}` },
       payload: { text, source: "wake_word" },
@@ -824,7 +827,10 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
 
   deepEqual((await app.inject(url)).json(), { city: "上海", province: "上海" });
   match((await ask("帮我看看今天天气吧")).replyText, /上海当前多云/);
+  match((await ask("查看天气")).replyText, /上海当前多云/);
+  match((await ask("会不会下雨")).replyText, /上海当前多云/);
   match((await ask("帮我看一下烟台的天气")).replyText, /烟台当前多云/);
+  match((await ask("查看一下烟台的天气")).replyText, /烟台当前多云/);
   match((await ask("请问山东省烟台市明天的天气")).replyText, /烟台当前多云/);
   equal((await change("烟台", { ...headers, authorization: `Bearer ${bridgeToken}` })).statusCode, 401);
   equal((await change("烟台", { ...headers, origin: "http://example.test" })).statusCode, 403);
@@ -837,9 +843,44 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   match(missing.replyText, /未找到「虚构城」/);
   deepEqual(requested.filter((u) => u.pathname === "/weather/common").map((u) => [
     u.searchParams.get("province"), u.searchParams.get("city"),
-  ]), [["上海", "上海"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"]]);
+  ]), [
+    ["上海", "上海"], ["上海", "上海"], ["上海", "上海"],
+    ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"],
+  ]);
   equal(requested.filter((u) => u.pathname === "/city/like").length, 2);
   ok(requested.every((u) => u.hostname === "wis.qq.com"));
   const saved = fixture.reader().prepare("SELECT value FROM voice_settings WHERE key = 'default_weather_location'").get();
   deepEqual(JSON.parse(saved.value), { city: "烟台", province: "山东" });
+});
+
+test("compound weather questions still reach the normal model turn", async (t) => {
+  const fixture = setup(t);
+  const adminToken = "synthetic-admin-weather";
+  const calls = [];
+  const app = await fixture.start({
+    adminToken,
+    voiceLlmCredentialProvider: {
+      async read() {
+        return { apiKey: "sk-synthetic-weather", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
+      },
+    },
+    voiceFetch: async (url) => {
+      calls.push(new URL(url).hostname);
+      return makeChatResponse({ content: "正在处理完整请求。" });
+    },
+  });
+  const headers = { authorization: `Bearer ${adminToken}`, origin: "http://localhost" };
+  const cases = [
+    "关掉窗帘天气怎么样", "把空调调到26度天气怎么样", "锁定副屏看看上海天气",
+    "半小时后叫我天气怎么样", "上海有哪些区域今天下雨", "客厅的空气质量",
+  ];
+  for (const text of cases) {
+    const res = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers, payload: { text, source: "console" },
+    });
+    equal(res.statusCode, 200, res.body);
+    equal(res.json().turn.mode, "llm", text);
+    equal(res.json().turn.toolCalls.some((tool) => tool.name === "get_weather"), false, text);
+  }
+  deepEqual(calls, cases.map(() => "api.deepseek.com"));
 });
