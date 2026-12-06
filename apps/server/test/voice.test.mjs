@@ -789,72 +789,57 @@ test("loopback Ollama endpoint works without API key and concurrent voice turns 
   equal(capturedHeaders.Authorization, undefined);
 });
 
-test("voice get_weather and get_current_time tools return sanitized live weather without leaking IP", async (t) => {
+test("weather uses the saved city, honors explicit cities, and handles empty city search results", async (t) => {
   const fixture = setup(t);
+  const adminToken = "synthetic-admin-weather";
   const bridgeTokenPath = join(fixture.directory, "voice-bridge.token");
   const bridgeToken = ensureVoiceBridgeToken(bridgeTokenPath);
-  const fakeIp = "203.0.113.42";
-  let llmRound = 0;
-
+  const requested = [];
   const app = await fixture.start({
-    adminToken: "synthetic-admin-weather",
-    voiceBridgeTokenPath: bridgeTokenPath,
-    voiceLlmCredentialProvider: {
-      async read() {
-        return {
-          apiKey: "sk-synthetic-weather-test-key",
-          baseUrl: "https://api.deepseek.com/v1",
-          model: "deepseek-chat",
-        };
-      },
-    },
+    adminToken, voiceBridgeTokenPath: bridgeTokenPath,
+    voiceLlmCredentialProvider: { async read() { throw new Error("simple weather should stay local"); } },
     voiceFetch: async (url) => {
-      const target = String(url);
-      if (target.includes("whois.pconline.com.cn")) {
-        return new Response(JSON.stringify({ ip: fakeIp, pro: "上海市", city: "上海市" }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (target.includes("wis.qq.com/weather/common")) {
-        return new Response(JSON.stringify({
-          status: 200,
-          data: {
-            observe: { degree: "16", weather: "多云", humidity: "70", wind_direction_name: "北风", wind_power: "2" },
-            air: { aqi: 42, aqi_name: "优" },
-            forecast_24h: {
-              "1": { time: "2026-12-03", day_weather: "多云", night_weather: "晴", min_degree: "12", max_degree: "19" },
-              "2": { time: "2026-12-04", day_weather: "晴", night_weather: "晴", min_degree: "14", max_degree: "21" },
-            },
-          },
-        }), { status: 200, headers: { "Content-Type": "application/json" } });
-      }
-      if (target.includes("/chat/completions")) {
-        llmRound++;
-        if (llmRound === 1) {
-          return makeChatResponse({
-            content: null,
-            tool_calls: [{ id: "call-w1", type: "function", function: { name: "get_weather", arguments: "{}" } }],
-          });
-        }
-        return makeChatResponse({ content: "上海现在多云 16 度，空气质量优，今天最高 19 度。" });
-      }
+      const target = new URL(url);
+      requested.push(target);
+      if (target.pathname === "/city/like") return Response.json({ status: 200, data: { "1": "山东, 济南" } });
+      if (target.pathname === "/weather/common") return Response.json({
+        status: 200, data: { observe: { degree: "16", weather: "多云" } },
+      });
       return new Response("not found", { status: 404 });
     },
   });
+  const url = "/api/v1/voice/weather-settings";
+  const headers = { authorization: `Bearer ${adminToken}`, origin: "http://localhost" };
+  const change = (city, customHeaders = headers) => app.inject({ method: "POST", url, headers: customHeaders, payload: { city } });
+  const ask = async (text) => {
+    const res = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers: { authorization: `Bearer ${bridgeToken}` },
+      payload: { text, source: "wake_word" },
+    });
+    equal(res.statusCode, 200, res.body);
+    const body = res.json();
+    equal(body.turn.mode, "local_fallback");
+    return body;
+  };
 
-  const res = await app.inject({
-    method: "POST",
-    url: "/api/v1/voice/turn",
-    headers: { authorization: `Bearer ${bridgeToken}` },
-    payload: { text: "今天天气怎么样", source: "wake_word" },
-  });
-  equal(res.statusCode, 200);
-  const body = res.json();
-  equal(body.ok, true);
-  equal(body.turn.mode, "llm");
-  equal(body.turn.toolCalls[0].name, "get_weather");
-  equal(body.turn.toolCalls[0].ok, true);
-  match(body.turn.toolCalls[0].summary, /上海当前多云/);
-  ok(!JSON.stringify(body).includes(fakeIp), "must never leak public IP address");
+  deepEqual((await app.inject(url)).json(), { city: "上海", province: "上海" });
+  match((await ask("帮我看看今天天气吧")).replyText, /上海当前多云/);
+  match((await ask("帮我看一下烟台的天气")).replyText, /烟台当前多云/);
+  match((await ask("请问山东省烟台市明天的天气")).replyText, /烟台当前多云/);
+  equal((await change("烟台", { ...headers, authorization: `Bearer ${bridgeToken}` })).statusCode, 401);
+  equal((await change("烟台", { ...headers, origin: "http://example.test" })).statusCode, 403);
+  equal((await change("虚构城")).statusCode, 422);
+  deepEqual((await change("烟台市")).json(), { city: "烟台", province: "山东" });
+  match((await ask("天气怎么样")).replyText, /烟台当前多云/);
+  match((await ask("浙江杭州今天的天气")).replyText, /杭州当前多云/);
+  const missing = await ask("虚构城的天气");
+  equal(missing.turn.toolCalls[0].ok, false);
+  match(missing.replyText, /未找到「虚构城」/);
+  deepEqual(requested.filter((u) => u.pathname === "/weather/common").map((u) => [
+    u.searchParams.get("province"), u.searchParams.get("city"),
+  ]), [["上海", "上海"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"]]);
+  equal(requested.filter((u) => u.pathname === "/city/like").length, 2);
+  ok(requested.every((u) => u.hostname === "wis.qq.com"));
+  const saved = fixture.reader().prepare("SELECT value FROM voice_settings WHERE key = 'default_weather_location'").get();
+  deepEqual(JSON.parse(saved.value), { city: "烟台", province: "山东" });
 });

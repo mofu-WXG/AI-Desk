@@ -48,6 +48,7 @@ import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import type { VoiceTtsService, WakeAudioIndex } from "./voice-tts.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
+import { cleanWeatherCity, resolveWeatherLocation } from "./voice-weather.js";
 
 const loopback = "127.0.0.1";
 const defaultPort = 4170;
@@ -329,6 +330,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     now,
     extraSecrets: voiceSecrets,
     context: {
+      getDefaultWeatherLocation: () => store.getDefaultWeatherLocation(),
       runHomeScene: (scene) => homeScenes.run(scene),
       getDeskStatus() {
         const checkedAt = now();
@@ -768,6 +770,25 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     routes.get("/api/v1/voice", () => ({ ...voice, wakeTtsVoice: store.getWakeTtsVoice() }));
 
     routes.get("/api/v1/voice/wake-words", () => ({ words: store.getConsoleWakeWords() }));
+
+    routes.get("/api/v1/voice/weather-settings", (_request, reply) =>
+      reply.header("Cache-Control", "no-store").send(store.getDefaultWeatherLocation()));
+
+    routes.post<{ Body: { city?: unknown } }>("/api/v1/voice/weather-settings", {
+      onRequest: guardConsoleSettingsWrite,
+    }, async (request, reply) => {
+      const city = cleanWeatherCity(request.body?.city);
+      if (!city) return reply.code(400).send({ reason: "invalid_weather_city" });
+      let location;
+      try {
+        location = await resolveWeatherLocation(city, options.voiceFetch);
+      } catch {
+        return reply.code(503).send({ reason: "weather_city_lookup_failed" });
+      }
+      if (!location) return reply.code(422).send({ reason: "weather_city_not_found" });
+      store.setDefaultWeatherLocation(location);
+      return location;
+    });
 
     routes.post<{ Body: unknown }>("/api/v1/voice/wake-words", { onRequest: guardConsoleSettingsWrite }, (request, reply) => {
       const body = request.body;

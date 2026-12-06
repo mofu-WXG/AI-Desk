@@ -51,7 +51,8 @@ import type { VoiceLlmCredentialProvider, VoiceLlmCredentials } from "./voice-ke
 import { matchSpokenDeskPreference, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import { matchDeskScrollCommand, summarizeVoiceBubble, turnRole } from "./voice-presentation.js";
 import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, parseLocalReminder } from "./voice-reminders.js";
-import { lookupWeather } from "./voice-weather.js";
+import { lookupWeather, matchWeatherQuestion } from "./voice-weather.js";
+import type { WeatherLocation } from "./voice-weather.js";
 
 const maxHistoryTurns = 20;
 const maxToolRounds = 3;
@@ -86,7 +87,7 @@ const systemPrompt = [
   "你是运行在 Mac mini 桌面副屏上的全能中文语音助手「小桌」（AI Desk），既负责本机研发副屏与家居交互，也随时支持通用百科、编程技术、生活常识、翻译、写作与日常多轮聊天。",
   "回答必须口语化、自然、直奔主题，默认控制在 1 到 3 句话（约 40 到 100 字内），适合直接语音播报；除非用户明确要求详细展开，否则不要念冗长列表，也不要使用 Markdown 标题、表格或代码块。",
   "对于通用知识、生活建议、技术问答、创意闲聊等任意问题，请直接发挥你的知识自然作答，绝不要声称「我只能查副屏状态」。",
-  "涉及实时天气、空气质量或穿衣建议时，必须调用 get_weather 工具（用户未指定城市时可不传 city 参数自动查所在地）；涉及当前日期、星期或时间时调用 get_current_time 工具。",
+  "涉及实时天气、空气质量或穿衣建议时，必须调用 get_weather 工具。传入用户明确指定的城市，否则省略 city 以使用控制台的默认城市。涉及当前日期、星期或时间时调用 get_current_time 工具。",
   "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造数字。",
   "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
@@ -199,7 +200,7 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "get_weather",
-      description: "查询中国主要城市的实时天气、温度、风力、空气质量 AQI 及今明两天预报。用户未指定城市时可省略 city 自动定位本地城市。",
+      description: "查询中国主要城市的实时天气、温度、风力、空气质量 AQI 及今明两天预报。用户未指定城市时省略 city，使用控制台设定的默认城市。",
       parameters: {
         type: "object",
         properties: {
@@ -370,6 +371,7 @@ export interface VoiceEngineContext {
   getSmartHomeStatus: () => SmartHomeSnapshot;
   executeSmartHomeAction: (input: unknown) => Promise<HomeActionResponse>;
   runHomeScene?: (scene: HomeSceneId) => Promise<HomeSceneResult>;
+  getDefaultWeatherLocation?: () => WeatherLocation;
   listMemories?: (category?: VoiceMemoryCategory) => VoiceMemoryRecord[];
   addMemory?: (
     category: VoiceMemoryCategory,
@@ -944,7 +946,10 @@ export class VoiceEngine {
       const homeQuery = !localAck && !scrollCommand && !preference && !scene
         ? matchPhysicalHomeQuestion(userText, inventory, this.#homeContext) ?? matchHomeInventoryQuestion(userText, inventory)
         : undefined;
-      const creds = localAck || scrollCommand || preference || scene || homeQuery ? null : await this.refreshCredentials();
+      const weather = !localAck && !scrollCommand && !preference && !scene && !homeQuery
+        ? matchWeatherQuestion(userText) : undefined;
+      const creds = localAck || scrollCommand || preference || scene || homeQuery || weather
+        ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
 
@@ -981,6 +986,9 @@ export class VoiceEngine {
           toolCalls.push({ name: "run_home_scene", ok: completed, summary: replyText });
         } else if (homeQuery) {
           replyText = this.#getSmartHomeStatus(homeQuery, toolCalls).summary;
+        } else if (weather) {
+          const result = await this.#executeTool("get_weather", weather, toolCalls, () => {});
+          replyText = typeof result.summary === "string" ? result.summary : "天气服务暂时不可用。";
         } else if (!homeTurn.result) {
           // A failed completion after a tool round must not replay a committed mutation.
           const committed = toolCalls.filter((call) => call.ok && (reminderMutationTools.has(call.name)
@@ -1379,7 +1387,10 @@ export class VoiceEngine {
       }
       case "get_weather": {
         const city = typeof args.city === "string" ? args.city.trim() : undefined;
-        const weather = await lookupWeather(city || undefined, { fetch: this.#fetch, now: this.#now });
+        const weather = await lookupWeather(city || undefined, {
+          fetch: this.#fetch,
+          defaultLocation: this.#context.getDefaultWeatherLocation?.(),
+        });
         toolCalls.push({ name: "get_weather", ok: weather.ok, summary: weather.summary });
         return { ...weather };
       }
@@ -1678,19 +1689,9 @@ export class VoiceEngine {
       return typeof result.summary === "string" ? `${result.summary}。` : "无法获取当前时间。";
     }
 
-    // 7. Live weather query
-    if (/(?:天气|气温|下雨|空气质量|pm2\.?5|aqi|穿什么)/i.test(text)) {
-      const cityMatch = text.match(/([\u4e00-\u9fff]{2,6}?)(?:市)?(?:今天|明天|现在|当前|最近)?(?:的)?(?:天气|气温|空气质量)/);
-      const candidateCity = cityMatch?.[1] && !/^(?:今天|明天|现在|当前|这里|本地|外面|查一下|看看|帮我看)$/.test(cityMatch[1])
-        ? cityMatch[1]
-        : undefined;
-      const result = await this.#executeTool(
-        "get_weather",
-        candidateCity ? { city: candidateCity } : {},
-        toolCalls,
-        onPanelCommand,
-      );
-      return typeof result.summary === "string" ? result.summary : "天气服务暂时不可用。";
+    // 7. Live weather questions that need clarification
+    if (/(?:天气|气温|下雨|空气质量|pm2\.?5|aqi)/i.test(text)) {
+      return "这句没能确定要查询的城市。你可以直接说「查烟台天气」，或说「今天天气怎么样」查询默认城市。";
     }
 
     // 8. Voice persona switching

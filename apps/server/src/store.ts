@@ -20,6 +20,8 @@ import type { VoiceAvatar } from "./voice-avatar.js";
 import { deskRoleVoice, mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
 import { parseReminderFireAt } from "./voice-reminders.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
+import { initialWeatherLocation, parseWeatherLocation } from "./voice-weather.js";
+import type { WeatherLocation } from "./voice-weather.js";
 
 type Changes = Extract<WatchUpdate, { kind: "changes" }>;
 
@@ -950,6 +952,30 @@ export class DeskStore {
       VALUES ('console_wake_words', ?, ?)
       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
     `).run(JSON.stringify(words), new Date(this.#now()).toISOString()));
+  }
+
+  getDefaultWeatherLocation(): WeatherLocation {
+    return this.#access(() => {
+      const row = this.#db.prepare<[], { value: string }>(
+        "SELECT value FROM voice_settings WHERE key = 'default_weather_location'",
+      ).get();
+      if (row) {
+        try {
+          return parseWeatherLocation(JSON.parse(row.value)) ?? initialWeatherLocation();
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+      }
+      return initialWeatherLocation();
+    });
+  }
+
+  setDefaultWeatherLocation(location: WeatherLocation): void {
+    this.#write(() => this.#db.prepare(`
+      INSERT INTO voice_settings (key, value, updated_at)
+      VALUES ('default_weather_location', ?, ?)
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(JSON.stringify(location), new Date(this.#now()).toISOString()));
   }
 
   #readDeskPreferences(): DeskPreferences {
