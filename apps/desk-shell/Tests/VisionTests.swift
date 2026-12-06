@@ -1753,6 +1753,7 @@ func runVisionLogicTests() {
 
     // Regression: WS pause echo arriving before HTTP ack of homework quiet_finger must not re-mint latch or double-count deltas
     var (echoEngine, echoAt) = presentGestureEngine(.homework, at: t0, gestures: true)
+    let prePauseEpoch = echoEngine.peekReport().captureEpoch
     _ = echoEngine.ingest(visionFrame(at: echoAt.addingTimeInterval(3.0)))
     let echoStart = echoAt.addingTimeInterval(3.1)
     _ = hold(&echoEngine, hand: quietHand, from: echoStart, until: 0.7)
@@ -1761,6 +1762,7 @@ func runVisionLogicTests() {
     let echoReport = echoEngine.peekReport()
     expect(echoReport.runtimeState == .active && echoReport.gestureEvent?.kind == .quietFinger, "initial latched quiet-finger report is active")
     let echoEpoch = echoReport.captureEpoch
+    expect(echoEpoch == prePauseEpoch, "quiet-finger latch keeps pre-pause epoch so a manual server pause cannot be cleared")
     let echoPresent = echoReport.deltaPresentSec ?? 0
     expect(echoPresent >= 3, "quiet-finger report carries presence delta")
     // Server pause command arrives before HTTP 200 returns

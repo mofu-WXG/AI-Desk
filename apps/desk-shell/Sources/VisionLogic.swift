@@ -2064,9 +2064,12 @@ struct VisionEngine: Equatable, Sendable {
                 pendingReportId = kept.reportId
                 pendingReportFingerprint = reportFingerprint(kept)
             }
+        } else if let quietLatch {
+            // Keep the pre-pause captureEpoch so a concurrent manual pause on the server
+            // classifies this report as stale_pause_report instead of letting it clear the pause.
+            installHomeworkQuietFingerLatch(quietLatch)
         } else {
             bumpCaptureEpoch()
-            if let quietLatch { installHomeworkQuietFingerLatch(quietLatch) }
         }
         activeIssue = nil
         postureState = .unknown

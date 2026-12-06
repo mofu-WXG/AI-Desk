@@ -745,7 +745,7 @@ export class VisionEngine {
     const stale = this.#isStaleReport(parsed);
     const latePause = this.#isLatePauseReport(parsed);
     if (stale || latePause) {
-      this.#receiptOnly(parsed);
+      if (stale) this.#receiptOnly(parsed);
       if (advanced) this.#publish();
       return { ok: true, snapshot: this.snapshot(), reason: stale ? "stale_report" : "stale_pause_report" };
     }

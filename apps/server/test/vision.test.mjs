@@ -784,6 +784,40 @@ test("a pause stays until a post-pause report clears it or resume is issued", as
 
   const pausedAgain = await post(app, "/api/v1/vision/pause", { minutes: 10 });
   equal(pausedAgain.json().snapshot.runtimeState, "paused");
+  const manualPauseUntil = pausedAgain.json().snapshot.pauseUntil;
+  // Pre-pause epoch active report arriving during manual pause returns stale_pause_report WITHOUT
+  // clearing the manual pause or writing a receipt, so a subsequent paused retry with the SAME
+  // reportId and higher reportSeq commits the 3s presence delta once while staying paused!
+  const lateQuiet = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "quiet-vs-manual",
+    captureEpoch: 7,
+    reportSeq: 2,
+    runtimeState: "active",
+    pauseUntil: null,
+    deltaPresentSec: 3,
+    deltaGoodPostureSec: 3,
+  }), stateHeaders);
+  equal(lateQuiet.statusCode, 200, lateQuiet.body);
+  equal(lateQuiet.json().reason, "stale_pause_report");
+  equal(lateQuiet.json().snapshot.runtimeState, "paused");
+  equal(lateQuiet.json().snapshot.pauseUntil, manualPauseUntil);
+  equal(lateQuiet.json().snapshot.todayStats.computer.presentSeconds, 4);
+
+  const pausedRetry = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "quiet-vs-manual",
+    captureEpoch: 7,
+    reportSeq: 3,
+    runtimeState: "paused",
+    pauseUntil: manualPauseUntil,
+    deltaPresentSec: 3,
+    deltaGoodPostureSec: 3,
+  }), stateHeaders);
+  equal(pausedRetry.statusCode, 200, pausedRetry.body);
+  equal(pausedRetry.json().reason, undefined);
+  equal(pausedRetry.json().snapshot.runtimeState, "paused");
+  equal(pausedRetry.json().snapshot.pauseUntil, manualPauseUntil);
+  equal(pausedRetry.json().snapshot.todayStats.computer.presentSeconds, 7);
+
   const resumed = await post(app, "/api/v1/vision/resume", {});
   equal(resumed.statusCode, 200, resumed.body);
   equal(resumed.json().snapshot.runtimeState, "active");
