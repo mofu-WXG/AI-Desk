@@ -14,6 +14,7 @@ cp "$shell_dir/Info.plist" "$bundle/Contents/Info.plist"
 xcrun swiftc -swift-version 6 -warnings-as-errors -O -target "$(uname -m)-apple-macosx14.0" \
     -framework AppKit -framework WebKit -framework IOKit \
     -framework AVFoundation -framework Speech -framework CoreAudio \
+    -framework Vision -framework CoreMedia -framework CoreVideo \
     "$shell_dir"/Sources/*.swift -o "$bundle/Contents/MacOS/AI Desk"
 identity_name="${AI_DESK_CODESIGN_IDENTITY:-AI Desk Local Code Signer}"
 if [ "$identity_name" = '-' ]; then

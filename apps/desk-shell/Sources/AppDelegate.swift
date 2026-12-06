@@ -47,12 +47,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let configuration: ShellConfiguration
     private let page: DeskPage
     private let voice: VoiceController
+    private let vision: VisionController
     private let window: DeskWindow
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusMenu = NSMenu()
     private let displayMenu = NSMenu()
     private let panelMenu = NSMenu()
     private let voiceMenu = NSMenu()
+    private let visionMenu = NSMenu()
     private let visibilityItem = NSMenuItem()
     private let fullScreenItem = NSMenuItem()
     private let preventSleepItem = NSMenuItem()
@@ -66,6 +68,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let voicePermissionSeparator = NSMenuItem.separator()
     private let voiceRequestPermissionItem = NSMenuItem()
     private let voiceOpenPrivacyItem = NSMenuItem()
+    private let visionStatusItem = NSMenuItem()
+    private let visionOffItem = NSMenuItem()
+    private let visionComputerItem = NSMenuItem()
+    private let visionHomeworkItem = NSMenuItem()
+    private let visionCalibrateItem = NSMenuItem()
+    private let visionPauseItem = NSMenuItem()
     private var keyMonitor: Any?
 
     private var preferredDisplayID: UInt32?
@@ -79,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         self.configuration = configuration
         page = DeskPage(configuration: configuration)
         voice = VoiceController(origin: configuration.origin)
+        vision = VisionController(origin: configuration.origin)
         window = DeskWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
             styleMask: Self.windowStyle,
@@ -105,6 +114,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             guard let self else { return }
             self.page.applyPanelCommand(command)
             self.refreshPanelMenu()
+        }
+        voice.onVisionCommand = { [weak self] command in
+            self?.vision.apply(command)
+            self?.refreshVisionMenu()
+        }
+        voice.offlineVisionReply = { [weak self] action in
+            self?.vision.applyOffline(action) ?? ""
+        }
+        vision.onStateChanged = { [weak self] in
+            self?.refreshVisionMenu()
+        }
+        vision.onVoicePrompt = { [weak self] text in
+            self?.voice.speakVisionPrompt(text)
+        }
+        vision.onWorkVoiceMuteChanged = { [weak self] muted in
+            self?.voice.setHomeworkWorkVoiceMuted(muted)
         }
         page.onPageReady = { [weak self] in
             self?.voice.reportCurrentStateNow()
@@ -163,9 +188,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         placeWindow()
         page.reload()
         voice.start()
+        vision.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        vision.shutdown()
         voice.shutdown()
         if let sleepAssertion {
             IOPMAssertionRelease(sleepAssertion)
@@ -271,10 +298,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         displayMenu.delegate = self
         panelMenu.delegate = self
         voiceMenu.delegate = self
+        visionMenu.delegate = self
         statusMenu.autoenablesItems = false
         displayMenu.autoenablesItems = false
         panelMenu.autoenablesItems = false
         voiceMenu.autoenablesItems = false
+        visionMenu.autoenablesItems = false
 
         configure(visibilityItem, title: "显示 / 隐藏副屏", action: #selector(toggleVisibility))
         configure(fullScreenItem, title: "切换无边框全屏", action: #selector(toggleFullScreen))
@@ -285,6 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panelItem.submenu = panelMenu
         let voiceItem = NSMenuItem(title: "语音助手", action: nil, keyEquivalent: "")
         voiceItem.submenu = voiceMenu
+        let visionItem = NSMenuItem(title: "视觉感知", action: nil, keyEquivalent: "")
+        visionItem.submenu = visionMenu
         addPanelModeItem("自动轮播（默认）", mode: .automatic)
         addPanelModeItem("锁定：主机资源", mode: .locked(.hostMetrics))
         addPanelModeItem("锁定：模型用量与期限", mode: .locked(.modelUsage))
@@ -338,11 +369,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceMenu.addItem(voiceOpenPrivacyItem)
         refreshVoiceMenu()
 
+        visionStatusItem.isEnabled = false
+        configure(visionOffItem, title: "关闭监控", action: #selector(selectVisionOff))
+        configure(visionComputerItem, title: "💻 电脑模式", action: #selector(selectVisionComputer))
+        configure(visionHomeworkItem, title: "✏️ 写作业模式", action: #selector(selectVisionHomework))
+        configure(visionCalibrateItem, title: "3 秒校准坐姿", action: #selector(calibrateVisionPosture))
+        configure(visionPauseItem, title: "暂停 10 分钟", action: #selector(toggleVisionPause))
+        visionMenu.addItem(visionStatusItem)
+        visionMenu.addItem(.separator())
+        visionMenu.addItem(visionOffItem)
+        visionMenu.addItem(visionComputerItem)
+        visionMenu.addItem(visionHomeworkItem)
+        visionMenu.addItem(visionCalibrateItem)
+        visionMenu.addItem(visionPauseItem)
+        refreshVisionMenu()
+
         statusMenu.addItem(visibilityItem)
         statusMenu.addItem(fullScreenItem)
         statusMenu.addItem(displayItem)
         statusMenu.addItem(panelItem)
         statusMenu.addItem(voiceItem)
+        statusMenu.addItem(visionItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(menuItem("重新加载 (/desk)", action: #selector(reloadPage), key: "r"))
         statusMenu.addItem(menuItem("在浏览器打开控制台 (/console)", action: #selector(openConsole)))
@@ -372,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         preventSleepItem.state = sleepAssertion == nil ? .off : .on
         refreshDisplayMenu()
         refreshVoiceMenu()
+        refreshVisionMenu()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -381,6 +429,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             refreshPanelMenu()
         } else if menu === voiceMenu {
             refreshVoiceMenu()
+        } else if menu === visionMenu {
+            refreshVisionMenu()
         }
     }
 
@@ -438,11 +488,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voiceOpenPrivacyItem.isEnabled = needsPrivacy
     }
 
+    private func refreshVisionMenu() {
+        visionStatusItem.title = vision.statusMenuTitle
+        visionOffItem.state = vision.mode == .off ? .on : .off
+        visionComputerItem.state = vision.mode == .computer ? .on : .off
+        visionHomeworkItem.state = vision.mode == .homework ? .on : .off
+        let monitoring = vision.mode != .off
+        visionCalibrateItem.isEnabled = monitoring && vision.runtimeState != .calibrating
+            && vision.runtimeState != .permissionDenied && vision.runtimeState != .deviceMissing
+        visionPauseItem.isEnabled = monitoring
+        visionPauseItem.title = vision.isPaused ? "恢复监测" : "暂停 10 分钟"
+    }
+
     @objc private func screensChanged() {
         placeWindow()
     }
 
     @objc private func willSleep() {
+        vision.prepareForSleep()
         voice.prepareForSleep()
     }
 
@@ -450,6 +513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         placeWindow()
         page.resumeAfterWake()
         voice.resumeAfterWake()
+        vision.resumeAfterWake()
     }
 
     @objc private func toggleVisibility() {
@@ -535,6 +599,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func openVoicePrivacySettings() {
         voice.openPrivacySettings()
+    }
+
+    @objc private func selectVisionOff() {
+        vision.setMode(.off)
+        refreshVisionMenu()
+    }
+
+    @objc private func selectVisionComputer() {
+        vision.setMode(.computer)
+        refreshVisionMenu()
+    }
+
+    @objc private func selectVisionHomework() {
+        vision.setMode(.homework)
+        refreshVisionMenu()
+    }
+
+    @objc private func calibrateVisionPosture() {
+        let speech = vision.beginCalibration(target: nil)
+        refreshVisionMenu()
+        if !speech.isEmpty {
+            voice.speakVisionPrompt(speech)
+        }
+    }
+
+    @objc private func toggleVisionPause() {
+        if vision.isPaused {
+            vision.resume()
+        } else {
+            vision.pause(minutes: 10)
+        }
+        refreshVisionMenu()
     }
 
     @objc private func openConsole() {

@@ -27,6 +27,8 @@
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>NSCameraUsageDescription</key>
+    <string>AI Desk 仅在本机检测书桌坐姿与在席。画面只在设备内存中分析，零录像、零磁盘存储、零云端图像上传。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>AI Desk 需要访问麦克风以实现本地唤醒词与语音对话（仅本机离线识别）。</string>
     <key>NSSpeechRecognitionUsageDescription</key>
