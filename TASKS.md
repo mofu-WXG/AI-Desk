@@ -151,19 +151,20 @@
 
 > **目标硬件**：罗技 Brio 500 / Brio 505（USB-C 直插 Mac mini M4、90° 广角、旋转物理隐私盖）+ 侧前方 30°～45° 桌面支架；主力音频继续锁定 `UGREEN USB MIC-CM769`。  
 > **详细设计与余量核查见**：[docs/ai-desk-v1.2/desk-vision-design.md](docs/ai-desk-v1.2/desk-vision-design.md)，契约规划基线见 [SPEC.md §10](SPEC.md#10-v12规划基线--书桌双模式视觉感知与罗技-brio-500505-契约)。  
-> **整体迭代顺位**：`V0.5 研发感知副屏 ✅` → `V0.6 用量与多面板 ✅` → `V1.0 Phase A 家居中枢 ✅` → `V1.1 语音/闹钟/全屋只读/授权 ✅` → **`V1.2 书桌双模式视觉感知（下一阶段优先 · 待硬件勘验后开发）`** → `V1.3 个人备忘（Obsidian） / 家用 RTSP 摄像头 / Windows L3 电源 / 飞书长连接双向对话`。
+> **整体迭代顺位**：`V0.5 研发感知副屏 ✅` → `V0.6 用量与多面板 ✅` → `V1.0 Phase A 家居中枢 ✅` → `V1.1 语音/闹钟/全屋只读/授权 ✅` → **`V1.2 书桌双模式视觉感知（软件全部三阶段开发与跨厂家终审已完成 · 分支 feat/v1.2-desk-vision · 生产未更新，待通知上线与硬件实机验收）`** → `V1.3 个人备忘（Obsidian） / 家用 RTSP 摄像头 / Windows L3 电源 / 飞书长连接双向对话`。
+> **Git 分支隔离基线（2026-12-06）**：V1.2 之前基线已单独封存在 `release/v1.1-pre-vision`（`1a5fb92`，已推送远端）；V1.2 全量开发（Stage 1～3）独立推进于 `feat/v1.2-desk-vision`，`main` 及 Mac mini 本机线上服务与 `AI Desk.app` 均未触碰，待负责人通知更新后再合入与部署。
 
 > **排班策略（2026-12-06 负责人指令）**：将 **Grok（`grok-4.7` / `grok-4.7-build-fast`，7 天余量 68%）** 重新排入并**加大开发占比**（凡其胜任的契约/Swift/服务端/前端/单测优先全量派给 Grok），由 **Codex 6.2 Sol** 与 **Antigravity（Neon / Opus 5.5）** 跨厂家独立只读审查与视觉验收；**Grok 额度用尽后自动无缝回切至原定 Codex + Antigravity + DeepSeek 排班**。
 
 | 编号 | 任务 | 推荐主责模型（Grok 优先 / 耗尽回切） | 独立审查 / 验收模型 | 交付物与完成判据 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | `V1.2-00` | 硬件与机位实机勘验（0 元试机或 Brio 500/505 到货：侧前 30°～45° 双区视野、台灯暗光、UVC 60fps、确认 `UGREEN CM769` 不被抢麦） | 项目负责人 + 主控（Gemini 4 Neon） | — | 实机勘验记录落盘至 `docs/evidence/` 并锁定 `SPEC.md §10` | 待硬件实机勘验 |
-| `V1.2-01` | 锁定 `SPEC.md §10` 与 `packages/shared` 视觉感知契约（双模式/校准/手势/统计/API/WS） | Antigravity（Neon） | Codex 6.2 Sol（只读） | 共享契约与 `VISION_SETTINGS_BOUNDS` 锁定、类型检查通过（`77561ac` / `7b692c2`） | 已完成 ✅ |
-| `V1.2-02` | `apps/desk-shell` Swift 原生视觉引擎（`VisionController` + `VisionLogic` + `NSCameraUsageDescription` + 动态抽帧 + 物理遮挡 `occluded` + 离线语音直达口令） | **Grok 4.7**（主体 + 两轮修复）+ 主控收口 | **Codex 6.2 Sol**（多轮跨厂家只读审查） | 纯视频轨不碰麦、`off` 断流灭灯、零原图落盘、782/782 Swift 校验 + 签名发布构建全绿 | 已完成（待负责人确认）✅ |
-| `V1.2-03` | `apps/server` 视觉状态机（双模式 3 秒校准、久坐 ≥ 2min 离席清零、4 项语音工具、写作业静默研发播报、电脑在席飞书分流与脱敏日报）+ 纯逻辑单测 | **Grok 4.7**（主体 + 复审修复）+ 主控收口 | **Codex 6.2 Sol**（多轮跨厂家只读审查） | SQLite 3 表原子事务、L0 红线、严格鉴权分离、99/99 服务端测试全绿 | 已完成（待负责人确认）✅ |
-| `V1.2-04` | `apps/ui` `/desk` 顶栏模式胶囊与无声护姿动画 + `/console` 双模式切换、3 秒校准向导、阈值与统计面板 | **Grok 4.7**（worktree · `apps/ui/**`）+ 主控对齐上下限 | **Antigravity（Neon）**（跨厂家审查）+ **Codex 6.2 Sol**（契约核验） | 42/42 前端单测（含 `VISION_SETTINGS_BOUNDS` 漂移护栏）与 Vite 生产构建全绿 | 已完成（待负责人确认）✅ |
-| `V1.2-05` | 本地手势控制（✋停闹钟/播报、👌确认、☝️静音/暂停、✌️切面板/进度）与自定义有限手语短语词表 + `self-check.sh` 扩展 | **Grok 4.7** + **`grok-4.7-build-fast`**<br>*回切：Codex 6.2 Sol + DeepSeek Flash* | **Codex 6.2 Sol** + **Antigravity（Neon）** | 0.7s 驻留 + 2s 冷却防误触、日常写字/打字零误报回归通过 | 待确认后启动（第三阶段） |
-| `V1.2-06` | 全栈集成、持久化签名回归与真机验收（`V01`～`V06`） | 主控（Neon）+ 项目负责人（真机） | 跨厂家最终复检 | 全仓测试全绿、`self-check.sh` 扩展通过、真机签收 `V01`～`V06` 写入 `docs/evidence/v1.2-desk-vision-acceptance.md` | 待硬件到货与确认 |
+| `V1.2-01` | 锁定 `SPEC.md §10` 与 `packages/shared` 视觉感知契约（双模式/校准/手势/统计/API/WS） | Antigravity（Neon） | Codex 6.2 Sol（只读） | 共享契约、`VISION_SETTINGS_BOUNDS`、`VISION_CUSTOM_SIGN_LIMITS` 与 `recordingId` 锁定、类型检查通过（`77561ac` / `87bf884` / `87bcb20`） | 已完成 ✅ |
+| `V1.2-02` | `apps/desk-shell` Swift 原生视觉引擎（`VisionController` + `VisionLogic` + `NSCameraUsageDescription` + 动态抽帧 + 物理遮挡 `occluded` + 离线语音直达口令） | **Grok 4.7**（主体 + 两轮修复）+ 主控收口 | **Codex 6.2 Sol**（多轮跨厂家只读审查） | 纯视频轨不碰麦、`off` 断流灭灯、零原图落盘、782/782 Swift 校验 + 签名发布构建全绿 | 已完成 ✅ |
+| `V1.2-03` | `apps/server` 视觉状态机（双模式 3 秒校准、久坐 ≥ 2min 离席清零、4 项语音工具、写作业静默研发播报、电脑在席飞书分流与脱敏日报）+ 纯逻辑单测 | **Grok 4.7**（主体 + 复审修复）+ 主控收口 | **Codex 6.2 Sol**（多轮跨厂家只读审查） | SQLite 3 表原子事务、L0 红线、严格鉴权分离、99/99 服务端测试全绿 | 已完成 ✅ |
+| `V1.2-04` | `apps/ui` `/desk` 顶栏模式胶囊与无声护姿动画 + `/console` 双模式切换、3 秒校准向导、阈值与统计面板 | **Grok 4.7**（worktree · `apps/ui/**`）+ 主控对齐上下限 | **Antigravity（Neon）**（跨厂家审查）+ **Codex 6.2 Sol**（契约核验） | 42/42 前端单测（含 `VISION_SETTINGS_BOUNDS` 漂移护栏）与 Vite 生产构建全绿 | 已完成 ✅ |
+| `V1.2-05` | 本地手势控制（✋停闹钟/播报、👌确认、☝️静音/暂停、✌️切面板/进度）与 21 点自定义有限手语短语词表（上限 15 条、2s 录制、余弦 ≥ 0.92）+ `self-check.sh` 扩展 | **Grok 4.7**（Swift/Server/UI 主体与修复）+ 主控（Neon）跨端收口 | **Codex 6.2 Sol**（多轮跨厂家只读审查，最终 **`APPROVE`** @ `ad7faf4`） | 全栈 **1,142 项测试全绿**（Swift **963/963** + `-warnings-as-errors` 签名构建、Server **104/104**、UI **46/46**、Deploy **29/29**）；0.7s/0.8s 驻留 + 2.0s/2.5s 冷却、连续姿态一致录制、`recordingId` 绑定、原子去重与严格 L0 边界全通过 | 已完成（Codex 终审 `APPROVE`）✅ |
+| `V1.2-06` | 全栈集成、持久化签名回归与真机验收（`V01`～`V06`） | 主控（Neon）+ 项目负责人（真机） | 跨厂家最终复检 | 软件侧全仓测试与签名包已就绪；待负责人通知上线并结合罗技 Brio 500/505 完成真机 `V01`～`V06` 验收后写入 `docs/evidence/v1.2-desk-vision-acceptance.md` | 待硬件到货与通知更新 |
 
 ### 模型升级日志（按 `AGENTS.md` 4.2 登记）
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |
