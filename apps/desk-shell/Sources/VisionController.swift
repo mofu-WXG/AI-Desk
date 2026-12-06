@@ -83,12 +83,13 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private var outputInstalled = false
     private var observersInstalled = false
 
-    var onFrame: (@Sendable (VisionFrameObservation) -> Void)?
-    var onRunning: (@Sendable (Bool) -> Void)?
-    var onFailed: (@Sendable (String) -> Void)?
-    var onInterrupted: (@Sendable () -> Void)?
-    var onInterruptionEnded: (@Sendable () -> Void)?
-    var onDisconnected: (@Sendable () -> Void)?
+    var onFrame: (@Sendable (UInt64, VisionFrameObservation) -> Void)?
+    var onRunning: (@Sendable (UInt64, Bool) -> Void)?
+    var onFailed: (@Sendable (UInt64, String) -> Void)?
+    var onInterrupted: (@Sendable (UInt64) -> Void)?
+    var onInterruptionEnded: (@Sendable (UInt64) -> Void)?
+    var onDisconnected: (@Sendable (UInt64) -> Void)?
+    var onDeviceConnected: (@Sendable () -> Void)?
 
     func setInterval(_ interval: TimeInterval?) {
         lock.lock()
@@ -102,32 +103,44 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         lock.unlock()
     }
 
-    func start(uniqueID: String, preset: VisionCapturePreset, interval: TimeInterval?) {
+    @discardableResult
+    func start(uniqueID: String, preset: VisionCapturePreset, interval: TimeInterval?) -> UInt64 {
         setInterval(interval)
+        lock.lock()
+        let sameCamera = currentID == uniqueID && currentPreset == preset && acceptingFrames
+        let current = generation
+        lock.unlock()
+        if sameCamera, session.isRunning {
+            return current
+        }
         let token = bumpGeneration()
         sessionQueue.async {
             self.installObserversIfNeeded()
             guard self.isCurrent(token) else { return }
             self.lock.lock()
-            let sameCamera = self.currentID == uniqueID && self.currentPreset == preset && self.acceptingFrames
+            let stillSame = self.currentID == uniqueID && self.currentPreset == preset && self.acceptingFrames
             self.lock.unlock()
-            if sameCamera, self.session.isRunning {
+            if stillSame, self.session.isRunning {
                 return
             }
             self.configure(uniqueID: uniqueID, preset: preset, token: token)
         }
+        return token
     }
 
-    func stopAndRemoveInputs() {
+    @discardableResult
+    func stopAndRemoveInputs() -> UInt64 {
         stopAndRemoveInputs(completion: nil)
     }
 
-    func stopAndRemoveInputsAndWait() {
+    @discardableResult
+    func stopAndRemoveInputsAndWait() -> UInt64 {
         let semaphore = DispatchSemaphore(value: 0)
-        stopAndRemoveInputs {
+        let token = stopAndRemoveInputs {
             semaphore.signal()
         }
         _ = semaphore.wait(timeout: .now() + VisionShutdown.stopWaitSeconds)
+        return token
     }
 
     func captureOutput(
@@ -148,16 +161,32 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
         guard let observation = VisionFrameAnalyzer.observation(from: sampleBuffer, detailed: detailed) else { return }
         guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
-        onFrame?(observation)
+        onFrame?(token, observation)
     }
 
-    private func stopAndRemoveInputs(completion: (@Sendable () -> Void)?) {
+    @discardableResult
+    private func stopAndRemoveInputs(completion: (@Sendable () -> Void)?) -> UInt64 {
         setInterval(nil)
-        _ = bumpGeneration()
+        lock.lock()
+        let hadLogicalSession = acceptingFrames || currentID != nil
+        acceptingFrames = false
+        currentID = nil
+        currentPreset = nil
+        lock.unlock()
+        let token = bumpGeneration()
         sessionQueue.async {
-            self.teardownSession()
+            let sessionRunning = self.session.isRunning
+            let hadInputs = !self.session.inputs.isEmpty
+            self.removeHardware()
+            let wasRunning = sessionRunning || hadInputs || hadLogicalSession
+            guard VisionCaptureTeardown.shouldEmitStopped(wasRunning: wasRunning), self.isCurrent(token) else {
+                completion?()
+                return
+            }
+            self.onRunning?(token, false)
             completion?()
         }
+        return token
     }
 
     private func bumpGeneration() -> UInt64 {
@@ -176,15 +205,16 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     }
 
     private func configure(uniqueID: String, preset: VisionCapturePreset, token: UInt64) {
+        guard isCurrent(token) else { return }
         lock.lock()
         acceptingFrames = false
         lock.unlock()
         guard let device = AVCaptureDevice(uniqueID: uniqueID), device.hasMediaType(.video) else {
-            onFailed?("device_missing")
+            onFailed?(token, "device_missing")
             return
         }
         guard let input = try? AVCaptureDeviceInput(device: device) else {
-            onFailed?("摄像头打开失败")
+            onFailed?(token, "摄像头打开失败")
             return
         }
         if session.isRunning {
@@ -199,7 +229,8 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         }
         guard session.canAddInput(input) else {
             session.commitConfiguration()
-            onFailed?("摄像头打开失败")
+            guard isCurrent(token) else { return }
+            onFailed?(token, "摄像头打开失败")
             return
         }
         let hasAudio = device.hasMediaType(.audio)
@@ -215,7 +246,8 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             guard !videoPorts.isEmpty, session.canAddConnection(connection) else {
                 session.removeInput(input)
                 session.commitConfiguration()
-                onFailed?("摄像头打开失败")
+                guard isCurrent(token) else { return }
+                onFailed?(token, "摄像头打开失败")
                 return
             }
             session.addConnection(connection)
@@ -226,12 +258,13 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
                 session.removeOutput(output)
             }
             session.commitConfiguration()
-            onFailed?("摄像头打开失败")
+            guard isCurrent(token) else { return }
+            onFailed?(token, "摄像头打开失败")
             return
         }
         session.commitConfiguration()
         guard isCurrent(token) else {
-            teardownSession()
+            removeHardware()
             return
         }
         lock.lock()
@@ -241,16 +274,16 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         lock.unlock()
         if !session.isRunning {
             guard VisionCaptureRace.shouldRunStart(token: token, generation: currentGeneration()) else {
-                teardownSession()
+                removeHardware()
                 return
             }
             session.startRunning()
         }
         guard isCurrent(token), session.isRunning else {
-            teardownSession()
+            removeHardware()
             return
         }
-        onRunning?(true)
+        onRunning?(token, true)
     }
 
     private func currentGeneration() -> UInt64 {
@@ -260,7 +293,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         return current
     }
 
-    private func teardownSession() {
+    private func removeHardware() {
         lock.lock()
         acceptingFrames = false
         currentID = nil
@@ -275,7 +308,6 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         }
         removeAudioConnections()
         session.commitConfiguration()
-        onRunning?(false)
     }
 
     private func installVideoOutputIfNeeded() {
@@ -305,19 +337,20 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         center.addObserver(self, selector: #selector(sessionInterruptionEnded), name: .AVCaptureSessionInterruptionEnded, object: session)
         center.addObserver(self, selector: #selector(sessionRuntimeError), name: .AVCaptureSessionRuntimeError, object: session)
         center.addObserver(self, selector: #selector(deviceDisconnected), name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
+        center.addObserver(self, selector: #selector(deviceConnected), name: AVCaptureDevice.wasConnectedNotification, object: nil)
     }
 
     @objc private func sessionWasInterrupted() {
-        onInterrupted?()
+        onInterrupted?(currentGeneration())
     }
 
     @objc private func sessionInterruptionEnded() {
-        onInterruptionEnded?()
+        onInterruptionEnded?(currentGeneration())
     }
 
     @objc private func sessionRuntimeError(_ notification: Notification) {
         let message = (notification.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "摄像头打开失败"
-        onFailed?(message)
+        onFailed?(currentGeneration(), message)
     }
 
     @objc private func deviceDisconnected(_ notification: Notification) {
@@ -326,7 +359,11 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         let current = currentID
         lock.unlock()
         guard let current, device.uniqueID == current else { return }
-        onDisconnected?()
+        onDisconnected?(currentGeneration())
+    }
+
+    @objc private func deviceConnected() {
+        onDeviceConnected?()
     }
 
     deinit {
@@ -456,6 +493,8 @@ final class VisionController {
     private var lastReportAt = Date.distantPast
     private var webSocket: URLSessionWebSocketTask?
     private var streamGeneration: UInt64 = 0
+    private var currentCaptureGeneration: UInt64 = 0
+    private var lastDeviceReconcile = Date.distantPast
 
     var onStateChanged: (() -> Void)?
     var onVoicePrompt: ((String) -> Void)?
@@ -481,53 +520,63 @@ final class VisionController {
 
     func start() {
         guard !isShutDown else { return }
-        capture.onFrame = { [weak self] frame in
-            Task { @MainActor [weak self] in
-                self?.ingest(frame)
+        capture.onFrame = { [weak self] generation, frame in
+            self?.deliverCapture(generation: generation) { controller in
+                controller.ingest(frame)
             }
         }
-        capture.onRunning = { [weak self] running in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isShutDown else { return }
+        capture.onRunning = { [weak self] generation, running in
+            self?.deliverCapture(generation: generation) { controller in
                 if running {
-                    self.engine.noteCaptureRunning(true)
+                    controller.engine.noteCaptureRunning(true)
+                    controller.publish(forceReport: true)
                 } else {
-                    self.engine.noteCaptureStopped(at: Date())
+                    let before = controller.engine.runtimeState
+                    controller.engine.noteCaptureStopped(at: Date())
+                    guard controller.engine.runtimeState != before else { return }
+                    controller.publish(forceReport: true)
                 }
-                self.publish(forceReport: true)
             }
         }
-        capture.onFailed = { [weak self] message in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isShutDown, self.engine.mode != .off else { return }
+        capture.onFailed = { [weak self] generation, message in
+            self?.deliverCapture(generation: generation) { controller in
+                guard controller.engine.mode != .off else { return }
                 if message == "device_missing" {
-                    self.engine.noteDeviceDisconnected(at: Date())
+                    controller.noteDeviceMissingNow()
                 } else {
-                    self.engine.noteCaptureFailed(message)
+                    controller.engine.noteCaptureFailed(message)
                 }
-                self.publish(forceReport: true)
+                controller.publish(forceReport: true)
             }
         }
-        capture.onInterrupted = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isShutDown else { return }
-                self.engine.noteSessionInterrupted(at: Date())
-                self.publish(forceReport: true)
+        capture.onInterrupted = { [weak self] generation in
+            self?.deliverCapture(generation: generation) { controller in
+                guard controller.engine.mode != .off else { return }
+                controller.engine.noteSessionInterrupted(at: Date())
+                controller.publish(forceReport: true)
             }
         }
-        capture.onInterruptionEnded = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isShutDown else { return }
-                self.refreshPermission()
-                self.engine.noteSessionInterruptionEnded(at: Date())
-                self.publish(forceReport: true)
+        capture.onInterruptionEnded = { [weak self] generation in
+            self?.deliverCapture(generation: generation) { controller in
+                guard controller.engine.mode != .off else { return }
+                controller.refreshPermission()
+                controller.engine.noteSessionInterruptionEnded(at: Date())
+                controller.publish(forceReport: true)
             }
         }
-        capture.onDisconnected = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isShutDown else { return }
-                self.engine.noteDeviceDisconnected(at: Date())
-                self.publish(forceReport: true)
+        capture.onDisconnected = { [weak self] generation in
+            self?.deliverCapture(generation: generation) { controller in
+                guard controller.engine.mode != .off else { return }
+                controller.noteDeviceMissingNow()
+                controller.publish(forceReport: true)
+            }
+        }
+        capture.onDeviceConnected = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isShutDown, self.engine.mode != .off else { return }
+                    self.syncCapture(deviceConnected: true)
+                }
             }
         }
         refreshPermission()
@@ -553,10 +602,11 @@ final class VisionController {
         streamGeneration += 1
         webSocket?.cancel(with: .goingAway, reason: nil)
         webSocket = nil
-        capture.stopAndRemoveInputsAndWait()
+        currentCaptureGeneration = capture.stopAndRemoveInputsAndWait()
         if engine.mode != .off {
-            _ = gate.begin(.setMode(.off))
-            _ = engine.setMode(.off, at: Date())
+            let now = Date()
+            _ = gate.begin(.setMode(.off), at: now)
+            _ = engine.setMode(.off, at: now)
         }
         session.invalidateAndCancel()
     }
@@ -565,22 +615,24 @@ final class VisionController {
         guard !isShutDown else { return }
         sleepHeld = true
         engine.forgetClockGap(at: Date())
-        capture.stopAndRemoveInputs()
+        currentCaptureGeneration = capture.stopAndRemoveInputs()
     }
 
     func resumeAfterWake() {
         guard !isShutDown else { return }
         sleepHeld = false
         engine.forgetClockGap(at: Date())
+        refreshPermission()
         syncCapture()
     }
 
     @discardableResult
     func setMode(_ mode: VisionMode, source: String = "shell") -> String {
         refreshPermission()
+        let now = Date()
         let previous = engine.mode
-        let epoch = gate.begin(.setMode(mode))
-        let speech = engine.setMode(mode, at: Date())
+        let epoch = gate.begin(.setMode(mode), at: now)
+        let speech = engine.setMode(mode, at: now)
         enqueueMutation { [weak self] in
             guard let self else { return }
             if previous != mode {
@@ -600,8 +652,10 @@ final class VisionController {
 
     @discardableResult
     func pause(minutes: Int, source: String = "shell") -> String {
-        let epoch = gate.begin(.pause(minutes: minutes))
-        let speech = engine.pause(minutes: minutes, at: Date())
+        refreshPermission()
+        let now = Date()
+        let epoch = gate.begin(.pause(minutes: minutes), at: now)
+        let speech = engine.pause(minutes: minutes, at: now)
         let posted = min(60, max(1, minutes))
         enqueueMutation { [weak self] in
             guard let self else { return }
@@ -619,8 +673,9 @@ final class VisionController {
     @discardableResult
     func resume(source: String = "shell") -> String {
         refreshPermission()
-        let epoch = gate.begin(.resume)
-        let speech = engine.resume(at: Date())
+        let now = Date()
+        let epoch = gate.begin(.resume, at: now)
+        let speech = engine.resume(at: now)
         enqueueMutation { [weak self] in
             guard let self else { return }
             let ok = await self.send { token in
@@ -635,8 +690,9 @@ final class VisionController {
     @discardableResult
     func beginCalibration(target: VisionActiveMode?, source: String = "shell") -> String {
         refreshPermission()
-        let epoch = gate.begin(.calibrate(target))
-        let speech = engine.beginCalibration(target: target, at: Date())
+        let now = Date()
+        let epoch = gate.begin(.calibrate(target), at: now)
+        let speech = engine.beginCalibration(target: target, at: now)
         gate.expectModeAck(for: engine.mode)
         enqueueMutation { [weak self] in
             guard let self else { return }
@@ -658,6 +714,7 @@ final class VisionController {
     }
 
     func apply(_ command: VisionCommandEvent) {
+        refreshPermission()
         let changed = gate.apply(command: command, to: &engine, at: Date())
         if changed { publish(forceReport: true) }
     }
@@ -702,17 +759,27 @@ final class VisionController {
         scheduleReport(force: forceReport)
     }
 
-    private func syncCapture() {
+    private func syncCapture(deviceConnected: Bool = false) {
         guard !syncingCapture else { return }
         syncingCapture = true
         defer { syncingCapture = false }
+        refreshPermission()
+        let recovering = VisionDeviceRecovery.shouldReconcile(
+            mode: engine.mode,
+            runtimeState: engine.runtimeState,
+            secondsSinceLastAttempt: Date().timeIntervalSince(lastDeviceReconcile),
+            deviceConnected: deviceConnected
+        )
+        if recovering {
+            lastDeviceReconcile = Date()
+        }
         let plan = engine.capturePlan
-        if sleepHeld || !plan.running || !plan.videoInputOnly || plan.audioInputPermitted {
-            capture.stopAndRemoveInputs()
+        if sleepHeld || !plan.videoInputOnly || plan.audioInputPermitted || (!plan.running && !recovering) {
+            currentCaptureGeneration = capture.stopAndRemoveInputs()
             return
         }
         guard engine.permission == .granted else {
-            capture.stopAndRemoveInputs()
+            currentCaptureGeneration = capture.stopAndRemoveInputs()
             if engine.permission == .notDetermined, engine.mode != .off {
                 requestPermission()
             }
@@ -720,17 +787,35 @@ final class VisionController {
         }
         let camera = VisionCameraSelector.preferred(VisionDeviceCatalog.candidates())
         guard let camera else {
-            engine.noteDeviceMissing()
-            capture.stopAndRemoveInputs()
+            if engine.runtimeState != .deviceMissing {
+                noteDeviceMissingNow()
+            }
+            currentCaptureGeneration = capture.stopAndRemoveInputs()
             return
         }
         engine.noteDevice(name: camera.localizedName)
         let interval = engine.samplingInterval
-        capture.start(
+        currentCaptureGeneration = capture.start(
             uniqueID: camera.uniqueID,
             preset: VisionCapturePreset.resolve(interval: interval),
             interval: interval
         )
+    }
+
+    private func noteDeviceMissingNow() {
+        lastDeviceReconcile = Date()
+        engine.noteDeviceDisconnected(at: Date())
+    }
+
+    /// Hop to the main queue, then ignore the callback unless its generation is still current.
+    private nonisolated func deliverCapture(generation: UInt64, _ body: @escaping @MainActor (VisionController) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShutDown else { return }
+                guard VisionCaptureRace.shouldAcceptFrame(token: generation, generation: self.currentCaptureGeneration) else { return }
+                body(self)
+            }
+        }
     }
 
     private func refreshPermission() {
@@ -782,8 +867,18 @@ final class VisionController {
                 if let prompt = effect.voicePrompt {
                     self.onVoicePrompt?(prompt)
                 }
+                if effect.changed, self.engine.runtimeState == .deviceMissing {
+                    self.lastDeviceReconcile = Date()
+                }
                 if effect.changed {
                     self.publish(forceReport: true)
+                } else if VisionDeviceRecovery.shouldReconcile(
+                    mode: self.engine.mode,
+                    runtimeState: self.engine.runtimeState,
+                    secondsSinceLastAttempt: Date().timeIntervalSince(self.lastDeviceReconcile),
+                    deviceConnected: false
+                ) {
+                    self.syncCapture()
                 } else if self.engine.mode != .off {
                     self.scheduleReport(force: false)
                 }
@@ -811,6 +906,7 @@ final class VisionController {
             guard !isShutDown else { return }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
             let snapshot = try JSONDecoder().decode(VisionSnapshot.self, from: data)
+            refreshPermission()
             let changed = gate.apply(snapshot: snapshot, requestedAt: requestedAt, to: &engine, at: Date())
             if changed { publish(forceReport: true) }
         } catch {
@@ -872,9 +968,11 @@ final class VisionController {
         guard !isShutDown else { return }
         switch VisionStreamDecoder.decode(data) {
         case .command(let command):
+            refreshPermission()
             let changed = gate.apply(command: command, to: &engine, at: Date())
             if changed { publish(forceReport: true) }
         case .snapshot(let snapshot):
+            refreshPermission()
             let changed = gate.apply(snapshot: snapshot, requestedAt: gate.epoch, to: &engine, at: Date())
             if changed { publish(forceReport: true) }
         case .ignored:
