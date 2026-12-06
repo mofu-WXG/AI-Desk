@@ -784,3 +784,4 @@ let consoleWakeRequest = try VoiceAPIRequestBuilder.buildConsoleWakeWordsRequest
 expect(consoleWakeRequest.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/wake-words", "syncs wake settings from loopback")
 
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")
+runVisionLogicTests()

@@ -110,6 +110,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     var onStateChanged: (() -> Void)?
     var onPanelCommand: ((DeskPanelCommand) -> Void)?
+    var onVisionCommand: ((VisionCommandEvent) -> Void)?
+    var offlineVisionReply: ((VisionOfflineAction) -> String)?
+    private var homeworkMutesWorkVoice = false
 
     var statusMenuTitle: String {
         if isSpeechPaused { return "播报已暂停" }
@@ -487,6 +490,23 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         onStateChanged?()
     }
 
+    func setHomeworkWorkVoiceMuted(_ muted: Bool) {
+        homeworkMutesWorkVoice = muted
+    }
+
+    func speakVisionPrompt(_ text: String) {
+        let cleaned = VoiceTextCleaner.clean(text, maxLength: 160)
+        guard !cleaned.isEmpty, !isShutDown else { return }
+        guard speakingReminderID == nil, !hasRingingReminder else { return }
+        switch state {
+        case .idle, .muted, .unavailable:
+            shouldOpenFollowUpAfterSpeech = false
+            beginSpeaking(cleaned, voice: .local)
+        case .listening, .thinking, .speaking:
+            break
+        }
+    }
+
     func toggleWakeWordEnabled() {
         guard !isShutDown else { return }
         wakeWordEnabled.toggle()
@@ -778,6 +798,19 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             return
         }
 
+        if let action = parseOfflineVisionCommand(capturedText) {
+            let reply = VoiceTextCleaner.clean(offlineVisionReply?(action) ?? "", maxLength: 200)
+            turnTask?.cancel()
+            if reply.isEmpty {
+                liveTranscript = nil
+                enterStandby(reportImmediately: true)
+            } else {
+                shouldOpenFollowUpAfterSpeech = false
+                beginSpeaking(reply, voice: .local)
+            }
+            return
+        }
+
         shouldOpenFollowUpAfterSpeech = !VoiceTextCleaner.isDismissalPhrase(capturedText)
         state = .thinking
         liveTranscript = capturedText
@@ -857,6 +890,18 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             syncVoiceSettings()
             if let panelCmd = response.panelCommand?.deskPanelCommand {
                 onPanelCommand?(panelCmd)
+            }
+            if let visionCommand = response.visionCommand {
+                onVisionCommand?(visionCommand)
+            }
+            if VisionWorkVoicePolicy.shouldSuppress(
+                homeworkMute: homeworkMutesWorkVoice,
+                roleVoice: response.roleVoice,
+                hasVisionCommand: response.visionCommand != nil
+            ) {
+                liveTranscript = nil
+                enterStandby(reportImmediately: true, transientReason: response.reason)
+                return
             }
             let preferredSpeech = VoiceTextCleaner.clean(response.speechText, maxLength: 600)
             let fallbackReply = VoiceTextCleaner.clean(response.replyText, maxLength: 600)

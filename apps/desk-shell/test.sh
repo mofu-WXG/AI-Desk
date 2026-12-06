@@ -33,7 +33,9 @@ test "$missing_identity_result" -eq 1
 
 xcrun swiftc -swift-version 6 -warnings-as-errors \
     -framework AVFoundation -framework Speech -framework CoreAudio \
-    "$shell_dir/Sources/ShellLogic.swift" "$shell_dir/Sources/VoiceLogic.swift" "$shell_dir/Tests/main.swift" \
+    -framework Vision -framework CoreMedia -framework CoreVideo \
+    "$shell_dir/Sources/ShellLogic.swift" "$shell_dir/Sources/VoiceLogic.swift" \
+    "$shell_dir/Sources/VisionLogic.swift" "$shell_dir/Tests/VisionTests.swift" "$shell_dir/Tests/main.swift" \
     -o "$test_dir/shell-logic-tests"
 "$test_dir/shell-logic-tests"
 
@@ -45,6 +47,14 @@ test -d "$bundle/Contents/Resources"
 test "$(plutil -extract LSUIElement raw "$bundle/Contents/Info.plist")" = true
 test -n "$(plutil -extract NSMicrophoneUsageDescription raw "$bundle/Contents/Info.plist")"
 test -n "$(plutil -extract NSSpeechRecognitionUsageDescription raw "$bundle/Contents/Info.plist")"
+camera_usage="$(plutil -extract NSCameraUsageDescription raw "$bundle/Contents/Info.plist")"
+case "$camera_usage" in
+    *零录像*零磁盘*零云端*) ;;
+    *)
+        printf 'NSCameraUsageDescription 未说明零录像、零磁盘、零云端：%s\n' "$camera_usage" >&2
+        exit 1
+        ;;
+esac
 executable="$bundle/Contents/MacOS/AI Desk"
 env -u AI_DESK_URL -u AI_DESK_DISPLAY_NAME "$executable" --check-config
 

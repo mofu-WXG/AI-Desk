@@ -626,6 +626,7 @@ struct VoiceTurnResponse: Codable, Equatable, Sendable {
     let replyText: String
     let speechText: String
     let panelCommand: VoicePanelCommand?
+    let visionCommand: VisionCommandEvent?
     let reason: String?
     let roleVoice: String?
 
