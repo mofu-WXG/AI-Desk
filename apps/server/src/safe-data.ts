@@ -11,7 +11,7 @@ import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
   HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
-  SmartHomeDevice, SmartHomeSnapshot, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
+  SmartHomeDevice, SmartHomeSnapshot, VisionModeConfig, VisionSettings, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
   VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import { deskRole, safeDeskPreferences } from "./voice-preferences.js";
@@ -388,6 +388,7 @@ const voiceToolNames = new Set([
   "remember_memory", "forget_memory", "list_memories", "set_voice_persona",
   "set_reminder", "list_reminders", "cancel_reminder", "ack_reminder",
   "set_desk_preferences", "desk_scroll",
+  "set_vision_mode", "calibrate_posture", "pause_vision", "get_vision_status",
 ]);
 
 const voiceSensitivePatterns: readonly RegExp[] = [
@@ -425,6 +426,113 @@ export function isSensitiveVoiceContent(value: string): boolean {
 
 export function isSensitiveReminderContent(value: string): boolean {
   return isSensitiveVoiceContent(value) || reminderPathPatterns.some((pattern) => pattern.test(value));
+}
+
+const homeworkReportPattern = /^AI Desk · 写作业日报\n日期：\d{4}-\d{2}-\d{2}\n学习时长：\d{1,4} 分钟\n端正坐姿：\d{1,3}%\n坐姿提醒：\d{1,6} 次\n久坐提醒：\d{1,6} 次\n有效休息：\d{1,6} 次$/;
+
+export function isSafeHomeworkReport(text: string): boolean {
+  return homeworkReportPattern.test(text)
+    && !/data:|image\/|\/Users\/|file:|https?:|\\\\|bearer|sk-|password|webhook|token|密钥|密码/i.test(text);
+}
+
+export function buildHomeworkReport(input: {
+  date: string;
+  presentSeconds: number;
+  goodPostureSeconds: number;
+  postureAlertCount: number;
+  sedentaryAlertCount: number;
+  breakCount: number;
+}): string | undefined {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) return;
+  const counts = [
+    input.presentSeconds, input.goodPostureSeconds, input.postureAlertCount,
+    input.sedentaryAlertCount, input.breakCount,
+  ];
+  if (counts.some((value) => !Number.isSafeInteger(value) || value < 0 || value > 86_400)) return;
+  const presentSeconds = input.presentSeconds;
+  const minutes = Math.floor(presentSeconds / 60);
+  const pct = presentSeconds > 0
+    ? Math.round((Math.min(input.goodPostureSeconds, presentSeconds) / presentSeconds) * 100)
+    : 0;
+  const text = [
+    "AI Desk · 写作业日报",
+    `日期：${input.date}`,
+    `学习时长：${minutes} 分钟`,
+    `端正坐姿：${pct}%`,
+    `坐姿提醒：${input.postureAlertCount} 次`,
+    `久坐提醒：${input.sedentaryAlertCount} 次`,
+    `有效休息：${input.breakCount} 次`,
+  ].join("\n");
+  return isSafeHomeworkReport(text) ? text : undefined;
+}
+
+export function safeVisionSummary(value: unknown): string | undefined {
+  const cleaned = cleanDisplayText(value, 140);
+  if (!cleaned || isSensitiveReminderContent(cleaned)) return;
+  if (/data:|image\/|file:|https?:|\\\\|\/Users\//i.test(cleaned)) return;
+  return cleaned;
+}
+
+export function safeVisionDeviceName(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") return undefined;
+  const cleaned = cleanDisplayText(value, 64);
+  if (!cleaned) return null;
+  if (/^(\/|~\/|[A-Za-z]:\\)|data:|https?:|file:/i.test(cleaned) || isSensitiveReminderContent(cleaned)) return null;
+  return cleaned;
+}
+
+function visionInt(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+function visionModeConfig(mode: "computer" | "homework", value: unknown): VisionModeConfig | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const row = value as Record<string, unknown>;
+  const allowed = ["sedentaryMinutes", "awayResetMinutes", "alertDelaySec", "voiceEscalationSec", "cooldownSec"];
+  if (Object.keys(row).length !== allowed.length || allowed.some((key) => !Object.hasOwn(row, key))) return;
+  const sedentaryMin = mode === "computer" ? 20 : 15;
+  const sedentaryMax = mode === "computer" ? 120 : 60;
+  if (!visionInt(row.sedentaryMinutes, sedentaryMin, sedentaryMax)
+    || !visionInt(row.awayResetMinutes, 1, 15)
+    || !visionInt(row.alertDelaySec, 3, 60)
+    || !visionInt(row.voiceEscalationSec, 3, 60)
+    || !visionInt(row.cooldownSec, 30, 600)) return;
+  return {
+    sedentaryMinutes: row.sedentaryMinutes,
+    awayResetMinutes: row.awayResetMinutes,
+    alertDelaySec: row.alertDelaySec,
+    voiceEscalationSec: row.voiceEscalationSec,
+    cooldownSec: row.cooldownSec,
+  };
+}
+
+export function visionSettingsFromUnknown(value: unknown): VisionSettings | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const row = value as Record<string, unknown>;
+  const allowed = [
+    "computer", "homework", "muteWorkVoiceInHomework", "suppressFeishuWhenPresent",
+    "homeworkFeishuReport", "autoNightLightOffMinutes", "gesturesEnabled",
+  ];
+  if (Object.keys(row).length !== allowed.length || allowed.some((key) => !Object.hasOwn(row, key))) return;
+  const computer = visionModeConfig("computer", row.computer);
+  const homework = visionModeConfig("homework", row.homework);
+  const night = row.autoNightLightOffMinutes;
+  if (!computer || !homework
+    || typeof row.muteWorkVoiceInHomework !== "boolean"
+    || typeof row.suppressFeishuWhenPresent !== "boolean"
+    || typeof row.homeworkFeishuReport !== "boolean"
+    || typeof row.gesturesEnabled !== "boolean"
+    || !(night === null || visionInt(night, 1, 180))) return;
+  return {
+    computer, homework,
+    muteWorkVoiceInHomework: row.muteWorkVoiceInHomework,
+    suppressFeishuWhenPresent: row.suppressFeishuWhenPresent,
+    homeworkFeishuReport: row.homeworkFeishuReport,
+    autoNightLightOffMinutes: night,
+    gesturesEnabled: row.gesturesEnabled,
+  };
 }
 
 export function redactReminderUtterance(value: string): string {

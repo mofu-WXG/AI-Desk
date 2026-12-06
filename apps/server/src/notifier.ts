@@ -3,6 +3,7 @@ import { deliverFeishu } from "./feishu.js";
 import type { FeishuDeliveryResult, FeishuFetch } from "./feishu.js";
 import { FeishuCredentialError, validFeishuCredentials } from "./keychain.js";
 import type { FeishuCredentialProvider, FeishuCredentials } from "./keychain.js";
+import { isSafeHomeworkReport } from "./safe-data.js";
 import type { ClaimedOutbox, DeskStore, NotifierStoreStatus, OutboxCompletion } from "./store.js";
 
 interface NotifierOptions {
@@ -91,6 +92,11 @@ export class FeishuNotifier {
     if (uncertainCount) return { ...detail, status: "degraded", reason: "delivery_uncertain" };
     if (this.#lastFailure) return { ...detail, status: "degraded", reason: this.#lastFailure };
     return { ...detail, status: "healthy" };
+  }
+
+  dispatchHomeworkReport(text: string): boolean {
+    if (!isSafeHomeworkReport(text)) return false;
+    return this.store.enqueueVisionHomeworkReport(text);
   }
 
   async test(diagnosticId: string): Promise<TestResult> {

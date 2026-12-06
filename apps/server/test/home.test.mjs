@@ -193,7 +193,7 @@ test("home health uses self-check keys and reports independent outages; WS sends
   equal(degraded.components.overall, "healthy");
   for (const result of [health, degraded]) {
     deepEqual(Object.keys(result).sort(), ["checkedAt", "components", "schemaVersion", "status"]);
-    deepEqual(Object.keys(result.components).sort(), ["home", "notifier", "overall", "server", "storage", "watcher"]);
+    deepEqual(Object.keys(result.components).sort(), ["home", "notifier", "overall", "server", "storage", "vision", "watcher"]);
     ok(componentStatuses.includes(result.status));
     ok(componentStatuses.includes(result.components.home.status));
     match(result.components.home.lastOkAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);

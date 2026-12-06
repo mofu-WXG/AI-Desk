@@ -13,6 +13,8 @@ type ModelUsageMessage = Extract<StreamServerMessage, { kind: "model_usage" }>;
 type HomeMessage = Extract<StreamServerMessage, { kind: "home" }>;
 type VoiceMessage = Extract<StreamServerMessage, { kind: "voice" }>;
 type PanelCommandMessage = Extract<StreamServerMessage, { kind: "panel_command" }>;
+type VisionMessage = Extract<StreamServerMessage, { kind: "vision" }>;
+type VisionCommandMessage = Extract<StreamServerMessage, { kind: "vision_command" }>;
 
 interface StreamOptions {
   heartbeatMs: number;
@@ -24,6 +26,9 @@ interface StreamOptions {
   voice?: () => { revision: number; message: VoiceMessage } | undefined;
   onVoiceUpdate?: (listener: (revision: number, message: VoiceMessage) => void) => () => void;
   onPanelCommand?: (listener: (message: PanelCommandMessage) => void) => () => void;
+  vision?: () => { revision: number; message: VisionMessage } | undefined;
+  onVisionUpdate?: (listener: (revision: number, message: VisionMessage) => void) => () => void;
+  onVisionCommand?: (listener: (message: VisionCommandMessage) => void) => () => void;
 }
 
 export async function streamEvents(socket: WebSocket, store: DeskStore, after: number, options: StreamOptions) {
@@ -32,12 +37,16 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   let modelUsageRevision = -1;
   let homeRevision = -1;
   let voiceRevision = -1;
+  let visionRevision = -1;
   let replaying = true;
   const buffered: StoredEvent[] = [];
   const bufferedPanelCommands: PanelCommandMessage[] = [];
+  const bufferedVisionCommands: VisionCommandMessage[] = [];
   let heartbeat: NodeJS.Timeout | undefined;
   let detachVoice: (() => void) | undefined;
   let detachPanelCommand: (() => void) | undefined;
+  let detachVision: (() => void) | undefined;
+  let detachVisionCommand: (() => void) | undefined;
 
   function stop() {
     store.events.off("event", receive);
@@ -45,6 +54,10 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     detachVoice = undefined;
     detachPanelCommand?.();
     detachPanelCommand = undefined;
+    detachVision?.();
+    detachVision = undefined;
+    detachVisionCommand?.();
+    detachVisionCommand = undefined;
     clearInterval(heartbeat);
   }
 
@@ -94,6 +107,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     if (home && home.revision !== homeRevision && send(home.message)) homeRevision = home.revision;
     const voice = options.voice?.();
     if (voice && voice.revision !== voiceRevision && send(voice.message)) voiceRevision = voice.revision;
+    const vision = options.vision?.();
+    if (vision && vision.revision !== visionRevision && send(vision.message)) visionRevision = vision.revision;
     send(options.health());
   }
 
@@ -111,6 +126,20 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     bufferedPanelCommands.push(message);
   }
 
+  function receiveVision(revision: number, message: VisionMessage) {
+    if (replaying || revision === visionRevision) return;
+    if (send(message)) visionRevision = revision;
+  }
+
+  function receiveVisionCommand(message: VisionCommandMessage) {
+    if (!replaying) {
+      send(message);
+      return;
+    }
+    if (bufferedVisionCommands.length >= 64) bufferedVisionCommands.shift();
+    bufferedVisionCommands.push(message);
+  }
+
   socket.on("error", () => {
     stop();
     socket.terminate();
@@ -119,6 +148,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   store.events.on("event", receive);
   detachVoice = options.onVoiceUpdate?.(receiveVoice);
   detachPanelCommand = options.onPanelCommand?.(receivePanelCommand);
+  detachVision = options.onVisionUpdate?.(receiveVision);
+  detachVisionCommand = options.onVisionCommand?.(receiveVisionCommand);
 
   try {
     const replayHead = store.highSequence();
@@ -151,6 +182,10 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
       if (!send(command)) return;
     }
     bufferedPanelCommands.length = 0;
+    for (const command of bufferedVisionCommands) {
+      if (!send(command)) return;
+    }
+    bufferedVisionCommands.length = 0;
     if (socket.readyState !== socket.OPEN) return;
     heartbeat = setInterval(() => {
       try {

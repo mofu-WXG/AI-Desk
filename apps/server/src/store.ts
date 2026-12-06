@@ -10,11 +10,12 @@ import {
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  HomeActionOutcome, RunIdentity, RunState, StoredEvent, VoiceMemoryCategory, VoiceMemoryRecord,
+  HomeActionOutcome, RunIdentity, RunState, StoredEvent, VisionActiveMode, VisionCalibrationBaseline,
+  VisionDailySummary, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
-import { isDigest, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVoiceTurn } from "./safe-data.js";
+import { isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, visionSettingsFromUnknown } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
 import { parseReminderFireAt } from "./voice-reminders.js";
@@ -110,6 +111,36 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS voice_reminders_fire_at ON voice_reminders (status, fire_at);
   CREATE INDEX IF NOT EXISTS voice_reminders_next_ring_at ON voice_reminders (status, next_ring_at);
+
+  CREATE TABLE IF NOT EXISTS vision_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    settings_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS vision_calibrations (
+    mode TEXT PRIMARY KEY CHECK (mode IN ('computer', 'homework')),
+    shoulder_angle_deg REAL NOT NULL,
+    head_tilt_deg REAL NOT NULL,
+    head_to_shoulder_ratio REAL NOT NULL,
+    scale_metric REAL NOT NULL,
+    forward_lean_offset REAL NOT NULL,
+    calibrated_at TEXT NOT NULL,
+    device_name TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS vision_daily_stats (
+    date TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('computer', 'homework')),
+    present_seconds INTEGER NOT NULL,
+    good_posture_seconds INTEGER NOT NULL,
+    posture_alert_count INTEGER NOT NULL,
+    sedentary_alert_count INTEGER NOT NULL,
+    break_count INTEGER NOT NULL,
+    gesture_trigger_count INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (date, mode)
+  );
 `;
 
 const eventColumns = `seq, event_key AS eventKey, run_key AS runKey, type, source, project_id AS projectId,
@@ -308,6 +339,7 @@ export class DeskStore {
   readonly #aliases = new Map<string, string>();
   #health: ComponentStatusDetail = { status: "unknown", lastOkAt: null };
   #writeFailed = false;
+  #suppressTerminalNotify?: () => boolean;
 
   constructor(path: string, options: StoreOptions = {}) {
     assertPrivateDatabase(path, options.sourceDatabasePath);
@@ -455,10 +487,19 @@ export class DeskStore {
         } else if (previous?.state === "running" && run.state === "pending") {
           continue;
         }
-        const notifiable = task.shouldNotify && (
+        const terminalNotify = task.shouldNotify && (
           (task.type === "task.completed" && run.state === "completed") ||
           (task.type === "task.failed" && run.state === "failed")
         );
+        let suppressNotify = false;
+        if (terminalNotify && this.#suppressTerminalNotify) {
+          try {
+            suppressNotify = this.#suppressTerminalNotify() === true;
+          } catch {
+            suppressNotify = false;
+          }
+        }
+        const notifiable = terminalNotify && !suppressNotify;
         const delayed = Boolean(notifiable && delayedBefore && run.sourceTime < delayedBefore);
         const event = insertEvent({
           ...run, eventKey: task.eventKey, runKey: runKey(run), type: task.type, schemaVersion, delayed,
@@ -538,6 +579,10 @@ export class DeskStore {
     } catch {
       return;
     }
+    if (payload && typeof payload === "object" && "kind" in payload && payload.kind === "vision_homework_report"
+      && "text" in payload && typeof payload.text === "string" && isSafeHomeworkReport(payload.text)) {
+      return payload.text;
+    }
     if (!payload || typeof payload !== "object" || !("runId" in payload) || payload.runId !== row.runId
       || !isDigest(row.projectId) || !isDigest(row.runId) || !("summary" in payload)) return;
 
@@ -601,6 +646,178 @@ export class DeskStore {
     }));
     if (event) this.events.emit("event", event);
     return event;
+  }
+
+  setTerminalNotificationSuppressor(suppress: () => boolean): void {
+    this.#suppressTerminalNotify = suppress;
+  }
+
+  readVisionSettings(): unknown {
+    return this.#access(() => {
+      const row = this.#db.prepare<[], { settingsJson: string }>(`
+        SELECT settings_json AS settingsJson FROM vision_settings WHERE id = 1
+      `).get();
+      if (!row) return null;
+      try {
+        return JSON.parse(row.settingsJson) as unknown;
+      } catch {
+        return null;
+      }
+    });
+  }
+
+  writeVisionSettings(settings: VisionSettings): void {
+    const valid = visionSettingsFromUnknown(settings);
+    if (!valid) throw new TypeError("invalid_vision_settings");
+    const json = JSON.stringify(valid);
+    if (json.length > 4_096 || /data:|\/Users\/|file:/i.test(json)) throw new TypeError("invalid_vision_settings");
+    this.#write(() => {
+      this.#db.prepare(`
+        INSERT INTO vision_settings (id, settings_json, updated_at) VALUES (1, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at
+      `).run(json, new Date(this.#now()).toISOString());
+    });
+  }
+
+  readVisionCalibrations(): VisionCalibrationBaseline[] {
+    return this.#access(() => this.#db.prepare<[], VisionCalibrationBaseline>(`
+      SELECT mode, shoulder_angle_deg AS shoulderAngleDeg, head_tilt_deg AS headTiltDeg,
+        head_to_shoulder_ratio AS headToShoulderRatio, scale_metric AS scaleMetric,
+        forward_lean_offset AS forwardLeanOffset, calibrated_at AS calibratedAt, device_name AS deviceName
+      FROM vision_calibrations
+    `).all());
+  }
+
+  writeVisionCalibration(baseline: VisionCalibrationBaseline): void {
+    const deviceName = baseline.deviceName;
+    if ((baseline.mode !== "computer" && baseline.mode !== "homework")
+      || !Number.isFinite(baseline.shoulderAngleDeg) || !Number.isFinite(baseline.headTiltDeg)
+      || !Number.isFinite(baseline.headToShoulderRatio) || !Number.isFinite(baseline.scaleMetric)
+      || !Number.isFinite(baseline.forwardLeanOffset) || !isTimestamp(baseline.calibratedAt)
+      || (deviceName !== null && (typeof deviceName !== "string" || deviceName.length > 64
+        || /data:|\/Users\/|file:|https?:/i.test(deviceName)))) {
+      throw new TypeError("invalid_vision_calibration");
+    }
+    this.#write(() => {
+      this.#db.prepare(`
+        INSERT INTO vision_calibrations (mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
+          scale_metric, forward_lean_offset, calibrated_at, device_name)
+        VALUES (@mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
+          @forwardLeanOffset, @calibratedAt, @deviceName)
+        ON CONFLICT (mode) DO UPDATE SET
+          shoulder_angle_deg = excluded.shoulder_angle_deg,
+          head_tilt_deg = excluded.head_tilt_deg,
+          head_to_shoulder_ratio = excluded.head_to_shoulder_ratio,
+          scale_metric = excluded.scale_metric,
+          forward_lean_offset = excluded.forward_lean_offset,
+          calibrated_at = excluded.calibrated_at,
+          device_name = excluded.device_name
+      `).run({ ...baseline, deviceName });
+    });
+  }
+
+  readVisionDailyStats(date: string): VisionDailySummary[] {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return [];
+    return this.#access(() => this.#db.prepare<[string], VisionDailySummary>(`
+      SELECT date, mode, present_seconds AS presentSeconds, good_posture_seconds AS goodPostureSeconds,
+        posture_alert_count AS postureAlertCount, sedentary_alert_count AS sedentaryAlertCount,
+        break_count AS breakCount, gesture_trigger_count AS gestureTriggerCount, updated_at AS updatedAt
+      FROM vision_daily_stats WHERE date = ?
+    `).all(date));
+  }
+
+  applyVisionDailyStats(
+    date: string,
+    mode: VisionActiveMode,
+    delta: Partial<Pick<VisionDailySummary, "presentSeconds" | "goodPostureSeconds" | "postureAlertCount" | "sedentaryAlertCount" | "breakCount" | "gestureTriggerCount">>,
+    updatedAt: string,
+    cutoffDate: string,
+  ): VisionDailySummary {
+    const presentSeconds = delta.presentSeconds ?? 0;
+    const goodPostureSeconds = delta.goodPostureSeconds ?? 0;
+    const postureAlertCount = delta.postureAlertCount ?? 0;
+    const sedentaryAlertCount = delta.sedentaryAlertCount ?? 0;
+    const breakCount = delta.breakCount ?? 0;
+    const gestureTriggerCount = delta.gestureTriggerCount ?? 0;
+    const numbers = [
+      presentSeconds, goodPostureSeconds, postureAlertCount, sedentaryAlertCount, breakCount, gestureTriggerCount,
+    ];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || (mode !== "computer" && mode !== "homework")
+      || !isTimestamp(updatedAt) || !/^\d{4}-\d{2}-\d{2}$/.test(cutoffDate)
+      || numbers.some((value) => !Number.isSafeInteger(value) || value < 0 || value > 86_400)) {
+      throw new TypeError("invalid_vision_stats");
+    }
+    return this.#write(() => {
+      this.#db.prepare(`
+        INSERT INTO vision_daily_stats (date, mode, present_seconds, good_posture_seconds, posture_alert_count,
+          sedentary_alert_count, break_count, gesture_trigger_count, updated_at)
+        VALUES (@date, @mode, @presentSeconds, @goodPostureSeconds, @postureAlertCount,
+          @sedentaryAlertCount, @breakCount, @gestureTriggerCount, @updatedAt)
+        ON CONFLICT (date, mode) DO UPDATE SET
+          present_seconds = MIN(86400, present_seconds + excluded.present_seconds),
+          good_posture_seconds = MIN(86400, good_posture_seconds + excluded.good_posture_seconds),
+          posture_alert_count = posture_alert_count + excluded.posture_alert_count,
+          sedentary_alert_count = sedentary_alert_count + excluded.sedentary_alert_count,
+          break_count = break_count + excluded.break_count,
+          gesture_trigger_count = gesture_trigger_count + excluded.gesture_trigger_count,
+          updated_at = excluded.updated_at
+      `).run({
+        date, mode, updatedAt, presentSeconds, goodPostureSeconds, postureAlertCount,
+        sedentaryAlertCount, breakCount, gestureTriggerCount,
+      });
+      this.#db.prepare(`
+        UPDATE vision_daily_stats SET good_posture_seconds = MIN(good_posture_seconds, present_seconds)
+        WHERE date = ? AND mode = ? AND good_posture_seconds > present_seconds
+      `).run(date, mode);
+      this.#pruneVisionDaily(cutoffDate);
+      const row = this.#db.prepare<[string, VisionActiveMode], VisionDailySummary>(`
+        SELECT date, mode, present_seconds AS presentSeconds, good_posture_seconds AS goodPostureSeconds,
+          posture_alert_count AS postureAlertCount, sedentary_alert_count AS sedentaryAlertCount,
+          break_count AS breakCount, gesture_trigger_count AS gestureTriggerCount, updated_at AS updatedAt
+        FROM vision_daily_stats WHERE date = ? AND mode = ?
+      `).get(date, mode);
+      if (!row) throw new TypeError("invalid_vision_stats");
+      return row;
+    });
+  }
+
+  pruneVisionDailyStats(cutoffDate: string): number {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cutoffDate)) return 0;
+    return this.#write(() => this.#pruneVisionDaily(cutoffDate));
+  }
+
+  recordVisionEvent(summary: string): StoredEvent | undefined {
+    const safe = safeVisionSummary(summary);
+    if (!safe) return;
+    const nowIso = new Date(this.#now()).toISOString();
+    const event = this.#write(() => this.#insertVisionEvent(safe, nowIso));
+    if (event) this.events.emit("event", event);
+    return event;
+  }
+
+  enqueueVisionHomeworkReport(text: string): boolean {
+    if (!isSafeHomeworkReport(text)) return false;
+    const saved = this.#write(() => {
+      const nowIso = new Date(this.#now()).toISOString();
+      const event = this.#insertVisionEvent("已排队写作业脱敏日报", nowIso);
+      if (!event) return;
+      const queued = this.#db.prepare(`
+        INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state,
+          state, next_try_at, payload_json)
+        VALUES (@eventKey, 'feishu', 'desk-vision', @projectId, @runId, 1, 'completed',
+          'pending', @updatedAt, @payloadJson)
+      `).run({
+        eventKey: event.eventKey,
+        projectId: opaqueId("project", "desk-vision"),
+        runId: opaqueId("run", event.eventKey),
+        updatedAt: nowIso,
+        payloadJson: JSON.stringify({ kind: "vision_homework_report", text }),
+      }).changes > 0;
+      return { event, queued };
+    });
+    if (saved?.event) this.events.emit("event", saved.event);
+    if (saved?.queued) this.outbox.emit("pending");
+    return saved?.queued === true;
   }
 
   readDesk() {
@@ -1134,6 +1351,27 @@ export class DeskStore {
         }
       }
     }).immediate();
+  }
+
+  #pruneVisionDaily(cutoffDate: string): number {
+    return this.#db.prepare("DELETE FROM vision_daily_stats WHERE date < ?").run(cutoffDate).changes;
+  }
+
+  #insertVisionEvent(summary: string, at: string): StoredEvent | undefined {
+    return this.#eventInsert()({
+      schemaVersion,
+      eventKey: opaqueId("event", randomUUID()),
+      type: "vision.event",
+      source: "desk-vision",
+      runKey: null,
+      projectId: null,
+      runId: null,
+      attempt: null,
+      state: null,
+      sourceTime: at,
+      observedAt: at,
+      summary,
+    });
   }
 
   #eventInsert(): (event: EventInput) => StoredEvent | undefined {
