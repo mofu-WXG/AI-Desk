@@ -142,6 +142,45 @@ expect(DisplaySleepPolicy.shouldHoldAssertion(enabled: true, windowVisible: true
 expect(!DisplaySleepPolicy.shouldHoldAssertion(enabled: false, windowVisible: true, hasConnectedDisplay: true), "releases assertion when user disables prevent display sleep")
 expect(!DisplaySleepPolicy.shouldHoldAssertion(enabled: true, windowVisible: false, hasConnectedDisplay: true), "releases assertion when desk window is hidden or minimized")
 expect(!DisplaySleepPolicy.shouldHoldAssertion(enabled: true, windowVisible: true, hasConnectedDisplay: false), "releases assertion when no display is connected")
+expect(DisplaySleepPolicy.menuTitle(enabled: true, eligible: true, active: true) == "防止显示器休眠", "normal title when assertion is active")
+expect(DisplaySleepPolicy.menuTitle(enabled: true, eligible: true, active: false) == "防止显示器休眠（未生效）", "surfaces unavailable state when eligible assertion failed to create")
+expect(DisplaySleepPolicy.menuTitle(enabled: true, eligible: false, active: false) == "防止显示器休眠", "normal title when hidden or no display")
+
+var sleepState = DisplaySleepAssertionState()
+var nextAssertionID: UInt32 = 100
+var createdIDs: [UInt32] = []
+var releasedIDs: [UInt32] = []
+let makeAssertion: () -> UInt32? = {
+    nextAssertionID += 1
+    createdIDs.append(nextAssertionID)
+    return nextAssertionID
+}
+sleepState.sync(shouldHold: true, refresh: false, create: makeAssertion, release: { _ in .released })
+expect(sleepState.assertionID == 101 && createdIDs == [101], "initial sync acquires assertion 101")
+// First wake refresh hits a transient IPC failure during release: must keep 101 and NOT create an orphan!
+sleepState.sync(shouldHold: true, refresh: true, create: makeAssertion, release: { id in
+    releasedIDs.append(id)
+    return .transientFailure
+})
+expect(sleepState.assertionID == 101 && createdIDs == [101] && releasedIDs == [101], "transient release error retains original assertion without creating orphan")
+// Second wake refresh succeeds in releasing 101 and creates replacement 102
+sleepState.sync(shouldHold: true, refresh: true, create: makeAssertion, release: { id in
+    releasedIDs.append(id)
+    return .released
+})
+expect(sleepState.assertionID == 102 && createdIDs == [101, 102] && releasedIDs == [101, 101], "subsequent wake releases retained assertion and creates replacement")
+// Confirmed absence (.notFound) also allows replacement without leaking
+sleepState.sync(shouldHold: true, refresh: true, create: makeAssertion, release: { id in
+    releasedIDs.append(id)
+    return .notFound
+})
+expect(sleepState.assertionID == 103 && createdIDs == [101, 102, 103], "confirmed absence allows creating replacement assertion")
+// Disabling releases the active assertion cleanly
+sleepState.sync(shouldHold: false, refresh: false, create: makeAssertion, release: { id in
+    releasedIDs.append(id)
+    return .released
+})
+expect(sleepState.assertionID == nil && !sleepState.isActive, "disabling releases active assertion")
 
 print("ShellLogic: \(checks) checks passed")
 

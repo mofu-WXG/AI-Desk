@@ -211,6 +211,12 @@ struct ReconnectBackoff {
     }
 }
 
+enum DisplaySleepReleaseResult: Equatable, Sendable {
+    case released
+    case notFound
+    case transientFailure
+}
+
 enum DisplaySleepPolicy {
     static let defaultsKey = "aiDesk.preventDisplaySleep"
 
@@ -225,5 +231,50 @@ enum DisplaySleepPolicy {
 
     static func shouldHoldAssertion(enabled: Bool, windowVisible: Bool, hasConnectedDisplay: Bool) -> Bool {
         enabled && windowVisible && hasConnectedDisplay
+    }
+
+    static func menuTitle(enabled: Bool, eligible: Bool, active: Bool) -> String {
+        if enabled && eligible && !active {
+            return "防止显示器休眠（未生效）"
+        }
+        return "防止显示器休眠"
+    }
+}
+
+struct DisplaySleepAssertionState {
+    private(set) var assertionID: UInt32?
+    var isActive: Bool { assertionID != nil }
+
+    mutating func sync(
+        shouldHold: Bool,
+        refresh: Bool,
+        create: () -> UInt32?,
+        release: (UInt32) -> DisplaySleepReleaseResult
+    ) {
+        if !shouldHold {
+            releaseIfNeeded(release: release)
+            return
+        }
+        if refresh {
+            // Never discard a live assertion ID on a transient IPC failure; wait until
+            // powerd confirms release or absence before creating a replacement.
+            if !releaseIfNeeded(release: release) {
+                return
+            }
+        }
+        guard assertionID == nil else { return }
+        assertionID = create()
+    }
+
+    @discardableResult
+    mutating func releaseIfNeeded(release: (UInt32) -> DisplaySleepReleaseResult) -> Bool {
+        guard let current = assertionID else { return true }
+        switch release(current) {
+        case .released, .notFound:
+            assertionID = nil
+            return true
+        case .transientFailure:
+            return false
+        }
     }
 }

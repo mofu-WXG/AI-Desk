@@ -83,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var isFullScreen = false
     private var wantsWindowVisible = true
     private var preventDisplaySleepEnabled = DisplaySleepPolicy.loadPreference()
-    private var sleepAssertion: IOPMAssertionID?
+    private var displaySleepAssertion = DisplaySleepAssertionState()
 
     init(configuration: ShellConfiguration) {
         self.configuration = configuration
@@ -443,9 +443,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusMenu else { return }
+        syncDisplaySleepAssertion(refresh: false)
+        let eligibleForSleepGuard = wantsWindowVisible && !window.isMiniaturized && selectedDisplayID != nil
         visibilityItem.state = window.isVisible && !window.isMiniaturized ? .on : .off
         fullScreenItem.state = isFullScreen ? .on : .off
         fullScreenItem.isEnabled = selectedDisplayID != nil
+        preventSleepItem.title = DisplaySleepPolicy.menuTitle(
+            enabled: preventDisplaySleepEnabled,
+            eligible: eligibleForSleepGuard,
+            active: displaySleepAssertion.isActive
+        )
         preventSleepItem.state = preventDisplaySleepEnabled ? .on : .off
         refreshDisplayMenu()
         refreshVoiceMenu()
@@ -698,32 +705,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             windowVisible: windowActive,
             hasConnectedDisplay: selectedDisplayID != nil
         )
-        if !shouldHold {
-            releaseDisplaySleepAssertion()
-            return
-        }
-        if refresh {
-            releaseDisplaySleepAssertion(forceClear: true)
-        }
-        guard sleepAssertion == nil else { return }
-        var assertion: IOPMAssertionID = 0
-        let result = IOPMAssertionCreateWithName(
-            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-            IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            "AI Desk 副屏" as CFString,
-            &assertion
+        displaySleepAssertion.sync(
+            shouldHold: shouldHold,
+            refresh: refresh,
+            create: {
+                var assertion: IOPMAssertionID = 0
+                let result = IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                    "AI Desk 副屏" as CFString,
+                    &assertion
+                )
+                return result == kIOReturnSuccess ? assertion : nil
+            },
+            release: { Self.releaseIOPMAssertion($0) }
         )
-        if result == kIOReturnSuccess {
-            sleepAssertion = assertion
-        }
     }
 
-    private func releaseDisplaySleepAssertion(forceClear: Bool = false) {
-        guard let sleepAssertion else { return }
-        let released = IOPMAssertionRelease(sleepAssertion) == kIOReturnSuccess
-        if released || forceClear {
-            self.sleepAssertion = nil
+    private func releaseDisplaySleepAssertion() {
+        displaySleepAssertion.releaseIfNeeded(release: { Self.releaseIOPMAssertion($0) })
+    }
+
+    private static func releaseIOPMAssertion(_ assertion: IOPMAssertionID) -> DisplaySleepReleaseResult {
+        let result = IOPMAssertionRelease(assertion)
+        if result == kIOReturnSuccess {
+            return .released
         }
+        if result == kIOReturnNotFound || result == kIOReturnBadArgument || result == kIOReturnInvalid {
+            return .notFound
+        }
+        return .transientFailure
     }
 
     @objc private func quit() {
