@@ -252,7 +252,7 @@ test("voice summary permits only validated reminder fields and strips unsafe lab
   }
 });
 
-test("DeepSeek gets the sixteen-tool whitelist, live Beijing time and all four reminder tools", async (t) => {
+test("DeepSeek gets the twenty-tool whitelist, live Beijing time and all four reminder tools", async (t) => {
   const fixture = setup(t);
   let now = baseTime;
   const seed = openStore(fixture);
@@ -279,8 +279,8 @@ test("DeepSeek gets the sixteen-tool whitelist, live Beijing time and all four r
   const names = ["set_reminder", "list_reminders", "cancel_reminder", "ack_reminder"];
   deepEqual(response.turn.toolCalls.map(({ name, ok }) => [name, ok]), names.map((name) => [name, true]));
   const offered = new Set(requests[0].tools.map(({ function: tool }) => tool.name));
-  equal(offered.size, 16);
-  equal(requests[0].tools.length, 16);
+  equal(offered.size, 20);
+  equal(requests[0].tools.length, 20);
   for (const name of names) ok(offered.has(name));
   match(requests[0].messages[0].content, /Asia\/Shanghai.*2026年12月3日.*星期四.*12:05:06 \+08:00/);
 

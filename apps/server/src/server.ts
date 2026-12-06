@@ -15,7 +15,7 @@ import type {
   HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
   SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
   VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
-  VoiceTtsVoiceId, VoiceTurnResponse,
+  VisionActionResponse, VisionSnapshot, VoiceTtsVoiceId, VoiceTurnResponse,
 } from "@ai-desk/shared";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
@@ -36,6 +36,7 @@ import { DeskStore } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
 import { avatarRequestLimit, parseVoiceAvatar } from "./voice-avatar.js";
 import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bridge.js";
+import { VisionEngine } from "./vision-engine.js";
 import { VoiceEngine } from "./voice-engine.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
@@ -253,6 +254,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let voiceTtsWindowStart = -Infinity;
   let voiceTtsCount = 0;
   let reminderTimer: ReturnType<typeof setInterval> | undefined;
+  let visionTimer: ReturnType<typeof setInterval> | undefined;
   let voice: VoiceSnapshot = emptyVoiceSnapshot;
   let voiceRevision = 0;
   let detachVoice: (() => void) | undefined;
@@ -293,6 +295,26 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     }
     return { result };
   }
+
+  const visionEngine = new VisionEngine(store, {
+    now,
+    dispatchHomeworkReport: (text) => notifier.dispatchHomeworkReport(text),
+  });
+  store.setTerminalNotificationSuppressor(() => visionEngine.shouldSuppressWorkFeishuNotification());
+  let vision: VisionSnapshot = visionEngine.snapshot();
+  let visionRevision = 0;
+  const visionBus = new EventEmitter<{
+    vision: [number, Extract<StreamServerMessage, { kind: "vision" }>];
+    vision_command: [Extract<StreamServerMessage, { kind: "vision_command" }>];
+  }>().setMaxListeners(0);
+  visionEngine.onUpdate((snapshot) => {
+    vision = snapshot;
+    visionRevision += 1;
+    visionBus.emit("vision", visionRevision, { kind: "vision", vision });
+  });
+  visionEngine.onCommand((command) => {
+    visionBus.emit("vision_command", { kind: "vision_command", command });
+  });
 
   const voiceEngine = new VoiceEngine({
     credentialProvider: options.voiceLlmCredentialProvider
@@ -353,6 +375,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         void ttsService?.ensureWakeCache(saved).catch(() => {});
         return saved;
       },
+      vision: {
+        setMode: (body) => visionEngine.setMode(body),
+        calibrate: (body) => visionEngine.calibrate(body),
+        pause: (body) => visionEngine.pause(body),
+        resume: () => visionEngine.resume(),
+        snapshot: () => visionEngine.snapshot(),
+      },
     },
   });
   const app = Fastify({
@@ -381,8 +410,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         : { status: home.status, lastOkAt: home.lastOkAt, ...(home.reason && { reason: home.reason }) },
       ...(sourceAppProvider ? { sourceApp: safeSourceAppStatus(sourceAppProvider.getStatus()) } : {}),
       ...(voiceHealthEnabled ? { voice: safeVoiceHealth(voiceEngine.getHealth()) } : {}),
+      vision: visionEngine.healthDetail(),
     };
-    // Home connectivity is independent of the core development observation service.
+    // Home connectivity and desk vision stay outside the core development observation service.
     health.overall = worstHealth(
       health.server.status, health.storage.status, health.watcher.status,
       notifierHealth.status === "unknown" ? "healthy" : notifierHealth.status,
@@ -390,9 +420,43 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     return { health, freshness };
   }
 
+  function currentVision(): VisionSnapshot {
+    try {
+      visionEngine.tick();
+    } catch {
+      // A storage failure stays on the vision path and must not blank the desk.
+    }
+    return visionEngine.snapshot();
+  }
+
   function statusMessage(): Extract<StreamServerMessage, { kind: "health" }> {
     const checkedAt = now();
+    currentVision();
     return { kind: "health", ...getHealth(checkedAt), checkedAt: new Date(checkedAt).toISOString() };
+  }
+
+  function visionHttpStatus(reason: string | undefined): number {
+    if (reason === "mode_mismatch" || reason === "vision_off") return 409;
+    if (reason === "storage_unavailable") return 503;
+    return 400;
+  }
+
+  function sendVisionAction(reply: FastifyReply, result: VisionActionResponse): FastifyReply {
+    return reply.code(result.ok ? 200 : visionHttpStatus(result.reason)).send(result);
+  }
+
+  function runVisionAction(reply: FastifyReply, action: () => VisionActionResponse): FastifyReply {
+    try {
+      return sendVisionAction(reply, action());
+    } catch {
+      const failed: VisionActionResponse = {
+        ok: false,
+        reason: "storage_unavailable",
+        snapshot: visionEngine.snapshot(),
+        message: "视觉感知存储暂时不可用",
+      };
+      return reply.code(503).send(failed);
+    }
   }
 
   function writeAccess(request: FastifyRequest, allowMissingOrigin = false): 403 | 401 | undefined {
@@ -444,6 +508,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const guardVoiceReminderWrite = rateLimitedVoiceWrite(voiceWriteAccess);
   const guardVoicePresentationWrite = rateLimitedVoiceWrite(writeAccess);
   const guardConsoleSettingsWrite = rateLimitedVoiceWrite(writeAccess);
+  const guardVisionWrite = rateLimitedVoiceWrite(voiceWriteAccess);
 
   function updateVoice(snapshot: VoiceSnapshot, force = false) {
     let safe = emptyVoiceSnapshot;
@@ -543,6 +608,14 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     tickReminders();
     reminderTimer = setInterval(tickReminders, options.reminderTickMs ?? 1_000);
     reminderTimer.unref();
+    visionTimer = setInterval(() => {
+      try {
+        visionEngine.tick();
+      } catch {
+        // Vision timer failures must not stop reminder delivery.
+      }
+    }, 1_000);
+    visionTimer.unref();
     await voiceEngine.refreshCredentials();
     updateVoice(voiceEngine.getSnapshot());
     if (ttsService) {
@@ -558,6 +631,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
   app.addHook("onClose", async () => {
     clearInterval(reminderTimer);
+    clearInterval(visionTimer);
     try {
       const stopped = await Promise.allSettled([
         collector.stop(),
@@ -639,13 +713,14 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.get("/api/v1/desk", (): DeskSnapshotResponse => {
       const checkedAt = now();
+      const visionSnapshot = currentVision();
       try {
         const { seq, runs, latestEvent, outbox } = store.readDesk();
         lastKnownSeq = seq;
         const { health, freshness } = getHealth(checkedAt, outbox);
         return {
           schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, modelUsage,
-          home, voice, health, freshness,
+          home, voice, vision: visionSnapshot, health, freshness,
           ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
         };
       } catch {
@@ -663,6 +738,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           modelUsage,
           home,
           voice,
+          vision: visionSnapshot,
           health,
           freshness,
         };
@@ -742,6 +818,37 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         .send(avatar.data);
     });
 
+    routes.get("/api/v1/vision", (): VisionSnapshot => currentVision());
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/state", {
+      onRequest: async (request, reply) => {
+        const denied = voiceWriteAccess(request);
+        if (denied) {
+          return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+        }
+      },
+    }, (request, reply) => runVisionAction(reply, () => visionEngine.ingestState(request.body)));
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/mode", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.setMode(request.body))
+    ));
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/calibrate", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.calibrate(request.body))
+    ));
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/pause", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.pause(request.body))
+    ));
+
+    routes.post("/api/v1/vision/resume", { onRequest: guardVisionWrite }, (_request, reply) => (
+      runVisionAction(reply, () => visionEngine.resume())
+    ));
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.updateSettings(request.body))
+    ));
+
     routes.get("/api/v1/health", (): HealthResponse => {
       const { health, checkedAt } = statusMessage();
       return { schemaVersion, status: health.overall, checkedAt, components: health };
@@ -775,6 +882,15 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         onPanelCommand: (listener) => {
           voiceBus.on("panel_command", listener);
           return () => voiceBus.off("panel_command", listener);
+        },
+        vision: () => ({ revision: visionRevision, message: { kind: "vision", vision } }),
+        onVisionUpdate: (listener) => {
+          visionBus.on("vision", listener);
+          return () => visionBus.off("vision", listener);
+        },
+        onVisionCommand: (listener) => {
+          visionBus.on("vision_command", listener);
+          return () => visionBus.off("vision_command", listener);
         },
       });
     });
@@ -1057,6 +1173,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         speechText: result.speechText,
         ...(result.roleVoice ? { roleVoice: result.roleVoice } : {}),
         ...(safeCommand ? { panelCommand: safeCommand } : {}),
+        ...(result.visionCommand ? { visionCommand: result.visionCommand } : {}),
       };
       return reply.code(200).send(response);
     });
