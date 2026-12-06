@@ -231,8 +231,10 @@ function GestureSignManager({
   const trimmedPhrase = phrase.trim();
   const nameTooLong = [...trimmedName].length > SIGN_NAME_MAX;
   const phraseTooLong = [...trimmedPhrase].length > SIGN_PHRASE_MAX;
+  const captureBlocked =
+    !vision || vision.mode === "off" || vision.runtimeState === "paused" || vision.runtimeState === "occluded" || vision.runtimeState === "permission_denied" || vision.runtimeState === "device_missing" || vision.runtimeState === "error";
   const recordDisabled =
-    disabled || !vision || atLimit || remaining !== null || !trimmedName || !trimmedPhrase || nameTooLong || phraseTooLong;
+    disabled || captureBlocked || atLimit || remaining !== null || !trimmedName || !trimmedPhrase || nameTooLong || phraseTooLong;
 
   return (
     <section aria-label="本地静默手势与自定义手语短语" className="min-w-0 space-y-3 rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-3">
@@ -316,20 +318,18 @@ function GestureSignManager({
         }}
       >
         <label className="flex min-w-0 flex-col gap-1 text-xs text-[#415246]">
-          <span>名称</span>
+          <span>名称（{[...trimmedName].length}/{SIGN_NAME_MAX}）</span>
           <input
             value={name}
-            maxLength={SIGN_NAME_MAX}
             disabled={disabled || !vision || remaining !== null}
             onChange={(event) => setName(event.target.value)}
             className={SIGN_NAME_FIELD}
           />
         </label>
         <label className="flex min-w-0 flex-col gap-1 text-xs text-[#415246]">
-          <span>短语</span>
+          <span>短语（{[...trimmedPhrase].length}/{SIGN_PHRASE_MAX}）</span>
           <input
             value={phrase}
-            maxLength={SIGN_PHRASE_MAX}
             disabled={disabled || !vision || remaining !== null}
             onChange={(event) => setPhrase(event.target.value)}
             className={SIGN_PHRASE_FIELD}

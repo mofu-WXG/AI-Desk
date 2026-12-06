@@ -541,7 +541,7 @@ test("vision snapshots and record_sign commands accept gesture fields and reject
     phrase: "休息一下",
     confidence: 1,
   });
-  const recording = makeRecording();
+  const recording = makeRecording({ recordingId: "rec-1" });
   const vision = makeVision({ lastGesture: gesture, customSigns: [sign], signRecording: recording });
   assert.equal(isVisionSnapshot(vision), true);
   const parsed = parseStreamMessage(JSON.stringify({ kind: "vision", vision }));
@@ -571,6 +571,7 @@ test("vision snapshots and record_sign commands accept gesture fields and reject
     makeVision({ lastGesture: { ...makeGesture(), kind: "wave" } }),
     makeVision({ lastGesture: { ...makeGesture(), kind: "open_palm", action: "ack_alert" } }),
     makeVision({ lastGesture: { ...makeGesture(), kind: "custom_sign", action: "stop_alarm_or_speech" } }),
+    makeVision({ lastGesture: { ...makeGesture(), kind: "custom_sign", action: "show_desk_banner" } }),
     makeVision({ lastGesture: { ...makeGesture(), confidence: 1.2 } }),
     makeVision({ lastGesture: { ...makeGesture(), confidence: -0.01 } }),
     makeVision({ lastGesture: { ...makeGesture(), phrase: "" } }),
@@ -703,6 +704,32 @@ test("expired gesture toasts do not resurrect across expiry, reconnect, or repla
     Date.parse("2026-12-01T10:15:00.000Z"),
   );
   assert.equal(state.snapshot.vision?.lastGesture, null);
+
+  // Refreshed-expiry replay arriving AFTER original deadline but BEFORE timer callback must expire immediately
+  const live = makeGesture({
+    id: "gesture-deadline-pin",
+    triggeredAt: "2026-12-01T10:20:00.000Z",
+    expiresAt: "2026-12-01T10:20:04.000Z",
+  });
+  state = applyStreamMessage(
+    state,
+    { kind: "vision", vision: makeVision({ lastGesture: live, lastUpdatedAt: "2026-12-01T10:20:00.000Z" }) },
+    Date.parse("2026-12-01T10:20:00.000Z"),
+  );
+  assert.equal(state.snapshot.vision?.lastGesture?.id, "gesture-deadline-pin");
+  state = applyStreamMessage(
+    state,
+    {
+      kind: "vision",
+      vision: makeVision({
+        lastGesture: { ...live, expiresAt: "2026-12-01T10:25:00.000Z" },
+        lastUpdatedAt: "2026-12-01T10:20:05.000Z",
+      }),
+    },
+    Date.parse("2026-12-01T10:20:05.000Z"),
+  );
+  assert.equal(state.snapshot.vision?.lastGesture, null);
+  assert.ok(state.expiredVisionGestureIds.includes("gesture-deadline-pin"));
 });
 
 test("gesture and sign-recording labels stay in Chinese and the recording countdown freezes when disconnected", () => {
@@ -718,7 +745,7 @@ test("gesture and sign-recording labels stay in Chinese and the recording countd
   assert.equal(visionGestureActionLabel("speak_phrase"), "语音播报");
   assert.equal(visionGestureActionLabel("show_desk_banner"), "副屏大字提示");
 
-  const recording = makeRecording();
+  const recording = makeRecording({ recordingId: "rec-1" });
   assert.equal(visionSignRecordingRemainingSec(recording, Date.parse(T1) + 1_100, true), 1);
   assert.equal(visionSignRecordingRemainingSec(recording, Date.parse(T1) + 1_100, false), 2);
   assert.equal(visionSignRecordingRemainingSec({ ...recording, active: false }, Date.parse(T1), true), null);

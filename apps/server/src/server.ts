@@ -452,7 +452,15 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   }
 
   function visionHttpStatus(reason: string | undefined): number {
-    if (reason === "mode_mismatch" || reason === "vision_off" || reason === "vision_sign_limit") return 409;
+    if (
+      reason === "mode_mismatch"
+      || reason === "vision_off"
+      || reason === "vision_paused"
+      || reason === "vision_unavailable"
+      || reason === "vision_sign_limit"
+    ) {
+      return 409;
+    }
     if (reason === "vision_sign_not_found") return 404;
     if (reason === "storage_unavailable") return 503;
     return 400;

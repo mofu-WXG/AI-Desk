@@ -578,6 +578,7 @@ export interface VisionGestureEvent {
 }
 
 export interface VisionSignRecordingProgress {
+  recordingId?: string;
   active: boolean;
   name: string;
   phrase: string;
@@ -743,6 +744,7 @@ export interface VisionStateReportRequest {
   reportSeq?: number;
   captureEpoch?: number;
   calibrationId?: string;
+  recordingId?: string;
   mode: VisionMode;
   runtimeState: VisionRuntimeState;
   permission: VisionPermissionState;

@@ -488,7 +488,7 @@ export function safeVisionSummary(value: unknown): string | undefined {
   return cleaned;
 }
 
-const signTextPattern = /^[\p{L}\p{N}\p{Extended_Pictographic}][\p{L}\p{N}\p{Extended_Pictographic} ，。！？、,.!?·\-—'’“”"（）()]*$/u;
+const signTextPattern = /^(?:[\p{L}\p{N}]|\p{Extended_Pictographic}\uFE0F?)(?:[\p{L}\p{N} ，。！？、,.!?·\-—'’“”"（）()]|\p{Extended_Pictographic}\uFE0F?)*$/u;
 const visionSignSecrets = /data:|image\/|file:|https?:|\\\\|\/Users\/|bearer|webhook|\bsk-|\btoken\b|\bpassword\b|\bsecret\b|密钥|密码|令牌/i;
 const builtinGestureAction = {
   open_palm: "stop_alarm_or_speech",
@@ -598,15 +598,30 @@ export function sanitizeVisionCustomSignRecord(value: unknown): VisionCustomSign
 }
 
 export function sanitizeVisionSignRecording(value: unknown): VisionSignRecordingProgress | undefined {
-  const row = strictRecord(value, ["active", "name", "phrase", "action", "remainingSec", "totalSec", "startedAt"]);
+  const row = strictRecord(value, ["recordingId", "active", "name", "phrase", "action", "remainingSec", "totalSec", "startedAt"]);
   if (!row || typeof row.active !== "boolean" || row.totalSec !== 2) return;
   if (typeof row.remainingSec !== "number" || !Number.isInteger(row.remainingSec) || row.remainingSec < 0 || row.remainingSec > 2) return;
+  const recordingId = row.recordingId === undefined
+    ? undefined
+    : typeof row.recordingId === "string" && /^[A-Za-z0-9._:-]{1,80}$/.test(row.recordingId)
+      ? row.recordingId
+      : null;
+  if (recordingId === null) return;
   const name = visionSignText(row.name, 24);
   const phrase = visionSignText(row.phrase, 80);
   const action = visionSignAction(row.action);
   const startedAt = typeof row.startedAt === "string" ? normalizeVisionTimestamp(row.startedAt) : undefined;
   if (!name || !phrase || !action || !startedAt) return;
-  return { active: row.active, name, phrase, action, remainingSec: row.remainingSec, totalSec: 2, startedAt };
+  return {
+    ...(recordingId ? { recordingId } : {}),
+    active: row.active,
+    name,
+    phrase,
+    action,
+    remainingSec: row.remainingSec,
+    totalSec: 2,
+    startedAt,
+  };
 }
 
 export function sanitizeVisionGestureEvent(value: unknown): SanitizedVisionGestureEvent | undefined {

@@ -1504,7 +1504,7 @@ function gestureEvent(kind, id, overrides = {}) {
   return {
     id,
     kind,
-    label: { open_palm: "张开手掌", ok_sign: "确认", quiet_finger: "安静", victory: "胜利", custom_sign: "需要帮助" }[kind],
+    label: { open_palm: "✋ 摊掌", ok_sign: "👌 OK", quiet_finger: "☝️ 单指", victory: "✌️ 比耶", custom_sign: "需要帮助" }[kind],
     action,
     confidence: 0.95,
     triggeredAt: "2026-12-06T03:00:00.000Z",
@@ -1634,6 +1634,22 @@ test("gesture events increment once, expire after 4 seconds, and ignore a retrie
   equal(replayedGestureId.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
   equal(triggerCount(), 1);
   equal(audits().length, 1);
+
+  // Gesture triggered before a mode round trip (computer -> homework -> computer) must be ignored
+  const beforeSwitchIso = new Date(now).toISOString();
+  now += 500;
+  equal((await post(app, "/api/v1/vision/mode", { mode: "homework" })).statusCode, 200);
+  now += 500;
+  equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  const preSwitchGesture = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "gesture-pre-switch",
+    captureEpoch: 4,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("victory", "victory-pre-switch", { triggeredAt: beforeSwitchIso }),
+  }), stateHeaders);
+  equal(preSwitchGesture.statusCode, 200, preSwitchGesture.body);
+  equal(preSwitchGesture.json().snapshot.lastGesture, null);
+  equal(triggerCount(), 1);
   equal((await json(app, "/api/v1/health")).components.storage.status, "healthy");
 });
 
@@ -1871,13 +1887,28 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   now += 11_000;
   const recordName = "举手";
   const recordPhrase = "我需要帮助";
+  // Recording while off must be rejected with 409 vision_off
+  const recWhileOff = await post(app, "/api/v1/vision/signs/record", {
+    name: recordName, phrase: recordPhrase, action: "speak_phrase",
+  });
+  equal(recWhileOff.statusCode, 409, recWhileOff.body);
+  equal(recWhileOff.json().reason, "vision_off");
+
+  // Switch to active computer mode before recording
+  equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  equal((await post(app, "/api/v1/vision/state", stateReport({
+    mode: "computer", runtimeState: "active", presence: "present", reportId: "active-before-rec", captureEpoch: 1, reportSeq: 1,
+  }), stateHeaders)).statusCode, 200);
+
   const recorded = await post(app, "/api/v1/vision/signs/record", {
     name: recordName, phrase: recordPhrase, action: "speak_phrase",
   });
   equal(recorded.statusCode, 200, recorded.body);
   equal(recorded.json().message, "请保持手势 2 秒");
   equal(recorded.json().command.action, "record_sign");
+  const rec1Id = recorded.json().command.id;
   deepEqual(recorded.json().command.signRecord, { name: recordName, phrase: recordPhrase, action: "speak_phrase" });
+  equal(recorded.json().snapshot.signRecording.recordingId, rec1Id);
   equal(recorded.json().snapshot.signRecording.active, true);
   equal(recorded.json().snapshot.signRecording.totalSec, 2);
   equal(recorded.json().snapshot.signRecording.remainingSec, 2);
@@ -1885,11 +1916,12 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   await until(() => messages.some(({ kind, command }) => kind === "vision_command" && command.action === "record_sign"));
 
   const poisoned = await post(app, "/api/v1/vision/state", stateReport({
-    mode: "off",
-    runtimeState: "off",
+    mode: "computer",
+    runtimeState: "active",
     reportId: "recording-poison",
     captureEpoch: 1,
-    reportSeq: 1,
+    reportSeq: 2,
+    recordingId: rec1Id,
     signRecording: {
       active: true,
       name: recordName,
@@ -1905,14 +1937,15 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal((await json(app, "/api/v1/vision")).signRecording.active, true);
 
   const mismatchedProgress = await post(app, "/api/v1/vision/state", stateReport({
-    mode: "off",
-    runtimeState: "off",
+    mode: "computer",
+    runtimeState: "active",
     reportId: "recording-other",
     captureEpoch: 2,
     reportSeq: 1,
+    recordingId: "wrong-recording-id",
     signRecording: {
       active: false,
-      name: "另一个",
+      name: recordName,
       phrase: recordPhrase,
       action: "speak_phrase",
       remainingSec: 0,
@@ -1937,26 +1970,62 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
 
   // Late completion after timeout must NOT save a custom sign!
   const lateCompleted = await post(app, "/api/v1/vision/state", stateReport({
-    mode: "off",
-    runtimeState: "off",
+    mode: "computer",
+    runtimeState: "active",
     reportId: "completed-sign-late",
     captureEpoch: 3,
     reportSeq: 1,
+    recordingId: rec1Id,
     completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
   }), stateHeaders);
   equal(lateCompleted.statusCode, 200, lateCompleted.body);
   equal(signCount(), 1);
 
-  // Start a fresh recording and complete before timeout
+  // Start a fresh recording: wrong recordingId or occluded capture must NOT save!
   const rec2 = await post(app, "/api/v1/vision/signs/record", { name: recordName, phrase: recordPhrase, action: "speak_phrase" });
   equal(rec2.statusCode, 200, rec2.body);
+  const rec2Id = rec2.json().command.id;
+  const wrongIdComplete = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "computer",
+    runtimeState: "active",
+    reportId: "completed-wrong-id",
+    captureEpoch: 3,
+    reportSeq: 2,
+    recordingId: rec1Id,
+    completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
+  }), stateHeaders);
+  equal(wrongIdComplete.statusCode, 200, wrongIdComplete.body);
+  equal(signCount(), 1);
+
+  const occludedComplete = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "computer",
+    runtimeState: "occluded",
+    reportId: "completed-occluded",
+    captureEpoch: 3,
+    reportSeq: 3,
+    recordingId: rec2Id,
+    completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
+  }), stateHeaders);
+  equal(occludedComplete.statusCode, 200, occludedComplete.body);
+  equal(signCount(), 1);
+  equal(occludedComplete.json().snapshot.signRecording, null);
+
+  // Recover from occlusion, start fresh recording, and complete with matching recordingId
+  equal((await post(app, "/api/v1/vision/state", stateReport({
+    mode: "computer", runtimeState: "active", presence: "present", reportId: "recover-before-rec3", captureEpoch: 3, reportSeq: 4,
+  }), stateHeaders)).statusCode, 200);
+  const rec3 = await post(app, "/api/v1/vision/signs/record", { name: recordName, phrase: recordPhrase, action: "speak_phrase" });
+  equal(rec3.statusCode, 200, rec3.body);
+  const rec3Id = rec3.json().command.id;
   const completedId = "completed-sign-1";
   const completed = await post(app, "/api/v1/vision/state", stateReport({
-    mode: "off",
-    runtimeState: "off",
+    mode: "computer",
+    runtimeState: "active",
+    presence: "present",
     reportId: completedId,
     captureEpoch: 4,
     reportSeq: 1,
+    recordingId: rec3Id,
     completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
   }), stateHeaders);
   equal(completed.statusCode, 200, completed.body);
@@ -1967,11 +2036,13 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(receipts(completedId), 1);
   equal(savedAudits().length, 2);
   const completedRetry = await post(app, "/api/v1/vision/state", stateReport({
-    mode: "off",
-    runtimeState: "off",
+    mode: "computer",
+    runtimeState: "active",
+    presence: "present",
     reportId: completedId,
     captureEpoch: 5,
     reportSeq: 1,
+    recordingId: rec3Id,
     completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
   }), stateHeaders);
   equal(completedRetry.statusCode, 200, completedRetry.body);
@@ -1979,8 +2050,8 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(signCount(), 2);
 
   const badCompleted = await post(app, "/api/v1/vision/state", stateReport({
-    mode: "off",
-    runtimeState: "off",
+    mode: "computer",
+    runtimeState: "active",
     reportId: "completed-bad",
     captureEpoch: 6,
     reportSeq: 1,
@@ -1992,33 +2063,54 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(receipts("completed-bad"), 0);
 
   now += 11_000;
-  for (let index = signCount(); index < 15; index += 1) {
+  for (let index = signCount(); index < 14; index += 1) {
     const response = await post(app, "/api/v1/vision/signs", signBody({
       name: `手势${index}`,
       phrase: `短语${index}`,
     }));
     equal(response.statusCode, 200, response.body);
   }
+  equal(signCount(), 14);
+  // Ensure computer mode is active & fresh before starting recording at 14 signs
+  equal((await post(app, "/api/v1/vision/state", stateReport({
+    mode: "computer", runtimeState: "active", presence: "present", reportId: "fresh-before-race", captureEpoch: 6, reportSeq: 2,
+  }), stateHeaders)).statusCode, 200);
+  // Start recording at 14, then fill the 15th slot via REST to test concurrent cap race
+  const recRace = await post(app, "/api/v1/vision/signs/record", { name: "溢出", phrase: "不能保存", action: "show_desk_banner" });
+  equal(recRace.statusCode, 200, recRace.body);
+  const recRaceId = recRace.json().command.id;
+  const fill15 = await post(app, "/api/v1/vision/signs", signBody({ name: "手势14", phrase: "短语14" }));
+  equal(fill15.statusCode, 200, fill15.body);
   equal(signCount(), 15);
   const limited = await post(app, "/api/v1/vision/signs", signBody({ name: "第十六", phrase: "已经满了" }));
   equal(limited.statusCode, 409, limited.body);
   equal(limited.json().reason, "vision_sign_limit");
+  // Starting a new recording at 15 must be rejected upfront with 409
+  const recAtLimit = await post(app, "/api/v1/vision/signs/record", { name: "满了", phrase: "不能录", action: "show_desk_banner" });
+  equal(recAtLimit.statusCode, 409, recAtLimit.body);
+  equal(recAtLimit.json().reason, "vision_sign_limit");
   equal(signCount(), 15);
-  const recOverflow = await post(app, "/api/v1/vision/signs/record", { name: "溢出", phrase: "不能保存", action: "show_desk_banner" });
-  equal(recOverflow.statusCode, 200, recOverflow.body);
+  // Completing the in-flight raced recording must commit unrelated stats (deltaPresentSec: 5), clear recording, and surface vision_sign_limit
   const overflowId = "completed-overflow";
   const overflow = await post(app, "/api/v1/vision/state", stateReport({
-    mode: "off",
-    runtimeState: "off",
+    mode: "computer",
+    runtimeState: "active",
+    presence: "present",
     reportId: overflowId,
     captureEpoch: 6,
-    reportSeq: 1,
+    reportSeq: 3,
+    recordingId: recRaceId,
+    deltaPresentSec: 5,
+    deltaGoodPostureSec: 4,
     completedCustomSign: signBody({ name: "溢出", phrase: "不能保存" }),
   }), stateHeaders);
-  equal(overflow.statusCode, 409, overflow.body);
+  equal(overflow.statusCode, 200, overflow.body);
   equal(overflow.json().reason, "vision_sign_limit");
+  equal(overflow.json().snapshot.signRecording, null);
+  equal(overflow.json().snapshot.reason, "vision_sign_limit");
+  equal(overflow.json().snapshot.todayStats.computer.presentSeconds, 5);
   equal(signCount(), 15);
-  equal(receipts(overflowId), 0);
+  equal(receipts(overflowId), 1);
   equal((await json(app, "/api/v1/health")).components.storage.status, "healthy");
 
   now += 11_000;
@@ -2030,6 +2122,7 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   });
   equal(removed.statusCode, 200, removed.body);
   equal(removed.json().snapshot.customSigns.some(({ id }) => id === removedId), false);
+  equal(removed.json().snapshot.reason, undefined);
   equal(signCount(), 14);
   await until(() => messages.some(({ kind, command }) => (
     kind === "vision_command" && command.action === "update_settings" && command.customSigns?.length === 14
@@ -2041,17 +2134,21 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
 
   const recRecover = await post(app, "/api/v1/vision/signs/record", { name: "溢出", phrase: "不能保存", action: "show_desk_banner" });
   equal(recRecover.statusCode, 200, recRecover.body);
+  const recRecoverId = recRecover.json().command.id;
+  const recoveredId = "completed-recovered";
   const recovered = await post(app, "/api/v1/vision/state", stateReport({
-    mode: "off",
-    runtimeState: "off",
-    reportId: overflowId,
+    mode: "computer",
+    runtimeState: "active",
+    presence: "present",
+    reportId: recoveredId,
     captureEpoch: 7,
     reportSeq: 1,
+    recordingId: recRecoverId,
     completedCustomSign: signBody({ name: "溢出", phrase: "不能保存" }),
   }), stateHeaders);
   equal(recovered.statusCode, 200, recovered.body);
   equal(signCount(), 15);
-  equal(receipts(overflowId), 1);
+  equal(receipts(recoveredId), 1);
 
   const renamedId = recovered.json().snapshot.customSigns.find(({ name }) => name === "溢出").id;
   const patched = await app.inject({
@@ -2073,6 +2170,8 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
     && command.customSigns?.some(({ id, name, enabled }) => id === renamedId && name === "已停用" && enabled === false)
   )));
 
+  // Delete one sign so we can test pause & mode-switch cancellation + restart cleanup
+  equal((await app.inject({ method: "DELETE", url: `/api/v1/vision/signs/${fill15.json().sign.id}`, headers: consoleHeaders })).statusCode, 200);
   now += 11_000;
   equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
   equal((await post(app, "/api/v1/vision/settings", { gesturesEnabled: true })).statusCode, 200);
@@ -2088,20 +2187,29 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
     name: "需要帮助", phrase: "我需要帮助", action: "show_desk_banner",
   });
   equal(rerecorded.statusCode, 200, rerecorded.body);
+  const rerecordedId = rerecorded.json().command.id;
   equal(rerecorded.json().snapshot.signRecording.active, true);
-  // Pause cancels active recording so a late completion is ignored
+  // Pause cancels active recording and rejects new recordings while paused
   equal((await post(app, "/api/v1/vision/pause", { minutes: 5 })).statusCode, 200);
   equal((await json(app, "/api/v1/vision")).signRecording, null);
+  const recWhilePaused = await post(app, "/api/v1/vision/signs/record", {
+    name: "需要帮助", phrase: "我需要帮助", action: "show_desk_banner",
+  });
+  equal(recWhilePaused.statusCode, 409, recWhilePaused.body);
+  equal(recWhilePaused.json().reason, "vision_paused");
   const afterPauseComplete = await post(app, "/api/v1/vision/state", stateReport({
     mode: "computer",
     runtimeState: "paused",
     reportId: "completed-after-pause",
     captureEpoch: 9,
     reportSeq: 1,
+    recordingId: rerecordedId,
     completedCustomSign: signBody({ name: "需要帮助", phrase: "我需要帮助", action: "show_desk_banner" }),
   }), stateHeaders);
   equal(afterPauseComplete.statusCode, 200, afterPauseComplete.body);
-  // Start recording again and verify mode change also cancels it before restart test
+  equal(signCount(), 14);
+  // Resume, start recording, and verify mode change also cancels it before restart test
+  equal((await post(app, "/api/v1/vision/resume", {})).statusCode, 200);
   const rerecorded2 = await post(app, "/api/v1/vision/signs/record", {
     name: "需要帮助", phrase: "我需要帮助", action: "show_desk_banner",
   });

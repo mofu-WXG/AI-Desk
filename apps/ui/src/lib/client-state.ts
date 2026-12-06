@@ -148,6 +148,7 @@ export function settleVisionSnapshot(
   expiredGestureIds: readonly string[] = [],
   expiredGestureTimes: Readonly<Record<string, number>> = {},
   expiredGestureFloorMs: number | null = null,
+  currentGesture: VisionGestureEvent | null = null,
 ): {
   vision: VisionSnapshot;
   expiredIds: readonly string[];
@@ -168,7 +169,16 @@ export function settleVisionSnapshot(
     }
   }
 
-  const gesture = vision.lastGesture;
+  let gesture = vision.lastGesture ?? null;
+  let gesturePinned = false;
+  if (gesture && currentGesture && gesture.id === currentGesture.id) {
+    const existingExp = Date.parse(currentGesture.expiresAt);
+    const incomingExp = Date.parse(gesture.expiresAt);
+    if (Number.isFinite(existingExp) && (!Number.isFinite(incomingExp) || existingExp < incomingExp)) {
+      gesture = { ...gesture, expiresAt: currentGesture.expiresAt };
+      gesturePinned = true;
+    }
+  }
   let nextGestureIds = expiredGestureIds;
   let nextGestureTimes = expiredGestureTimes;
   let nextGestureFloorMs = expiredGestureFloorMs;
@@ -196,14 +206,14 @@ export function settleVisionSnapshot(
     }
   }
 
-  if (!clearAlert && !clearGesture) {
+  if (!clearAlert && !clearGesture && !gesturePinned) {
     return { vision, expiredIds, expiredGestureIds, expiredGestureTimes, expiredGestureFloorMs };
   }
   return {
     vision: {
       ...vision,
       ...(clearAlert ? { activeAlert: null } : {}),
-      ...(clearGesture ? { lastGesture: null } : {}),
+      ...(clearGesture ? { lastGesture: null } : gesturePinned ? { lastGesture: gesture } : {}),
     },
     expiredIds: nextAlertIds,
     expiredGestureIds: nextGestureIds,
@@ -416,6 +426,7 @@ export function applyDeskSnapshot(
         state.expiredVisionGestureIds,
         state.expiredVisionGestureTimes,
         state.expiredVisionGestureFloorMs,
+        state.snapshot?.vision?.lastGesture ?? null,
       )
     : null;
   if (settledVision && settledVision.vision !== effectiveSnapshot.vision) {
@@ -617,6 +628,7 @@ export function applyStreamMessage(
       state.expiredVisionGestureIds,
       state.expiredVisionGestureTimes,
       state.expiredVisionGestureFloorMs,
+      state.snapshot.vision?.lastGesture ?? null,
     );
     return {
       ...state,

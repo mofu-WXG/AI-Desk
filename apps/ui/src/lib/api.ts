@@ -1623,6 +1623,7 @@ function isVisionGestureEvent(value: unknown): value is VisionGestureEvent {
     return false;
   }
   if (!VISION_GESTURE_ACTION_BY_KIND[value.kind].includes(value.action)) return false;
+  if (value.kind === "custom_sign" && typeof value.phrase !== "string") return false;
   return (
     isBoundedText(value.id, VISION_ID_MAX) &&
     isBoundedText(value.label, VISION_GESTURE_LABEL_MAX) &&
@@ -1634,6 +1635,7 @@ function isVisionGestureEvent(value: unknown): value is VisionGestureEvent {
 
 function isVisionSignRecordingProgress(value: unknown): value is VisionSignRecordingProgress {
   if (!isPlainObject(value)) return false;
+  if (value.recordingId !== undefined && !isBoundedText(value.recordingId, VISION_ID_MAX)) return false;
   if (typeof value.active !== "boolean") return false;
   if (!isBoundedText(value.name, VISION_SIGN_NAME_MAX)) return false;
   if (!isBoundedText(value.phrase, VISION_SIGN_PHRASE_MAX)) return false;
