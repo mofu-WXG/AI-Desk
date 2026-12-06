@@ -145,6 +145,8 @@ export function eventTypeLabel(type: EventType): string {
       return "家居健康";
     case "voice.turn":
       return "语音对话";
+    case "vision.event":
+      return "视觉感知";
   }
 }
 

@@ -13,7 +13,8 @@ export type EventType =
   | "home.state"
   | "home.action"
   | "home.health"
-  | "voice.turn";
+  | "voice.turn"
+  | "vision.event";
 export type ModelBrand = "gemini" | "claude" | "codex" | "grok" | "deepseek" | "unknown";
 export type ModelQuotaStatus = "ok" | "stale" | "unavailable";
 export type DeskRightPanelId = "host_metrics" | "model_usage" | "smart_home";
@@ -504,7 +505,206 @@ export interface VoiceTurnResponse {
   replyText: string;
   speechText: string;
   panelCommand?: DeskPanelCommandEvent;
+  visionCommand?: VisionCommandEvent;
   roleVoice?: DeskRoleVoice;
+  reason?: string;
+}
+
+export type VisionMode = "off" | "computer" | "homework";
+export type VisionActiveMode = "computer" | "homework";
+export type VisionRuntimeState =
+  | "off"
+  | "starting"
+  | "active"
+  | "calibrating"
+  | "paused"
+  | "occluded"
+  | "permission_denied"
+  | "device_missing"
+  | "error";
+export type VisionPermissionState =
+  | "granted"
+  | "denied"
+  | "not_determined"
+  | "restricted"
+  | "unavailable";
+export type VisionPresenceState = "present" | "away" | "unknown";
+export type VisionPostureState = "good" | "warning" | "alert" | "unknown";
+export type PostureIssueKind =
+  | "slouch"
+  | "head_low"
+  | "head_tilt"
+  | "too_close"
+  | "shoulder_uneven";
+export type VisionAlertSeverity = "visual" | "voice";
+export type VisionGestureKind = "open_palm" | "ok_sign" | "quiet_finger" | "victory";
+
+export interface VisionCalibrationBaseline {
+  mode: VisionActiveMode;
+  shoulderAngleDeg: number;
+  headTiltDeg: number;
+  headToShoulderRatio: number;
+  scaleMetric: number;
+  forwardLeanOffset: number;
+  calibratedAt: string;
+  deviceName: string | null;
+}
+
+export interface VisionModeConfig {
+  sedentaryMinutes: number;
+  awayResetMinutes: number;
+  alertDelaySec: number;
+  voiceEscalationSec: number;
+  cooldownSec: number;
+}
+
+export interface VisionSettings {
+  computer: VisionModeConfig;
+  homework: VisionModeConfig;
+  muteWorkVoiceInHomework: boolean;
+  suppressFeishuWhenPresent: boolean;
+  homeworkFeishuReport: boolean;
+  autoNightLightOffMinutes: number | null;
+  gesturesEnabled: boolean;
+}
+
+export const DEFAULT_VISION_SETTINGS: VisionSettings = {
+  computer: {
+    sedentaryMinutes: 50,
+    awayResetMinutes: 2,
+    alertDelaySec: 12,
+    voiceEscalationSec: 12,
+    cooldownSec: 180,
+  },
+  homework: {
+    sedentaryMinutes: 35,
+    awayResetMinutes: 2,
+    alertDelaySec: 10,
+    voiceEscalationSec: 10,
+    cooldownSec: 150,
+  },
+  muteWorkVoiceInHomework: true,
+  suppressFeishuWhenPresent: false,
+  homeworkFeishuReport: true,
+  autoNightLightOffMinutes: null,
+  gesturesEnabled: false,
+};
+
+export interface VisionAlertBanner {
+  id: string;
+  kind: "posture" | "sedentary" | "calibration";
+  issue?: PostureIssueKind;
+  severity: VisionAlertSeverity;
+  message: string;
+  triggeredAt: string;
+  expiresAt: string;
+}
+
+export interface VisionDailySummary {
+  date: string;
+  mode: VisionActiveMode;
+  presentSeconds: number;
+  goodPostureSeconds: number;
+  postureAlertCount: number;
+  sedentaryAlertCount: number;
+  breakCount: number;
+  gestureTriggerCount: number;
+  updatedAt: string;
+}
+
+export interface VisionCalibrationProgress {
+  active: boolean;
+  mode: VisionActiveMode;
+  remainingSec: number;
+  totalSec: number;
+  startedAt: string;
+}
+
+export interface VisionSnapshot {
+  mode: VisionMode;
+  runtimeState: VisionRuntimeState;
+  permission: VisionPermissionState;
+  deviceName: string | null;
+  presence: VisionPresenceState;
+  seatedSeconds: number;
+  awaySeconds: number;
+  postureState: VisionPostureState;
+  activeIssue: PostureIssueKind | null;
+  activeAlert: VisionAlertBanner | null;
+  calibration: VisionCalibrationProgress | null;
+  calibrations: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
+  pauseUntil: string | null;
+  settings: VisionSettings;
+  todayStats: Partial<Record<VisionActiveMode, VisionDailySummary>>;
+  lastUpdatedAt: string | null;
+  reason?: string;
+}
+
+export interface VisionCommandEvent {
+  id: string;
+  action: "set_mode" | "calibrate" | "pause" | "resume" | "update_settings";
+  mode?: VisionMode;
+  targetMode?: VisionActiveMode;
+  pauseMinutes?: number;
+  settings?: VisionSettings;
+  calibrations?: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
+  issuedAt: string;
+}
+
+export interface VisionStateReportRequest {
+  mode: VisionMode;
+  runtimeState: VisionRuntimeState;
+  permission: VisionPermissionState;
+  deviceName?: string | null;
+  presence: VisionPresenceState;
+  postureState: VisionPostureState;
+  activeIssue?: PostureIssueKind | null;
+  calibration?: VisionCalibrationProgress | null;
+  completedCalibration?: VisionCalibrationBaseline | null;
+  alertEvent?: {
+    kind: "posture" | "sedentary";
+    issue?: PostureIssueKind;
+    severity: VisionAlertSeverity;
+    message: string;
+    triggeredAt?: string;
+  } | null;
+  pauseUntil?: string | null;
+  deltaPresentSec?: number;
+  deltaGoodPostureSec?: number;
+  reason?: string;
+}
+
+export interface VisionModeRequest {
+  mode: VisionMode;
+  sendReportOnEnd?: boolean;
+  source?: "voice" | "console" | "shell";
+}
+
+export interface VisionCalibrateRequest {
+  mode?: VisionActiveMode;
+  source?: "voice" | "console" | "shell";
+}
+
+export interface VisionPauseRequest {
+  minutes: number;
+  source?: "voice" | "console" | "shell";
+}
+
+export interface VisionSettingsUpdateRequest {
+  computer?: Partial<VisionModeConfig>;
+  homework?: Partial<VisionModeConfig>;
+  muteWorkVoiceInHomework?: boolean;
+  suppressFeishuWhenPresent?: boolean;
+  homeworkFeishuReport?: boolean;
+  autoNightLightOffMinutes?: number | null;
+  gesturesEnabled?: boolean;
+}
+
+export interface VisionActionResponse {
+  ok: boolean;
+  snapshot: VisionSnapshot;
+  command?: VisionCommandEvent;
+  message?: string;
   reason?: string;
 }
 
@@ -517,6 +717,7 @@ export interface DeskHealthSummary {
   home?: ComponentStatusDetail;
   sourceApp?: ComponentStatusDetail;
   voice?: ComponentStatusDetail;
+  vision?: ComponentStatusDetail;
 }
 
 export interface DeskFreshness {
@@ -564,6 +765,7 @@ export interface DeskSnapshotResponse {
   modelUsage?: ModelUsageSnapshot;
   home?: SmartHomeSnapshot;
   voice?: VoiceSnapshot;
+  vision?: VisionSnapshot;
   health: DeskHealthSummary;
   freshness: DeskFreshness;
 }
@@ -597,6 +799,8 @@ export type StreamServerMessage =
   | { kind: "home"; home: SmartHomeSnapshot }
   | { kind: "voice"; voice: VoiceSnapshot }
   | { kind: "panel_command"; command: DeskPanelCommandEvent }
+  | { kind: "vision"; vision: VisionSnapshot }
+  | { kind: "vision_command"; command: VisionCommandEvent }
   | { kind: "health"; health: DeskHealthSummary; freshness: DeskFreshness; checkedAt: string }
   | { kind: "resync"; reason: string; seq: number }
   | { kind: "heartbeat"; seq: number; sentAt: string };
