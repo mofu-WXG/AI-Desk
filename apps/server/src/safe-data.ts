@@ -4,14 +4,14 @@ import {
   isHomeHvacMode, isHomeInventoryDeviceId, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
 } from "@ai-desk/ha-client";
 import {
-  cleanDisplayText, cleanModelToken, failureReasons, homeInventoryDomains, homeInventoryMeasurements,
-  homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source,
+  cleanDisplayText, cleanModelToken, DEFAULT_VISION_SETTINGS, failureReasons, homeInventoryDomains, homeInventoryMeasurements,
+  homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source, VISION_SETTINGS_BOUNDS,
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
   HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
-  SmartHomeDevice, SmartHomeSnapshot, VisionModeConfig, VisionSettings, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
+  SmartHomeDevice, SmartHomeSnapshot, VisionActiveMode, VisionModeConfig, VisionSettings, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
   VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import { deskRole, safeDeskPreferences } from "./voice-preferences.js";
@@ -28,6 +28,19 @@ export function isDigest(value: string): boolean {
 
 export function isTimestamp(value: string): boolean {
   return timestamp.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+}
+
+const visionTimestamp = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{3}))?Z$/;
+
+/** Accept whole-second or millisecond UTC `Z` timestamps and return canonical millisecond ISO. */
+export function normalizeVisionTimestamp(value: string): string | undefined {
+  const match = visionTimestamp.exec(value);
+  if (!match) return;
+  const iso = `${match[1]}.${match[2] ?? "000"}Z`;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return;
+  const canonical = new Date(parsed).toISOString();
+  return canonical === iso ? canonical : undefined;
 }
 
 export function safeObservation(run: RunObservation, alias?: string): RunObservation {
@@ -473,38 +486,140 @@ export function safeVisionSummary(value: unknown): string | undefined {
   return cleaned;
 }
 
+const knownVisionCameras = [
+  "Logitech Brio 500",
+  "Logitech Brio 505",
+  "Logitech C920s",
+  "OBSBOT Meet SE",
+  "Insta360 Link 2C",
+  "FaceTime HD Camera",
+  "Studio Display Camera",
+  "Continuity Camera",
+] as const;
+const fallbackVisionCamera = "书桌摄像头";
+
+function suspiciousCameraLabel(value: string): boolean {
+  if (/[/\\]|data:|https?:|file:|~\/|\.\./i.test(value)) return true;
+  const compact = value.replace(/\s+/g, "");
+  return /^[a-f0-9]{16,}$/i.test(compact) || /\b[a-f0-9]{32,}\b/i.test(value);
+}
+
+function safeCameraLabel(value: string): boolean {
+  return value.length <= 64 && /^[\p{L}\p{N}][\p{L}\p{N} ._+-]{0,63}$/u.test(value);
+}
+
+/** Map camera metadata to an allowlisted model or a safe alphanumeric label. */
+export function canonicalVisionDeviceName(value: string): string {
+  const trimmed = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!trimmed) return fallbackVisionCamera;
+  const known = knownVisionCameras.find((name) => name.toLowerCase() === trimmed.toLowerCase());
+  if (known) return known;
+  if (suspiciousCameraLabel(trimmed)) return fallbackVisionCamera;
+  const stripped = trimmed
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\b[a-f0-9]{4}:[a-f0-9]{4}\b/gi, " ")
+    .replace(/\b[a-f0-9]{8,}\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const embedded = knownVisionCameras.find((name) => name.toLowerCase() === stripped.toLowerCase());
+  if (embedded) return embedded;
+  if (!stripped || suspiciousCameraLabel(stripped) || !safeCameraLabel(stripped)) return fallbackVisionCamera;
+  return stripped;
+}
+
 export function safeVisionDeviceName(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
   if (typeof value !== "string") return undefined;
-  const cleaned = cleanDisplayText(value, 64);
-  if (!cleaned) return null;
-  if (/^(\/|~\/|[A-Za-z]:\\)|data:|https?:|file:/i.test(cleaned) || isSensitiveReminderContent(cleaned)) return null;
-  return cleaned;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return canonicalVisionDeviceName(trimmed);
 }
 
 function visionInt(value: unknown, min: number, max: number): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
 }
 
-function visionModeConfig(mode: "computer" | "homework", value: unknown): VisionModeConfig | undefined {
+function clampVisionInt(value: unknown, min: number, max: number, fallback: number): number {
+  return visionInt(value, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)
+    ? Math.min(max, Math.max(min, value))
+    : fallback;
+}
+
+function modeBounds(mode: VisionActiveMode) {
+  return {
+    sedentary: VISION_SETTINGS_BOUNDS[mode].sedentaryMinutes,
+    away: VISION_SETTINGS_BOUNDS.awayResetMinutes,
+    alert: VISION_SETTINGS_BOUNDS.alertDelaySec,
+    voice: VISION_SETTINGS_BOUNDS.voiceEscalationSec,
+    cooldown: VISION_SETTINGS_BOUNDS.cooldownSec,
+  };
+}
+
+function visionModeConfig(mode: VisionActiveMode, value: unknown): VisionModeConfig | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const row = value as Record<string, unknown>;
   const allowed = ["sedentaryMinutes", "awayResetMinutes", "alertDelaySec", "voiceEscalationSec", "cooldownSec"];
   if (Object.keys(row).length !== allowed.length || allowed.some((key) => !Object.hasOwn(row, key))) return;
-  const sedentaryMin = mode === "computer" ? 20 : 15;
-  const sedentaryMax = mode === "computer" ? 120 : 60;
-  if (!visionInt(row.sedentaryMinutes, sedentaryMin, sedentaryMax)
-    || !visionInt(row.awayResetMinutes, 1, 15)
-    || !visionInt(row.alertDelaySec, 3, 60)
-    || !visionInt(row.voiceEscalationSec, 3, 60)
-    || !visionInt(row.cooldownSec, 30, 600)) return;
+  const bounds = modeBounds(mode);
+  if (!visionInt(row.sedentaryMinutes, bounds.sedentary.min, bounds.sedentary.max)
+    || !visionInt(row.awayResetMinutes, bounds.away.min, bounds.away.max)
+    || !visionInt(row.alertDelaySec, bounds.alert.min, bounds.alert.max)
+    || !visionInt(row.voiceEscalationSec, bounds.voice.min, bounds.voice.max)
+    || !visionInt(row.cooldownSec, bounds.cooldown.min, bounds.cooldown.max)) return;
   return {
     sedentaryMinutes: row.sedentaryMinutes,
     awayResetMinutes: row.awayResetMinutes,
     alertDelaySec: row.alertDelaySec,
     voiceEscalationSec: row.voiceEscalationSec,
     cooldownSec: row.cooldownSec,
+  };
+}
+
+function clampModeConfig(mode: VisionActiveMode, value: unknown): VisionModeConfig {
+  const fallback = DEFAULT_VISION_SETTINGS[mode];
+  const bounds = modeBounds(mode);
+  const row = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  return {
+    sedentaryMinutes: clampVisionInt(row.sedentaryMinutes, bounds.sedentary.min, bounds.sedentary.max, fallback.sedentaryMinutes),
+    awayResetMinutes: clampVisionInt(row.awayResetMinutes, bounds.away.min, bounds.away.max, fallback.awayResetMinutes),
+    alertDelaySec: clampVisionInt(row.alertDelaySec, bounds.alert.min, bounds.alert.max, fallback.alertDelaySec),
+    voiceEscalationSec: clampVisionInt(row.voiceEscalationSec, bounds.voice.min, bounds.voice.max, fallback.voiceEscalationSec),
+    cooldownSec: clampVisionInt(row.cooldownSec, bounds.cooldown.min, bounds.cooldown.max, fallback.cooldownSec),
+  };
+}
+
+/** Clamp a stored settings document into {@link VISION_SETTINGS_BOUNDS}. Invalid documents become defaults. */
+export function clampVisionSettings(value: unknown): VisionSettings {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {
+      computer: { ...DEFAULT_VISION_SETTINGS.computer },
+      homework: { ...DEFAULT_VISION_SETTINGS.homework },
+      muteWorkVoiceInHomework: DEFAULT_VISION_SETTINGS.muteWorkVoiceInHomework,
+      suppressFeishuWhenPresent: DEFAULT_VISION_SETTINGS.suppressFeishuWhenPresent,
+      homeworkFeishuReport: DEFAULT_VISION_SETTINGS.homeworkFeishuReport,
+      autoNightLightOffMinutes: DEFAULT_VISION_SETTINGS.autoNightLightOffMinutes,
+      gesturesEnabled: DEFAULT_VISION_SETTINGS.gesturesEnabled,
+    };
+  }
+  const row = value as Record<string, unknown>;
+  const night = row.autoNightLightOffMinutes;
+  return {
+    computer: clampModeConfig("computer", row.computer),
+    homework: clampModeConfig("homework", row.homework),
+    muteWorkVoiceInHomework: typeof row.muteWorkVoiceInHomework === "boolean"
+      ? row.muteWorkVoiceInHomework : DEFAULT_VISION_SETTINGS.muteWorkVoiceInHomework,
+    suppressFeishuWhenPresent: typeof row.suppressFeishuWhenPresent === "boolean"
+      ? row.suppressFeishuWhenPresent : DEFAULT_VISION_SETTINGS.suppressFeishuWhenPresent,
+    homeworkFeishuReport: typeof row.homeworkFeishuReport === "boolean"
+      ? row.homeworkFeishuReport : DEFAULT_VISION_SETTINGS.homeworkFeishuReport,
+    autoNightLightOffMinutes: night === null || night === undefined
+      ? night === null ? null : DEFAULT_VISION_SETTINGS.autoNightLightOffMinutes
+      : typeof night === "number" && Number.isInteger(night)
+        ? Math.min(180, Math.max(1, night))
+        : DEFAULT_VISION_SETTINGS.autoNightLightOffMinutes,
+    gesturesEnabled: typeof row.gesturesEnabled === "boolean"
+      ? row.gesturesEnabled : DEFAULT_VISION_SETTINGS.gesturesEnabled,
   };
 }
 

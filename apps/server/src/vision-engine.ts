@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { DEFAULT_VISION_SETTINGS } from "@ai-desk/shared";
+import { DEFAULT_VISION_SETTINGS, VISION_SETTINGS_BOUNDS } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, PostureIssueKind, VisionActionResponse, VisionActiveMode, VisionAlertBanner,
   VisionAlertSeverity, VisionCalibrationBaseline, VisionCalibrationProgress, VisionCommandEvent,
@@ -8,9 +8,10 @@ import type {
   VisionPresenceState, VisionRuntimeState, VisionSettings, VisionSnapshot,
 } from "@ai-desk/shared";
 import {
-  buildHomeworkReport, isTimestamp, safeVisionDeviceName, safeVisionSummary, visionSettingsFromUnknown,
+  buildHomeworkReport, clampVisionSettings, normalizeVisionTimestamp, safeVisionDeviceName, safeVisionSummary,
+  visionSettingsFromUnknown,
 } from "./safe-data.js";
-import type { DeskStore } from "./store.js";
+import type { DeskStore, VisionObservationCommit } from "./store.js";
 
 const visionModes = new Set<VisionMode>(["off", "computer", "homework"]);
 const activeModes = new Set<VisionActiveMode>(["computer", "homework"]);
@@ -28,10 +29,13 @@ const severities = new Set<VisionAlertSeverity>(["visual", "voice"]);
 const modeLabels: Record<VisionMode, string> = { off: "关闭", computer: "电脑", homework: "写作业" };
 const maxTickSeconds = 86_400;
 const calibrationSeconds = 3;
+const calibrationTimeoutMs = 12_000;
+const defaultReportStaleMs = 15_000;
 
 export interface VisionEngineOptions {
   now?: () => number;
-  dispatchHomeworkReport?: (text: string) => boolean;
+  dispatchHomeworkReport?: (text: string, dedupKey: string) => boolean;
+  reportStaleAfterMs?: number;
 }
 
 interface DailyDelta {
@@ -43,6 +47,10 @@ interface DailyDelta {
 }
 
 interface ParsedState {
+  reportId?: string;
+  reportSeq?: number;
+  captureEpoch?: number;
+  calibrationId?: string;
   mode: VisionMode;
   runtimeState: VisionRuntimeState;
   permission: VisionPermissionState;
@@ -76,8 +84,12 @@ export function shiftDate(date: string, days: number): string {
   return new Date(Date.UTC(year ?? 0, (month ?? 1) - 1, (day ?? 1) + days)).toISOString().slice(0, 10);
 }
 
-export function visionSuppressesWorkFeishu(snapshot: Pick<VisionSnapshot, "mode" | "runtimeState" | "presence" | "settings">): boolean {
-  return snapshot.mode === "computer"
+export function visionSuppressesWorkFeishu(
+  snapshot: Pick<VisionSnapshot, "mode" | "runtimeState" | "presence" | "settings">,
+  observationFresh: boolean,
+): boolean {
+  return observationFresh
+    && snapshot.mode === "computer"
     && snapshot.runtimeState === "active"
     && snapshot.presence === "present"
     && snapshot.settings.suppressFeishuWhenPresent === true;
@@ -95,6 +107,22 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function intIn(value: unknown, min: number, max: number): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+function optionalId(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/.test(value)) return null;
+  return value;
+}
+
+function optionalSeq(value: unknown): number | undefined | null {
+  if (value === undefined) return undefined;
+  if (!intIn(value, 0, Number.MAX_SAFE_INTEGER)) return null;
+  return value;
+}
+
+function visionTime(value: unknown): string | undefined {
+  return typeof value === "string" ? normalizeVisionTimestamp(value) : undefined;
 }
 
 function finiteIn(value: unknown, min: number, max: number): value is number {
@@ -118,10 +146,10 @@ function parseCalibration(value: unknown): VisionCalibrationBaseline | undefined
   if (!row) return;
   const mode = enumValue(row.mode, activeModes);
   const deviceName = safeVisionDeviceName(row.deviceName);
+  const calibratedAt = visionTime(row.calibratedAt);
   if (!mode || !finiteIn(row.shoulderAngleDeg, -180, 180) || !finiteIn(row.headTiltDeg, -180, 180)
     || !finiteIn(row.headToShoulderRatio, 0, 10) || !finiteIn(row.scaleMetric, 0.01, 100)
-    || !finiteIn(row.forwardLeanOffset, -5, 5) || typeof row.calibratedAt !== "string"
-    || !isTimestamp(row.calibratedAt) || deviceName === undefined) return;
+    || !finiteIn(row.forwardLeanOffset, -5, 5) || !calibratedAt || deviceName === undefined) return;
   return {
     mode,
     shoulderAngleDeg: row.shoulderAngleDeg,
@@ -129,7 +157,7 @@ function parseCalibration(value: unknown): VisionCalibrationBaseline | undefined
     headToShoulderRatio: row.headToShoulderRatio,
     scaleMetric: row.scaleMetric,
     forwardLeanOffset: row.forwardLeanOffset,
-    calibratedAt: row.calibratedAt,
+    calibratedAt,
     deviceName,
   };
 }
@@ -139,10 +167,11 @@ function parseProgress(value: unknown): VisionCalibrationProgress | null | undef
   const row = asRecord(value);
   if (!row) return;
   const mode = enumValue(row.mode, activeModes);
+  const startedAt = visionTime(row.startedAt);
   if (typeof row.active !== "boolean" || !mode || !intIn(row.remainingSec, 0, calibrationSeconds)
-    || row.totalSec !== calibrationSeconds || typeof row.startedAt !== "string" || !isTimestamp(row.startedAt)) return;
+    || row.totalSec !== calibrationSeconds || !startedAt) return;
   return {
-    active: row.active, mode, remainingSec: row.remainingSec, totalSec: calibrationSeconds, startedAt: row.startedAt,
+    active: row.active, mode, remainingSec: row.remainingSec, totalSec: calibrationSeconds, startedAt,
   };
 }
 
@@ -154,7 +183,12 @@ function parseState(body: unknown): ParsedState | undefined {
   const permission = enumValue(row.permission, permissions);
   const presence = enumValue(row.presence, presences);
   const postureState = enumValue(row.postureState, postures);
+  const reportId = optionalId(row.reportId);
+  const reportSeq = optionalSeq(row.reportSeq);
+  const captureEpoch = optionalSeq(row.captureEpoch);
+  const calibrationId = optionalId(row.calibrationId);
   if (!mode || !runtimeState || !permission || !presence || !postureState) return;
+  if (reportId === null || reportSeq === null || captureEpoch === null || calibrationId === null) return;
   const deviceName = row.deviceName === undefined ? undefined : safeVisionDeviceName(row.deviceName);
   if (row.deviceName !== undefined && deviceName === undefined) return;
   const activeIssue = row.activeIssue === undefined || row.activeIssue === null
@@ -174,15 +208,13 @@ function parseState(body: unknown): ParsedState | undefined {
     const severity = alert ? enumValue(alert.severity, severities) : undefined;
     const issue = alert?.issue === undefined ? undefined : enumValue(alert.issue, issues);
     const message = safeVisionSummary(alert?.message) ?? (kind === "sedentary" ? "久坐提醒" : "坐姿提醒");
-    const triggeredAt = alert?.triggeredAt === undefined
-      ? undefined
-      : typeof alert.triggeredAt === "string" && isTimestamp(alert.triggeredAt) ? alert.triggeredAt : "";
+    const triggeredAt = alert?.triggeredAt === undefined ? undefined : visionTime(alert.triggeredAt) ?? "";
     if (!alert || !kind || !severity || (alert.issue !== undefined && !issue) || triggeredAt === "") return;
     alertEvent = { kind, severity, message, ...(issue ? { issue } : {}), ...(triggeredAt ? { triggeredAt } : {}) };
   } else if (row.alertEvent === null) alertEvent = null;
   const pauseUntil = row.pauseUntil === undefined || row.pauseUntil === null
     ? row.pauseUntil as null | undefined
-    : typeof row.pauseUntil === "string" && isTimestamp(row.pauseUntil) ? row.pauseUntil : "";
+    : visionTime(row.pauseUntil) ?? "";
   if (pauseUntil === "") return;
   const deltaPresentSec = row.deltaPresentSec === undefined ? 0 : row.deltaPresentSec;
   const deltaGoodPostureSec = row.deltaGoodPostureSec === undefined ? 0 : row.deltaGoodPostureSec;
@@ -191,6 +223,10 @@ function parseState(body: unknown): ParsedState | undefined {
   if (row.reason !== undefined && !reason) return;
   return {
     mode, runtimeState, permission, presence, postureState, deltaPresentSec, deltaGoodPostureSec,
+    ...(reportId ? { reportId } : {}),
+    ...(reportSeq !== undefined ? { reportSeq } : {}),
+    ...(captureEpoch !== undefined ? { captureEpoch } : {}),
+    ...(calibrationId ? { calibrationId } : {}),
     ...(deviceName !== undefined ? { deviceName } : {}),
     ...(activeIssue !== undefined ? { activeIssue } : {}),
     ...(calibration !== undefined ? { calibration } : {}),
@@ -213,49 +249,72 @@ function mergeModeConfig(
   for (const key of allowed) {
     if (row[key] !== undefined) merged[key as keyof VisionModeConfig] = row[key] as number;
   }
-  const sedentaryMin = mode === "computer" ? 20 : 15;
-  const sedentaryMax = mode === "computer" ? 120 : 60;
-  if (!intIn(merged.sedentaryMinutes, sedentaryMin, sedentaryMax) || !intIn(merged.awayResetMinutes, 1, 15)
-    || !intIn(merged.alertDelaySec, 3, 60) || !intIn(merged.voiceEscalationSec, 3, 60)
-    || !intIn(merged.cooldownSec, 30, 600)) return;
+  const sedentary = VISION_SETTINGS_BOUNDS[mode].sedentaryMinutes;
+  const away = VISION_SETTINGS_BOUNDS.awayResetMinutes;
+  const alert = VISION_SETTINGS_BOUNDS.alertDelaySec;
+  const voice = VISION_SETTINGS_BOUNDS.voiceEscalationSec;
+  const cooldown = VISION_SETTINGS_BOUNDS.cooldownSec;
+  if (!intIn(merged.sedentaryMinutes, sedentary.min, sedentary.max)
+    || !intIn(merged.awayResetMinutes, away.min, away.max)
+    || !intIn(merged.alertDelaySec, alert.min, alert.max)
+    || !intIn(merged.voiceEscalationSec, voice.min, voice.max)
+    || !intIn(merged.cooldownSec, cooldown.min, cooldown.max)) return;
   return merged;
 }
 
 export class VisionEngine {
   readonly #events = new EventEmitter<{ update: [VisionSnapshot]; command: [VisionCommandEvent] }>();
   readonly #now: () => number;
-  readonly #dispatch?: (text: string) => boolean;
+  readonly #dispatch?: (text: string, dedupKey: string) => boolean;
   readonly #store: DeskStore;
+  readonly #staleAfterMs: number;
 
   #mode: VisionMode = "off";
   #runtime: VisionRuntimeState = "off";
   #permission: VisionPermissionState = "not_determined";
   #deviceName: string | null = null;
   #presence: VisionPresenceState = "unknown";
-  #seatedSeconds = 0;
-  #awaySeconds = 0;
+  #seatedMs = 0;
+  #awayMs = 0;
   #posture: VisionPostureState = "unknown";
   #issue: PostureIssueKind | null = null;
   #alert: VisionAlertBanner | null = null;
   #calibration: VisionCalibrationProgress | null = null;
+  #activeCalibrationId: string | undefined;
   #calibrations: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>> = {};
   #pauseUntil: string | null = null;
+  #pauseEpoch: number | undefined;
+  #pauseSeq = 0;
   #settings: VisionSettings = copySettings(DEFAULT_VISION_SETTINGS);
   #today: Partial<Record<VisionActiveMode, VisionDailySummary>> = {};
   #todayDate = "";
   #lastUpdatedAt: string | null = null;
   #lastOkAt: string | null = null;
+  #lastValidReportAtMs = 0;
+  #lastCaptureEpoch: number | undefined;
+  #lastReportSeq = 0;
   #reason: string | undefined;
   #lastAdvancedAt = 0;
   #commandAt = 0;
   #breakCounted = false;
   #sessionPresentSec = 0;
+  #sessionGoodSec = 0;
+  #sessionPostureAlerts = 0;
+  #sessionSedentaryAlerts = 0;
+  #sessionBreaks = 0;
+  #homeworkSessionId: string | undefined;
+  #homeworkReportedFor: string | undefined;
   #lastSedentaryAt = 0;
+  #sedentaryCycleId: string | undefined;
 
   constructor(store: DeskStore, options: VisionEngineOptions = {}) {
     this.#store = store;
     this.#now = options.now ?? Date.now;
     this.#dispatch = options.dispatchHomeworkReport;
+    const stale = options.reportStaleAfterMs;
+    this.#staleAfterMs = Number.isSafeInteger(stale) && stale !== undefined && stale >= 1 && stale <= 86_400_000
+      ? stale
+      : defaultReportStaleMs;
     this.#settings = this.#loadSettings();
     this.#calibrations = this.#loadCalibrations();
     this.#todayDate = shanghaiDate(this.#now());
@@ -281,8 +340,8 @@ export class VisionEngine {
       permission: this.#permission,
       deviceName: this.#deviceName,
       presence: this.#presence,
-      seatedSeconds: this.#seatedSeconds,
-      awaySeconds: this.#awaySeconds,
+      seatedSeconds: Math.floor(this.#seatedMs / 1000),
+      awaySeconds: Math.floor(this.#awayMs / 1000),
       postureState: this.#posture,
       activeIssue: this.#issue,
       activeAlert: this.#alert ? { ...this.#alert } : null,
@@ -312,6 +371,9 @@ export class VisionEngine {
     if (this.#runtime === "permission_denied") {
       return { status: "unknown", lastOkAt: this.#lastOkAt, reason: "vision_permission_denied" };
     }
+    if (this.#reason === "report_stale") {
+      return { status: "stale", lastOkAt: this.#lastOkAt, reason: "report_stale" };
+    }
     if (this.#runtime === "error") {
       return { status: "degraded", lastOkAt: this.#lastOkAt, reason: "vision_error" };
     }
@@ -319,7 +381,7 @@ export class VisionEngine {
   }
 
   shouldSuppressWorkFeishuNotification(): boolean {
-    return visionSuppressesWorkFeishu(this.snapshot());
+    return visionSuppressesWorkFeishu(this.snapshot(), this.#observationFresh(Math.trunc(this.#now())));
   }
 
   shouldMuteWorkVoiceBroadcast(): boolean {
@@ -349,11 +411,14 @@ export class VisionEngine {
     this.#pauseUntil = null;
     this.#alert = null;
     this.#calibration = null;
+    this.#activeCalibrationId = undefined;
     this.#issue = null;
-    this.#seatedSeconds = 0;
-    this.#awaySeconds = 0;
+    this.#seatedMs = 0;
+    this.#awayMs = 0;
     this.#breakCounted = false;
+    this.#lastValidReportAtMs = 0;
     this.#reason = undefined;
+    this.#pauseEpoch = undefined;
     if (mode === "off") {
       this.#runtime = "off";
       this.#presence = "unknown";
@@ -363,7 +428,7 @@ export class VisionEngine {
       this.#runtime = "starting";
       this.#presence = "unknown";
       this.#posture = "unknown";
-      if (mode === "homework" && previous !== "homework") this.#sessionPresentSec = 0;
+      if (mode === "homework" && previous !== "homework") this.#resetHomeworkSession();
     }
     if (previous !== mode) this.#record(`视觉模式切换为${modeLabels[mode]}`);
     const command = this.#emit({
@@ -387,6 +452,8 @@ export class VisionEngine {
     if (source !== undefined && source !== "voice" && source !== "console" && source !== "shell") {
       return this.#fail("invalid_vision_calibration");
     }
+    const calibrationId = optionalId(row.calibrationId);
+    if (calibrationId === null) return this.#fail("invalid_vision_calibration");
     const target = requested ?? (activeModes.has(this.#mode as VisionActiveMode) ? this.#mode as VisionActiveMode : undefined);
     if (!target) return this.#fail("vision_off", "请先打开电脑或写作业模式");
     if (this.#mode !== target) {
@@ -395,8 +462,10 @@ export class VisionEngine {
     }
     const startedAt = new Date(Math.trunc(this.#now())).toISOString();
     this.#runtime = "calibrating";
+    this.#activeCalibrationId = calibrationId ?? randomUUID();
     this.#calibration = { active: true, mode: target, remainingSec: calibrationSeconds, totalSec: calibrationSeconds, startedAt };
     this.#pauseUntil = null;
+    this.#pauseEpoch = undefined;
     const command = this.#emit({ action: "calibrate", mode: this.#mode, targetMode: target });
     this.#touch();
     this.#publish();
@@ -409,6 +478,8 @@ export class VisionEngine {
     if (this.#mode === "off") return this.#fail("vision_off", "视觉感知未开启");
     const until = Math.trunc(this.#now()) + row.minutes * 60_000;
     this.#pauseUntil = new Date(until).toISOString();
+    this.#pauseEpoch = this.#lastCaptureEpoch;
+    this.#pauseSeq = this.#lastReportSeq;
     this.#runtime = "paused";
     this.#alert = null;
     const command = this.#emit({ action: "pause", mode: this.#mode, pauseMinutes: row.minutes });
@@ -423,6 +494,7 @@ export class VisionEngine {
       return this.#ok(undefined, "当前没有暂停的视觉感知");
     }
     this.#pauseUntil = null;
+    this.#pauseEpoch = undefined;
     this.#runtime = "active";
     const command = this.#emit({ action: "resume", mode: this.#mode });
     this.#touch();
@@ -484,101 +556,107 @@ export class VisionEngine {
     const parsed = parseState(body);
     if (!parsed) return this.#fail("invalid_vision_state");
     if (parsed.mode !== this.#mode) return this.#fail("mode_mismatch");
-    this.#advance(Math.trunc(this.#now()));
-    const occluded = parsed.runtimeState === "occluded";
-    this.#runtime = this.#mode === "off" ? "off" : parsed.runtimeState;
-    this.#permission = parsed.permission;
-    if (parsed.deviceName !== undefined) this.#deviceName = parsed.deviceName;
-    if (!occluded) {
-      this.#presence = parsed.presence;
-      this.#posture = parsed.postureState;
-      this.#issue = parsed.postureState === "warning" || parsed.postureState === "alert" ? parsed.activeIssue ?? null : null;
-    } else {
-      this.#posture = "unknown";
-      this.#issue = null;
+    const nowMs = Math.trunc(this.#now());
+    const advanced = this.#advance(nowMs);
+    const stale = this.#isStaleReport(parsed);
+    const latePause = this.#isLatePauseReport(parsed);
+    if (stale || latePause) {
+      this.#receiptOnly(parsed);
+      if (advanced) this.#publish();
+      return { ok: true, snapshot: this.snapshot(), reason: stale ? "stale_report" : "stale_pause_report" };
     }
-    if (parsed.calibration !== undefined) this.#calibration = parsed.calibration;
-    if (parsed.pauseUntil !== undefined && parsed.runtimeState === "paused") this.#pauseUntil = parsed.pauseUntil;
-    if (parsed.runtimeState === "active" || parsed.runtimeState === "starting" || parsed.runtimeState === "off") {
-      this.#pauseUntil = null;
+    const commit = this.#observationCommit(parsed, nowMs);
+    let committed: { duplicate: boolean; stats?: VisionDailySummary };
+    try {
+      committed = this.#store.commitVisionObservation(commit);
+    } catch (error) {
+      if (advanced) this.#publish();
+      throw error;
     }
-    if (parsed.reason !== undefined) this.#reason = parsed.reason;
-    if ((this.#mode === "computer" || this.#mode === "homework") && parsed.completedCalibration) {
-      this.#store.writeVisionCalibration(parsed.completedCalibration);
-      this.#calibrations = { ...this.#calibrations, [parsed.completedCalibration.mode]: parsed.completedCalibration };
-      if (this.#runtime === "calibrating") {
-        this.#runtime = "active";
-        this.#calibration = null;
-      }
-      this.#record(`已保存${modeLabels[parsed.completedCalibration.mode]}模式坐姿校准`);
+    if (committed.duplicate) {
+      if (advanced) this.#publish();
+      return { ok: true, snapshot: this.snapshot(), reason: "duplicate_report" };
     }
-    if (this.#mode === "computer" || this.#mode === "homework") {
-      const present = parsed.deltaPresentSec;
-      const good = parsed.deltaGoodPostureSec;
-      if ((present > 0 || good > 0) && !occluded) {
-        this.#addStats(this.#mode, { presentSeconds: present, goodPostureSeconds: good });
-        if (this.#mode === "homework") this.#sessionPresentSec += present;
-      }
-      if (parsed.alertEvent && !occluded) this.#applyAlert(parsed.alertEvent);
-    }
-    if (this.#runtime !== "error" && this.#runtime !== "device_missing" && this.#runtime !== "permission_denied") {
-      this.#lastOkAt = new Date(Math.trunc(this.#now())).toISOString();
-    }
-    this.#touch();
+    this.#applyAcceptedReport(parsed, commit, committed.stats);
     this.#publish();
     return this.#ok();
   }
 
   #advance(nowMs: number): boolean {
     const before = this.#serial();
-    let elapsed = Math.max(0, Math.min(maxTickSeconds, Math.floor((nowMs - this.#lastAdvancedAt) / 1000)));
-    if (elapsed > 0) {
-      this.#lastAdvancedAt += elapsed * 1000;
-      this.#applyElapsed(elapsed);
-    } else if (nowMs > this.#lastAdvancedAt) {
-      this.#lastAdvancedAt = nowMs;
-    }
+    const rotated = this.#rotateDate(nowMs);
+    const elapsedMs = Math.max(0, Math.min(maxTickSeconds * 1000, nowMs - this.#lastAdvancedAt));
+    const creditMs = this.#freshCreditMs(nowMs, elapsedMs);
+    if (nowMs >= this.#lastAdvancedAt) this.#lastAdvancedAt = nowMs;
+    if (creditMs > 0) this.#applyElapsedMs(creditMs);
     this.#expireAlert(nowMs);
     this.#maybeResume(nowMs);
+    this.#maybeMarkStale(nowMs);
     this.#maybeSedentary(nowMs);
-    if (this.#calibration?.active && this.#runtime === "calibrating") {
-      const started = Date.parse(this.#calibration.startedAt);
-      const left = Math.max(0, calibrationSeconds - Math.floor((nowMs - started) / 1000));
-      this.#calibration = { ...this.#calibration, remainingSec: left };
-      if (left === 0) {
-        this.#runtime = this.#mode === "off" ? "off" : "active";
-        this.#calibration = null;
-      }
-    }
-    return this.#serial() !== before;
+    this.#advanceCalibration(nowMs);
+    return rotated || this.#serial() !== before;
   }
 
-  #applyElapsed(seconds: number): void {
-    if (this.#mode === "off" || this.#runtime === "occluded") return;
+  #freshCreditMs(nowMs: number, elapsedMs: number): number {
+    if (elapsedMs <= 0 || this.#mode === "off" || this.#runtime !== "active" || !this.#lastValidReportAtMs) return 0;
+    const freshUntil = this.#lastValidReportAtMs + this.#staleAfterMs;
+    const from = nowMs - elapsedMs;
+    return Math.max(0, Math.min(nowMs, freshUntil) - from);
+  }
+
+  #applyElapsedMs(creditMs: number): void {
+    if (this.#mode === "off" || this.#runtime !== "active") return;
+    const cap = maxTickSeconds * 1000;
     if (this.#presence === "away") {
-      this.#awaySeconds = Math.min(maxTickSeconds, this.#awaySeconds + seconds);
-      const threshold = (this.#activeConfig()?.awayResetMinutes ?? 2) * 60;
-      if (this.#awaySeconds >= threshold && !this.#breakCounted) {
-        this.#seatedSeconds = 0;
+      this.#awayMs = Math.min(cap, this.#awayMs + creditMs);
+      const thresholdMs = (this.#activeConfig()?.awayResetMinutes ?? 2) * 60_000;
+      if (this.#awayMs >= thresholdMs && !this.#breakCounted) {
+        this.#seatedMs = 0;
         this.#breakCounted = true;
         if (this.#mode === "computer" || this.#mode === "homework") {
           this.#addStats(this.#mode, { breakCount: 1 });
+          if (this.#mode === "homework") this.#sessionBreaks += 1;
           this.#record("有效休息，久坐计时已清零");
         }
       }
       return;
     }
-    if (this.#presence === "present" && this.#runtime === "active") {
-      this.#seatedSeconds = Math.min(maxTickSeconds, this.#seatedSeconds + seconds);
-      this.#awaySeconds = 0;
+    if (this.#presence === "present") {
+      this.#seatedMs = Math.min(cap, this.#seatedMs + creditMs);
+      this.#awayMs = 0;
       this.#breakCounted = false;
     }
+  }
+
+  #maybeMarkStale(nowMs: number): void {
+    if (this.#mode === "off" || this.#runtime !== "active" || !this.#lastValidReportAtMs) return;
+    if (nowMs - this.#lastValidReportAtMs <= this.#staleAfterMs) return;
+    this.#runtime = "error";
+    this.#presence = "unknown";
+    this.#reason = "report_stale";
+  }
+
+  #advanceCalibration(nowMs: number): void {
+    if (!this.#calibration?.active || this.#runtime !== "calibrating") return;
+    const started = Date.parse(this.#calibration.startedAt);
+    const elapsedSec = Math.max(0, Math.floor((nowMs - started) / 1000));
+    this.#calibration = {
+      ...this.#calibration,
+      active: true,
+      remainingSec: Math.max(0, calibrationSeconds - elapsedSec),
+    };
+    if (nowMs - started < calibrationTimeoutMs) return;
+    this.#runtime = this.#mode === "off" ? "off" : "active";
+    this.#calibration = null;
+    this.#activeCalibrationId = undefined;
+    this.#reason = "calibration_timeout";
   }
 
   #maybeResume(nowMs: number): void {
     if (!this.#pauseUntil || this.#mode === "off") return;
     if (nowMs < Date.parse(this.#pauseUntil)) return;
     this.#pauseUntil = null;
+    this.#pauseEpoch = undefined;
     if (this.#runtime === "paused") this.#runtime = "active";
     this.#emit({ action: "resume", mode: this.#mode });
     this.#touch();
@@ -586,21 +664,29 @@ export class VisionEngine {
 
   #maybeSedentary(nowMs: number): void {
     if (this.#mode !== "computer" && this.#mode !== "homework") return;
-    if (this.#runtime !== "active" || this.#presence !== "present") return;
+    if (this.#runtime !== "active" || this.#presence !== "present" || !this.#observationFresh(nowMs)) return;
     const config = this.#activeConfig();
-    if (!config || this.#seatedSeconds < config.sedentaryMinutes * 60) return;
+    const seatedSeconds = Math.floor(this.#seatedMs / 1000);
+    if (!config || seatedSeconds < config.sedentaryMinutes * 60) return;
     if (this.#alert?.kind === "sedentary") {
       const ageSec = (nowMs - Date.parse(this.#alert.triggeredAt)) / 1000;
       if (this.#alert.severity === "visual" && ageSec >= config.voiceEscalationSec) {
-        this.#alert = { ...this.#alert, severity: "voice", message: "你已经坐得比较久了，起来走走吧" };
+        this.#alert = {
+          ...this.#alert,
+          id: this.#sedentaryCycleId ?? this.#alert.id,
+          severity: "voice",
+          message: "你已经坐得比较久了，起来走走吧",
+        };
         this.#record("久坐提醒升级为语音");
       }
       return;
     }
     if (this.#lastSedentaryAt && nowMs - this.#lastSedentaryAt < config.cooldownSec * 1000) return;
     const triggeredAt = new Date(nowMs).toISOString();
+    const id = randomUUID();
+    this.#sedentaryCycleId = id;
     this.#alert = {
-      id: randomUUID(),
+      id,
       kind: "sedentary",
       severity: "visual",
       message: "已连续久坐，起来活动一下",
@@ -609,56 +695,235 @@ export class VisionEngine {
     };
     this.#lastSedentaryAt = nowMs;
     this.#addStats(this.#mode, { sedentaryAlertCount: 1 });
+    if (this.#mode === "homework") this.#sessionSedentaryAlerts += 1;
     this.#record("久坐提醒");
     this.#touch();
   }
 
   #expireAlert(nowMs: number): void {
-    if (this.#alert && Date.parse(this.#alert.expiresAt) <= nowMs) this.#alert = null;
+    if (this.#alert && Date.parse(this.#alert.expiresAt) <= nowMs) {
+      if (this.#alert.kind === "sedentary") this.#sedentaryCycleId = undefined;
+      this.#alert = null;
+    }
   }
 
-  #applyAlert(alert: NonNullable<ParsedState["alertEvent"]>): void {
+  #applyPostureAlert(alert: NonNullable<ParsedState["alertEvent"]>): boolean {
+    if (alert.kind !== "posture") return false;
     const triggeredAt = alert.triggeredAt ?? new Date(Math.trunc(this.#now())).toISOString();
     const current = this.#alert;
     const same = current?.kind === alert.kind && current.triggeredAt === triggeredAt;
     const cooldown = (this.#activeConfig()?.cooldownSec ?? 180) * 1000;
     this.#alert = {
       id: same && current ? current.id : randomUUID(),
-      kind: alert.kind,
+      kind: "posture",
       severity: alert.severity,
       message: alert.message,
       ...(alert.issue ? { issue: alert.issue } : {}),
       triggeredAt,
       expiresAt: new Date(Date.parse(triggeredAt) + cooldown).toISOString(),
     };
-    if (!same && (this.#mode === "computer" || this.#mode === "homework")) {
-      this.#addStats(this.#mode, alert.kind === "posture" ? { postureAlertCount: 1 } : { sedentaryAlertCount: 1 });
-      this.#record(alert.kind === "posture" ? "坐姿提醒" : "久坐提醒");
-    }
+    return !same;
   }
 
   #maybeDispatchHomeworkReport(): boolean {
     if (!this.#settings.homeworkFeishuReport) return false;
-    const today = this.#today.homework;
-    const presentSeconds = Math.min(86_400, Math.max(this.#sessionPresentSec, today?.presentSeconds ?? 0));
-    if (presentSeconds < 60) return false;
+    const date = this.#ensureDate();
+    if (!this.#homeworkSessionId || this.#homeworkReportedFor === this.#homeworkSessionId) return false;
+    if (this.#sessionPresentSec < 60) return false;
+    const presentSeconds = Math.min(86_400, this.#sessionPresentSec);
     const text = buildHomeworkReport({
-      date: this.#ensureDate(),
+      date,
       presentSeconds,
-      goodPostureSeconds: Math.min(today?.goodPostureSeconds ?? 0, presentSeconds),
-      postureAlertCount: today?.postureAlertCount ?? 0,
-      sedentaryAlertCount: today?.sedentaryAlertCount ?? 0,
-      breakCount: today?.breakCount ?? 0,
+      goodPostureSeconds: Math.min(this.#sessionGoodSec, presentSeconds),
+      postureAlertCount: this.#sessionPostureAlerts,
+      sedentaryAlertCount: this.#sessionSedentaryAlerts,
+      breakCount: this.#sessionBreaks,
     });
     if (!text) return false;
     try {
-      const queued = this.#dispatch?.(text) === true;
-      if (!queued) this.#record("写作业脱敏日报未投递");
+      const queued = this.#dispatch?.(text, this.#homeworkSessionId) === true;
+      if (queued) this.#homeworkReportedFor = this.#homeworkSessionId;
+      else this.#record("写作业脱敏日报未投递");
       return queued;
     } catch {
       this.#record("写作业脱敏日报未投递");
       return false;
     }
+  }
+
+  #observationFresh(nowMs: number): boolean {
+    return this.#lastValidReportAtMs > 0 && nowMs - this.#lastValidReportAtMs <= this.#staleAfterMs;
+  }
+
+  #serverPauseActive(nowMs = Math.trunc(this.#now())): boolean {
+    return Boolean(this.#pauseUntil) && this.#mode !== "off" && nowMs < Date.parse(this.#pauseUntil ?? "");
+  }
+
+  #isPostPauseReport(parsed: ParsedState): boolean {
+    if (parsed.captureEpoch === undefined) return false;
+    if (this.#pauseEpoch === undefined) return true;
+    if (parsed.captureEpoch > this.#pauseEpoch) return true;
+    return parsed.captureEpoch === this.#pauseEpoch
+      && parsed.reportSeq !== undefined
+      && parsed.reportSeq > this.#pauseSeq;
+  }
+
+  #isLatePauseReport(parsed: ParsedState): boolean {
+    if (!this.#serverPauseActive()) return false;
+    if (parsed.runtimeState !== "active" && parsed.runtimeState !== "starting") return false;
+    return !this.#isPostPauseReport(parsed);
+  }
+
+  #reportClearsPause(parsed: ParsedState): boolean {
+    return this.#serverPauseActive()
+      && this.#isPostPauseReport(parsed)
+      && parsed.pauseUntil === null
+      && (parsed.runtimeState === "active" || parsed.runtimeState === "starting");
+  }
+
+  #isStaleReport(parsed: ParsedState): boolean {
+    if (parsed.captureEpoch === undefined || this.#lastCaptureEpoch === undefined) return false;
+    if (parsed.captureEpoch < this.#lastCaptureEpoch) return true;
+    if (parsed.captureEpoch > this.#lastCaptureEpoch) return false;
+    return (parsed.reportSeq ?? 0) <= this.#lastReportSeq;
+  }
+
+  #matchingCompletion(parsed: ParsedState): VisionCalibrationBaseline | undefined {
+    const done = parsed.completedCalibration;
+    if (!done || !this.#calibration?.active || done.mode !== this.#calibration.mode) return;
+    if (parsed.calibrationId && parsed.calibrationId !== this.#activeCalibrationId) return;
+    return done;
+  }
+
+  #observationCommit(parsed: ParsedState, nowMs: number): VisionObservationCommit {
+    const updatedAt = new Date(nowMs).toISOString();
+    const occluded = parsed.runtimeState === "occluded";
+    const activeMode = this.#mode === "computer" || this.#mode === "homework" ? this.#mode : undefined;
+    const completion = activeMode ? this.#matchingCompletion(parsed) : undefined;
+    const countPresence = Boolean(activeMode) && !occluded && (parsed.deltaPresentSec > 0 || parsed.deltaGoodPostureSec > 0);
+    const posture = !occluded && parsed.alertEvent?.kind === "posture" ? parsed.alertEvent : undefined;
+    const postureAt = posture?.triggeredAt ?? updatedAt;
+    const countPosture = Boolean(activeMode && posture)
+      && !(this.#alert?.kind === "posture" && this.#alert.triggeredAt === postureAt);
+    const delta: NonNullable<VisionObservationCommit["stats"]>["delta"] = {
+      ...(countPresence ? { presentSeconds: parsed.deltaPresentSec, goodPostureSeconds: parsed.deltaGoodPostureSec } : {}),
+      ...(countPosture ? { postureAlertCount: 1 } : {}),
+    };
+    const audits = [
+      ...(completion ? [`已保存${modeLabels[completion.mode]}模式坐姿校准`] : []),
+      ...(countPosture ? ["坐姿提醒"] : []),
+    ];
+    return {
+      ...(parsed.reportId ? { reportId: parsed.reportId } : {}),
+      updatedAt,
+      ...(completion ? { calibration: completion } : {}),
+      ...(activeMode && Object.keys(delta).length > 0 ? {
+        stats: { date: this.#todayDate, mode: activeMode, cutoffDate: shiftDate(this.#todayDate, -90), delta },
+      } : {}),
+      ...(audits.length > 0 ? { audits } : {}),
+    };
+  }
+
+  #receiptOnly(parsed: ParsedState): void {
+    if (!parsed.reportId) return;
+    this.#store.commitVisionObservation({
+      reportId: parsed.reportId,
+      updatedAt: new Date(Math.trunc(this.#now())).toISOString(),
+      receiptOnly: true,
+    });
+  }
+
+  #applyAcceptedReport(parsed: ParsedState, commit: VisionObservationCommit, stats: VisionDailySummary | undefined): void {
+    const occluded = parsed.runtimeState === "occluded";
+    const hardStop = parsed.runtimeState === "permission_denied" || parsed.runtimeState === "device_missing"
+      || parsed.runtimeState === "error" || occluded;
+    const clearPause = this.#reportClearsPause(parsed);
+    const keepPause = this.#serverPauseActive() && !clearPause;
+    if (commit.calibration) {
+      this.#runtime = "active";
+    } else if (this.#calibration?.active && !hardStop) {
+      this.#runtime = "calibrating";
+    } else if (!keepPause) {
+      this.#runtime = this.#mode === "off" ? "off" : parsed.runtimeState;
+      if (hardStop) {
+        this.#calibration = null;
+        this.#activeCalibrationId = undefined;
+      }
+    }
+    this.#permission = parsed.permission;
+    if (parsed.deviceName !== undefined) this.#deviceName = parsed.deviceName;
+    if (occluded) {
+      this.#posture = "unknown";
+      this.#issue = null;
+    } else {
+      this.#presence = parsed.presence;
+      this.#posture = parsed.postureState;
+      this.#issue = parsed.postureState === "warning" || parsed.postureState === "alert" ? parsed.activeIssue ?? null : null;
+    }
+    if (parsed.calibration && this.#calibration?.active && parsed.calibration.mode === this.#calibration.mode && !commit.calibration) {
+      this.#calibration = {
+        ...this.#calibration,
+        active: true,
+        remainingSec: parsed.calibration.remainingSec,
+        startedAt: parsed.calibration.startedAt,
+      };
+    }
+    if (commit.calibration) {
+      this.#calibrations = { ...this.#calibrations, [commit.calibration.mode]: commit.calibration };
+      this.#calibration = null;
+      this.#activeCalibrationId = undefined;
+      this.#runtime = "active";
+    }
+    if (!keepPause && !commit.calibration && parsed.pauseUntil && parsed.runtimeState === "paused") {
+      this.#pauseUntil = parsed.pauseUntil;
+      this.#pauseEpoch = parsed.captureEpoch ?? this.#lastCaptureEpoch;
+      this.#pauseSeq = parsed.reportSeq ?? this.#lastReportSeq;
+      this.#runtime = "paused";
+    }
+    if (clearPause) {
+      this.#pauseUntil = null;
+      this.#pauseEpoch = undefined;
+      if (this.#runtime === "paused") this.#runtime = "active";
+    }
+    if (parsed.reason !== undefined) this.#reason = parsed.reason;
+    else if (this.#reason === "report_stale" || (commit.calibration && this.#reason === "calibration_timeout")) {
+      this.#reason = undefined;
+    }
+    if (stats && (this.#mode === "computer" || this.#mode === "homework")) {
+      this.#today = { ...this.#today, [this.#mode]: stats };
+    }
+    if (this.#mode === "homework" && !occluded) {
+      this.#sessionPresentSec += commit.stats?.delta.presentSeconds ?? 0;
+      this.#sessionGoodSec += commit.stats?.delta.goodPostureSeconds ?? 0;
+      if ((commit.stats?.delta.postureAlertCount ?? 0) > 0) this.#sessionPostureAlerts += 1;
+    }
+    if (parsed.alertEvent?.kind === "posture" && !occluded) this.#applyPostureAlert(parsed.alertEvent);
+    this.#noteCursor(parsed);
+    this.#lastValidReportAtMs = Math.trunc(this.#now());
+    if (this.#runtime !== "error" && this.#runtime !== "device_missing" && this.#runtime !== "permission_denied") {
+      this.#lastOkAt = new Date(this.#lastValidReportAtMs).toISOString();
+    }
+    this.#touch();
+  }
+
+  #noteCursor(parsed: ParsedState): void {
+    if (parsed.captureEpoch === undefined) return;
+    if (this.#lastCaptureEpoch === undefined || parsed.captureEpoch > this.#lastCaptureEpoch) {
+      this.#lastCaptureEpoch = parsed.captureEpoch;
+      this.#lastReportSeq = parsed.reportSeq ?? 0;
+      return;
+    }
+    if (parsed.reportSeq !== undefined && parsed.reportSeq > this.#lastReportSeq) this.#lastReportSeq = parsed.reportSeq;
+  }
+
+  #resetHomeworkSession(): void {
+    this.#sessionPresentSec = 0;
+    this.#sessionGoodSec = 0;
+    this.#sessionPostureAlerts = 0;
+    this.#sessionSedentaryAlerts = 0;
+    this.#sessionBreaks = 0;
+    this.#homeworkSessionId = randomUUID();
+    this.#homeworkReportedFor = undefined;
   }
 
   #addStats(mode: VisionActiveMode, delta: DailyDelta): void {
@@ -673,13 +938,18 @@ export class VisionEngine {
     return this.#mode === "computer" || this.#mode === "homework" ? this.#settings[this.#mode] : undefined;
   }
 
+  #rotateDate(nowMs = Math.trunc(this.#now())): boolean {
+    const date = shanghaiDate(nowMs);
+    if (date === this.#todayDate) return false;
+    this.#todayDate = date;
+    this.#today = this.#readToday(date);
+    this.#store.pruneVisionDailyStats(shiftDate(date, -90));
+    return true;
+  }
+
   #ensureDate(): string {
-    const date = shanghaiDate(this.#now());
-    if (date !== this.#todayDate) {
-      this.#todayDate = date;
-      this.#today = this.#readToday(date);
-    }
-    return date;
+    this.#rotateDate();
+    return this.#todayDate;
   }
 
   #record(summary: string): void {
@@ -720,7 +990,7 @@ export class VisionEngine {
   }
 
   #loadSettings(): VisionSettings {
-    return visionSettingsFromUnknown(this.#store.readVisionSettings()) ?? copySettings(DEFAULT_VISION_SETTINGS);
+    return clampVisionSettings(this.#store.readVisionSettings());
   }
 
   #loadCalibrations(): Partial<Record<VisionActiveMode, VisionCalibrationBaseline>> {

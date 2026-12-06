@@ -620,6 +620,7 @@ const cnDigit: Record<string, number> = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3
 interface SpokenVisionCommand {
   tool: "set_vision_mode" | "calibrate_posture" | "pause_vision" | "get_vision_status";
   args: Record<string, unknown>;
+  invalidPause?: boolean;
 }
 
 function parseSpokenMinutes(raw: string): number | undefined {
@@ -640,9 +641,11 @@ function parseSpokenMinutes(raw: string): number | undefined {
   return one !== undefined && one >= 1 ? one : undefined;
 }
 
+const invalidPauseSummary = "暂停时长必须是 1 到 60 之间的整数分钟";
+
 function normalizeVisionUtterance(text: string): string {
   return text.normalize("NFKC")
-    .replace(/[\s，。！？、,.!?]/gu, "")
+    .replace(/[\s，。！？、,!?]/gu, "")
     .replace(/^(?:你好小桌|请帮我|帮我|请|小桌)+/u, "");
 }
 
@@ -657,14 +660,19 @@ export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | un
   if ([
     "打开电脑模式", "开启电脑坐姿检测", "切到电脑模式", "我要办公了",
   ].includes(spoken)) return { tool: "set_vision_mode", args: { mode: "computer" } };
-  const pause = /^(?:暂停检测|先休息)(\d{1,2}|[零一二两三四五六七八九十]{1,3})分钟$/u.exec(spoken);
-  const minutes = pause?.[1] ? parseSpokenMinutes(pause[1]) : undefined;
-  if (minutes) return { tool: "pause_vision", args: { minutes } };
+  const pause = /^(?:暂停检测|先休息)(-?\d+(?:\.\d+)?|[零一二两三四五六七八九十]{1,3})分钟$/u.exec(spoken);
+  if (pause?.[1]) {
+    const raw = pause[1];
+    const minutes = /^-|\./.test(raw) ? undefined : parseSpokenMinutes(raw);
+    if (minutes) return { tool: "pause_vision", args: { minutes } };
+    return { tool: "pause_vision", args: {}, invalidPause: true };
+  }
   if (["恢复坐姿检测", "恢复检测", "继续检测"].includes(spoken)) return { tool: "pause_vision", args: { resume: true } };
   if (spoken === "重新校准电脑坐姿") return { tool: "calibrate_posture", args: { mode: "computer" } };
   if (spoken === "重新校准写作业坐姿") return { tool: "calibrate_posture", args: { mode: "homework" } };
   if (spoken === "校准坐姿") return { tool: "calibrate_posture", args: {} };
-  if (["现在是什么检测模式", "今天坐姿怎么样", "今天学了多久"].includes(spoken)) {
+  if (spoken === "今天坐姿怎么样") return { tool: "get_vision_status", args: { topic: "posture" } };
+  if (spoken === "现在是什么检测模式" || spoken === "今天学了多久") {
     return { tool: "get_vision_status", args: {} };
   }
 }
@@ -957,9 +965,14 @@ export class VoiceEngine {
         } else if (homeQuery) {
           replyText = this.#getSmartHomeStatus(homeQuery, toolCalls).summary;
         } else if (spokenVision) {
-          const result = await this.#executeTool(spokenVision.tool, spokenVision.args, toolCalls, () => {});
-          const summary = typeof result.summary === "string" ? result.summary : "已处理视觉感知指令";
-          replyText = summary.endsWith("。") ? summary : `${summary}。`;
+          if (spokenVision.invalidPause) {
+            toolCalls.push({ name: "pause_vision", ok: false, summary: invalidPauseSummary });
+            replyText = `${invalidPauseSummary}。`;
+          } else {
+            const result = await this.#executeTool(spokenVision.tool, spokenVision.args, toolCalls, () => {});
+            const summary = typeof result.summary === "string" ? result.summary : "已处理视觉感知指令";
+            replyText = summary.endsWith("。") ? summary : `${summary}。`;
+          }
         } else {
           // A failed completion after a tool round must not replay a committed mutation.
           const committed = toolCalls.filter((call) => call.ok && (reminderMutationTools.has(call.name)
@@ -1465,9 +1478,11 @@ export class VoiceEngine {
     }
     try {
       if (toolName === "get_vision_status") {
-        const payload = this.#visionStatusPayload(vision.snapshot());
-        const summary = typeof payload.summary === "string" ? payload.summary : "已查询视觉感知状态";
-        toolCalls.push({ name: toolName, ok: true, summary });
+        const snapshot = vision.snapshot();
+        const summary = args.topic === "posture" ? this.#postureSpokenSummary(snapshot) : undefined;
+        const payload = this.#visionStatusPayload(snapshot, summary);
+        const spoken = typeof payload.summary === "string" ? payload.summary : "已查询视觉感知状态";
+        toolCalls.push({ name: toolName, ok: true, summary: spoken });
         return payload;
       }
       let result: VisionActionResponse;
@@ -1508,6 +1523,20 @@ export class VoiceEngine {
       toolCalls.push({ name: toolName, ok: false, summary });
       return { ok: false, reason: "storage_unavailable", summary };
     }
+  }
+
+  #postureSpokenSummary(snapshot: VisionSnapshot): string {
+    const stats = snapshot.mode === "homework"
+      ? snapshot.todayStats.homework
+      : snapshot.mode === "computer"
+        ? snapshot.todayStats.computer
+        : snapshot.todayStats.computer ?? snapshot.todayStats.homework;
+    const present = stats?.presentSeconds ?? 0;
+    const good = Math.min(stats?.goodPostureSeconds ?? 0, present);
+    const pct = present > 0 ? Math.round((good / present) * 100) : 0;
+    const alerts = stats?.postureAlertCount ?? 0;
+    const postureText = { good: "端正", warning: "需注意", alert: "不良", unknown: "未知" }[snapshot.postureState];
+    return `今日端正坐姿 ${pct}%，坐姿提醒 ${alerts} 次，当前坐姿${postureText}`;
   }
 
   #visionStatusPayload(snapshot: VisionSnapshot, summary?: string): Record<string, unknown> {

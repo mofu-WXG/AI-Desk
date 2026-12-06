@@ -97,6 +97,7 @@ export interface ServerOptions {
   voiceTtsService?: VoiceTtsService;
   reminderTickMs?: number;
   ttsCacheDir?: string;
+  visionReportStaleAfterMs?: number;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -298,7 +299,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
   const visionEngine = new VisionEngine(store, {
     now,
-    dispatchHomeworkReport: (text) => notifier.dispatchHomeworkReport(text),
+    dispatchHomeworkReport: (text, dedupKey) => notifier.dispatchHomeworkReport(text, dedupKey),
+    ...(options.visionReportStaleAfterMs !== undefined ? { reportStaleAfterMs: options.visionReportStaleAfterMs } : {}),
   });
   store.setTerminalNotificationSuppressor(() => visionEngine.shouldSuppressWorkFeishuNotification());
   let vision: VisionSnapshot = visionEngine.snapshot();
@@ -468,6 +470,33 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     if (!adminDigest || !token || !timingSafeEqual(adminDigest, tokenDigest(token))) return 401;
   }
 
+  function bearerDigest(request: FastifyRequest): Buffer | undefined {
+    const authorization = request.headers.authorization;
+    const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined;
+    return token ? tokenDigest(token) : undefined;
+  }
+
+  function bridgeTokenAccess(request: FastifyRequest): 403 | 401 | undefined {
+    const origin = localOrigin(request);
+    if (!origin) return 403;
+    if (request.headers.origin !== undefined) return 401;
+    const digest = bearerDigest(request);
+    if (!digest || !timingSafeEqual(voiceBridgeDigest, digest)) return 401;
+  }
+
+  function visionControlAccess(request: FastifyRequest): 403 | 401 | undefined {
+    const origin = localOrigin(request);
+    if (!origin) return 403;
+    const digest = bearerDigest(request);
+    if (!digest) return 401;
+    if (request.headers.origin !== undefined) {
+      if (request.headers.origin !== origin) return 403;
+      if (!adminDigest || !timingSafeEqual(adminDigest, digest)) return 401;
+      return;
+    }
+    if (!timingSafeEqual(voiceBridgeDigest, digest)) return 401;
+  }
+
   function voiceWriteAccess(request: FastifyRequest): 403 | 401 | undefined {
     const origin = localOrigin(request);
     if (!origin) return 403;
@@ -508,7 +537,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const guardVoiceReminderWrite = rateLimitedVoiceWrite(voiceWriteAccess);
   const guardVoicePresentationWrite = rateLimitedVoiceWrite(writeAccess);
   const guardConsoleSettingsWrite = rateLimitedVoiceWrite(writeAccess);
-  const guardVisionWrite = rateLimitedVoiceWrite(voiceWriteAccess);
+  const guardVisionWrite = rateLimitedVoiceWrite(visionControlAccess);
 
   function updateVoice(snapshot: VoiceSnapshot, force = false) {
     let safe = emptyVoiceSnapshot;
@@ -822,7 +851,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.post<{ Body: unknown }>("/api/v1/vision/state", {
       onRequest: async (request, reply) => {
-        const denied = voiceWriteAccess(request);
+        const denied = bridgeTokenAccess(request);
         if (denied) {
           return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
         }

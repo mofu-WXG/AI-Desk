@@ -94,9 +94,9 @@ export class FeishuNotifier {
     return { ...detail, status: "healthy" };
   }
 
-  dispatchHomeworkReport(text: string): boolean {
+  dispatchHomeworkReport(text: string, dedupKey: string): boolean {
     if (!isSafeHomeworkReport(text)) return false;
-    return this.store.enqueueVisionHomeworkReport(text);
+    return this.store.enqueueVisionHomeworkReport(text, dedupKey);
   }
 
   async test(diagnosticId: string): Promise<TestResult> {
