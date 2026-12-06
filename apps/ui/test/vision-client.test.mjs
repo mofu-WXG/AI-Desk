@@ -587,6 +587,7 @@ test("vision snapshots and record_sign commands accept gesture fields and reject
     makeVision({ signRecording: { ...makeRecording(), remainingSec: 1.5 } }),
     makeVision({ signRecording: { ...makeRecording(), totalSec: 0 } }),
     makeVision({ signRecording: { ...makeRecording(), totalSec: 3 } }),
+    makeVision({ signRecording: { ...makeRecording(), recordingId: "bad id!" } }),
     makeVision({ signRecording: { ...makeRecording(), remainingSec: 3, totalSec: 2 } }),
     makeVision({ signRecording: { active: true } }),
   ];

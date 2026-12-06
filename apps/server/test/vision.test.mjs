@@ -1957,6 +1957,27 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(mismatchedProgress.json().snapshot.signRecording.active, true);
   equal(mismatchedProgress.json().snapshot.signRecording.name, recordName);
 
+  const conflictingProgress = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "computer",
+    runtimeState: "active",
+    reportId: "recording-conflict-ids",
+    captureEpoch: 2,
+    reportSeq: 2,
+    recordingId: rec1Id,
+    signRecording: {
+      recordingId: "older-recording-id",
+      active: false,
+      name: recordName,
+      phrase: recordPhrase,
+      action: "speak_phrase",
+      remainingSec: 0,
+      totalSec: 2,
+      startedAt: new Date(now).toISOString(),
+    },
+  }), stateHeaders);
+  equal(conflictingProgress.statusCode, 200, conflictingProgress.body);
+  equal(conflictingProgress.json().snapshot.signRecording.active, true);
+
   const recordedAt = now;
   now = recordedAt + 9_999;
   const almost = await json(app, "/api/v1/vision");

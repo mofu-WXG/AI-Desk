@@ -271,6 +271,16 @@ function GestureSignManager({
           请保持自定义手势 · {Math.max(1, Math.round(recording.totalSec))} 秒录制中 · {recording.name} · 剩余 {remaining} 秒
         </p>
       )}
+      {!recording && vision?.reason === "vision_sign_limit" && (
+        <p role="alert" className="rounded-lg border border-[#e8bf98] bg-[#fff0e4] px-3 py-2 text-xs text-[#8a3f19]">
+          自定义手势已达 15 个上限，本次录制未保存，请先删除一条后再试。
+        </p>
+      )}
+      {!recording && vision?.reason === "sign_recording_timeout" && (
+        <p role="alert" className="rounded-lg border border-[#e8bf98] bg-[#fff0e4] px-3 py-2 text-xs text-[#8a3f19]">
+          自定义手势录制超时，未保存，请重新录制。
+        </p>
+      )}
 
       <ul className="space-y-2">
         {signs.length === 0 && <li className="text-xs text-[#5b6864]">还没有自定义手语短语。</li>}
@@ -380,6 +390,12 @@ export function ConsoleVisionSection({
     if (dirty || !vision?.settings) return;
     setDraft(vision.settings);
   }, [dirty, settingsKey, vision?.settings]);
+
+  useEffect(() => {
+    if (vision?.reason === "vision_sign_limit" || vision?.reason === "sign_recording_timeout") {
+      setFeedback(null);
+    }
+  }, [vision?.reason]);
 
   async function run(key: string, action: () => Promise<VisionWriteResult>): Promise<VisionWriteResult | undefined> {
     if (lock.current || !token) return;

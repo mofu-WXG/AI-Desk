@@ -1751,5 +1751,74 @@ func runVisionLogicTests() {
     let muteFire = muteEngine.ingest(visionFrame(at: muteStart.addingTimeInterval(0.8), hand: quietHand))
     expect(muteFire.gestureSideEffect == .toggleVoiceMute && !muteEngine.isPaused, "computer quiet finger still toggles mute without pausing")
 
+    // Regression: WS pause echo arriving before HTTP ack of homework quiet_finger must not re-mint latch or double-count deltas
+    var (echoEngine, echoAt) = presentGestureEngine(.homework, at: t0, gestures: true)
+    _ = echoEngine.ingest(visionFrame(at: echoAt.addingTimeInterval(3.0)))
+    let echoStart = echoAt.addingTimeInterval(3.1)
+    _ = hold(&echoEngine, hand: quietHand, from: echoStart, until: 0.7)
+    let echoFire = echoEngine.ingest(visionFrame(at: echoStart.addingTimeInterval(0.8), hand: quietHand))
+    expect(echoFire.gesture?.kind == .quietFinger && echoEngine.isPaused, "homework quiet finger enters local pause")
+    let echoReport = echoEngine.peekReport()
+    expect(echoReport.runtimeState == .active && echoReport.gestureEvent?.kind == .quietFinger, "initial latched quiet-finger report is active")
+    let echoEpoch = echoReport.captureEpoch
+    let echoPresent = echoReport.deltaPresentSec ?? 0
+    expect(echoPresent >= 3, "quiet-finger report carries presence delta")
+    // Server pause command arrives before HTTP 200 returns
+    _ = echoEngine.apply(VisionCommandEvent(
+        id: "srv-pause-echo",
+        action: .pause,
+        mode: .homework,
+        pauseMinutes: 5,
+        issuedAt: VisionTime.string(from: echoStart.addingTimeInterval(0.9))
+    ), at: echoStart.addingTimeInterval(0.9))
+    // HTTP 200 acknowledges original report
+    echoEngine.acknowledge(echoReport)
+    let afterEcho = echoEngine.peekReport()
+    expect(afterEcho.runtimeState == .paused, "post-echo report stays paused and never resumes server")
+    expect(afterEcho.gestureEvent == nil && (afterEcho.deltaPresentSec ?? 0) == 0, "post-echo report does not resend gesture or double-count presence")
+    expect(afterEcho.captureEpoch == echoEpoch, "pause echo does not bump epoch above quiet-finger latch")
+
+    // Regression: permission loss during recording cancels recording so tick cannot finalize it
+    var (permRecord, permAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    _ = permRecord.apply(VisionCommandEvent(
+        id: "rec-perm",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: permAt)
+    ), at: permAt)
+    for step in [0, 200, 400, 600, 800, 1_000, 1_200, 1_400, 1_600, 1_800] {
+        _ = permRecord.ingest(visionFrame(at: permAt.addingTimeInterval(Double(step) / 1_000), hand: fistHand))
+    }
+    permRecord.notePermission(.denied)
+    _ = permRecord.tick(at: permAt.addingTimeInterval(2.0))
+    expect(permRecord.signRecording == nil && permRecord.peekReport().completedCustomSign == nil, "permission revocation cancels sign recording before completion")
+
+    // Regression: pose change near the 2-second boundary immediately fails the recording
+    var (lateShift, lateShiftAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    _ = lateShift.apply(VisionCommandEvent(
+        id: "rec-late-shift",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: lateShiftAt)
+    ), at: lateShiftAt)
+    for step in [0, 200, 400, 600, 800, 1_000, 1_200, 1_400, 1_600, 1_800] {
+        _ = lateShift.ingest(visionFrame(at: lateShiftAt.addingTimeInterval(Double(step) / 1_000), hand: fistHand))
+    }
+    let brokenAtEnd = lateShift.ingest(visionFrame(at: lateShiftAt.addingTimeInterval(1.9), hand: invertedFist))
+    expect(brokenAtEnd.voicePrompt != nil && lateShift.signRecording == nil, "pose change at 1.9s immediately fails recording")
+    expect(lateShift.peekReport().completedCustomSign == nil, "pose change at 1.9s never saves a template")
+
+    // Regression: ok_sign firing on the exact sedentary voice-escalation frame suppresses the voice prompt
+    var (sameFrame, sameFrameAt) = presentGestureEngine(.computer, at: t0, gestures: true)
+    sameFrame.replaceSettings(shortRest)
+    let sfVisualAt = sameFrameAt.addingTimeInterval(60)
+    _ = sameFrame.ingest(visionFrame(at: sfVisualAt))
+    expect(sameFrame.activeAlert?.kind == "sedentary", "sedentary visual banner active before same-frame OK")
+    let sfOkStart = sfVisualAt.addingTimeInterval(11.3)
+    _ = hold(&sameFrame, hand: okHand, from: sfOkStart, until: 0.5)
+    let sfFire = sameFrame.ingest(visionFrame(at: sfVisualAt.addingTimeInterval(12.0), hand: okHand))
+    expect(sfFire.gesture?.kind == .okSign, "OK fires on the exact escalation frame")
+    expect(sfFire.voicePrompt == nil && sameFrame.activeAlert == nil, "OK suppresses sedentary voice prompt on the same frame")
+
     print("VisionLogic: \(checks - start) checks passed (total \(checks))")
 }

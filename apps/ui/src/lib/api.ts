@@ -1633,9 +1633,16 @@ function isVisionGestureEvent(value: unknown): value is VisionGestureEvent {
   );
 }
 
+const VISION_RECORDING_ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+
 function isVisionSignRecordingProgress(value: unknown): value is VisionSignRecordingProgress {
   if (!isPlainObject(value)) return false;
-  if (value.recordingId !== undefined && !isBoundedText(value.recordingId, VISION_ID_MAX)) return false;
+  if (
+    value.recordingId !== undefined &&
+    (typeof value.recordingId !== "string" || !VISION_RECORDING_ID_RE.test(value.recordingId))
+  ) {
+    return false;
+  }
   if (typeof value.active !== "boolean") return false;
   if (!isBoundedText(value.name, VISION_SIGN_NAME_MAX)) return false;
   if (!isBoundedText(value.phrase, VISION_SIGN_PHRASE_MAX)) return false;

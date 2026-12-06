@@ -1477,16 +1477,22 @@ struct VisionEngine: Equatable, Sendable {
         return VisionSpeech.confirmation(for: .setMode(next), engine: self)
     }
 
-    mutating func pause(minutes: Int, at now: Date) -> String {
+    mutating func pause(minutes: Int, at now: Date, preserveQuietFingerLatch: Bool = false) -> String {
         guard mode != .off else { return "视觉感知现在是关闭的。" }
         let clamped = min(60, max(1, minutes))
         let deadline = now.addingTimeInterval(Double(clamped) * 60)
-        return pause(until: deadline, raw: VisionTime.string(from: deadline), at: now, minutes: clamped)
+        return pause(
+            until: deadline,
+            raw: VisionTime.string(from: deadline),
+            at: now,
+            minutes: clamped,
+            preserveQuietFingerLatch: preserveQuietFingerLatch
+        )
     }
 
     mutating func pause(until deadline: Date, raw: String, at now: Date) -> String {
         let minutes = max(1, min(60, Int((max(0, deadline.timeIntervalSince(now)) / 60).rounded(.up))))
-        return pause(until: deadline, raw: raw, at: now, minutes: minutes)
+        return pause(until: deadline, raw: raw, at: now, minutes: minutes, preserveQuietFingerLatch: false)
     }
 
     mutating func resume(at now: Date) -> String {
@@ -1618,11 +1624,13 @@ struct VisionEngine: Equatable, Sendable {
             presence = .unknown
             calibrationSession = nil
             calibration = nil
+            cancelSignRecording()
             freezeTiming(at: lastClock ?? Date())
         case .unavailable:
             runtimeState = .error
             reason = "摄像头不可用"
             presence = .unknown
+            cancelSignRecording()
             freezeTiming(at: lastClock ?? Date())
         case .granted, .notDetermined:
             if runtimeState == .permissionDenied || runtimeState == .error {
@@ -1812,7 +1820,14 @@ struct VisionEngine: Equatable, Sendable {
         let postureEffect = evaluatePostureIfDue(frame)
         let sedentaryEffect = evaluateSedentary(at: frame.at)
         let gestureEffect = evaluateGestures(frame)
-        return merge(recovered, clockEffect, postureEffect, sedentaryEffect, recordingEffect, gestureEffect)
+        let suppressAlertVoice = gestureEffect.gesture?.kind == .okSign || gestureEffect.gesture?.kind == .openPalm
+        let finalPosture = suppressAlertVoice
+            ? VisionEngineEffect(voicePrompt: nil, changed: postureEffect.changed)
+            : postureEffect
+        let finalSedentary = suppressAlertVoice
+            ? VisionEngineEffect(voicePrompt: nil, changed: sedentaryEffect.changed)
+            : sedentaryEffect
+        return merge(recovered, clockEffect, finalPosture, finalSedentary, recordingEffect, gestureEffect)
     }
 
     mutating func tick(at now: Date) -> VisionEngineEffect {
@@ -1999,11 +2014,18 @@ struct VisionEngine: Equatable, Sendable {
         publishDurations()
     }
 
-    private mutating func pause(until deadline: Date, raw: String, at now: Date, minutes: Int) -> String {
+    private mutating func pause(
+        until deadline: Date,
+        raw: String,
+        at now: Date,
+        minutes: Int,
+        preserveQuietFingerLatch: Bool = false
+    ) -> String {
         if runtimeState == .paused, pauseUntil == raw, pauseDeadline == deadline {
             return VisionSpeech.confirmation(for: .pause(minutes: minutes), engine: self)
         }
-        let quietLatch = homeworkQuietFingerLatch()
+        let alreadyPausedWithQuietLatch = runtimeState == .paused && homeworkQuietFingerLatch() != nil
+        let quietLatch = preserveQuietFingerLatch ? homeworkQuietFingerLatch() : nil
         pauseDeadline = deadline
         pauseUntil = raw
         if calibrationSession != nil, pendingCompleted == nil { boundCalibrationId = nil }
@@ -2013,8 +2035,16 @@ struct VisionEngine: Equatable, Sendable {
         pendingCompletedSign = nil
         cancelSignRecording()
         runtimeState = .paused
-        bumpCaptureEpoch()
-        if let quietLatch { installHomeworkQuietFingerLatch(quietLatch) }
+        if alreadyPausedWithQuietLatch && !preserveQuietFingerLatch {
+            // Server pause echo arrived before HTTP acknowledgement of the quiet-finger report.
+            // Drop the latch so no second report is minted with a higher epoch; HTTP ack still credits deltas.
+            inflightReport = nil
+            pendingReportId = nil
+            pendingReportFingerprint = nil
+        } else {
+            bumpCaptureEpoch()
+            if let quietLatch { installHomeworkQuietFingerLatch(quietLatch) }
+        }
         activeIssue = nil
         postureState = .unknown
         escalator.reset()
@@ -2031,6 +2061,9 @@ struct VisionEngine: Equatable, Sendable {
         }
         guard var latched = inflightReport else { return }
         latched.gestureEvent = gesture ?? latched.gestureEvent
+        latched.completedCustomSign = nil
+        latched.recordingId = nil
+        latched.signRecording = nil
         latched.runtimeState = .active
         latched.pauseUntil = nil
         inflightReport = latched
@@ -2644,7 +2677,7 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     private mutating func advanceSignRecording(hand: VisionHandSample?, at now: Date) -> VisionEngineEffect {
-        guard mode != .off, runtimeState != .paused, runtimeState != .occluded else { return .none }
+        guard canStartSignRecording else { return .none }
         guard var session = signSession else { return .none }
         if let hand {
             switch session.addIfValid(hand, at: now) {
@@ -2745,7 +2778,7 @@ struct VisionEngine: Equatable, Sendable {
         case .quietFinger:
             if mode == .homework {
                 latchHomeworkQuietFingerBeforePause()
-                prompt = pause(minutes: 5, at: now)
+                prompt = pause(minutes: 5, at: now, preserveQuietFingerLatch: true)
             } else {
                 side = .toggleVoiceMute
             }

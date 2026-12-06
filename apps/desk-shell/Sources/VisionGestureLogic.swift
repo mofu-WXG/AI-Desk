@@ -627,6 +627,7 @@ struct VisionSignRecordingSession: Equatable, Sendable {
     private(set) var lastValidSampleAt: Date?
     private var referenceSum: [Double] = []
     private var referenceCount = 0
+    private var poseBroken = false
 
     init(
         name: String,
@@ -659,7 +660,10 @@ struct VisionSignRecordingSession: Equatable, Sendable {
         } else {
             lastWrist = wrist
         }
-        guard poseMatchesReference(vector) else { return .ignored }
+        guard poseMatchesReference(vector) else {
+            poseBroken = true
+            return .broken
+        }
         accept(vector, at: now)
         return .accepted
     }
@@ -688,7 +692,7 @@ struct VisionSignRecordingSession: Equatable, Sendable {
 
     func outcome(at now: Date) -> VisionSignRecordingOutcome {
         guard now.timeIntervalSince(startedAt) + 0.001 >= Self.duration else { return .pending }
-        if holdBroken(at: now) { return .failed }
+        if poseBroken || holdBroken(at: now) { return .failed }
         guard let template = Self.averageTemplate(vectors) else { return .failed }
         return .completed(VisionCustomSignCreateRequest(
             name: name,

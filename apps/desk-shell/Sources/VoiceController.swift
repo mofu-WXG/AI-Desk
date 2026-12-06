@@ -173,6 +173,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private var reminderDeduplicator = VoiceReminderDeduplicator()
     private var reminderAckGeneration: UInt64 = 0
+    private var gestureDismissedReminderUntil: [String: Date] = [:]
     private var reminderPollTask: Task<Void, Never>?
     private var reminderAckTask: Task<Void, Never>?
 
@@ -514,8 +515,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         } else {
             pendingReminderShortAckTask?.cancel()
             pendingReminderShortAckTask = nil
+            let dismissUntil = Date().addingTimeInterval(10)
+            for item in activeRingingReminders {
+                gestureDismissedReminderUntil[item.id] = dismissUntil
+            }
+            if let speakingReminderID {
+                gestureDismissedReminderUntil[speakingReminderID] = dismissUntil
+            }
+            reminderAckGeneration &+= 1
             activeRingingReminders.removeAll()
-            reminderDeduplicator.reset()
             if speakingReminderID != nil {
                 stopReminderPlayback(playConfirmSound: false)
             }
@@ -1845,14 +1853,20 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func updateRingingReminders(_ ringing: [VoiceReminderItem]) {
-        if activeRingingReminders != ringing {
-            activeRingingReminders = ringing
+        let now = Date()
+        let ringingIDs = Set(ringing.map(\.id))
+        gestureDismissedReminderUntil = gestureDismissedReminderUntil.filter { id, deadline in
+            ringingIDs.contains(id) && deadline > now
+        }
+        let effective = ringing.filter { gestureDismissedReminderUntil[$0.id] == nil }
+        if activeRingingReminders != effective {
+            activeRingingReminders = effective
             onStateChanged?()
         }
         if ringing.isEmpty {
             reminderDeduplicator.reset()
         }
-        if let speakingReminderID, !ringing.contains(where: { $0.id == speakingReminderID }) {
+        if let speakingReminderID, !effective.contains(where: { $0.id == speakingReminderID }) {
             stopReminderPlayback(playConfirmSound: false)
             return
         }

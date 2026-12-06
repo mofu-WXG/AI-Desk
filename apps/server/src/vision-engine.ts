@@ -1198,7 +1198,12 @@ export class VisionEngine {
       this.#pauseEpoch = undefined;
       if (this.#runtime === "paused") this.#runtime = "active";
     }
-    const progressRecordingId = parsed.recordingId ?? parsed.signRecording?.recordingId;
+    const topRecId = parsed.recordingId;
+    const nestedRecId = parsed.signRecording?.recordingId;
+    const progressRecordingId =
+      topRecId && nestedRecId && topRecId !== nestedRecId
+        ? undefined
+        : (topRecId ?? nestedRecId);
     if (
       parsed.signRecording
       && this.#signRecording?.active
