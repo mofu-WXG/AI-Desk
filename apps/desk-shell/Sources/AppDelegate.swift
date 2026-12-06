@@ -192,7 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        vision.shutdown()
+        vision.shutdownAndWait()
         voice.shutdown()
         if let sleepAssertion {
             IOPMAssertionRelease(sleepAssertion)

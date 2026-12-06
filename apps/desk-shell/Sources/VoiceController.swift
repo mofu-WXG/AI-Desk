@@ -896,7 +896,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             }
             if VisionWorkVoicePolicy.shouldSuppress(
                 homeworkMute: homeworkMutesWorkVoice,
-                roleVoice: response.roleVoice,
+                role: response.turn?.presentation?.role,
                 hasVisionCommand: response.visionCommand != nil
             ) {
                 liveTranscript = nil
