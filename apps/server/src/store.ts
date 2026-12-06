@@ -6,16 +6,17 @@ import { cleanPublicModelToken, defaultDatabasePath, isWatchCursor } from "@ai-d
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
 import {
   cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, modelBrandEmoji, opaqueId,
-  runKey, safeSummary, schemaVersion, source,
+  runKey, safeSummary, schemaVersion, source, VISION_CUSTOM_SIGN_LIMITS,
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
   HomeActionOutcome, RunIdentity, RunState, StoredEvent, VisionActiveMode, VisionCalibrationBaseline,
-  VisionDailySummary, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
+  VisionCustomSignPhrase, VisionDailySummary, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
-import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, visionSettingsFromUnknown } from "./safe-data.js";
+import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
+import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
 import { parseReminderFireAt } from "./voice-reminders.js";
@@ -145,6 +146,17 @@ const schema = `
   CREATE TABLE IF NOT EXISTS vision_report_receipts (
     report_id TEXT PRIMARY KEY,
     accepted_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS vision_custom_signs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    phrase TEXT NOT NULL,
+    action TEXT NOT NULL,
+    template_vector TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   );
 `;
 
@@ -347,13 +359,33 @@ export interface VisionObservationCommit {
     cutoffDate: string;
     delta: Partial<Pick<VisionDailySummary, "presentSeconds" | "goodPostureSeconds" | "postureAlertCount" | "sedentaryAlertCount" | "breakCount" | "gestureTriggerCount">>;
   };
+  gestureEvent?: SanitizedVisionGestureEvent;
+  completedCustomSign?: {
+    name: string;
+    phrase: string;
+    action: VisionCustomSignPhrase["action"];
+    templateVector: number[];
+    enabled?: boolean;
+  };
   audits?: string[];
 }
 
 export interface VisionObservationResult {
   duplicate: boolean;
   stats?: VisionDailySummary;
+  customSign?: VisionCustomSignPhrase;
   events: StoredEvent[];
+}
+
+/** A vision commit was rejected and rolled back without marking storage degraded. */
+export class VisionCommitRejected extends Error {
+  readonly reason: "vision_sign_limit";
+
+  constructor(reason: "vision_sign_limit") {
+    super(reason);
+    this.name = "VisionCommitRejected";
+    this.reason = reason;
+  }
 }
 
 export class DeskStore {
@@ -767,14 +799,71 @@ export class DeskStore {
     this.#visionCommitFault = true;
   }
 
+  listVisionCustomSigns(): VisionCustomSignPhrase[] {
+    return this.#access(() => this.#readCustomSigns());
+  }
+
+  insertVisionCustomSign(input: unknown): VisionCustomSignPhrase {
+    const at = new Date(this.#now()).toISOString();
+    const sign = this.#customSignRow(input, at);
+    if (!sign) throw new TypeError("invalid_vision_sign");
+    const saved = this.#write(() => {
+      this.#insertCustomSignUnlocked(sign);
+      const summary = safeVisionSummary(`已保存自定义手势：${sign.name}`) ?? "已保存自定义手势";
+      return { sign, event: this.#insertVisionEvent(summary, at) };
+    });
+    if (saved.event) this.events.emit("event", saved.event);
+    return saved.sign;
+  }
+
+  updateVisionCustomSign(id: string, input: unknown): VisionCustomSignPhrase | undefined {
+    if (!/^[A-Za-z0-9._:-]{1,80}$/.test(id)) throw new TypeError("invalid_vision_sign");
+    const patch = sanitizeVisionCustomSignUpdate(input);
+    if (!patch) throw new TypeError("invalid_vision_sign");
+    const at = new Date(this.#now()).toISOString();
+    const saved = this.#write(() => {
+      const current = this.#readCustomSigns().find((sign) => sign.id === id);
+      if (!current) return;
+      const next: VisionCustomSignPhrase = {
+        ...current,
+        ...(patch.name !== undefined ? { name: patch.name } : {}),
+        ...(patch.phrase !== undefined ? { phrase: patch.phrase } : {}),
+        ...(patch.action !== undefined ? { action: patch.action } : {}),
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+        updatedAt: at,
+      };
+      this.#insertCustomSignUnlocked(next);
+      return { sign: next, event: this.#insertVisionEvent("已更新自定义手势", at) };
+    });
+    if (saved?.event) this.events.emit("event", saved.event);
+    return saved?.sign;
+  }
+
+  deleteVisionCustomSign(id: string): boolean {
+    if (!/^[A-Za-z0-9._:-]{1,80}$/.test(id)) return false;
+    const at = new Date(this.#now()).toISOString();
+    const saved = this.#write(() => {
+      const changed = this.#db.prepare("DELETE FROM vision_custom_signs WHERE id = ?").run(id).changes > 0;
+      if (!changed) return;
+      return { event: this.#insertVisionEvent("已删除自定义手势", at) };
+    });
+    if (saved?.event) this.events.emit("event", saved.event);
+    return Boolean(saved);
+  }
+
   commitVisionObservation(input: VisionObservationCommit): VisionObservationResult {
     const updatedAt = input.updatedAt;
     const calibration = input.calibration ? this.#visionCalibration(input.calibration) : undefined;
     const stats = input.stats ? this.#visionStats(input.stats) : undefined;
+    const gesture = input.gestureEvent ? sanitizeVisionGestureEvent(input.gestureEvent) : undefined;
+    const customSign = input.completedCustomSign ? this.#customSignRow(input.completedCustomSign, updatedAt) : undefined;
     const audits = (input.audits ?? []).map((summary) => safeVisionSummary(summary)).filter((summary): summary is string => Boolean(summary));
     const reportId = input.reportId;
     if (reportId !== undefined && !/^[A-Za-z0-9._:-]{1,80}$/.test(reportId)) throw new TypeError("invalid_vision_report");
     if (!isTimestamp(updatedAt)) throw new TypeError("invalid_vision_stats");
+    if (input.gestureEvent && !gesture) throw new TypeError("invalid_vision_gesture");
+    if (gesture && !stats) throw new TypeError("invalid_vision_gesture");
+    if (input.completedCustomSign && !customSign) throw new TypeError("invalid_vision_sign");
     const saved = this.#write(() => {
       if (reportId) {
         const inserted = this.#db.prepare(`
@@ -788,10 +877,21 @@ export class DeskStore {
       const row = stats ? this.#applyVisionDailyUnlocked(
         stats.date, stats.mode, updatedAt, stats.cutoffDate,
         stats.presentSeconds, stats.goodPostureSeconds, stats.postureAlertCount,
-        stats.sedentaryAlertCount, stats.breakCount, stats.gestureTriggerCount,
+        stats.sedentaryAlertCount, stats.breakCount, stats.gestureTriggerCount + (gesture ? 1 : 0),
       ) : undefined;
+      if (customSign) this.#insertCustomSignUnlocked(customSign);
       const events: StoredEvent[] = [];
       for (const summary of audits) {
+        const event = this.#insertVisionEvent(summary, updatedAt);
+        if (event) events.push(event);
+      }
+      if (gesture) {
+        const summary = safeVisionSummary(`手势触发：${gesture.label}`) ?? "手势触发";
+        const event = this.#insertVisionEvent(summary, updatedAt);
+        if (event) events.push(event);
+      }
+      if (customSign) {
+        const summary = safeVisionSummary(`已保存自定义手势：${customSign.name}`) ?? "已保存自定义手势";
         const event = this.#insertVisionEvent(summary, updatedAt);
         if (event) events.push(event);
       }
@@ -799,7 +899,7 @@ export class DeskStore {
         this.#visionCommitFault = false;
         throw new Error("injected_vision_commit_failure");
       }
-      return { duplicate: false, ...(row ? { stats: row } : {}), events };
+      return { duplicate: false, ...(row ? { stats: row } : {}), ...(customSign ? { customSign } : {}), events };
     });
     for (const event of saved.events) this.events.emit("event", event);
     return saved;
@@ -1382,6 +1482,85 @@ export class DeskStore {
     return this.#db.prepare("DELETE FROM vision_daily_stats WHERE date < ?").run(cutoffDate).changes;
   }
 
+  #customSignRow(input: unknown, at: string): VisionCustomSignPhrase | undefined {
+    const parsed = sanitizeVisionCustomSignCreate(input);
+    const templateVector = parsed ? visionTemplateVector(parsed.templateVector) : undefined;
+    if (!parsed || !templateVector || !isTimestamp(at)) return;
+    return {
+      id: randomUUID(),
+      name: parsed.name,
+      phrase: parsed.phrase,
+      action: parsed.action,
+      templateVector,
+      enabled: parsed.enabled ?? true,
+      createdAt: at,
+      updatedAt: at,
+    };
+  }
+
+  #readCustomSigns(): VisionCustomSignPhrase[] {
+    const rows = this.#db.prepare<[], {
+      id: string; name: string; phrase: string; action: string; templateVector: string;
+      enabled: number; createdAt: string; updatedAt: string;
+    }>(`
+      SELECT id, name, phrase, action, template_vector AS templateVector, enabled,
+        created_at AS createdAt, updated_at AS updatedAt
+      FROM vision_custom_signs ORDER BY created_at ASC, rowid ASC
+    `).all();
+    const signs: VisionCustomSignPhrase[] = [];
+    for (const row of rows) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.templateVector);
+      } catch {
+        continue;
+      }
+      const templateVector = visionTemplateVector(parsed);
+      const name = visionSignText(row.name, 24);
+      const phrase = visionSignText(row.phrase, 80);
+      const action = row.action === "speak_phrase" || row.action === "show_desk_banner" ? row.action : undefined;
+      if (!templateVector || !name || !phrase || !action || !isTimestamp(row.createdAt) || !isTimestamp(row.updatedAt)) continue;
+      if (row.enabled !== 0 && row.enabled !== 1) continue;
+      signs.push({
+        id: row.id,
+        name,
+        phrase,
+        action,
+        templateVector,
+        enabled: row.enabled === 1,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      });
+    }
+    return signs;
+  }
+
+  #insertCustomSignUnlocked(sign: VisionCustomSignPhrase): void {
+    const vector = JSON.stringify(sign.templateVector);
+    if (!visionTemplateVector(sign.templateVector) || vector.length > 2_000 || /data:|\/Users\/|file:|https?:|sk-|password|webhook|token/i.test(vector)) {
+      throw new TypeError("invalid_vision_sign");
+    }
+    const existing = this.#db.prepare<[string], { id: string }>("SELECT id FROM vision_custom_signs WHERE id = ?").get(sign.id);
+    if (!existing) {
+      const count = this.#db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM vision_custom_signs").get()?.count ?? 0;
+      if (count >= VISION_CUSTOM_SIGN_LIMITS.maxSigns) throw new VisionCommitRejected("vision_sign_limit");
+    }
+    this.#db.prepare(`
+      INSERT INTO vision_custom_signs (
+        id, name, phrase, action, template_vector, enabled, created_at, updated_at
+      ) VALUES (
+        @id, @name, @phrase, @action, @templateVector, @enabled, @createdAt, @updatedAt
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        name = excluded.name,
+        phrase = excluded.phrase,
+        action = excluded.action,
+        template_vector = excluded.template_vector,
+        enabled = excluded.enabled,
+        updated_at = excluded.updated_at
+    `).run({ ...sign, templateVector: vector, enabled: sign.enabled ? 1 : 0 });
+  }
+
   #insertVisionEvent(summary: string, at: string, eventKey = opaqueId("event", randomUUID())): StoredEvent | undefined {
     return this.#eventInsert()({
       schemaVersion,
@@ -1583,6 +1762,7 @@ export class DeskStore {
       if (!this.#writeFailed) this.#markHealthy();
       return result;
     } catch (error) {
+      if (error instanceof VisionCommitRejected) throw error;
       if (write) this.#writeFailed = true;
       this.#health = { status: "degraded", lastOkAt: this.#health.lastOkAt, reason: "storage_unavailable" };
       throw error;

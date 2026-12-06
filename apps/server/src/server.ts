@@ -297,10 +297,22 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     return { result };
   }
 
+  let syncVoiceAfterGestureAck = () => {};
   const visionEngine = new VisionEngine(store, {
     now,
     dispatchHomeworkReport: (text, dedupKey) => notifier.dispatchHomeworkReport(text, dedupKey),
     ...(options.visionReportStaleAfterMs !== undefined ? { reportStaleAfterMs: options.visionReportStaleAfterMs } : {}),
+    ackAllReminders: (reason) => {
+      if (store.acknowledgeAllRingingReminders(reason, now()).length > 0) syncVoiceAfterGestureAck();
+    },
+    emitPanelCommand: (mode) => {
+      const command = safePanelCommand({
+        id: randomUUID(),
+        mode,
+        issuedAt: new Date(now()).toISOString(),
+      });
+      if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
+    },
   });
   store.setTerminalNotificationSuppressor(() => visionEngine.shouldSuppressWorkFeishuNotification());
   let vision: VisionSnapshot = visionEngine.snapshot();
@@ -382,10 +394,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         calibrate: (body) => visionEngine.calibrate(body),
         pause: (body) => visionEngine.pause(body),
         resume: () => visionEngine.resume(),
+        updateSettings: (body) => visionEngine.updateSettings(body),
         snapshot: () => visionEngine.snapshot(),
       },
     },
   });
+  syncVoiceAfterGestureAck = () => voiceEngine.syncMetadata(true);
   const app = Fastify({
     bodyLimit: 4_096,
     logger: false,
@@ -438,7 +452,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   }
 
   function visionHttpStatus(reason: string | undefined): number {
-    if (reason === "mode_mismatch" || reason === "vision_off") return 409;
+    if (reason === "mode_mismatch" || reason === "vision_off" || reason === "vision_sign_limit") return 409;
+    if (reason === "vision_sign_not_found") return 404;
     if (reason === "storage_unavailable") return 503;
     return 400;
   }
@@ -876,6 +891,24 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.post<{ Body: unknown }>("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) => (
       runVisionAction(reply, () => visionEngine.updateSettings(request.body))
+    ));
+
+    routes.get("/api/v1/vision/signs", () => visionEngine.listCustomSigns());
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/signs", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.createCustomSign(request.body))
+    ));
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/signs/record", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.startSignRecording(request.body))
+    ));
+
+    routes.patch<{ Params: { id: string }; Body: unknown }>("/api/v1/vision/signs/:id", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.updateCustomSign(request.params.id, request.body))
+    ));
+
+    routes.delete<{ Params: { id: string } }>("/api/v1/vision/signs/:id", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.deleteCustomSign(request.params.id))
     ));
 
     routes.get("/api/v1/health", (): HealthResponse => {

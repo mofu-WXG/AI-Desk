@@ -5,13 +5,15 @@ import {
 } from "@ai-desk/ha-client";
 import {
   cleanDisplayText, cleanModelToken, DEFAULT_VISION_SETTINGS, failureReasons, homeInventoryDomains, homeInventoryMeasurements,
-  homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source, VISION_SETTINGS_BOUNDS,
+  homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOUNDS,
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
   HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
-  SmartHomeDevice, SmartHomeSnapshot, VisionActiveMode, VisionModeConfig, VisionSettings, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
+  SmartHomeDevice, SmartHomeSnapshot, VisionActiveMode, VisionCustomSignCreateRequest, VisionCustomSignRecordRequest,
+  VisionCustomSignUpdateRequest, VisionGestureAction, VisionGestureKind, VisionModeConfig, VisionSettings,
+  VisionSignRecordingProgress, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
   VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import { deskRole, safeDeskPreferences } from "./voice-preferences.js";
@@ -484,6 +486,156 @@ export function safeVisionSummary(value: unknown): string | undefined {
   if (!cleaned || isSensitiveReminderContent(cleaned)) return;
   if (/data:|image\/|file:|https?:|\\\\|\/Users\//i.test(cleaned)) return;
   return cleaned;
+}
+
+const signTextPattern = /^[\p{L}\p{N}\p{Extended_Pictographic}][\p{L}\p{N}\p{Extended_Pictographic} ，。！？、,.!?·\-—'’“”"（）()]*$/u;
+const visionSignSecrets = /data:|image\/|file:|https?:|\\\\|\/Users\/|bearer|webhook|\bsk-|\btoken\b|\bpassword\b|\bsecret\b|密钥|密码|令牌/i;
+const builtinGestureAction = {
+  open_palm: "stop_alarm_or_speech",
+  ok_sign: "ack_alert",
+  quiet_finger: "mute_or_pause",
+  victory: "switch_panel_or_progress",
+} as const satisfies Record<Exclude<VisionGestureKind, "custom_sign">, VisionGestureAction>;
+const customSignActions = new Set<VisionCustomSignCreateRequest["action"]>(["speak_phrase", "show_desk_banner"]);
+const gestureKinds = new Set<VisionGestureKind>(["open_palm", "ok_sign", "quiet_finger", "victory", "custom_sign"]);
+
+export interface SanitizedVisionGestureEvent {
+  id: string;
+  kind: VisionGestureKind;
+  label: string;
+  action: VisionGestureAction;
+  customSignId?: string;
+  phrase?: string;
+  confidence: number;
+  triggeredAt: string;
+}
+
+function strictRecord(value: unknown, allowed: readonly string[]): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const row = value as Record<string, unknown>;
+  if (Object.keys(row).some((key) => !allowed.includes(key))) return;
+  return row;
+}
+
+/** Display text for gesture labels and custom-sign phrases. Rejects paths, URLs, and secrets. */
+export function visionSignText(value: unknown, maxChars: number): string | undefined {
+  if (typeof value !== "string" || !Number.isInteger(maxChars) || maxChars < 1) return;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  const chars = [...cleaned];
+  if (!cleaned || chars.length > maxChars || chars.length > 80) return;
+  if (!signTextPattern.test(cleaned) || isSensitiveReminderContent(cleaned) || visionSignSecrets.test(cleaned)) return;
+  if (/[/\\@]|[A-Za-z]:/.test(cleaned)) return;
+  return cleaned;
+}
+
+/** Pure numeric 21-point hand template: exactly 42 finite floats in [-20, 20]. */
+export function visionTemplateVector(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length !== VISION_CUSTOM_SIGN_LIMITS.vectorLength) return;
+  const vector: number[] = [];
+  for (const item of value) {
+    if (typeof item !== "number" || !Number.isFinite(item) || item < -20 || item > 20) return;
+    vector.push(item);
+  }
+  return vector;
+}
+
+function visionSignAction(value: unknown): VisionCustomSignCreateRequest["action"] | undefined {
+  return typeof value === "string" && customSignActions.has(value as VisionCustomSignCreateRequest["action"])
+    ? value as VisionCustomSignCreateRequest["action"]
+    : undefined;
+}
+
+export function sanitizeVisionCustomSignCreate(value: unknown): VisionCustomSignCreateRequest | undefined {
+  const row = strictRecord(value, ["name", "phrase", "action", "templateVector", "enabled"]);
+  if (!row) return;
+  const name = visionSignText(row.name, 24);
+  const phrase = visionSignText(row.phrase, 80);
+  const action = visionSignAction(row.action);
+  const templateVector = visionTemplateVector(row.templateVector);
+  if (!name || !phrase || !action || !templateVector) return;
+  if (row.enabled !== undefined && typeof row.enabled !== "boolean") return;
+  return {
+    name, phrase, action, templateVector,
+    ...(row.enabled !== undefined ? { enabled: row.enabled } : {}),
+  };
+}
+
+export function sanitizeVisionCustomSignUpdate(value: unknown): VisionCustomSignUpdateRequest | undefined {
+  const row = strictRecord(value, ["name", "phrase", "action", "enabled"]);
+  if (!row || Object.keys(row).length === 0) return;
+  const patch: VisionCustomSignUpdateRequest = {};
+  if (row.name !== undefined) {
+    const name = visionSignText(row.name, 24);
+    if (!name) return;
+    patch.name = name;
+  }
+  if (row.phrase !== undefined) {
+    const phrase = visionSignText(row.phrase, 80);
+    if (!phrase) return;
+    patch.phrase = phrase;
+  }
+  if (row.action !== undefined) {
+    const action = visionSignAction(row.action);
+    if (!action) return;
+    patch.action = action;
+  }
+  if (row.enabled !== undefined) {
+    if (typeof row.enabled !== "boolean") return;
+    patch.enabled = row.enabled;
+  }
+  return patch;
+}
+
+export function sanitizeVisionCustomSignRecord(value: unknown): VisionCustomSignRecordRequest | undefined {
+  const row = strictRecord(value, ["name", "phrase", "action"]);
+  if (!row) return;
+  const name = visionSignText(row.name, 24);
+  const phrase = visionSignText(row.phrase, 80);
+  const action = visionSignAction(row.action);
+  if (!name || !phrase || !action) return;
+  return { name, phrase, action };
+}
+
+export function sanitizeVisionSignRecording(value: unknown): VisionSignRecordingProgress | undefined {
+  const row = strictRecord(value, ["active", "name", "phrase", "action", "remainingSec", "totalSec", "startedAt"]);
+  if (!row || typeof row.active !== "boolean" || row.totalSec !== 2) return;
+  if (typeof row.remainingSec !== "number" || !Number.isInteger(row.remainingSec) || row.remainingSec < 0 || row.remainingSec > 2) return;
+  const name = visionSignText(row.name, 24);
+  const phrase = visionSignText(row.phrase, 80);
+  const action = visionSignAction(row.action);
+  const startedAt = typeof row.startedAt === "string" ? normalizeVisionTimestamp(row.startedAt) : undefined;
+  if (!name || !phrase || !action || !startedAt) return;
+  return { active: row.active, name, phrase, action, remainingSec: row.remainingSec, totalSec: 2, startedAt };
+}
+
+export function sanitizeVisionGestureEvent(value: unknown): SanitizedVisionGestureEvent | undefined {
+  const row = strictRecord(value, ["id", "kind", "label", "action", "customSignId", "phrase", "confidence", "triggeredAt"]);
+  if (!row) return;
+  const id = typeof row.id === "string" && /^[A-Za-z0-9._:-]{1,80}$/.test(row.id) ? row.id : undefined;
+  const kind = typeof row.kind === "string" && gestureKinds.has(row.kind as VisionGestureKind)
+    ? row.kind as VisionGestureKind
+    : undefined;
+  const label = visionSignText(row.label, 24);
+  const triggeredAt = typeof row.triggeredAt === "string" ? normalizeVisionTimestamp(row.triggeredAt) : undefined;
+  const confidence = row.confidence;
+  if (!id || !kind || !label || !triggeredAt || typeof confidence !== "number" || !Number.isFinite(confidence)
+    || confidence < 0 || confidence > 1) return;
+  const customSignId = row.customSignId === undefined
+    ? undefined
+    : typeof row.customSignId === "string" && /^[A-Za-z0-9._:-]{1,80}$/.test(row.customSignId)
+      ? row.customSignId
+      : null;
+  if (customSignId === null) return;
+  const phrase = row.phrase === undefined ? undefined : visionSignText(row.phrase, 80);
+  if (row.phrase !== undefined && !phrase) return;
+  const expected = kind === "custom_sign" ? visionSignAction(row.action) : builtinGestureAction[kind];
+  if (!expected || row.action !== expected) return;
+  if (kind === "custom_sign" && !phrase) return;
+  return {
+    id, kind, label, action: expected, confidence, triggeredAt,
+    ...(customSignId ? { customSignId } : {}),
+    ...(phrase ? { phrase } : {}),
+  };
 }
 
 const knownVisionCameras = [

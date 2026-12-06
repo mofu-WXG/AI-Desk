@@ -4,13 +4,17 @@ import { DEFAULT_VISION_SETTINGS, VISION_SETTINGS_BOUNDS } from "@ai-desk/shared
 import type {
   ComponentStatusDetail, PostureIssueKind, VisionActionResponse, VisionActiveMode, VisionAlertBanner,
   VisionAlertSeverity, VisionCalibrationBaseline, VisionCalibrationProgress, VisionCommandEvent,
-  VisionDailySummary, VisionMode, VisionModeConfig, VisionPermissionState, VisionPostureState,
-  VisionPresenceState, VisionRuntimeState, VisionSettings, VisionSnapshot,
+  VisionCustomSignPhrase, VisionCustomSignsResponse, VisionDailySummary, VisionGestureEvent, VisionMode,
+  VisionModeConfig, VisionPermissionState, VisionPostureState, VisionPresenceState, VisionRuntimeState,
+  VisionSettings, VisionSignRecordingProgress, VisionSnapshot,
 } from "@ai-desk/shared";
 import {
   buildHomeworkReport, clampVisionSettings, normalizeVisionTimestamp, safeVisionDeviceName, safeVisionSummary,
-  visionSettingsFromUnknown,
+  sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignRecord, sanitizeVisionCustomSignUpdate,
+  sanitizeVisionGestureEvent, sanitizeVisionSignRecording, visionSettingsFromUnknown,
 } from "./safe-data.js";
+import type { SanitizedVisionGestureEvent } from "./safe-data.js";
+import { VisionCommitRejected } from "./store.js";
 import type { DeskStore, VisionObservationCommit } from "./store.js";
 
 const visionModes = new Set<VisionMode>(["off", "computer", "homework"]);
@@ -30,12 +34,17 @@ const modeLabels: Record<VisionMode, string> = { off: "关闭", computer: "电�
 const maxTickSeconds = 86_400;
 const calibrationSeconds = 3;
 const calibrationTimeoutMs = 12_000;
+const gestureBannerMs = 4_000;
+const signRecordSeconds = 2;
+const signRecordTimeoutMs = 10_000;
 const defaultReportStaleMs = 15_000;
 
 export interface VisionEngineOptions {
   now?: () => number;
   dispatchHomeworkReport?: (text: string, dedupKey: string) => boolean;
   reportStaleAfterMs?: number;
+  ackAllReminders?: (reason: string) => void;
+  emitPanelCommand?: (mode: "next") => void;
 }
 
 interface DailyDelta {
@@ -66,6 +75,15 @@ interface ParsedState {
     severity: VisionAlertSeverity;
     message: string;
     triggeredAt?: string;
+  } | null;
+  gestureEvent?: SanitizedVisionGestureEvent | null;
+  signRecording?: VisionSignRecordingProgress | null;
+  completedCustomSign?: {
+    name: string;
+    phrase: string;
+    action: VisionCustomSignPhrase["action"];
+    templateVector: number[];
+    enabled?: boolean;
   } | null;
   pauseUntil?: string | null;
   deltaPresentSec: number;
@@ -212,6 +230,24 @@ function parseState(body: unknown): ParsedState | undefined {
     if (!alert || !kind || !severity || (alert.issue !== undefined && !issue) || triggeredAt === "") return;
     alertEvent = { kind, severity, message, ...(issue ? { issue } : {}), ...(triggeredAt ? { triggeredAt } : {}) };
   } else if (row.alertEvent === null) alertEvent = null;
+  let gestureEvent: ParsedState["gestureEvent"];
+  if (row.gestureEvent !== undefined && row.gestureEvent !== null) {
+    const parsedGesture = sanitizeVisionGestureEvent(row.gestureEvent);
+    if (!parsedGesture) return;
+    gestureEvent = parsedGesture;
+  } else if (row.gestureEvent === null) gestureEvent = null;
+  let signRecording: ParsedState["signRecording"];
+  if (row.signRecording !== undefined && row.signRecording !== null) {
+    const parsedRecording = sanitizeVisionSignRecording(row.signRecording);
+    if (!parsedRecording) return;
+    signRecording = parsedRecording;
+  } else if (row.signRecording === null) signRecording = null;
+  let completedCustomSign: ParsedState["completedCustomSign"];
+  if (row.completedCustomSign !== undefined && row.completedCustomSign !== null) {
+    const parsedSign = sanitizeVisionCustomSignCreate(row.completedCustomSign);
+    if (!parsedSign) return;
+    completedCustomSign = parsedSign;
+  } else if (row.completedCustomSign === null) completedCustomSign = null;
   const pauseUntil = row.pauseUntil === undefined || row.pauseUntil === null
     ? row.pauseUntil as null | undefined
     : visionTime(row.pauseUntil) ?? "";
@@ -232,6 +268,9 @@ function parseState(body: unknown): ParsedState | undefined {
     ...(calibration !== undefined ? { calibration } : {}),
     ...(completedCalibration !== undefined ? { completedCalibration } : {}),
     ...(alertEvent !== undefined ? { alertEvent } : {}),
+    ...(gestureEvent !== undefined ? { gestureEvent } : {}),
+    ...(signRecording !== undefined ? { signRecording } : {}),
+    ...(completedCustomSign !== undefined ? { completedCustomSign } : {}),
     ...(pauseUntil !== undefined ? { pauseUntil } : {}),
     ...(reason ? { reason } : {}),
   };
@@ -266,6 +305,8 @@ export class VisionEngine {
   readonly #events = new EventEmitter<{ update: [VisionSnapshot]; command: [VisionCommandEvent] }>();
   readonly #now: () => number;
   readonly #dispatch?: (text: string, dedupKey: string) => boolean;
+  readonly #ackReminders?: (reason: string) => void;
+  readonly #emitPanel?: (mode: "next") => void;
   readonly #store: DeskStore;
   readonly #staleAfterMs: number;
 
@@ -279,6 +320,9 @@ export class VisionEngine {
   #posture: VisionPostureState = "unknown";
   #issue: PostureIssueKind | null = null;
   #alert: VisionAlertBanner | null = null;
+  #lastGesture: VisionGestureEvent | null = null;
+  #customSigns: VisionCustomSignPhrase[] = [];
+  #signRecording: VisionSignRecordingProgress | null = null;
   #calibration: VisionCalibrationProgress | null = null;
   #activeCalibrationId: string | undefined;
   #calibrationStartedAtMs = 0;
@@ -315,12 +359,15 @@ export class VisionEngine {
     this.#store = store;
     this.#now = options.now ?? Date.now;
     this.#dispatch = options.dispatchHomeworkReport;
+    this.#ackReminders = options.ackAllReminders;
+    this.#emitPanel = options.emitPanelCommand;
     const stale = options.reportStaleAfterMs;
     this.#staleAfterMs = Number.isSafeInteger(stale) && stale !== undefined && stale >= 1 && stale <= 86_400_000
       ? stale
       : defaultReportStaleMs;
     this.#settings = this.#loadSettings();
     this.#calibrations = this.#loadCalibrations();
+    this.#customSigns = this.#loadCustomSigns();
     this.#todayDate = shanghaiDate(this.#now());
     this.#today = this.#readToday(this.#todayDate);
     this.#store.pruneVisionDailyStats(shiftDate(this.#todayDate, -90));
@@ -349,11 +396,14 @@ export class VisionEngine {
       postureState: this.#posture,
       activeIssue: this.#issue,
       activeAlert: this.#alert ? { ...this.#alert } : null,
+      lastGesture: this.#lastGesture ? { ...this.#lastGesture } : null,
       calibration: this.#calibration ? { ...this.#calibration } : null,
       calibrations: {
         ...(this.#calibrations.computer ? { computer: { ...this.#calibrations.computer } } : {}),
         ...(this.#calibrations.homework ? { homework: { ...this.#calibrations.homework } } : {}),
       },
+      customSigns: this.#signsCopy(),
+      signRecording: this.#signRecording ? { ...this.#signRecording } : null,
       pauseUntil: this.#pauseUntil,
       settings: copySettings(this.#settings),
       todayStats: {
@@ -513,19 +563,7 @@ export class VisionEngine {
     const row = asRecord(body);
     if (!row || !intIn(row.minutes, 1, 60)) return this.#fail("invalid_pause_minutes", "暂停时长需要在 1 到 60 分钟");
     if (this.#mode === "off") return this.#fail("vision_off", "视觉感知未开启");
-    const until = Math.trunc(this.#now()) + row.minutes * 60_000;
-    this.#pauseUntil = new Date(until).toISOString();
-    this.#pauseEpoch = this.#lastCaptureEpoch;
-    this.#pauseSeq = this.#lastReportSeq;
-    this.#runtime = "paused";
-    this.#calibration = null;
-    this.#activeCalibrationId = undefined;
-    this.#calibrationStartedAtMs = 0;
-    this.#lastActiveReportAtMs = 0;
-    this.#sedentaryVisualStartedAtMs = 0;
-    this.#sedentaryCycleId = undefined;
-    this.#alert = null;
-    const command = this.#emit({ action: "pause", mode: this.#mode, pauseMinutes: row.minutes });
+    const command = this.#applyPause(row.minutes);
     this.#touch();
     this.#publish();
     return this.#ok(command, `已暂停视觉感知 ${row.minutes} 分钟`);
@@ -592,10 +630,78 @@ export class VisionEngine {
     if (!valid) return this.#fail("invalid_vision_settings");
     this.#store.writeVisionSettings(valid);
     this.#settings = copySettings(valid);
-    const command = this.#emit({ action: "update_settings", settings: copySettings(valid) });
+    const command = this.#emitSettings();
     this.#touch();
     this.#publish();
     return this.#ok(command, "已更新视觉感知设置");
+  }
+
+  listCustomSigns(): VisionCustomSignsResponse {
+    return { signs: this.#signsCopy() };
+  }
+
+  createCustomSign(body: unknown): VisionActionResponse & { sign?: VisionCustomSignPhrase } {
+    const parsed = sanitizeVisionCustomSignCreate(body);
+    if (!parsed) return this.#fail("invalid_vision_sign");
+    try {
+      const sign = this.#store.insertVisionCustomSign(parsed);
+      this.#customSigns = this.#loadCustomSigns();
+      const command = this.#emitSettings();
+      this.#touch();
+      this.#publish();
+      return { ...this.#ok(command, "已保存自定义手势"), sign: this.#customSigns.find((item) => item.id === sign.id) ?? sign };
+    } catch (error) {
+      if (error instanceof VisionCommitRejected) return this.#fail(error.reason, "自定义手势已达 15 个上限");
+      throw error;
+    }
+  }
+
+  updateCustomSign(id: string, body: unknown): VisionActionResponse {
+    if (!/^[A-Za-z0-9._:-]{1,80}$/.test(id) || !sanitizeVisionCustomSignUpdate(body)) {
+      return this.#fail("invalid_vision_sign");
+    }
+    try {
+      const sign = this.#store.updateVisionCustomSign(id, body);
+      if (!sign) return this.#fail("vision_sign_not_found");
+      this.#customSigns = this.#loadCustomSigns();
+      const command = this.#emitSettings();
+      this.#touch();
+      this.#publish();
+      return this.#ok(command, "已更新自定义手势");
+    } catch (error) {
+      if (error instanceof TypeError && error.message === "invalid_vision_sign") return this.#fail("invalid_vision_sign");
+      throw error;
+    }
+  }
+
+  deleteCustomSign(id: string): VisionActionResponse {
+    if (!/^[A-Za-z0-9._:-]{1,80}$/.test(id)) return this.#fail("invalid_vision_sign");
+    if (!this.#store.deleteVisionCustomSign(id)) return this.#fail("vision_sign_not_found");
+    this.#customSigns = this.#loadCustomSigns();
+    const command = this.#emitSettings();
+    this.#touch();
+    this.#publish();
+    return this.#ok(command, "已删除自定义手势");
+  }
+
+  startSignRecording(body: unknown): VisionActionResponse {
+    const request = sanitizeVisionCustomSignRecord(body);
+    if (!request) return this.#fail("invalid_vision_sign");
+    const startedAtMs = Math.trunc(this.#now());
+    this.#signRecording = {
+      active: true,
+      name: request.name,
+      phrase: request.phrase,
+      action: request.action,
+      remainingSec: signRecordSeconds,
+      totalSec: signRecordSeconds,
+      startedAt: new Date(startedAtMs).toISOString(),
+    };
+    const command = this.#emit({ action: "record_sign", signRecord: request, customSigns: this.#signsCopy() });
+    this.#emitSettings();
+    this.#touch();
+    this.#publish();
+    return this.#ok(command, "请保持手势 2 秒");
   }
 
   ingestState(body: unknown): VisionActionResponse {
@@ -612,10 +718,14 @@ export class VisionEngine {
       return { ok: true, snapshot: this.snapshot(), reason: stale ? "stale_report" : "stale_pause_report" };
     }
     const commit = this.#observationCommit(parsed, nowMs);
-    let committed: { duplicate: boolean; stats?: VisionDailySummary };
+    let committed: { duplicate: boolean; stats?: VisionDailySummary; customSign?: VisionCustomSignPhrase };
     try {
       committed = this.#store.commitVisionObservation(commit);
     } catch (error) {
+      if (error instanceof VisionCommitRejected) {
+        if (advanced) this.#publish();
+        return this.#fail(error.reason, "自定义手势已达 15 个上限");
+      }
       if (advanced) this.#publish();
       throw error;
     }
@@ -624,6 +734,13 @@ export class VisionEngine {
       return { ok: true, snapshot: this.snapshot(), reason: "duplicate_report" };
     }
     this.#applyAcceptedReport(parsed, commit, committed.stats);
+    if (commit.gestureEvent) this.#applyGesture(commit.gestureEvent, nowMs);
+    if (commit.completedCustomSign) {
+      this.#customSigns = this.#loadCustomSigns();
+      this.#signRecording = null;
+      this.#emitSettings();
+    }
+    this.#touch();
     this.#publish();
     return this.#ok();
   }
@@ -640,6 +757,7 @@ export class VisionEngine {
     this.#maybeMarkStale(nowMs);
     this.#maybeSedentary(nowMs);
     this.#advanceCalibration(nowMs);
+    this.#advanceSignRecording(nowMs);
     return rotated || this.#serial() !== before;
   }
 
@@ -713,6 +831,24 @@ export class VisionEngine {
     this.#reason = "calibration_timeout";
   }
 
+  #advanceSignRecording(nowMs: number): void {
+    if (!this.#signRecording?.active) return;
+    const started = Date.parse(this.#signRecording.startedAt);
+    if (!Number.isFinite(started)) {
+      this.#signRecording = null;
+      return;
+    }
+    const elapsedSec = Math.max(0, Math.floor((nowMs - started) / 1000));
+    this.#signRecording = {
+      ...this.#signRecording,
+      active: true,
+      remainingSec: Math.max(0, signRecordSeconds - elapsedSec),
+    };
+    if (nowMs - started < signRecordTimeoutMs) return;
+    this.#signRecording = null;
+    this.#reason = "sign_recording_timeout";
+  }
+
   #maybeResume(nowMs: number): void {
     if (!this.#pauseUntil || this.#mode === "off") return;
     if (nowMs < Date.parse(this.#pauseUntil)) return;
@@ -780,6 +916,7 @@ export class VisionEngine {
       if (this.#alert.kind === "sedentary") this.#sedentaryCycleId = undefined;
       this.#alert = null;
     }
+    if (this.#lastGesture && Date.parse(this.#lastGesture.expiresAt) <= nowMs) this.#lastGesture = null;
   }
 
   #applyPostureAlert(alert: NonNullable<ParsedState["alertEvent"]>): boolean {
@@ -881,6 +1018,8 @@ export class VisionEngine {
     const postureAt = posture?.triggeredAt ?? updatedAt;
     const countPosture = Boolean(activeMode && posture)
       && !(this.#alert?.kind === "posture" && this.#alert.triggeredAt === postureAt);
+    const gestureEvent = activeMode && parsed.gestureEvent ? parsed.gestureEvent : undefined;
+    const completedCustomSign = parsed.completedCustomSign ?? undefined;
     const delta: NonNullable<VisionObservationCommit["stats"]>["delta"] = {
       ...(countPresence ? { presentSeconds: parsed.deltaPresentSec, goodPostureSeconds: parsed.deltaGoodPostureSec } : {}),
       ...(countPosture ? { postureAlertCount: 1 } : {}),
@@ -889,13 +1028,16 @@ export class VisionEngine {
       ...(completion ? [`已保存${modeLabels[completion.mode]}模式坐姿校准`] : []),
       ...(countPosture ? ["坐姿提醒"] : []),
     ];
+    const recordStats = Boolean(activeMode) && (Object.keys(delta).length > 0 || Boolean(gestureEvent));
     return {
       ...(parsed.reportId ? { reportId: parsed.reportId } : {}),
       updatedAt,
       ...(completion ? { calibration: completion } : {}),
-      ...(activeMode && Object.keys(delta).length > 0 ? {
+      ...(recordStats && activeMode ? {
         stats: { date: this.#todayDate, mode: activeMode, cutoffDate: shiftDate(this.#todayDate, -90), delta },
       } : {}),
+      ...(gestureEvent ? { gestureEvent } : {}),
+      ...(completedCustomSign ? { completedCustomSign } : {}),
       ...(audits.length > 0 ? { audits } : {}),
     };
   }
@@ -975,8 +1117,26 @@ export class VisionEngine {
       this.#pauseEpoch = undefined;
       if (this.#runtime === "paused") this.#runtime = "active";
     }
+    if (
+      parsed.signRecording
+      && this.#signRecording?.active
+      && parsed.signRecording.name === this.#signRecording.name
+      && parsed.signRecording.phrase === this.#signRecording.phrase
+      && parsed.signRecording.action === this.#signRecording.action
+    ) {
+      this.#signRecording = {
+        ...this.#signRecording,
+        active: parsed.signRecording.active,
+        remainingSec: Math.min(signRecordSeconds, Math.max(0, parsed.signRecording.remainingSec)),
+      };
+      if (!parsed.signRecording.active) this.#signRecording = null;
+    }
     if (parsed.reason !== undefined) this.#reason = parsed.reason;
-    else if (this.#reason === "report_stale" || (commit.calibration && this.#reason === "calibration_timeout")) {
+    else if (
+      this.#reason === "report_stale"
+      || this.#reason === "sign_recording_timeout"
+      || (commit.calibration && this.#reason === "calibration_timeout")
+    ) {
       this.#reason = undefined;
     }
     if (stats && (this.#mode === "computer" || this.#mode === "homework")) {
@@ -1028,6 +1188,64 @@ export class VisionEngine {
       ...this.#today,
       [mode]: this.#store.applyVisionDailyStats(date, mode, delta, new Date(Math.trunc(this.#now())).toISOString(), shiftDate(date, -90)),
     };
+  }
+
+  #applyPause(minutes: number): VisionCommandEvent {
+    const until = Math.trunc(this.#now()) + minutes * 60_000;
+    this.#pauseUntil = new Date(until).toISOString();
+    this.#pauseEpoch = this.#lastCaptureEpoch;
+    this.#pauseSeq = this.#lastReportSeq;
+    this.#runtime = "paused";
+    this.#calibration = null;
+    this.#activeCalibrationId = undefined;
+    this.#calibrationStartedAtMs = 0;
+    this.#lastActiveReportAtMs = 0;
+    this.#sedentaryVisualStartedAtMs = 0;
+    this.#sedentaryCycleId = undefined;
+    this.#alert = null;
+    return this.#emit({ action: "pause", mode: this.#mode, pauseMinutes: minutes });
+  }
+
+  #applyGesture(gesture: SanitizedVisionGestureEvent, nowMs: number): void {
+    this.#lastGesture = { ...gesture, expiresAt: new Date(nowMs + gestureBannerMs).toISOString() };
+    if (gesture.kind === "open_palm") {
+      try {
+        this.#ackReminders?.("gesture_open_palm");
+      } catch {
+        // The gesture is already committed. A reminder-store failure must not unwind it.
+      }
+      return;
+    }
+    if (gesture.kind === "ok_sign") {
+      this.#alert = null;
+      this.#sedentaryVisualStartedAtMs = 0;
+      return;
+    }
+    if (gesture.kind === "quiet_finger") {
+      if (this.#mode === "homework" && this.#runtime !== "paused" && !this.#serverPauseActive(nowMs)) {
+        this.#applyPause(5);
+      }
+      return;
+    }
+    if (gesture.kind === "victory" && this.#mode === "computer") {
+      try {
+        this.#emitPanel?.("next");
+      } catch {
+        // Panel broadcast is best-effort and must stay inside L0.
+      }
+    }
+  }
+
+  #emitSettings(): VisionCommandEvent {
+    return this.#emit({
+      action: "update_settings",
+      settings: copySettings(this.#settings),
+      customSigns: this.#signsCopy(),
+    });
+  }
+
+  #signsCopy(): VisionCustomSignPhrase[] {
+    return this.#customSigns.map((sign) => ({ ...sign, templateVector: [...sign.templateVector] }));
   }
 
   #activeConfig(): VisionModeConfig | undefined {
@@ -1088,6 +1306,10 @@ export class VisionEngine {
 
   #loadSettings(): VisionSettings {
     return clampVisionSettings(this.#store.readVisionSettings());
+  }
+
+  #loadCustomSigns(): VisionCustomSignPhrase[] {
+    return this.#store.listVisionCustomSigns().map((sign) => ({ ...sign, templateVector: [...sign.templateVector] }));
   }
 
   #loadCalibrations(): Partial<Record<VisionActiveMode, VisionCalibrationBaseline>> {
