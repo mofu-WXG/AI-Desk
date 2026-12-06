@@ -507,12 +507,23 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     func stopAlarmAndSpeechForGesture() {
         guard !isShutDown else { return }
-        if hasRingingReminder {
-            dismissActiveReminders(reason: "gesture", playConfirmSound: false)
+        if VoiceGestureSilence.postsSeparateReminderAck {
+            if hasRingingReminder {
+                dismissActiveReminders(reason: "gesture", playConfirmSound: false)
+            }
+        } else {
+            pendingReminderShortAckTask?.cancel()
+            pendingReminderShortAckTask = nil
+            activeRingingReminders.removeAll()
+            reminderDeduplicator.reset()
+            if speakingReminderID != nil {
+                stopReminderPlayback(playConfirmSound: false)
+            }
         }
         if state == .speaking || state == .thinking {
             stopSpeaking(reason: "gesture")
         }
+        onStateChanged?()
     }
 
     func speakGesturePhrase(_ text: String) {

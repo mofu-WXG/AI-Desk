@@ -298,6 +298,7 @@ struct VisionStateReportRequest: Equatable, Sendable {
     var reportSeq: Int? = nil
     var captureEpoch: Int? = nil
     var calibrationId: String? = nil
+    var recordingId: String? = nil
     var mode: VisionMode
     var runtimeState: VisionRuntimeState
     var permission: VisionPermissionState
@@ -323,6 +324,7 @@ extension VisionStateReportRequest: Codable {
         case reportSeq
         case captureEpoch
         case calibrationId
+        case recordingId
         case mode
         case runtimeState
         case permission
@@ -348,6 +350,7 @@ extension VisionStateReportRequest: Codable {
         reportSeq = try container.decodeIfPresent(Int.self, forKey: .reportSeq)
         captureEpoch = try container.decodeIfPresent(Int.self, forKey: .captureEpoch)
         calibrationId = try container.decodeIfPresent(String.self, forKey: .calibrationId)
+        recordingId = try container.decodeIfPresent(String.self, forKey: .recordingId)
         mode = try container.decode(VisionMode.self, forKey: .mode)
         runtimeState = try container.decode(VisionRuntimeState.self, forKey: .runtimeState)
         permission = try container.decode(VisionPermissionState.self, forKey: .permission)
@@ -373,6 +376,7 @@ extension VisionStateReportRequest: Codable {
         try container.encodeIfPresent(reportSeq, forKey: .reportSeq)
         try container.encodeIfPresent(captureEpoch, forKey: .captureEpoch)
         try container.encodeIfPresent(calibrationId, forKey: .calibrationId)
+        try container.encodeIfPresent(recordingId, forKey: .recordingId)
         try container.encode(mode, forKey: .mode)
         try container.encode(runtimeState, forKey: .runtimeState)
         try container.encode(permission, forKey: .permission)
@@ -420,6 +424,24 @@ struct VisionResumeRequest: Codable, Equatable, Sendable {
 
 struct VisionSettingsUpdateRequest: Codable, Equatable, Sendable {
     var gesturesEnabled: Bool?
+}
+
+enum VisionStateDelivery: Equatable, Sendable {
+    case accepted
+    case retryable
+    case permanentRejection
+
+    /// `400`/`409`/`422` are permanent client rejections. Auth, rate limits,
+    /// server errors, transport failures, and stale cursors stay retryable.
+    static func classify(statusCode: Int?, reason: String?) -> VisionStateDelivery {
+        if reason == "stale_report" || reason == "stale_pause_report" {
+            return .retryable
+        }
+        guard let statusCode else { return .retryable }
+        if (200..<300).contains(statusCode) { return .accepted }
+        if statusCode == 400 || statusCode == 409 || statusCode == 422 { return .permanentRejection }
+        return .retryable
+    }
 }
 
 struct VisionActionResponse: Codable, Equatable, Sendable {
@@ -1371,6 +1393,7 @@ struct VisionEngine: Equatable, Sendable {
     private var pendingReportFingerprint: String?
     private var inflightReport: VisionStateReportRequest?
     private var boundCalibrationId: String?
+    private var boundRecordingId: String?
     private var sedentaryStage = SedentaryStage.idle
     private var sedentaryVisualAt: Date?
     private var sedentaryCooldownUntil: Date?
@@ -1435,6 +1458,7 @@ struct VisionEngine: Equatable, Sendable {
         pendingGesture = nil
         pendingCompletedSign = nil
         boundCalibrationId = nil
+        boundRecordingId = nil
         mode = next
         clearTransientTracking(resetPresence: true)
         bumpCaptureEpoch()
@@ -1555,7 +1579,7 @@ struct VisionEngine: Equatable, Sendable {
         case .recordSign:
             guard let request = command.signRecord else { return "" }
             let started = VisionTime.date(from: command.issuedAt) ?? now
-            beginSignRecording(request, at: started)
+            beginSignRecording(request, recordingId: command.id, at: started)
             return ""
         }
     }
@@ -1761,6 +1785,7 @@ struct VisionEngine: Equatable, Sendable {
                     calibrationSession = nil
                     calibration = nil
                 }
+                cancelSignRecording()
                 runtimeState = .occluded
                 activeIssue = nil
                 postureState = .unknown
@@ -1862,16 +1887,23 @@ struct VisionEngine: Equatable, Sendable {
                 reportSeq += 1
                 latched.reportSeq = reportSeq
             }
-            latched.runtimeState = runtimeState
             latched.permission = permission
             latched.deviceName = deviceName
             latched.presence = presence
             latched.postureState = postureState
             latched.activeIssue = activeIssue
             latched.calibration = calibration
-            latched.pauseUntil = pauseUntil
+            let holdsQuietFinger = latched.mode == .homework && latched.gestureEvent?.kind == .quietFinger
+            if holdsQuietFinger {
+                latched.runtimeState = .active
+                latched.pauseUntil = nil
+            } else {
+                latched.runtimeState = runtimeState
+                latched.pauseUntil = pauseUntil
+                latched.recordingId = boundRecordingId
+            }
             latched.reason = reason
-            latched.signRecording = signRecording
+            latched.signRecording = holdsQuietFinger ? latched.signRecording : signRecording
             inflightReport = latched
             return latched
         }
@@ -1887,8 +1919,8 @@ struct VisionEngine: Equatable, Sendable {
             goodDelta: clamped.good,
             calibration: pendingCompleted ?? stash?.completedCalibration,
             alert: pendingAlertPayload() ?? stash?.alertEvent,
-            gesture: pendingGesture ?? stash?.gestureEvent,
-            completedSign: pendingCompletedSign ?? stash?.completedCustomSign,
+            gesture: pendingGesture,
+            completedSign: pendingCompletedSign,
             signRecording: signRecording
         )
         assignReportIdentity(&report)
@@ -1919,6 +1951,38 @@ struct VisionEngine: Equatable, Sendable {
         }
     }
 
+    /// Drops a payload the server permanently rejected (`400`/`409`/`422`).
+    /// One-shot gestures and completed signs are discarded so the next report can
+    /// carry posture, presence, and a later sign. Numeric deltas stay unacked.
+    mutating func dropRejectedOneShot(_ report: VisionStateReportRequest) {
+        if let rejected = report.gestureEvent, pendingGesture == rejected {
+            pendingGesture = nil
+        }
+        if report.completedCustomSign != nil, pendingCompletedSign == report.completedCustomSign {
+            pendingCompletedSign = nil
+            if signSession == nil { boundRecordingId = nil }
+        }
+        for key in Array(stashedReports.keys) {
+            guard var stash = stashedReports[key] else { continue }
+            if report.gestureEvent != nil, stash.gestureEvent == report.gestureEvent {
+                stash.gestureEvent = nil
+            }
+            if report.completedCustomSign != nil, stash.completedCustomSign == report.completedCustomSign {
+                stash.completedCustomSign = nil
+            }
+            stashedReports[key] = stash.hasUnsentContent ? stash : nil
+        }
+        if inflightReport?.reportId == report.reportId
+            || (report.gestureEvent != nil && inflightReport?.gestureEvent == report.gestureEvent)
+            || (report.completedCustomSign != nil && inflightReport?.completedCustomSign == report.completedCustomSign) {
+            inflightReport = nil
+        }
+        if pendingReportId == report.reportId {
+            pendingReportId = nil
+            pendingReportFingerprint = nil
+        }
+    }
+
     mutating func consumeReport() -> VisionStateReportRequest {
         let report = peekReport()
         acknowledge(report)
@@ -1939,20 +2003,61 @@ struct VisionEngine: Equatable, Sendable {
         if runtimeState == .paused, pauseUntil == raw, pauseDeadline == deadline {
             return VisionSpeech.confirmation(for: .pause(minutes: minutes), engine: self)
         }
+        let quietLatch = homeworkQuietFingerLatch()
         pauseDeadline = deadline
         pauseUntil = raw
         if calibrationSession != nil, pendingCompleted == nil { boundCalibrationId = nil }
         calibrationSession = nil
         calibration = nil
+        pendingGesture = nil
+        pendingCompletedSign = nil
         cancelSignRecording()
         runtimeState = .paused
         bumpCaptureEpoch()
+        if let quietLatch { installHomeworkQuietFingerLatch(quietLatch) }
         activeIssue = nil
         postureState = .unknown
         escalator.reset()
         reason = "暂停\(minutes)分钟"
         lastClock = now
         return VisionSpeech.confirmation(for: .pause(minutes: minutes), engine: self)
+    }
+
+    /// Builds the quiet-finger report before local pause changes runtime or epoch.
+    private mutating func latchHomeworkQuietFingerBeforePause() {
+        let gesture = pendingGesture
+        if inflightReport == nil || inflightReport?.mode != mode || inflightReport?.captureEpoch != captureEpoch {
+            _ = peekReport()
+        }
+        guard var latched = inflightReport else { return }
+        latched.gestureEvent = gesture ?? latched.gestureEvent
+        latched.runtimeState = .active
+        latched.pauseUntil = nil
+        inflightReport = latched
+    }
+
+    /// The homework quiet-finger report must leave while runtime is still active.
+    /// The server commits the gesture and the 5-minute pause together.
+    private func homeworkQuietFingerLatch() -> VisionStateReportRequest? {
+        guard var latched = inflightReport,
+              latched.mode == .homework,
+              latched.gestureEvent?.kind == .quietFinger else { return nil }
+        latched.runtimeState = .active
+        latched.pauseUntil = nil
+        return latched
+    }
+
+    private mutating func installHomeworkQuietFingerLatch(_ report: VisionStateReportRequest) {
+        var kept = report
+        kept.captureEpoch = captureEpoch
+        kept.runtimeState = .active
+        kept.pauseUntil = nil
+        reportSeq = max(reportSeq, 0) + 1
+        kept.reportSeq = reportSeq
+        kept.reportId = UUID().uuidString
+        inflightReport = kept
+        pendingReportId = kept.reportId
+        pendingReportFingerprint = reportFingerprint(kept)
     }
 
     private mutating func applyPermissionGate() {
@@ -2053,6 +2158,7 @@ struct VisionEngine: Equatable, Sendable {
         signRecording recording: VisionSignRecordingProgress?
     ) -> VisionStateReportRequest {
         VisionStateReportRequest(
+            recordingId: boundRecordingId,
             mode: mode,
             runtimeState: runtimeState,
             permission: permission,
@@ -2075,16 +2181,14 @@ struct VisionEngine: Equatable, Sendable {
 
     private mutating func stashLiveBatch() {
         var snapshot = peekReport()
-        if snapshot.gestureEvent == nil { snapshot.gestureEvent = pendingGesture }
-        if snapshot.completedCustomSign == nil { snapshot.completedCustomSign = pendingCompletedSign }
+        snapshot.gestureEvent = nil
+        snapshot.completedCustomSign = nil
         guard snapshot.hasUnsentContent else { return }
         stashedReports[mode] = snapshot
     }
 
     private mutating func preserveUnackedEvents() {
-        guard pendingCompleted != nil || pendingAlert != nil || pendingGesture != nil || pendingCompletedSign != nil else {
-            return
-        }
+        guard pendingCompleted != nil || pendingAlert != nil else { return }
         var stash = stashedReports[mode] ?? makeReport(
             presentDelta: 0,
             goodDelta: 0,
@@ -2096,8 +2200,8 @@ struct VisionEngine: Equatable, Sendable {
         )
         if stash.completedCalibration == nil { stash.completedCalibration = pendingCompleted }
         if stash.alertEvent == nil { stash.alertEvent = pendingAlertPayload() }
-        if stash.gestureEvent == nil { stash.gestureEvent = pendingGesture }
-        if stash.completedCustomSign == nil { stash.completedCustomSign = pendingCompletedSign }
+        stash.gestureEvent = nil
+        stash.completedCustomSign = nil
         guard stash.hasUnsentContent else { return }
         assignReportIdentity(&stash)
         stashedReports[mode] = stash
@@ -2129,6 +2233,7 @@ struct VisionEngine: Equatable, Sendable {
         }
         if let sent = report.completedCustomSign, pendingCompletedSign == sent {
             pendingCompletedSign = nil
+            if signSession == nil { boundRecordingId = nil }
         }
     }
 
@@ -2149,12 +2254,8 @@ struct VisionEngine: Equatable, Sendable {
         if report.alertEvent != nil, stash.alertEvent == report.alertEvent {
             stash.alertEvent = nil
         }
-        if report.gestureEvent != nil, stash.gestureEvent == report.gestureEvent {
-            stash.gestureEvent = nil
-        }
-        if report.completedCustomSign != nil, stash.completedCustomSign == report.completedCustomSign {
-            stash.completedCustomSign = nil
-        }
+        stash.gestureEvent = nil
+        stash.completedCustomSign = nil
         stashedReports[stashMode] = stash.hasUnsentContent ? stash : nil
     }
 
@@ -2233,6 +2334,9 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     private mutating func bumpCaptureEpoch() {
+        pendingGesture = nil
+        pendingCompletedSign = nil
+        if signSession == nil { boundRecordingId = nil }
         captureEpoch = max(captureEpoch + 1, Int(Date().timeIntervalSince1970 * 1_000_000))
         reportSeq = 0
         pendingReportId = nil
@@ -2246,6 +2350,7 @@ struct VisionEngine: Equatable, Sendable {
 
     private mutating func assignReportIdentity(_ report: inout VisionStateReportRequest) {
         report.calibrationId = boundCalibrationId
+        report.recordingId = boundRecordingId
         let fingerprint = reportFingerprint(report)
         if pendingReportId == nil || pendingReportFingerprint != fingerprint {
             reportSeq += 1
@@ -2275,6 +2380,8 @@ struct VisionEngine: Equatable, Sendable {
             report.completedCustomSign?.name ?? "",
             report.completedCustomSign?.phrase ?? "",
             report.completedCustomSign.map { Self.vectorChecksum($0.templateVector) } ?? "",
+            report.recordingId ?? "",
+            report.signRecording?.recordingId ?? "",
             report.signRecording?.startedAt ?? "",
             report.pauseUntil ?? "",
             report.calibration?.startedAt ?? "",
@@ -2484,8 +2591,14 @@ struct VisionEngine: Equatable, Sendable {
         )
     }
 
-    private mutating func beginSignRecording(_ request: VisionCustomSignRecordRequest, at now: Date) {
+    private mutating func beginSignRecording(
+        _ request: VisionCustomSignRecordRequest,
+        recordingId: String,
+        at now: Date
+    ) {
+        guard canStartSignRecording else { return }
         if let existing = signSession,
+           existing.recordingId == recordingId,
            existing.name == request.name,
            existing.phrase == request.phrase,
            existing.action == request.action,
@@ -2493,26 +2606,56 @@ struct VisionEngine: Equatable, Sendable {
             signRecording = existing.progress(at: now)
             return
         }
+        pendingCompletedSign = nil
+        boundRecordingId = recordingId
+        if var latched = inflightReport, latched.completedCustomSign != nil {
+            latched.completedCustomSign = nil
+            inflightReport = latched.hasUnsentContent ? latched : nil
+            pendingReportId = nil
+            pendingReportFingerprint = nil
+        }
         signSession = VisionSignRecordingSession(
             name: request.name,
             phrase: request.phrase,
             action: request.action,
-            startedAt: now
+            startedAt: now,
+            recordingId: recordingId
         )
         signRecording = signSession?.progress(at: now)
         gestureTracker.reset()
+    }
+
+    private var canStartSignRecording: Bool {
+        guard mode != .off else { return false }
+        switch runtimeState {
+        case .paused, .occluded, .permissionDenied, .deviceMissing, .error:
+            return false
+        case .off, .starting, .active, .calibrating:
+            return true
+        }
     }
 
     /// Drops an in-progress recording without a failure prompt or a completed template.
     private mutating func cancelSignRecording() {
         signSession = nil
         signRecording = nil
+        if pendingCompletedSign == nil { boundRecordingId = nil }
         gestureTracker.reset()
     }
 
     private mutating func advanceSignRecording(hand: VisionHandSample?, at now: Date) -> VisionEngineEffect {
+        guard mode != .off, runtimeState != .paused, runtimeState != .occluded else { return .none }
         guard var session = signSession else { return .none }
-        if let hand { session.addIfValid(hand, at: now) }
+        if let hand {
+            switch session.addIfValid(hand, at: now) {
+            case .broken:
+                return failSignRecording()
+            case .accepted, .ignored:
+                break
+            }
+        } else if session.holdBroken(at: now) {
+            return failSignRecording()
+        }
         switch session.outcome(at: now) {
         case .pending:
             signSession = session
@@ -2525,11 +2668,16 @@ struct VisionEngine: Equatable, Sendable {
             gestureTracker.reset()
             return VisionEngineEffect(voicePrompt: nil, changed: true)
         case .failed:
-            signSession = nil
-            signRecording = nil
-            gestureTracker.reset()
-            return VisionEngineEffect(voicePrompt: "没有看清手势，请再录一次。", changed: true)
+            return failSignRecording()
         }
+    }
+
+    private mutating func failSignRecording() -> VisionEngineEffect {
+        signSession = nil
+        signRecording = nil
+        if pendingCompletedSign == nil { boundRecordingId = nil }
+        gestureTracker.reset()
+        return VisionEngineEffect(voicePrompt: "没有看清手势，请再录一次。", changed: true)
     }
 
     private mutating func evaluatePostureIfDue(_ frame: VisionFrameObservation) -> VisionEngineEffect {
@@ -2583,14 +2731,21 @@ struct VisionEngine: Equatable, Sendable {
         case .openPalm:
             side = .stopAlarmAndSpeech
         case .okSign:
+            let dismissSedentary = sedentaryStage == .visual || activeAlert?.kind == "sedentary"
             activeAlert = nil
             if let activeMode {
-                escalator.acknowledge(until: now.addingTimeInterval(Double(config(for: activeMode).cooldownSec)))
+                let cooldown = Double(config(for: activeMode).cooldownSec)
+                escalator.acknowledge(until: now.addingTimeInterval(cooldown))
+                if dismissSedentary {
+                    sedentaryStage = .cooling
+                    sedentaryCooldownUntil = now.addingTimeInterval(cooldown)
+                    sedentaryVisualAt = nil
+                }
             }
         case .quietFinger:
             if mode == .homework {
+                latchHomeworkQuietFingerBeforePause()
                 prompt = pause(minutes: 5, at: now)
-                side = .syncPause(minutes: 5)
             } else {
                 side = .toggleVoiceMute
             }

@@ -57,6 +57,13 @@ enum VoiceEndpointTimings {
     static let playbackPauseLimitSeconds = 60
 }
 
+enum VoiceGestureSilence {
+    /// Open palm stops local reminder audio and speech only.
+    /// `POST /api/v1/vision/state` is the one reminder-ack path, so the shell
+    /// must not also POST `/api/v1/voice/reminders/ack-all`.
+    static let postsSeparateReminderAck = false
+}
+
 enum VoicePlaybackCommand: Equatable, Sendable {
     case stop
     case pause

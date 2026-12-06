@@ -1146,18 +1146,25 @@ final class VisionController {
     private func sendReport() async {
         guard gate.canReport(engineMode: engine.mode) else { return }
         let payload = engine.peekReport()
-        let ok = await send(rejectStaleReason: true) { token in
-            try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
-        }
-        if ok { engine.acknowledge(payload) }
+        await finishStatePost(payload, rejectStaleReason: true)
     }
 
     private func flushStashedReport(for mode: VisionMode) async {
         guard gate.serverMode == mode, let payload = engine.stashedReport(for: mode), payload.hasUnsentContent else { return }
-        let ok = await send(rejectStaleReason: true) { token in
+        await finishStatePost(payload, rejectStaleReason: true)
+    }
+
+    private func finishStatePost(_ payload: VisionStateReportRequest, rejectStaleReason: Bool) async {
+        switch await deliver(rejectStaleReason: rejectStaleReason, { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
+        }) {
+        case .accepted:
+            engine.acknowledge(payload)
+        case .permanentRejection:
+            engine.dropRejectedOneShot(payload)
+        case .retryable:
+            break
         }
-        if ok { engine.acknowledge(payload) }
     }
 
     private func enqueueMutation(_ work: @escaping @MainActor () async -> Void) {
@@ -1170,24 +1177,34 @@ final class VisionController {
     }
 
     private func send(rejectStaleReason: Bool = false, _ make: (String) throws -> URLRequest) async -> Bool {
-        guard !isShutDown else { return false }
-        guard let token = VoiceBridgeToken.load(from: tokenURL) else { return false }
-        guard let request = try? make(token) else { return false }
+        await deliver(rejectStaleReason: rejectStaleReason, make) == .accepted
+    }
+
+    private func deliver(
+        rejectStaleReason: Bool = false,
+        _ make: (String) throws -> URLRequest
+    ) async -> VisionStateDelivery {
+        guard !isShutDown else { return .retryable }
+        guard let token = VoiceBridgeToken.load(from: tokenURL) else { return .retryable }
+        guard let request = try? make(token) else { return .retryable }
         do {
             let (data, response) = try await session.data(for: request)
-            guard !isShutDown else { return false }
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return false }
+            guard !isShutDown else { return .retryable }
+            guard let http = response as? HTTPURLResponse else { return .retryable }
+            if !(200..<300).contains(http.statusCode) {
+                return VisionStateDelivery.classify(statusCode: http.statusCode, reason: nil)
+            }
             if let action = try? JSONDecoder().decode(VisionActionResponse.self, from: data) {
                 if let command = action.command {
                     gate.noteEchoedCommand(id: command.id)
                 }
-                if rejectStaleReason, action.reason == "stale_report" || action.reason == "stale_pause_report" {
-                    return false
+                if rejectStaleReason {
+                    return VisionStateDelivery.classify(statusCode: http.statusCode, reason: action.reason)
                 }
             }
-            return true
+            return .accepted
         } catch {
-            return false
+            return .retryable
         }
     }
 }
