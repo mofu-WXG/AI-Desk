@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var windowPreference = WindowPreference.automatic
     private var isFullScreen = false
     private var wantsWindowVisible = true
+    private var preventDisplaySleepEnabled = DisplaySleepPolicy.loadPreference()
     private var sleepAssertion: IOPMAssertionID?
 
     init(configuration: ShellConfiguration) {
@@ -199,7 +200,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self, selector: #selector(woke),
             name: NSWorkspace.didWakeNotification, object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(screensDidWake),
+            name: NSWorkspace.screensDidWakeNotification, object: nil
+        )
         placeWindow()
+        syncDisplaySleepAssertion(refresh: false)
         page.reload()
         voice.start()
         vision.start()
@@ -208,9 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationWillTerminate(_ notification: Notification) {
         vision.shutdownAndWait()
         voice.shutdown()
-        if let sleepAssertion {
-            IOPMAssertionRelease(sleepAssertion)
-        }
+        releaseDisplaySleepAssertion()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
         }
@@ -223,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             wantsWindowVisible = true
             window.deminiaturize(nil)
             placeWindow()
+            syncDisplaySleepAssertion(refresh: false)
         }
         return true
     }
@@ -230,7 +235,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         wantsWindowVisible = false
         window.orderOut(nil)
+        syncDisplaySleepAssertion(refresh: false)
         return false
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        syncDisplaySleepAssertion(refresh: false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        syncDisplaySleepAssertion(refresh: false)
     }
 
     private func placeWindow() {
@@ -432,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         visibilityItem.state = window.isVisible && !window.isMiniaturized ? .on : .off
         fullScreenItem.state = isFullScreen ? .on : .off
         fullScreenItem.isEnabled = selectedDisplayID != nil
-        preventSleepItem.state = sleepAssertion == nil ? .off : .on
+        preventSleepItem.state = preventDisplaySleepEnabled ? .on : .off
         refreshDisplayMenu()
         refreshVoiceMenu()
         refreshVisionMenu()
@@ -520,6 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func screensChanged() {
         placeWindow()
+        syncDisplaySleepAssertion(refresh: false)
     }
 
     @objc private func willSleep() {
@@ -529,9 +544,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func woke() {
         placeWindow()
+        syncDisplaySleepAssertion(refresh: true)
         page.resumeAfterWake()
         voice.resumeAfterWake()
         vision.resumeAfterWake()
+    }
+
+    @objc private func screensDidWake() {
+        placeWindow()
+        syncDisplaySleepAssertion(refresh: true)
     }
 
     @objc private func toggleVisibility() {
@@ -549,6 +570,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 window.makeKeyAndOrderFront(nil)
             }
         }
+        syncDisplaySleepAssertion(refresh: false)
     }
 
     @objc private func toggleFullScreen() {
@@ -664,21 +686,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     @objc private func togglePreventSleep() {
-        if let sleepAssertion {
-            if IOPMAssertionRelease(sleepAssertion) == kIOReturnSuccess {
-                self.sleepAssertion = nil
-            }
-        } else {
-            var assertion: IOPMAssertionID = 0
-            let result = IOPMAssertionCreateWithName(
-                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-                IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "AI Desk 副屏" as CFString,
-                &assertion
-            )
-            if result == kIOReturnSuccess {
-                sleepAssertion = assertion
-            }
+        preventDisplaySleepEnabled.toggle()
+        DisplaySleepPolicy.savePreference(preventDisplaySleepEnabled)
+        syncDisplaySleepAssertion(refresh: false)
+    }
+
+    private func syncDisplaySleepAssertion(refresh: Bool) {
+        let windowActive = wantsWindowVisible && !window.isMiniaturized
+        let shouldHold = DisplaySleepPolicy.shouldHoldAssertion(
+            enabled: preventDisplaySleepEnabled,
+            windowVisible: windowActive,
+            hasConnectedDisplay: selectedDisplayID != nil
+        )
+        if !shouldHold {
+            releaseDisplaySleepAssertion()
+            return
+        }
+        if refresh {
+            releaseDisplaySleepAssertion(forceClear: true)
+        }
+        guard sleepAssertion == nil else { return }
+        var assertion: IOPMAssertionID = 0
+        let result = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "AI Desk 副屏" as CFString,
+            &assertion
+        )
+        if result == kIOReturnSuccess {
+            sleepAssertion = assertion
+        }
+    }
+
+    private func releaseDisplaySleepAssertion(forceClear: Bool = false) {
+        guard let sleepAssertion else { return }
+        let released = IOPMAssertionRelease(sleepAssertion) == kIOReturnSuccess
+        if released || forceClear {
+            self.sleepAssertion = nil
         }
     }
 

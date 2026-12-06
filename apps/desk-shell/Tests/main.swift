@@ -128,6 +128,21 @@ for (command, guardExpr, action) in panelScripts {
     """, "generates guarded panel command: \(action)")
 }
 
+let displaySleepSuite = "com.ai-desk.tests.display-sleep.\(UUID().uuidString)"
+let displaySleepDefaults = UserDefaults(suiteName: displaySleepSuite)!
+displaySleepDefaults.removePersistentDomain(forName: displaySleepSuite)
+expect(DisplaySleepPolicy.loadPreference(from: displaySleepDefaults) == true, "prevent display sleep defaults to enabled")
+DisplaySleepPolicy.savePreference(false, to: displaySleepDefaults)
+expect(DisplaySleepPolicy.loadPreference(from: displaySleepDefaults) == false, "persists disabled display sleep preference")
+DisplaySleepPolicy.savePreference(true, to: displaySleepDefaults)
+expect(DisplaySleepPolicy.loadPreference(from: displaySleepDefaults) == true, "persists re-enabled display sleep preference")
+displaySleepDefaults.removePersistentDomain(forName: displaySleepSuite)
+
+expect(DisplaySleepPolicy.shouldHoldAssertion(enabled: true, windowVisible: true, hasConnectedDisplay: true), "holds display sleep assertion when enabled and visible on a connected display")
+expect(!DisplaySleepPolicy.shouldHoldAssertion(enabled: false, windowVisible: true, hasConnectedDisplay: true), "releases assertion when user disables prevent display sleep")
+expect(!DisplaySleepPolicy.shouldHoldAssertion(enabled: true, windowVisible: false, hasConnectedDisplay: true), "releases assertion when desk window is hidden or minimized")
+expect(!DisplaySleepPolicy.shouldHoldAssertion(enabled: true, windowVisible: true, hasConnectedDisplay: false), "releases assertion when no display is connected")
+
 print("ShellLogic: \(checks) checks passed")
 
 // MARK: - VoiceLogic Tests

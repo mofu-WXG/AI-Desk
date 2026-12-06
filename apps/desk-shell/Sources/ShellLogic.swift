@@ -210,3 +210,20 @@ struct ReconnectBackoff {
         self = Self()
     }
 }
+
+enum DisplaySleepPolicy {
+    static let defaultsKey = "aiDesk.preventDisplaySleep"
+
+    static func loadPreference(from defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: defaultsKey) != nil else { return true }
+        return defaults.bool(forKey: defaultsKey)
+    }
+
+    static func savePreference(_ enabled: Bool, to defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: defaultsKey)
+    }
+
+    static func shouldHoldAssertion(enabled: Bool, windowVisible: Bool, hasConnectedDisplay: Bool) -> Bool {
+        enabled && windowVisible && hasConnectedDisplay
+    }
+}
