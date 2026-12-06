@@ -568,6 +568,15 @@ export interface VisionSettings {
   gesturesEnabled: boolean;
 }
 
+export const VISION_SETTINGS_BOUNDS = {
+  computer: { sedentaryMinutes: { min: 20, max: 120 } },
+  homework: { sedentaryMinutes: { min: 15, max: 60 } },
+  awayResetMinutes: { min: 1, max: 15 },
+  alertDelaySec: { min: 3, max: 60 },
+  voiceEscalationSec: { min: 3, max: 60 },
+  cooldownSec: { min: 30, max: 600 },
+} as const;
+
 export const DEFAULT_VISION_SETTINGS: VisionSettings = {
   computer: {
     sedentaryMinutes: 50,
@@ -652,6 +661,10 @@ export interface VisionCommandEvent {
 }
 
 export interface VisionStateReportRequest {
+  reportId?: string;
+  reportSeq?: number;
+  captureEpoch?: number;
+  calibrationId?: string;
   mode: VisionMode;
   runtimeState: VisionRuntimeState;
   permission: VisionPermissionState;

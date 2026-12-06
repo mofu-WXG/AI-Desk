@@ -33,6 +33,16 @@ const BUTTON =
 const PRIMARY =
   "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#26382f] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#1e2d25] disabled:cursor-not-allowed disabled:opacity-45";
 
+// Mirrors VISION_SETTINGS_BOUNDS / DEFAULT_VISION_SETTINGS in @ai-desk/shared (browser bundle stays type-only).
+const VISION_SETTINGS_BOUNDS = {
+  computer: { sedentaryMinutes: { min: 20, max: 120 } },
+  homework: { sedentaryMinutes: { min: 15, max: 60 } },
+  awayResetMinutes: { min: 1, max: 15 },
+  alertDelaySec: { min: 3, max: 60 },
+  voiceEscalationSec: { min: 3, max: 60 },
+  cooldownSec: { min: 30, max: 600 },
+} as const;
+
 const FALLBACK_SETTINGS: VisionSettings = {
   computer: {
     sedentaryMinutes: 50,
@@ -61,12 +71,29 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function clampMode(config: VisionModeConfig, mode: VisionActiveMode): VisionModeConfig {
+  const sedentary = VISION_SETTINGS_BOUNDS[mode].sedentaryMinutes;
   return {
-    sedentaryMinutes: clamp(config.sedentaryMinutes, mode === "computer" ? 20 : 15, mode === "computer" ? 120 : 60),
-    awayResetMinutes: clamp(config.awayResetMinutes, 1, 30),
-    alertDelaySec: clamp(config.alertDelaySec, 5, 60),
-    voiceEscalationSec: clamp(config.voiceEscalationSec, 5, 120),
-    cooldownSec: clamp(config.cooldownSec, 30, 600),
+    sedentaryMinutes: clamp(config.sedentaryMinutes, sedentary.min, sedentary.max),
+    awayResetMinutes: clamp(
+      config.awayResetMinutes,
+      VISION_SETTINGS_BOUNDS.awayResetMinutes.min,
+      VISION_SETTINGS_BOUNDS.awayResetMinutes.max,
+    ),
+    alertDelaySec: clamp(
+      config.alertDelaySec,
+      VISION_SETTINGS_BOUNDS.alertDelaySec.min,
+      VISION_SETTINGS_BOUNDS.alertDelaySec.max,
+    ),
+    voiceEscalationSec: clamp(
+      config.voiceEscalationSec,
+      VISION_SETTINGS_BOUNDS.voiceEscalationSec.min,
+      VISION_SETTINGS_BOUNDS.voiceEscalationSec.max,
+    ),
+    cooldownSec: clamp(
+      config.cooldownSec,
+      VISION_SETTINGS_BOUNDS.cooldownSec.min,
+      VISION_SETTINGS_BOUNDS.cooldownSec.max,
+    ),
   };
 }
 
@@ -116,16 +143,16 @@ function ModeSettings({
   disabled: boolean;
   onChange: (key: keyof VisionModeConfig, value: number) => void;
 }) {
-  const sedentary = mode === "computer" ? { min: 20, max: 120 } : { min: 15, max: 60 };
+  const sedentary = VISION_SETTINGS_BOUNDS[mode].sedentaryMinutes;
   return (
     <fieldset className="min-w-0 space-y-2 rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-3" disabled={disabled}>
       <legend className="px-1 text-xs font-semibold text-[#25322c]">{title}</legend>
       <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2 min-[1280px]:grid-cols-3">
         <NumberField label="久坐分钟" value={config.sedentaryMinutes} min={sedentary.min} max={sedentary.max} disabled={disabled} onChange={(value) => onChange("sedentaryMinutes", value)} />
-        <NumberField label="离席清零分钟" value={config.awayResetMinutes} min={1} max={30} disabled={disabled} onChange={(value) => onChange("awayResetMinutes", value)} />
-        <NumberField label="提醒延迟秒" value={config.alertDelaySec} min={5} max={60} disabled={disabled} onChange={(value) => onChange("alertDelaySec", value)} />
-        <NumberField label="语音升级秒" value={config.voiceEscalationSec} min={5} max={120} disabled={disabled} onChange={(value) => onChange("voiceEscalationSec", value)} />
-        <NumberField label="冷却秒" value={config.cooldownSec} min={30} max={600} disabled={disabled} onChange={(value) => onChange("cooldownSec", value)} />
+        <NumberField label="离席清零分钟" value={config.awayResetMinutes} min={VISION_SETTINGS_BOUNDS.awayResetMinutes.min} max={VISION_SETTINGS_BOUNDS.awayResetMinutes.max} disabled={disabled} onChange={(value) => onChange("awayResetMinutes", value)} />
+        <NumberField label="提醒延迟秒" value={config.alertDelaySec} min={VISION_SETTINGS_BOUNDS.alertDelaySec.min} max={VISION_SETTINGS_BOUNDS.alertDelaySec.max} disabled={disabled} onChange={(value) => onChange("alertDelaySec", value)} />
+        <NumberField label="语音升级秒" value={config.voiceEscalationSec} min={VISION_SETTINGS_BOUNDS.voiceEscalationSec.min} max={VISION_SETTINGS_BOUNDS.voiceEscalationSec.max} disabled={disabled} onChange={(value) => onChange("voiceEscalationSec", value)} />
+        <NumberField label="冷却秒" value={config.cooldownSec} min={VISION_SETTINGS_BOUNDS.cooldownSec.min} max={VISION_SETTINGS_BOUNDS.cooldownSec.max} disabled={disabled} onChange={(value) => onChange("cooldownSec", value)} />
       </div>
     </fieldset>
   );
