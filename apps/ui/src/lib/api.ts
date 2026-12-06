@@ -42,6 +42,7 @@ import type {
   VisionCalibrationProgress,
   VisionCalibrateRequest,
   VisionCommandEvent,
+  VisionCustomSignCreateRequest,
   VisionCustomSignPhrase,
   VisionCustomSignRecordRequest,
   VisionCustomSignUpdateRequest,
@@ -1418,10 +1419,18 @@ const VISION_SIGN_ACTIONS = new Set<VisionCustomSignPhrase["action"]>(["speak_ph
 /** Mirrors VISION_CUSTOM_SIGN_LIMITS in @ai-desk/shared. The browser bundle stays type-only. */
 const VISION_CUSTOM_SIGN_MAX = 15;
 const VISION_TEMPLATE_VECTOR_LENGTH = 42;
+const VISION_TEMPLATE_COORD_LIMIT = 20;
 const VISION_ID_MAX = 128;
-const VISION_SIGN_NAME_MAX = 40;
-const VISION_SIGN_PHRASE_MAX = 200;
+const VISION_SIGN_NAME_MAX = 24;
+const VISION_SIGN_PHRASE_MAX = 80;
 const VISION_GESTURE_LABEL_MAX = 80;
+const VISION_GESTURE_ACTION_BY_KIND: Record<VisionGestureKind, readonly VisionGestureAction[]> = {
+  open_palm: ["stop_alarm_or_speech"],
+  ok_sign: ["ack_alert"],
+  quiet_finger: ["mute_or_pause"],
+  victory: ["switch_panel_or_progress"],
+  custom_sign: ["speak_phrase", "show_desk_banner"],
+};
 
 function isEnumMember<T extends string>(set: ReadonlySet<T>, value: unknown): value is T {
   return typeof value === "string" && set.has(value as T);
@@ -1546,10 +1555,12 @@ function isVisionCalibrationProgress(value: unknown): value is VisionCalibration
   );
 }
 
-function isBoundedText(value: unknown, max: number): value is string {
+function isBoundedText(value: unknown, maxCodePoints: number): value is string {
   if (typeof value !== "string") return false;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
   const trimmed = value.trim();
-  return trimmed.length > 0 && trimmed.length <= max && value.length <= max;
+  if (!trimmed) return false;
+  return [...trimmed].length <= maxCodePoints && [...value].length <= maxCodePoints;
 }
 
 function isUnitInterval(value: unknown): value is number {
@@ -1560,7 +1571,13 @@ function isTemplateVector(value: unknown): value is number[] {
   return (
     Array.isArray(value) &&
     value.length === VISION_TEMPLATE_VECTOR_LENGTH &&
-    value.every((item) => typeof item === "number" && Number.isFinite(item))
+    value.every(
+      (item) =>
+        typeof item === "number" &&
+        Number.isFinite(item) &&
+        item >= -VISION_TEMPLATE_COORD_LIMIT &&
+        item <= VISION_TEMPLATE_COORD_LIMIT,
+    )
   );
 }
 
@@ -1602,11 +1619,13 @@ function isVisionGestureEvent(value: unknown): value is VisionGestureEvent {
   if (!isPlainObject(value)) return false;
   if (value.customSignId !== undefined && !isBoundedText(value.customSignId, VISION_ID_MAX)) return false;
   if (value.phrase !== undefined && !isBoundedText(value.phrase, VISION_SIGN_PHRASE_MAX)) return false;
+  if (!isEnumMember(VISION_GESTURE_KINDS, value.kind) || !isEnumMember(VISION_GESTURE_ACTIONS, value.action)) {
+    return false;
+  }
+  if (!VISION_GESTURE_ACTION_BY_KIND[value.kind].includes(value.action)) return false;
   return (
     isBoundedText(value.id, VISION_ID_MAX) &&
-    isEnumMember(VISION_GESTURE_KINDS, value.kind) &&
     isBoundedText(value.label, VISION_GESTURE_LABEL_MAX) &&
-    isEnumMember(VISION_GESTURE_ACTIONS, value.action) &&
     isUnitInterval(value.confidence) &&
     isParseableTimestamp(value.triggeredAt) &&
     isParseableTimestamp(value.expiresAt)
@@ -1619,10 +1638,9 @@ function isVisionSignRecordingProgress(value: unknown): value is VisionSignRecor
   if (!isBoundedText(value.name, VISION_SIGN_NAME_MAX)) return false;
   if (!isBoundedText(value.phrase, VISION_SIGN_PHRASE_MAX)) return false;
   if (!isEnumMember(VISION_SIGN_ACTIONS, value.action)) return false;
-  if (!isFiniteNonNegative(value.remainingSec) || !isFiniteNonNegative(value.totalSec)) return false;
+  if (value.totalSec !== 2) return false;
+  if (typeof value.remainingSec !== "number" || !Number.isInteger(value.remainingSec) || value.remainingSec < 0 || value.remainingSec > 2) return false;
   if (!isParseableTimestamp(value.startedAt)) return false;
-  if (value.active && !(value.totalSec > 0)) return false;
-  if (value.active && value.remainingSec > value.totalSec) return false;
   return true;
 }
 
@@ -1831,6 +1849,75 @@ export async function fetchVisionSigns(signal?: AbortSignal): Promise<VisionCust
     throw new Error("vision_invalid_response");
   }
   return body.signs;
+}
+
+export type VisionSignCreateResult =
+  | {
+      ok: true;
+      snapshot: VisionSnapshot;
+      sign: VisionCustomSignPhrase;
+      message?: string;
+    }
+  | {
+      ok: false;
+      status: number;
+      message: string;
+      reason: string;
+      retryAfterSec?: number;
+    };
+
+export async function createVisionSign(
+  payload: VisionCustomSignCreateRequest,
+  adminToken: string,
+): Promise<VisionSignCreateResult> {
+  let response: Response;
+  try {
+    response = await fetch("/api/v1/vision/signs", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      message: fallbackVisionWriteMessage(0),
+      reason: "network_error",
+    };
+  }
+  const retryAfterSec = parseRetryAfterSeconds(response);
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = await response.json();
+    if (isPlainObject(parsed)) body = parsed;
+  } catch {
+    // Status-based message below.
+  }
+  const safeReason = extractSafeReason(body);
+  const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+  const snapshot = parseVisionSnapshot(body.snapshot);
+  if (response.ok && body.ok === true && snapshot && isVisionCustomSignPhrase(body.sign)) {
+    return {
+      ok: true,
+      snapshot,
+      sign: body.sign,
+      ...(rawMessage ? { message: rawMessage } : {}),
+    };
+  }
+  return {
+    ok: false,
+    status: response.status,
+    ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+    message:
+      rawMessage ??
+      (response.ok
+        ? "服务端返回异常响应，未确认自定义手语保存结果"
+        : fallbackVisionWriteMessage(response.status, retryAfterSec)),
+    reason: safeReason ?? (response.ok ? "invalid_response" : `http_${response.status}`),
+  };
 }
 
 export function startVisionSignRecording(

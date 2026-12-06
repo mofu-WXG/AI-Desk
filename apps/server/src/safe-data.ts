@@ -520,7 +520,8 @@ function strictRecord(value: unknown, allowed: readonly string[]): Record<string
 /** Display text for gesture labels and custom-sign phrases. Rejects paths, URLs, and secrets. */
 export function visionSignText(value: unknown, maxChars: number): string | undefined {
   if (typeof value !== "string" || !Number.isInteger(maxChars) || maxChars < 1) return;
-  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (/[\u0000-\u001f\u007f]/.test(value)) return;
+  const cleaned = value.replace(/\s+/g, " ").trim();
   const chars = [...cleaned];
   if (!cleaned || chars.length > maxChars || chars.length > 80) return;
   if (!signTextPattern.test(cleaned) || isSensitiveReminderContent(cleaned) || visionSignSecrets.test(cleaned)) return;

@@ -470,6 +470,7 @@ export class VisionEngine {
     this.#calibration = null;
     this.#activeCalibrationId = undefined;
     this.#calibrationStartedAtMs = 0;
+    this.#signRecording = null;
     this.#issue = null;
     this.#seatedMs = 0;
     this.#awayMs = 0;
@@ -718,7 +719,7 @@ export class VisionEngine {
       return { ok: true, snapshot: this.snapshot(), reason: stale ? "stale_report" : "stale_pause_report" };
     }
     const commit = this.#observationCommit(parsed, nowMs);
-    let committed: { duplicate: boolean; stats?: VisionDailySummary; customSign?: VisionCustomSignPhrase };
+    let committed: { duplicate: boolean; gestureAccepted?: boolean; stats?: VisionDailySummary; customSign?: VisionCustomSignPhrase };
     try {
       committed = this.#store.commitVisionObservation(commit);
     } catch (error) {
@@ -734,7 +735,7 @@ export class VisionEngine {
       return { ok: true, snapshot: this.snapshot(), reason: "duplicate_report" };
     }
     this.#applyAcceptedReport(parsed, commit, committed.stats);
-    if (commit.gestureEvent) this.#applyGesture(commit.gestureEvent, nowMs);
+    if (commit.gestureEvent && committed.gestureAccepted) this.#applyGesture(commit.gestureEvent, nowMs);
     if (commit.completedCustomSign) {
       this.#customSigns = this.#loadCustomSigns();
       this.#signRecording = null;
@@ -1018,8 +1019,27 @@ export class VisionEngine {
     const postureAt = posture?.triggeredAt ?? updatedAt;
     const countPosture = Boolean(activeMode && posture)
       && !(this.#alert?.kind === "posture" && this.#alert.triggeredAt === postureAt);
-    const gestureEvent = activeMode && parsed.gestureEvent ? parsed.gestureEvent : undefined;
-    const completedCustomSign = parsed.completedCustomSign ?? undefined;
+    const gestureFresh = (event: SanitizedVisionGestureEvent): boolean => {
+      const trigMs = Date.parse(event.triggeredAt);
+      return Number.isFinite(trigMs) && nowMs - trigMs <= 30_000 && trigMs - nowMs <= 5_000;
+    };
+    const gestureEligible = Boolean(activeMode)
+      && this.#settings.gesturesEnabled
+      && parsed.runtimeState === "active"
+      && parsed.presence === "present"
+      && !occluded
+      && !this.#calibration?.active
+      && !this.#serverPauseActive(nowMs);
+    const gestureEvent = gestureEligible && parsed.gestureEvent && gestureFresh(parsed.gestureEvent)
+      ? parsed.gestureEvent
+      : undefined;
+    const completedCustomSign = this.#signRecording?.active
+      && parsed.completedCustomSign
+      && parsed.completedCustomSign.name === this.#signRecording.name
+      && parsed.completedCustomSign.phrase === this.#signRecording.phrase
+      && parsed.completedCustomSign.action === this.#signRecording.action
+      ? parsed.completedCustomSign
+      : undefined;
     const delta: NonNullable<VisionObservationCommit["stats"]>["delta"] = {
       ...(countPresence ? { presentSeconds: parsed.deltaPresentSec, goodPostureSeconds: parsed.deltaGoodPostureSec } : {}),
       ...(countPosture ? { postureAlertCount: 1 } : {}),
@@ -1070,6 +1090,7 @@ export class VisionEngine {
         this.#calibration = null;
         this.#activeCalibrationId = undefined;
         this.#calibrationStartedAtMs = 0;
+        this.#signRecording = null;
       }
     }
     this.#permission = parsed.permission;
@@ -1109,6 +1130,7 @@ export class VisionEngine {
       this.#calibration = null;
       this.#activeCalibrationId = undefined;
       this.#calibrationStartedAtMs = 0;
+      this.#signRecording = null;
       this.#lastActiveReportAtMs = 0;
       this.#runtime = "paused";
     }
@@ -1199,6 +1221,7 @@ export class VisionEngine {
     this.#calibration = null;
     this.#activeCalibrationId = undefined;
     this.#calibrationStartedAtMs = 0;
+    this.#signRecording = null;
     this.#lastActiveReportAtMs = 0;
     this.#sedentaryVisualStartedAtMs = 0;
     this.#sedentaryCycleId = undefined;

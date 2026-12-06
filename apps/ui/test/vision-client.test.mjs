@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  createVisionSign,
   deleteVisionSign,
   fetchDesk,
   fetchVision,
@@ -549,6 +550,7 @@ test("vision snapshots and record_sign commands accept gesture fields and reject
   assert.equal(parsed?.vision.customSigns?.[0]?.id, "sign-1");
   assert.equal(parsed?.vision.signRecording?.active, true);
   assert.equal(isVisionSnapshot(makeVision({ lastGesture: null, customSigns: [], signRecording: null })), true);
+  assert.equal(isVisionSnapshot(makeVision({ customSigns: [makeSign({ name: "👋".repeat(24) })] })), true);
   assert.equal(isVisionSnapshot(makeVision({ customSigns: Array.from({ length: 15 }, (_, index) => makeSign({ id: `sign-${index}` })) })), true);
 
   const record = {
@@ -567,16 +569,23 @@ test("vision snapshots and record_sign commands accept gesture fields and reject
   const malformed = [
     makeVision({ lastGesture: { ...makeGesture(), id: " " } }),
     makeVision({ lastGesture: { ...makeGesture(), kind: "wave" } }),
+    makeVision({ lastGesture: { ...makeGesture(), kind: "open_palm", action: "ack_alert" } }),
+    makeVision({ lastGesture: { ...makeGesture(), kind: "custom_sign", action: "stop_alarm_or_speech" } }),
     makeVision({ lastGesture: { ...makeGesture(), confidence: 1.2 } }),
     makeVision({ lastGesture: { ...makeGesture(), confidence: -0.01 } }),
     makeVision({ lastGesture: { ...makeGesture(), phrase: "" } }),
     makeVision({ customSigns: "nope" }),
     makeVision({ customSigns: null }),
+    makeVision({ customSigns: [makeSign({ name: "👋".repeat(25) })] }),
+    makeVision({ customSigns: [makeSign({ name: "休息\n测试" })] }),
     makeVision({ customSigns: [makeSign({ templateVector: templateVector(41) })] }),
+    makeVision({ customSigns: [makeSign({ templateVector: templateVector().map((v, i) => (i === 0 ? 21 : v)) })] }),
     makeVision({ customSigns: [makeSign(), makeSign({ id: "sign-1", name: "重复" })] }),
     makeVision({ customSigns: Array.from({ length: 16 }, (_, index) => makeSign({ id: `sign-${index}` })) }),
     makeVision({ signRecording: { ...makeRecording(), remainingSec: -1 } }),
+    makeVision({ signRecording: { ...makeRecording(), remainingSec: 1.5 } }),
     makeVision({ signRecording: { ...makeRecording(), totalSec: 0 } }),
+    makeVision({ signRecording: { ...makeRecording(), totalSec: 3 } }),
     makeVision({ signRecording: { ...makeRecording(), remainingSec: 3, totalSec: 2 } }),
     makeVision({ signRecording: { active: true } }),
   ];
@@ -669,6 +678,31 @@ test("expired gesture toasts do not resurrect across expiry, reconnect, or repla
   assert.equal(state.snapshot.vision?.lastGesture?.id, "gesture-2");
   assert.equal(state.snapshot.seq, seqBefore);
   assert.deepEqual(state.frozenPresentation, frozenBefore);
+
+  // Evict gesture-1 beyond the 32-ID cache and ensure watermark floor still blocks replay
+  const baseMs = Date.parse("2026-12-01T10:10:00.000Z");
+  for (let i = 0; i < 36; i += 1) {
+    const trig = new Date(baseMs + i * 1_000).toISOString();
+    const exp = new Date(baseMs + i * 1_000 + 500).toISOString();
+    state = applyStreamMessage(
+      state,
+      { kind: "vision", vision: makeVision({ lastGesture: makeGesture({ id: `roll-${i}`, triggeredAt: trig, expiresAt: exp }), lastUpdatedAt: trig }) },
+      baseMs + i * 1_000 + 600,
+    );
+  }
+  assert.equal(state.expiredVisionGestureIds.includes(gesture.id), false);
+  state = applyStreamMessage(
+    state,
+    {
+      kind: "vision",
+      vision: makeVision({
+        lastGesture: { ...gesture, expiresAt: "2026-12-01T10:50:00.000Z" },
+        lastUpdatedAt: "2026-12-01T10:15:00.000Z",
+      }),
+    },
+    Date.parse("2026-12-01T10:15:00.000Z"),
+  );
+  assert.equal(state.snapshot.vision?.lastGesture, null);
 });
 
 test("gesture and sign-recording labels stay in Chinese and the recording countdown freezes when disconnected", () => {
@@ -716,6 +750,7 @@ test("custom sign HTTP reads and writes reject malformed success bodies", async 
       return new Response(JSON.stringify({
         ok: true,
         snapshot: vision,
+        sign,
         command: {
           id: "vision-cmd-record",
           action: "record_sign",
@@ -727,12 +762,14 @@ test("custom sign HTTP reads and writes reject malformed success bodies", async 
     };
 
     const started = await startVisionSignRecording({ name: "休息", phrase: "休息一下", action: "speak_phrase" }, "admin-tok");
+    const created = await createVisionSign({ name: "休息", phrase: "休息一下", action: "speak_phrase", templateVector: templateVector() }, "admin-tok");
     const updated = await updateVisionSign("sign-1", { enabled: false }, "admin-tok");
     const deleted = await deleteVisionSign("sign 1", "admin-tok");
-    assert.equal(started.ok && updated.ok && deleted.ok, true);
+    assert.equal(started.ok && created.ok && updated.ok && deleted.ok, true);
     assert.equal(started.ok && started.command?.action, "record_sign");
     assert.deepEqual(calls, [
       ["/api/v1/vision/signs/record", "POST", "Bearer admin-tok", { name: "休息", phrase: "休息一下", action: "speak_phrase" }],
+      ["/api/v1/vision/signs", "POST", "Bearer admin-tok", { name: "休息", phrase: "休息一下", action: "speak_phrase", templateVector: templateVector() }],
       ["/api/v1/vision/signs/sign-1", "PATCH", "Bearer admin-tok", { enabled: false }],
       ["/api/v1/vision/signs/sign%201", "DELETE", "Bearer admin-tok", undefined],
     ]);
@@ -743,7 +780,7 @@ test("custom sign HTTP reads and writes reject malformed success bodies", async 
     assert.equal(blank.reason, "invalid_id");
     assert.equal(dotted.ok, false);
     assert.equal(dotted.reason, "invalid_id");
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 4);
 
     for (const payload of [
       JSON.stringify({ ok: true }),

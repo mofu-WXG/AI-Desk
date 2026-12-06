@@ -47,6 +47,10 @@ export interface DeskClientState {
   expiredVisionAlertIds: readonly string[];
   /** Gesture toast ids already cleared because their expiry passed. They must not reappear. */
   expiredVisionGestureIds: readonly string[];
+  /** Trigger timestamps of expired gesture ids currently inside the bounded cache. */
+  expiredVisionGestureTimes: Readonly<Record<string, number>>;
+  /** Highest triggeredAt timestamp evicted from the expired gesture cache, guarding replay past rollover. */
+  expiredVisionGestureFloorMs: number | null;
   deskVoice: DeskVoicePresentation;
 }
 
@@ -71,6 +75,8 @@ export function createInitialDeskClientState(): DeskClientState {
     latestVisionCommand: null,
     expiredVisionAlertIds: [],
     expiredVisionGestureIds: [],
+    expiredVisionGestureTimes: {},
+    expiredVisionGestureFloorMs: null,
     deskVoice: INITIAL_DESK_VOICE_PRESENTATION,
   };
 }
@@ -102,12 +108,53 @@ function visionGestureTimedOut(gesture: VisionGestureEvent, nowMs: number): bool
   return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
 }
 
+function rememberExpiredGesture(
+  ids: readonly string[],
+  times: Readonly<Record<string, number>>,
+  floorMs: number | null,
+  id: string,
+  triggeredMs: number,
+): {
+  ids: readonly string[];
+  times: Readonly<Record<string, number>>;
+  floorMs: number | null;
+} {
+  if (ids.includes(id)) {
+    return { ids, times, floorMs };
+  }
+  const nextIds = [...ids, id];
+  const nextTimes: Record<string, number> = { ...times };
+  if (Number.isFinite(triggeredMs)) {
+    nextTimes[id] = triggeredMs;
+  }
+  let nextFloorMs = floorMs;
+  while (nextIds.length > MAX_EXPIRED_VISION_GESTURES) {
+    const evicted = nextIds.shift();
+    if (evicted !== undefined) {
+      const evictedMs = nextTimes[evicted];
+      delete nextTimes[evicted];
+      if (typeof evictedMs === "number" && Number.isFinite(evictedMs)) {
+        nextFloorMs = nextFloorMs === null ? evictedMs : Math.max(nextFloorMs, evictedMs);
+      }
+    }
+  }
+  return { ids: nextIds, times: nextTimes, floorMs: nextFloorMs };
+}
+
 export function settleVisionSnapshot(
   vision: VisionSnapshot,
   nowMs: number,
   expiredIds: readonly string[],
   expiredGestureIds: readonly string[] = [],
-): { vision: VisionSnapshot; expiredIds: readonly string[]; expiredGestureIds: readonly string[] } {
+  expiredGestureTimes: Readonly<Record<string, number>> = {},
+  expiredGestureFloorMs: number | null = null,
+): {
+  vision: VisionSnapshot;
+  expiredIds: readonly string[];
+  expiredGestureIds: readonly string[];
+  expiredGestureTimes: Readonly<Record<string, number>>;
+  expiredGestureFloorMs: number | null;
+} {
   const alert = vision.activeAlert;
   let nextAlertIds = expiredIds;
   let clearAlert = false;
@@ -123,17 +170,35 @@ export function settleVisionSnapshot(
 
   const gesture = vision.lastGesture;
   let nextGestureIds = expiredGestureIds;
+  let nextGestureTimes = expiredGestureTimes;
+  let nextGestureFloorMs = expiredGestureFloorMs;
   let clearGesture = false;
   if (gesture) {
     const timedOut = visionGestureTimedOut(gesture, nowMs);
-    const blocked = expiredGestureIds.includes(gesture.id);
-    if (timedOut || blocked) {
+    const blockedById = expiredGestureIds.includes(gesture.id);
+    const triggeredMs = Date.parse(gesture.triggeredAt);
+    const blockedByFloor =
+      expiredGestureFloorMs !== null && Number.isFinite(triggeredMs) && triggeredMs <= expiredGestureFloorMs;
+    if (timedOut || blockedById || blockedByFloor) {
       clearGesture = true;
-      nextGestureIds = rememberExpiredId(expiredGestureIds, gesture.id, MAX_EXPIRED_VISION_GESTURES);
+      if (!blockedByFloor) {
+        const remembered = rememberExpiredGesture(
+          expiredGestureIds,
+          expiredGestureTimes,
+          expiredGestureFloorMs,
+          gesture.id,
+          triggeredMs,
+        );
+        nextGestureIds = remembered.ids;
+        nextGestureTimes = remembered.times;
+        nextGestureFloorMs = remembered.floorMs;
+      }
     }
   }
 
-  if (!clearAlert && !clearGesture) return { vision, expiredIds, expiredGestureIds };
+  if (!clearAlert && !clearGesture) {
+    return { vision, expiredIds, expiredGestureIds, expiredGestureTimes, expiredGestureFloorMs };
+  }
   return {
     vision: {
       ...vision,
@@ -142,6 +207,8 @@ export function settleVisionSnapshot(
     },
     expiredIds: nextAlertIds,
     expiredGestureIds: nextGestureIds,
+    expiredGestureTimes: nextGestureTimes,
+    expiredGestureFloorMs: nextGestureFloorMs,
   };
 }
 
@@ -165,11 +232,15 @@ export function expireVisionAlerts(state: DeskClientState, nowMs: number): DeskC
     nowMs,
     state.expiredVisionAlertIds,
     state.expiredVisionGestureIds,
+    state.expiredVisionGestureTimes,
+    state.expiredVisionGestureFloorMs,
   );
   if (
     settled.vision === vision &&
     settled.expiredIds === state.expiredVisionAlertIds &&
-    settled.expiredGestureIds === state.expiredVisionGestureIds
+    settled.expiredGestureIds === state.expiredVisionGestureIds &&
+    settled.expiredGestureTimes === state.expiredVisionGestureTimes &&
+    settled.expiredGestureFloorMs === state.expiredVisionGestureFloorMs
   ) {
     return state;
   }
@@ -177,6 +248,8 @@ export function expireVisionAlerts(state: DeskClientState, nowMs: number): DeskC
     ...state,
     expiredVisionAlertIds: settled.expiredIds,
     expiredVisionGestureIds: settled.expiredGestureIds,
+    expiredVisionGestureTimes: settled.expiredGestureTimes,
+    expiredVisionGestureFloorMs: settled.expiredGestureFloorMs,
     snapshot: state.snapshot ? { ...state.snapshot, vision: settled.vision } : state.snapshot,
   };
 }
@@ -341,6 +414,8 @@ export function applyDeskSnapshot(
         nowMs,
         state.expiredVisionAlertIds,
         state.expiredVisionGestureIds,
+        state.expiredVisionGestureTimes,
+        state.expiredVisionGestureFloorMs,
       )
     : null;
   if (settledVision && settledVision.vision !== effectiveSnapshot.vision) {
@@ -351,6 +426,8 @@ export function applyDeskSnapshot(
     ...state,
     expiredVisionAlertIds: settledVision?.expiredIds ?? state.expiredVisionAlertIds,
     expiredVisionGestureIds: settledVision?.expiredGestureIds ?? state.expiredVisionGestureIds,
+    expiredVisionGestureTimes: settledVision?.expiredGestureTimes ?? state.expiredVisionGestureTimes,
+    expiredVisionGestureFloorMs: settledVision?.expiredGestureFloorMs ?? state.expiredVisionGestureFloorMs,
     snapshot: effectiveSnapshot,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
@@ -538,11 +615,15 @@ export function applyStreamMessage(
       nowMs,
       state.expiredVisionAlertIds,
       state.expiredVisionGestureIds,
+      state.expiredVisionGestureTimes,
+      state.expiredVisionGestureFloorMs,
     );
     return {
       ...state,
       expiredVisionAlertIds: settled.expiredIds,
       expiredVisionGestureIds: settled.expiredGestureIds,
+      expiredVisionGestureTimes: settled.expiredGestureTimes,
+      expiredVisionGestureFloorMs: settled.expiredGestureFloorMs,
       snapshot: {
         ...state.snapshot,
         vision: settled.vision,

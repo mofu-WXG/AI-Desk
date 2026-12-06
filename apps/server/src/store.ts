@@ -372,6 +372,7 @@ export interface VisionObservationCommit {
 
 export interface VisionObservationResult {
   duplicate: boolean;
+  gestureAccepted?: boolean;
   stats?: VisionDailySummary;
   customSign?: VisionCustomSignPhrase;
   events: StoredEvent[];
@@ -872,12 +873,29 @@ export class DeskStore {
         `).run(reportId, updatedAt).changes;
         if (!inserted) return { duplicate: true, events: [] as StoredEvent[] };
       }
-      if (input.receiptOnly) return { duplicate: false, events: [] as StoredEvent[] };
+      if (input.receiptOnly) return { duplicate: false, gestureAccepted: false, events: [] as StoredEvent[] };
+      let gestureAccepted = false;
+      if (gesture) {
+        const gestureKey = `gesture:${gesture.id}`;
+        gestureAccepted = this.#db.prepare(`
+          INSERT INTO vision_report_receipts (report_id, accepted_at) VALUES (?, ?)
+          ON CONFLICT (report_id) DO NOTHING
+        `).run(gestureKey, updatedAt).changes > 0;
+      }
       if (calibration) this.#upsertVisionCalibration(calibration);
-      const row = stats ? this.#applyVisionDailyUnlocked(
+      const hasStatsDelta = Boolean(stats) && (
+        stats!.presentSeconds > 0
+        || stats!.goodPostureSeconds > 0
+        || stats!.postureAlertCount > 0
+        || stats!.sedentaryAlertCount > 0
+        || stats!.breakCount > 0
+        || stats!.gestureTriggerCount > 0
+        || gestureAccepted
+      );
+      const row = hasStatsDelta && stats ? this.#applyVisionDailyUnlocked(
         stats.date, stats.mode, updatedAt, stats.cutoffDate,
         stats.presentSeconds, stats.goodPostureSeconds, stats.postureAlertCount,
-        stats.sedentaryAlertCount, stats.breakCount, stats.gestureTriggerCount + (gesture ? 1 : 0),
+        stats.sedentaryAlertCount, stats.breakCount, stats.gestureTriggerCount + (gestureAccepted ? 1 : 0),
       ) : undefined;
       if (customSign) this.#insertCustomSignUnlocked(customSign);
       const events: StoredEvent[] = [];
@@ -885,7 +903,7 @@ export class DeskStore {
         const event = this.#insertVisionEvent(summary, updatedAt);
         if (event) events.push(event);
       }
-      if (gesture) {
+      if (gesture && gestureAccepted) {
         const summary = safeVisionSummary(`手势触发：${gesture.label}`) ?? "手势触发";
         const event = this.#insertVisionEvent(summary, updatedAt);
         if (event) events.push(event);
@@ -899,7 +917,7 @@ export class DeskStore {
         this.#visionCommitFault = false;
         throw new Error("injected_vision_commit_failure");
       }
-      return { duplicate: false, ...(row ? { stats: row } : {}), ...(customSign ? { customSign } : {}), events };
+      return { duplicate: false, gestureAccepted, ...(row ? { stats: row } : {}), ...(customSign ? { customSign } : {}), events };
     });
     for (const event of saved.events) this.events.emit("event", event);
     return saved;

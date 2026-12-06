@@ -1554,18 +1554,50 @@ test("gesture events increment once, expire after 4 seconds, and ignore a retrie
   equal(receipts("bad-gesture"), 0);
 
   equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  const disabledGesture = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "gesture-disabled",
+    captureEpoch: 2,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("victory", "victory-disabled", { triggeredAt: new Date(now).toISOString() }),
+  }), stateHeaders);
+  equal(disabledGesture.statusCode, 200, disabledGesture.body);
+  equal(disabledGesture.json().snapshot.lastGesture, null);
+  equal(triggerCount(), 0);
+
+  equal((await post(app, "/api/v1/vision/settings", { gesturesEnabled: true })).statusCode, 200);
+  const awayGesture = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "gesture-away",
+    captureEpoch: 2,
+    reportSeq: 2,
+    presence: "away",
+    gestureEvent: gestureEvent("victory", "victory-away", { triggeredAt: new Date(now).toISOString() }),
+  }), stateHeaders);
+  equal(awayGesture.statusCode, 200, awayGesture.body);
+  equal(awayGesture.json().snapshot.lastGesture, null);
+  equal(triggerCount(), 0);
+
+  const staleGesture = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "gesture-stale",
+    captureEpoch: 2,
+    reportSeq: 3,
+    gestureEvent: gestureEvent("victory", "victory-stale", { triggeredAt: new Date(now - 31_000).toISOString() }),
+  }), stateHeaders);
+  equal(staleGesture.statusCode, 200, staleGesture.body);
+  equal(staleGesture.json().snapshot.lastGesture, null);
+  equal(triggerCount(), 0);
+
   const gesturedAt = now;
   const accepted = await post(app, "/api/v1/vision/state", stateReport({
     reportId: "gesture-once",
     captureEpoch: 2,
-    reportSeq: 1,
-    gestureEvent: gestureEvent("victory", "victory-1"),
+    reportSeq: 4,
+    gestureEvent: gestureEvent("victory", "victory-1", { triggeredAt: new Date(gesturedAt).toISOString() }),
   }), stateHeaders);
   equal(accepted.statusCode, 200, accepted.body);
   equal(accepted.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
   equal(accepted.json().snapshot.lastGesture.kind, "victory");
   equal(accepted.json().snapshot.lastGesture.action, "switch_panel_or_progress");
-  equal(accepted.json().snapshot.lastGesture.triggeredAt, "2026-12-06T03:00:00.000Z");
+  equal(accepted.json().snapshot.lastGesture.triggeredAt, new Date(gesturedAt).toISOString());
   equal(accepted.json().snapshot.lastGesture.expiresAt, new Date(gesturedAt + 4_000).toISOString());
   equal(triggerCount(), 1);
   equal(audits().length, 1);
@@ -1582,12 +1614,24 @@ test("gesture events increment once, expire after 4 seconds, and ignore a retrie
     reportId: "gesture-once",
     captureEpoch: 3,
     reportSeq: 1,
-    gestureEvent: gestureEvent("victory", "victory-1"),
+    gestureEvent: gestureEvent("victory", "victory-1", { triggeredAt: new Date(now).toISOString() }),
   }), stateHeaders);
   equal(retried.statusCode, 200, retried.body);
   equal(retried.json().reason, "duplicate_report");
   equal(retried.json().snapshot.lastGesture, null);
   equal(retried.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
+  equal(triggerCount(), 1);
+  equal(audits().length, 1);
+
+  const replayedGestureId = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "gesture-new-report-same-id",
+    captureEpoch: 3,
+    reportSeq: 2,
+    gestureEvent: gestureEvent("victory", "victory-1", { triggeredAt: new Date(now).toISOString() }),
+  }), stateHeaders);
+  equal(replayedGestureId.statusCode, 200, replayedGestureId.body);
+  equal(replayedGestureId.json().snapshot.lastGesture, null);
+  equal(replayedGestureId.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
   equal(triggerCount(), 1);
   equal(audits().length, 1);
   equal((await json(app, "/api/v1/health")).components.storage.status, "healthy");
@@ -1607,11 +1651,12 @@ test("gesture actions stay at L0: ack reminders, clear alerts, advance a panel, 
     reportId: overrides.reportId ?? `act-${epoch}`,
     captureEpoch: overrides.captureEpoch ?? epoch,
     reportSeq: overrides.reportSeq ?? 1,
-    gestureEvent: gesture,
+    gestureEvent: { ...gesture, triggeredAt: new Date(now).toISOString() },
     ...overrides,
   });
 
   equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  equal((await post(app, "/api/v1/vision/settings", { gesturesEnabled: true })).statusCode, 200);
   const homeBefore = await json(app, "/api/v1/home");
   const reminder = await post(app, "/api/v1/voice/reminders", { label: "喝水", delaySeconds: 3 });
   equal(reminder.statusCode, 200, reminder.body);
@@ -1637,6 +1682,16 @@ test("gesture actions stay at L0: ack reminders, clear alerts, advance a panel, 
   equal(palmRetry.statusCode, 200, palmRetry.body);
   equal(palmRetry.json().reason, "duplicate_report");
   equal(palmRetry.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
+  equal((await reminders()).ringing.length, 1);
+  equal((await reminders()).reminders.find(({ label }) => label === "起身").status, "ringing");
+
+  epoch += 2;
+  const palmReplayedNewReport = await post(app, "/api/v1/vision/state", report(gestureEvent("open_palm", "palm-1"), {
+    reportId: "palm-report-new-envelope",
+    captureEpoch: epoch,
+  }), stateHeaders);
+  equal(palmReplayedNewReport.statusCode, 200, palmReplayedNewReport.body);
+  equal(palmReplayedNewReport.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
   equal((await reminders()).ringing.length, 1);
   equal((await reminders()).reminders.find(({ label }) => label === "起身").status, "ringing");
 
@@ -1688,7 +1743,7 @@ test("gesture actions stay at L0: ack reminders, clear alerts, advance a panel, 
     reportId: "quiet-homework",
     captureEpoch: epoch,
     reportSeq: 1,
-    gestureEvent: gestureEvent("quiet_finger", "quiet-homework"),
+    gestureEvent: gestureEvent("quiet_finger", "quiet-homework", { triggeredAt: new Date(now).toISOString() }),
   }), stateHeaders);
   equal(quietHomework.statusCode, 200, quietHomework.body);
   equal(quietHomework.json().snapshot.runtimeState, "paused");
@@ -1706,36 +1761,39 @@ test("gesture actions stay at L0: ack reminders, clear alerts, advance a panel, 
     reportId: "quiet-homework-2",
     captureEpoch: epoch,
     reportSeq: 1,
-    gestureEvent: gestureEvent("quiet_finger", "quiet-homework-2"),
+    gestureEvent: gestureEvent("quiet_finger", "quiet-homework-2", { triggeredAt: new Date(now).toISOString() }),
   }), stateHeaders);
   equal(quietAgain.statusCode, 200, quietAgain.body);
   equal(quietAgain.json().snapshot.pauseUntil, pausedUntil);
   equal(quietAgain.json().snapshot.runtimeState, "paused");
+  equal(quietAgain.json().snapshot.lastGesture, null);
 
+  // Resume homework so custom_sign and victory are evaluated in active state
+  equal((await post(app, "/api/v1/vision/resume", {})).statusCode, 200);
   epoch += 1;
   const custom = await post(app, "/api/v1/vision/state", stateReport({
     mode: "homework",
-    runtimeState: "paused",
+    runtimeState: "active",
     reportId: "custom-banner",
     captureEpoch: epoch,
     reportSeq: 1,
-    gestureEvent: gestureEvent("custom_sign", "custom-1"),
+    gestureEvent: gestureEvent("custom_sign", "custom-1", { triggeredAt: new Date(now).toISOString() }),
   }), stateHeaders);
   equal(custom.statusCode, 200, custom.body);
   equal(custom.json().snapshot.lastGesture.kind, "custom_sign");
   equal(custom.json().snapshot.lastGesture.action, "show_desk_banner");
   equal(custom.json().snapshot.lastGesture.phrase, "我需要帮助");
-  equal(custom.json().snapshot.pauseUntil, pausedUntil);
+  equal(custom.json().snapshot.pauseUntil, null);
   deepEqual(await json(app, "/api/v1/home"), homeBefore);
 
   epoch += 1;
   const victoryHomework = await post(app, "/api/v1/vision/state", stateReport({
     mode: "homework",
-    runtimeState: "paused",
+    runtimeState: "active",
     reportId: "victory-homework",
     captureEpoch: epoch,
     reportSeq: 1,
-    gestureEvent: gestureEvent("victory", "win-homework"),
+    gestureEvent: gestureEvent("victory", "win-homework", { triggeredAt: new Date(now).toISOString() }),
   }), stateHeaders);
   equal(victoryHomework.statusCode, 200, victoryHomework.body);
   equal(panelCommands().length, panelsBefore + 1);
@@ -1773,6 +1831,8 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   await rejectSign(signBody({ phrase: "sk-secret-token" }));
   await rejectSign(signBody({ phrase: "https://example.invalid/hook" }));
   await rejectSign(signBody({ name: "甲".repeat(25) }));
+  await rejectSign(signBody({ name: "喝水\n测试" }));
+  await rejectSign(signBody({ phrase: "喝水\u0007提示" }));
   equal(signCount(), 0);
 
   const created = await post(app, "/api/v1/vision/signs", signBody({ templateVector: handVector(20) }));
@@ -1875,12 +1935,27 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(timedOut.signRecording, null);
   equal(timedOut.reason, "sign_recording_timeout");
 
+  // Late completion after timeout must NOT save a custom sign!
+  const lateCompleted = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: "completed-sign-late",
+    captureEpoch: 3,
+    reportSeq: 1,
+    completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
+  }), stateHeaders);
+  equal(lateCompleted.statusCode, 200, lateCompleted.body);
+  equal(signCount(), 1);
+
+  // Start a fresh recording and complete before timeout
+  const rec2 = await post(app, "/api/v1/vision/signs/record", { name: recordName, phrase: recordPhrase, action: "speak_phrase" });
+  equal(rec2.statusCode, 200, rec2.body);
   const completedId = "completed-sign-1";
   const completed = await post(app, "/api/v1/vision/state", stateReport({
     mode: "off",
     runtimeState: "off",
     reportId: completedId,
-    captureEpoch: 3,
+    captureEpoch: 4,
     reportSeq: 1,
     completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
   }), stateHeaders);
@@ -1895,7 +1970,7 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
     mode: "off",
     runtimeState: "off",
     reportId: completedId,
-    captureEpoch: 4,
+    captureEpoch: 5,
     reportSeq: 1,
     completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
   }), stateHeaders);
@@ -1907,7 +1982,7 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
     mode: "off",
     runtimeState: "off",
     reportId: "completed-bad",
-    captureEpoch: 5,
+    captureEpoch: 6,
     reportSeq: 1,
     completedCustomSign: { ...signBody(), path: "/Users/wxg/secret", frame: "data:image/jpeg;base64,AAAA" },
   }), stateHeaders);
@@ -1929,6 +2004,8 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(limited.statusCode, 409, limited.body);
   equal(limited.json().reason, "vision_sign_limit");
   equal(signCount(), 15);
+  const recOverflow = await post(app, "/api/v1/vision/signs/record", { name: "溢出", phrase: "不能保存", action: "show_desk_banner" });
+  equal(recOverflow.statusCode, 200, recOverflow.body);
   const overflowId = "completed-overflow";
   const overflow = await post(app, "/api/v1/vision/state", stateReport({
     mode: "off",
@@ -1962,6 +2039,8 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   ).all();
   equal(removedAudit.length, 1);
 
+  const recRecover = await post(app, "/api/v1/vision/signs/record", { name: "溢出", phrase: "不能保存", action: "show_desk_banner" });
+  equal(recRecover.statusCode, 200, recRecover.body);
   const recovered = await post(app, "/api/v1/vision/state", stateReport({
     mode: "off",
     runtimeState: "off",
@@ -1996,11 +2075,12 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
 
   now += 11_000;
   equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  equal((await post(app, "/api/v1/vision/settings", { gesturesEnabled: true })).statusCode, 200);
   const remembered = await post(app, "/api/v1/vision/state", stateReport({
     reportId: "memory-gesture",
     captureEpoch: 8,
     reportSeq: 1,
-    gestureEvent: gestureEvent("ok_sign", "memory-ok"),
+    gestureEvent: gestureEvent("ok_sign", "memory-ok", { triggeredAt: new Date(now).toISOString() }),
   }), stateHeaders);
   equal(remembered.statusCode, 200, remembered.body);
   equal(remembered.json().snapshot.lastGesture.kind, "ok_sign");
@@ -2009,6 +2089,30 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   });
   equal(rerecorded.statusCode, 200, rerecorded.body);
   equal(rerecorded.json().snapshot.signRecording.active, true);
+  // Pause cancels active recording so a late completion is ignored
+  equal((await post(app, "/api/v1/vision/pause", { minutes: 5 })).statusCode, 200);
+  equal((await json(app, "/api/v1/vision")).signRecording, null);
+  const afterPauseComplete = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "computer",
+    runtimeState: "paused",
+    reportId: "completed-after-pause",
+    captureEpoch: 9,
+    reportSeq: 1,
+    completedCustomSign: signBody({ name: "需要帮助", phrase: "我需要帮助", action: "show_desk_banner" }),
+  }), stateHeaders);
+  equal(afterPauseComplete.statusCode, 200, afterPauseComplete.body);
+  // Start recording again and verify mode change also cancels it before restart test
+  const rerecorded2 = await post(app, "/api/v1/vision/signs/record", {
+    name: "需要帮助", phrase: "我需要帮助", action: "show_desk_banner",
+  });
+  equal(rerecorded2.statusCode, 200, rerecorded2.body);
+  equal((await post(app, "/api/v1/vision/mode", { mode: "homework" })).statusCode, 200);
+  equal((await json(app, "/api/v1/vision")).signRecording, null);
+  const rerecorded3 = await post(app, "/api/v1/vision/signs/record", {
+    name: "需要帮助", phrase: "我需要帮助", action: "show_desk_banner",
+  });
+  equal(rerecorded3.statusCode, 200, rerecorded3.body);
+  equal(rerecorded3.json().snapshot.signRecording.active, true);
   const persisted = signCount();
 
   await app.close();

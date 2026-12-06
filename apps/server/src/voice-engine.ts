@@ -353,7 +353,6 @@ const voiceToolDefinitions = [
           mode: { type: "string", enum: ["off", "computer", "homework"] },
           gesturesEnabled: { type: "boolean" },
         },
-        required: ["mode"],
         additionalProperties: false,
       },
     },

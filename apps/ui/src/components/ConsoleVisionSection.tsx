@@ -39,7 +39,7 @@ const SIGN_NAME_FIELD = "w-32 max-w-full rounded-lg border border-[#cdd2c9] bg-[
 const SIGN_PHRASE_FIELD = "w-44 max-w-full rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
 const SIGN_SELECT_FIELD = "w-32 max-w-full rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
 const CUSTOM_SIGN_LIMIT = 15;
-const SIGN_NAME_MAX = 40;
+const SIGN_NAME_MAX = 24;
 const SIGN_PHRASE_MAX = 80;
 const BUILTIN_GESTURES = [
   { gesture: "✋ 摊掌", computer: "停止闹钟 / 暂停播报", homework: "停止闹钟 / 静音坐姿语音" },
@@ -229,7 +229,10 @@ function GestureSignManager({
   const [action, setAction] = useState<VisionCustomSignRecordRequest["action"]>("speak_phrase");
   const trimmedName = name.trim();
   const trimmedPhrase = phrase.trim();
-  const recordDisabled = disabled || !vision || atLimit || remaining !== null || !trimmedName || !trimmedPhrase;
+  const nameTooLong = [...trimmedName].length > SIGN_NAME_MAX;
+  const phraseTooLong = [...trimmedPhrase].length > SIGN_PHRASE_MAX;
+  const recordDisabled =
+    disabled || !vision || atLimit || remaining !== null || !trimmedName || !trimmedPhrase || nameTooLong || phraseTooLong;
 
   return (
     <section aria-label="本地静默手势与自定义手语短语" className="min-w-0 space-y-3 rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-3">
