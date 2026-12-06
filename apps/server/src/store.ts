@@ -15,7 +15,7 @@ import type {
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
-import { isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, visionSettingsFromUnknown } from "./safe-data.js";
+import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, visionSettingsFromUnknown } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
 import { parseReminderFireAt } from "./voice-reminders.js";
@@ -140,6 +140,11 @@ const schema = `
     gesture_trigger_count INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (date, mode)
+  );
+
+  CREATE TABLE IF NOT EXISTS vision_report_receipts (
+    report_id TEXT PRIMARY KEY,
+    accepted_at TEXT NOT NULL
   );
 `;
 
@@ -331,6 +336,26 @@ function decodeCursor(value: string): WatchCursor {
   return cursor;
 }
 
+export interface VisionObservationCommit {
+  reportId?: string;
+  updatedAt: string;
+  receiptOnly?: boolean;
+  calibration?: VisionCalibrationBaseline;
+  stats?: {
+    date: string;
+    mode: VisionActiveMode;
+    cutoffDate: string;
+    delta: Partial<Pick<VisionDailySummary, "presentSeconds" | "goodPostureSeconds" | "postureAlertCount" | "sedentaryAlertCount" | "breakCount" | "gestureTriggerCount">>;
+  };
+  audits?: string[];
+}
+
+export interface VisionObservationResult {
+  duplicate: boolean;
+  stats?: VisionDailySummary;
+  events: StoredEvent[];
+}
+
 export class DeskStore {
   readonly events = new EventEmitter<{ event: [StoredEvent] }>().setMaxListeners(0);
   readonly outbox = new EventEmitter<{ pending: [] }>();
@@ -340,6 +365,7 @@ export class DeskStore {
   #health: ComponentStatusDetail = { status: "unknown", lastOkAt: null };
   #writeFailed = false;
   #suppressTerminalNotify?: () => boolean;
+  #visionCommitFault = false;
 
   constructor(path: string, options: StoreOptions = {}) {
     assertPrivateDatabase(path, options.sourceDatabasePath);
@@ -685,34 +711,18 @@ export class DeskStore {
         head_to_shoulder_ratio AS headToShoulderRatio, scale_metric AS scaleMetric,
         forward_lean_offset AS forwardLeanOffset, calibrated_at AS calibratedAt, device_name AS deviceName
       FROM vision_calibrations
-    `).all());
+    `).all().map((row) => ({
+      ...row,
+      deviceName: row.deviceName === null || row.deviceName === undefined
+        ? null
+        : canonicalVisionDeviceName(String(row.deviceName)),
+    })));
   }
 
   writeVisionCalibration(baseline: VisionCalibrationBaseline): void {
-    const deviceName = baseline.deviceName;
-    if ((baseline.mode !== "computer" && baseline.mode !== "homework")
-      || !Number.isFinite(baseline.shoulderAngleDeg) || !Number.isFinite(baseline.headTiltDeg)
-      || !Number.isFinite(baseline.headToShoulderRatio) || !Number.isFinite(baseline.scaleMetric)
-      || !Number.isFinite(baseline.forwardLeanOffset) || !isTimestamp(baseline.calibratedAt)
-      || (deviceName !== null && (typeof deviceName !== "string" || deviceName.length > 64
-        || /data:|\/Users\/|file:|https?:/i.test(deviceName)))) {
-      throw new TypeError("invalid_vision_calibration");
-    }
+    const stored = this.#visionCalibration(baseline);
     this.#write(() => {
-      this.#db.prepare(`
-        INSERT INTO vision_calibrations (mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
-          scale_metric, forward_lean_offset, calibrated_at, device_name)
-        VALUES (@mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
-          @forwardLeanOffset, @calibratedAt, @deviceName)
-        ON CONFLICT (mode) DO UPDATE SET
-          shoulder_angle_deg = excluded.shoulder_angle_deg,
-          head_tilt_deg = excluded.head_tilt_deg,
-          head_to_shoulder_ratio = excluded.head_to_shoulder_ratio,
-          scale_metric = excluded.scale_metric,
-          forward_lean_offset = excluded.forward_lean_offset,
-          calibrated_at = excluded.calibrated_at,
-          device_name = excluded.device_name
-      `).run({ ...baseline, deviceName });
+      this.#upsertVisionCalibration(stored);
     });
   }
 
@@ -747,38 +757,52 @@ export class DeskStore {
       || numbers.some((value) => !Number.isSafeInteger(value) || value < 0 || value > 86_400)) {
       throw new TypeError("invalid_vision_stats");
     }
-    return this.#write(() => {
-      this.#db.prepare(`
-        INSERT INTO vision_daily_stats (date, mode, present_seconds, good_posture_seconds, posture_alert_count,
-          sedentary_alert_count, break_count, gesture_trigger_count, updated_at)
-        VALUES (@date, @mode, @presentSeconds, @goodPostureSeconds, @postureAlertCount,
-          @sedentaryAlertCount, @breakCount, @gestureTriggerCount, @updatedAt)
-        ON CONFLICT (date, mode) DO UPDATE SET
-          present_seconds = MIN(86400, present_seconds + excluded.present_seconds),
-          good_posture_seconds = MIN(86400, good_posture_seconds + excluded.good_posture_seconds),
-          posture_alert_count = posture_alert_count + excluded.posture_alert_count,
-          sedentary_alert_count = sedentary_alert_count + excluded.sedentary_alert_count,
-          break_count = break_count + excluded.break_count,
-          gesture_trigger_count = gesture_trigger_count + excluded.gesture_trigger_count,
-          updated_at = excluded.updated_at
-      `).run({
-        date, mode, updatedAt, presentSeconds, goodPostureSeconds, postureAlertCount,
-        sedentaryAlertCount, breakCount, gestureTriggerCount,
-      });
-      this.#db.prepare(`
-        UPDATE vision_daily_stats SET good_posture_seconds = MIN(good_posture_seconds, present_seconds)
-        WHERE date = ? AND mode = ? AND good_posture_seconds > present_seconds
-      `).run(date, mode);
-      this.#pruneVisionDaily(cutoffDate);
-      const row = this.#db.prepare<[string, VisionActiveMode], VisionDailySummary>(`
-        SELECT date, mode, present_seconds AS presentSeconds, good_posture_seconds AS goodPostureSeconds,
-          posture_alert_count AS postureAlertCount, sedentary_alert_count AS sedentaryAlertCount,
-          break_count AS breakCount, gesture_trigger_count AS gestureTriggerCount, updated_at AS updatedAt
-        FROM vision_daily_stats WHERE date = ? AND mode = ?
-      `).get(date, mode);
-      if (!row) throw new TypeError("invalid_vision_stats");
-      return row;
+    return this.#write(() => this.#applyVisionDailyUnlocked(
+      date, mode, updatedAt, cutoffDate, presentSeconds, goodPostureSeconds, postureAlertCount,
+      sedentaryAlertCount, breakCount, gestureTriggerCount,
+    ));
+  }
+
+  armVisionCommitFault(): void {
+    this.#visionCommitFault = true;
+  }
+
+  commitVisionObservation(input: VisionObservationCommit): VisionObservationResult {
+    const updatedAt = input.updatedAt;
+    const calibration = input.calibration ? this.#visionCalibration(input.calibration) : undefined;
+    const stats = input.stats ? this.#visionStats(input.stats) : undefined;
+    const audits = (input.audits ?? []).map((summary) => safeVisionSummary(summary)).filter((summary): summary is string => Boolean(summary));
+    const reportId = input.reportId;
+    if (reportId !== undefined && !/^[A-Za-z0-9._:-]{1,80}$/.test(reportId)) throw new TypeError("invalid_vision_report");
+    if (!isTimestamp(updatedAt)) throw new TypeError("invalid_vision_stats");
+    const saved = this.#write(() => {
+      if (reportId) {
+        const inserted = this.#db.prepare(`
+          INSERT INTO vision_report_receipts (report_id, accepted_at) VALUES (?, ?)
+          ON CONFLICT (report_id) DO NOTHING
+        `).run(reportId, updatedAt).changes;
+        if (!inserted) return { duplicate: true, events: [] as StoredEvent[] };
+      }
+      if (input.receiptOnly) return { duplicate: false, events: [] as StoredEvent[] };
+      if (calibration) this.#upsertVisionCalibration(calibration);
+      const row = stats ? this.#applyVisionDailyUnlocked(
+        stats.date, stats.mode, updatedAt, stats.cutoffDate,
+        stats.presentSeconds, stats.goodPostureSeconds, stats.postureAlertCount,
+        stats.sedentaryAlertCount, stats.breakCount, stats.gestureTriggerCount,
+      ) : undefined;
+      const events: StoredEvent[] = [];
+      for (const summary of audits) {
+        const event = this.#insertVisionEvent(summary, updatedAt);
+        if (event) events.push(event);
+      }
+      if (this.#visionCommitFault) {
+        this.#visionCommitFault = false;
+        throw new Error("injected_vision_commit_failure");
+      }
+      return { duplicate: false, ...(row ? { stats: row } : {}), events };
     });
+    for (const event of saved.events) this.events.emit("event", event);
+    return saved;
   }
 
   pruneVisionDailyStats(cutoffDate: string): number {
@@ -795,11 +819,12 @@ export class DeskStore {
     return event;
   }
 
-  enqueueVisionHomeworkReport(text: string): boolean {
-    if (!isSafeHomeworkReport(text)) return false;
+  enqueueVisionHomeworkReport(text: string, dedupKey: string): boolean {
+    if (!isSafeHomeworkReport(text) || !/^[A-Za-z0-9._:-]{8,80}$/.test(dedupKey)) return false;
+    const eventKey = opaqueId("event", `vision-homework:${dedupKey}`);
     const saved = this.#write(() => {
       const nowIso = new Date(this.#now()).toISOString();
-      const event = this.#insertVisionEvent("已排队写作业脱敏日报", nowIso);
+      const event = this.#insertVisionEvent("已排队写作业脱敏日报", nowIso, eventKey);
       if (!event) return;
       const queued = this.#db.prepare(`
         INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state,
@@ -1357,10 +1382,10 @@ export class DeskStore {
     return this.#db.prepare("DELETE FROM vision_daily_stats WHERE date < ?").run(cutoffDate).changes;
   }
 
-  #insertVisionEvent(summary: string, at: string): StoredEvent | undefined {
+  #insertVisionEvent(summary: string, at: string, eventKey = opaqueId("event", randomUUID())): StoredEvent | undefined {
     return this.#eventInsert()({
       schemaVersion,
-      eventKey: opaqueId("event", randomUUID()),
+      eventKey,
       type: "vision.event",
       source: "desk-vision",
       runKey: null,
@@ -1372,6 +1397,99 @@ export class DeskStore {
       observedAt: at,
       summary,
     });
+  }
+
+  #visionCalibration(baseline: VisionCalibrationBaseline): VisionCalibrationBaseline {
+    const deviceName = baseline.deviceName === null ? null : canonicalVisionDeviceName(String(baseline.deviceName ?? ""));
+    if ((baseline.mode !== "computer" && baseline.mode !== "homework")
+      || !Number.isFinite(baseline.shoulderAngleDeg) || !Number.isFinite(baseline.headTiltDeg)
+      || !Number.isFinite(baseline.headToShoulderRatio) || !Number.isFinite(baseline.scaleMetric)
+      || !Number.isFinite(baseline.forwardLeanOffset) || !isTimestamp(baseline.calibratedAt)) {
+      throw new TypeError("invalid_vision_calibration");
+    }
+    return { ...baseline, deviceName };
+  }
+
+  #upsertVisionCalibration(baseline: VisionCalibrationBaseline): void {
+    this.#db.prepare(`
+      INSERT INTO vision_calibrations (mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
+        scale_metric, forward_lean_offset, calibrated_at, device_name)
+      VALUES (@mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
+        @forwardLeanOffset, @calibratedAt, @deviceName)
+      ON CONFLICT (mode) DO UPDATE SET
+        shoulder_angle_deg = excluded.shoulder_angle_deg,
+        head_tilt_deg = excluded.head_tilt_deg,
+        head_to_shoulder_ratio = excluded.head_to_shoulder_ratio,
+        scale_metric = excluded.scale_metric,
+        forward_lean_offset = excluded.forward_lean_offset,
+        calibrated_at = excluded.calibrated_at,
+        device_name = excluded.device_name
+    `).run(baseline);
+  }
+
+  #visionStats(stats: NonNullable<VisionObservationCommit["stats"]>) {
+    const presentSeconds = stats.delta.presentSeconds ?? 0;
+    const goodPostureSeconds = stats.delta.goodPostureSeconds ?? 0;
+    const postureAlertCount = stats.delta.postureAlertCount ?? 0;
+    const sedentaryAlertCount = stats.delta.sedentaryAlertCount ?? 0;
+    const breakCount = stats.delta.breakCount ?? 0;
+    const gestureTriggerCount = stats.delta.gestureTriggerCount ?? 0;
+    const numbers = [
+      presentSeconds, goodPostureSeconds, postureAlertCount, sedentaryAlertCount, breakCount, gestureTriggerCount,
+    ];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(stats.date) || (stats.mode !== "computer" && stats.mode !== "homework")
+      || !/^\d{4}-\d{2}-\d{2}$/.test(stats.cutoffDate)
+      || numbers.some((value) => !Number.isSafeInteger(value) || value < 0 || value > 86_400)) {
+      throw new TypeError("invalid_vision_stats");
+    }
+    return {
+      date: stats.date, mode: stats.mode, cutoffDate: stats.cutoffDate,
+      presentSeconds, goodPostureSeconds, postureAlertCount, sedentaryAlertCount, breakCount, gestureTriggerCount,
+    };
+  }
+
+  #applyVisionDailyUnlocked(
+    date: string,
+    mode: VisionActiveMode,
+    updatedAt: string,
+    cutoffDate: string,
+    presentSeconds: number,
+    goodPostureSeconds: number,
+    postureAlertCount: number,
+    sedentaryAlertCount: number,
+    breakCount: number,
+    gestureTriggerCount: number,
+  ): VisionDailySummary {
+    this.#db.prepare(`
+      INSERT INTO vision_daily_stats (date, mode, present_seconds, good_posture_seconds, posture_alert_count,
+        sedentary_alert_count, break_count, gesture_trigger_count, updated_at)
+      VALUES (@date, @mode, @presentSeconds, @goodPostureSeconds, @postureAlertCount,
+        @sedentaryAlertCount, @breakCount, @gestureTriggerCount, @updatedAt)
+      ON CONFLICT (date, mode) DO UPDATE SET
+        present_seconds = MIN(86400, present_seconds + excluded.present_seconds),
+        good_posture_seconds = MIN(86400, good_posture_seconds + excluded.good_posture_seconds),
+        posture_alert_count = posture_alert_count + excluded.posture_alert_count,
+        sedentary_alert_count = sedentary_alert_count + excluded.sedentary_alert_count,
+        break_count = break_count + excluded.break_count,
+        gesture_trigger_count = gesture_trigger_count + excluded.gesture_trigger_count,
+        updated_at = excluded.updated_at
+    `).run({
+      date, mode, updatedAt, presentSeconds, goodPostureSeconds, postureAlertCount,
+      sedentaryAlertCount, breakCount, gestureTriggerCount,
+    });
+    this.#db.prepare(`
+      UPDATE vision_daily_stats SET good_posture_seconds = MIN(good_posture_seconds, present_seconds)
+      WHERE date = ? AND mode = ? AND good_posture_seconds > present_seconds
+    `).run(date, mode);
+    this.#pruneVisionDaily(cutoffDate);
+    const row = this.#db.prepare<[string, VisionActiveMode], VisionDailySummary>(`
+      SELECT date, mode, present_seconds AS presentSeconds, good_posture_seconds AS goodPostureSeconds,
+        posture_alert_count AS postureAlertCount, sedentary_alert_count AS sedentaryAlertCount,
+        break_count AS breakCount, gesture_trigger_count AS gestureTriggerCount, updated_at AS updatedAt
+      FROM vision_daily_stats WHERE date = ? AND mode = ?
+    `).get(date, mode);
+    if (!row) throw new TypeError("invalid_vision_stats");
+    return row;
   }
 
   #eventInsert(): (event: EventInput) => StoredEvent | undefined {
