@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let visionHomeworkItem = NSMenuItem()
     private let visionCalibrateItem = NSMenuItem()
     private let visionPauseItem = NSMenuItem()
+    private let visionGesturesItem = NSMenuItem()
     private var keyMonitor: Any?
 
     private var preferredDisplayID: UInt32?
@@ -130,6 +131,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         vision.onWorkVoiceMuteChanged = { [weak self] muted in
             self?.voice.setHomeworkWorkVoiceMuted(muted)
+        }
+        vision.onGestureEffect = { [weak self] effect in
+            guard let self else { return }
+            switch effect {
+            case .stopAlarmAndSpeech:
+                self.voice.stopAlarmAndSpeechForGesture()
+            case .toggleVoiceMute:
+                self.voice.toggleGestureAnnouncementMute()
+            case .speak(let text):
+                self.voice.speakGesturePhrase(text)
+            case .syncPause:
+                break
+            }
         }
         page.onPageReady = { [weak self] in
             self?.voice.reportCurrentStateNow()
@@ -375,6 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         configure(visionHomeworkItem, title: "✏️ 写作业模式", action: #selector(selectVisionHomework))
         configure(visionCalibrateItem, title: "3 秒校准坐姿", action: #selector(calibrateVisionPosture))
         configure(visionPauseItem, title: "暂停 10 分钟", action: #selector(toggleVisionPause))
+        configure(visionGesturesItem, title: "本地手势控制", action: #selector(toggleVisionGestures))
         visionMenu.addItem(visionStatusItem)
         visionMenu.addItem(.separator())
         visionMenu.addItem(visionOffItem)
@@ -382,6 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         visionMenu.addItem(visionHomeworkItem)
         visionMenu.addItem(visionCalibrateItem)
         visionMenu.addItem(visionPauseItem)
+        visionMenu.addItem(visionGesturesItem)
         refreshVisionMenu()
 
         statusMenu.addItem(visibilityItem)
@@ -498,6 +514,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             && vision.runtimeState != .permissionDenied && vision.runtimeState != .deviceMissing
         visionPauseItem.isEnabled = monitoring
         visionPauseItem.title = vision.isPaused ? "恢复监测" : "暂停 10 分钟"
+        visionGesturesItem.isEnabled = true
+        visionGesturesItem.state = vision.gesturesEnabled ? .on : .off
     }
 
     @objc private func screensChanged() {
@@ -631,6 +649,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             vision.pause(minutes: 10)
         }
         refreshVisionMenu()
+    }
+
+    @objc private func toggleVisionGestures() {
+        let speech = vision.toggleGestures()
+        refreshVisionMenu()
+        if !speech.isEmpty {
+            voice.speakVisionPrompt(speech)
+        }
     }
 
     @objc private func openConsole() {

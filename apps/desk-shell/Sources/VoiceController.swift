@@ -494,7 +494,42 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         homeworkMutesWorkVoice = muted
     }
 
+    private(set) var gestureAnnouncementsMuted = false
+
+    func toggleGestureAnnouncementMute() {
+        guard !isShutDown else { return }
+        gestureAnnouncementsMuted.toggle()
+        if gestureAnnouncementsMuted, speakingReminderID == nil, state == .speaking || state == .thinking {
+            stopSpeaking(reason: "gesture")
+        }
+        onStateChanged?()
+    }
+
+    func stopAlarmAndSpeechForGesture() {
+        guard !isShutDown else { return }
+        if hasRingingReminder {
+            dismissActiveReminders(reason: "gesture", playConfirmSound: false)
+        }
+        if state == .speaking || state == .thinking {
+            stopSpeaking(reason: "gesture")
+        }
+    }
+
+    func speakGesturePhrase(_ text: String) {
+        let cleaned = VoiceTextCleaner.clean(text, maxLength: 160)
+        guard !cleaned.isEmpty, !isShutDown else { return }
+        guard speakingReminderID == nil, !hasRingingReminder else { return }
+        switch state {
+        case .listening, .thinking:
+            return
+        case .idle, .muted, .unavailable, .speaking:
+            shouldOpenFollowUpAfterSpeech = false
+            beginSpeaking(cleaned, voice: .local)
+        }
+    }
+
     func speakVisionPrompt(_ text: String) {
+        guard !gestureAnnouncementsMuted else { return }
         let cleaned = VoiceTextCleaner.clean(text, maxLength: 160)
         guard !cleaned.isEmpty, !isShutDown else { return }
         guard speakingReminderID == nil, !hasRingingReminder else { return }
@@ -1815,6 +1850,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func announceNextRingingReminder() {
+        guard !gestureAnnouncementsMuted else { return }
         switch state {
         case .speaking where isSpeechPaused, .idle, .muted, .unavailable:
             break

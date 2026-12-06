@@ -76,6 +76,8 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private var generation: UInt64 = 0
     private var minimumInterval: TimeInterval = .greatestFiniteMagnitude
     private var detailedAnalysis = false
+    private var runHandPose = false
+    private var lastBodyPoseAt = Date.distantPast
     private var lastEmit = Date.distantPast
     private var acceptingFrames = false
     private var startPending = false
@@ -97,21 +99,27 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         installObserversIfNeeded()
     }
 
-    func setInterval(_ interval: TimeInterval?) {
+    func setInterval(_ interval: TimeInterval?, runHandPose: Bool = false) {
         lock.lock()
+        let previous = minimumInterval
         if let interval {
             minimumInterval = interval
             detailedAnalysis = interval < VisionSampling.awayInterval
+            if interval + 0.000_001 < previous {
+                lastEmit = .distantPast
+            }
         } else {
             minimumInterval = .greatestFiniteMagnitude
             detailedAnalysis = false
+            lastBodyPoseAt = .distantPast
         }
+        self.runHandPose = interval != nil && runHandPose
         lock.unlock()
     }
 
     @discardableResult
-    func start(uniqueID: String, preset: VisionCapturePreset, interval: TimeInterval?) -> UInt64 {
-        setInterval(interval)
+    func start(uniqueID: String, preset: VisionCapturePreset, interval: TimeInterval?, runHandPose: Bool = false) -> UInt64 {
+        setInterval(interval, runHandPose: runHandPose)
         lock.lock()
         let sameCamera = currentID == uniqueID && currentPreset == preset && acceptingFrames
         let current = generation
@@ -169,10 +177,21 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         let elapsed = Date().timeIntervalSince(lastEmit)
         let due = accepting && elapsed >= interval
         if due { lastEmit = Date() }
+        let handPose = runHandPose
+        var bodyPose = true
+        if due && handPose {
+            bodyPose = Date().timeIntervalSince(lastBodyPoseAt) >= 0.5
+            if bodyPose { lastBodyPoseAt = Date() }
+        }
         lock.unlock()
         guard due else { return }
         guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
-        guard let observation = VisionFrameAnalyzer.observation(from: sampleBuffer, detailed: detailed) else { return }
+        guard let observation = VisionFrameAnalyzer.observation(
+            from: sampleBuffer,
+            detailed: detailed,
+            runHandPose: handPose,
+            runBodyPose: bodyPose
+        ) else { return }
         guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
         onFrame?(token, observation)
     }
@@ -408,7 +427,12 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
 }
 
 private enum VisionFrameAnalyzer {
-    static func observation(from sampleBuffer: CMSampleBuffer, detailed: Bool) -> VisionFrameObservation? {
+    static func observation(
+        from sampleBuffer: CMSampleBuffer,
+        detailed: Bool,
+        runHandPose: Bool = false,
+        runBodyPose: Bool = true
+    ) -> VisionFrameObservation? {
         guard let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return VisionFrameAnalysis.failed(at: Date())
         }
@@ -425,14 +449,22 @@ private enum VisionFrameAnalyzer {
                 posture: nil
             )
         }
+        let plan = VisionFramePlan.resolve(detailed: detailed, runHandPose: runHandPose, runBodyPose: runBodyPose)
         let personRequest = VNDetectHumanRectanglesRequest()
-        let poseRequest = VNDetectHumanBodyPoseRequest()
-        let faceRequest = VNDetectFaceRectanglesRequest()
-        var requests: [VNRequest] = [personRequest]
-        if detailed {
-            requests.append(poseRequest)
-            requests.append(faceRequest)
-        }
+        var requests: [VNRequest] = []
+        if plan.person { requests.append(personRequest) }
+        let poseRequest = plan.body ? VNDetectHumanBodyPoseRequest() : nil
+        let faceRequest = plan.face ? VNDetectFaceRectanglesRequest() : nil
+        if let poseRequest { requests.append(poseRequest) }
+        if let faceRequest { requests.append(faceRequest) }
+        // The hand request exists only while gestures or sign recording asked for it.
+        let handRequest: VNDetectHumanHandPoseRequest? = {
+            guard plan.hand else { return nil }
+            let request = VNDetectHumanHandPoseRequest()
+            request.maximumHandCount = 1
+            return request
+        }()
+        if let handRequest { requests.append(handRequest) }
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .up, options: [:])
         do {
             try handler.perform(requests)
@@ -441,7 +473,7 @@ private enum VisionFrameAnalyzer {
         }
         var personDetected = !(personRequest.results?.isEmpty ?? true)
         var posture: VisionPostureFrameSample?
-        if detailed, let pose = poseRequest.results?.first {
+        if let poseRequest, let pose = poseRequest.results?.first {
             let input = VisionPoseMetricsInput(
                 nose: joint(.nose, pose),
                 leftEye: joint(.leftEye, pose),
@@ -451,7 +483,7 @@ private enum VisionFrameAnalyzer {
                 neck: joint(.neck, pose),
                 leftShoulder: joint(.leftShoulder, pose),
                 rightShoulder: joint(.rightShoulder, pose),
-                faceWidth: faceRequest.results?.first.map { Double($0.boundingBox.width) }
+                faceWidth: faceRequest?.results?.first.map { Double($0.boundingBox.width) }
             )
             posture = VisionPoseMetrics.sample(from: input)
             if posture != nil { personDetected = true }
@@ -461,7 +493,9 @@ private enum VisionFrameAnalyzer {
             lumaMean: luma.mean,
             lumaStdDev: luma.stdDev,
             personDetected: personDetected,
-            posture: posture
+            posture: posture,
+            hand: VisionHandPoseReader.sample(from: handRequest?.results?.first),
+            bodyPoseEvaluated: plan.body || !runHandPose
         )
     }
 
@@ -506,6 +540,31 @@ private enum VisionFrameAnalyzer {
     }
 }
 
+private enum VisionHandPoseReader {
+    static func sample(from observation: VNHumanHandPoseObservation?) -> VisionHandSample? {
+        guard let observation else { return nil }
+        let names: [VNHumanHandPoseObservation.JointName] = [
+            .wrist,
+            .thumbCMC, .thumbMP, .thumbIP, .thumbTip,
+            .indexMCP, .indexPIP, .indexDIP, .indexTip,
+            .middleMCP, .middlePIP, .middleDIP, .middleTip,
+            .ringMCP, .ringPIP, .ringDIP, .ringTip,
+            .littleMCP, .littlePIP, .littleDIP, .littleTip,
+        ]
+        var points: [VisionHandLandmark] = []
+        points.reserveCapacity(names.count)
+        for name in names {
+            guard let point = try? observation.recognizedPoint(name) else { return nil }
+            points.append(VisionHandLandmark(
+                x: Double(point.location.x),
+                y: Double(point.location.y),
+                confidence: Double(point.confidence)
+            ))
+        }
+        return VisionHandSample(points: points)
+    }
+}
+
 @MainActor
 final class VisionController {
     private let origin: LoopbackOrigin
@@ -535,10 +594,12 @@ final class VisionController {
     var onStateChanged: (() -> Void)?
     var onVoicePrompt: ((String) -> Void)?
     var onWorkVoiceMuteChanged: ((Bool) -> Void)?
+    var onGestureEffect: ((VisionGestureSideEffect) -> Void)?
 
     var mode: VisionMode { engine.mode }
     var runtimeState: VisionRuntimeState { engine.runtimeState }
     var isPaused: Bool { engine.isPaused }
+    var gesturesEnabled: Bool { engine.settings.gesturesEnabled }
     var statusMenuTitle: String {
         VisionStatusCopy.menuTitle(mode: engine.mode, runtimeState: engine.runtimeState)
     }
@@ -749,6 +810,29 @@ final class VisionController {
         return speech
     }
 
+    @discardableResult
+    func setGesturesEnabled(_ enabled: Bool) -> String {
+        let result = engine.setGesturesEnabled(enabled)
+        guard result.changed else { return result.speech }
+        enqueueMutation { [weak self] in
+            guard let self else { return }
+            _ = await self.send { token in
+                try VisionAPIRequestBuilder.settingsRequest(
+                    origin: self.origin,
+                    token: token,
+                    gesturesEnabled: enabled
+                )
+            }
+        }
+        publish(forceReport: false)
+        return result.speech
+    }
+
+    @discardableResult
+    func toggleGestures() -> String {
+        setGesturesEnabled(!engine.settings.gesturesEnabled)
+    }
+
     func apply(_ command: VisionCommandEvent) {
         refreshPermission()
         let changed = gate.apply(command: command, to: &engine, at: Date())
@@ -768,6 +852,8 @@ final class VisionController {
             return beginCalibration(target: target, source: "voice")
         case .queryStatus:
             return engine.statusSpeech()
+        case .setGestures(let enabled):
+            return setGesturesEnabled(enabled)
         }
     }
 
@@ -776,11 +862,35 @@ final class VisionController {
         let intervalBefore = engine.samplingInterval
         let runtimeBefore = engine.runtimeState
         let effect = engine.ingest(frame)
+        handleEngineEffect(effect)
+        if effect.changed || engine.samplingInterval != intervalBefore || engine.runtimeState != runtimeBefore {
+            publish(forceReport: effect.changed || engine.runtimeState != runtimeBefore)
+        }
+    }
+
+    private func handleEngineEffect(_ effect: VisionEngineEffect) {
         if let prompt = effect.voicePrompt {
             onVoicePrompt?(prompt)
         }
-        if effect.changed || engine.samplingInterval != intervalBefore || engine.runtimeState != runtimeBefore {
-            publish(forceReport: effect.changed || engine.runtimeState != runtimeBefore)
+        guard let side = effect.gestureSideEffect else { return }
+        switch side {
+        case .syncPause(let minutes):
+            let posted = min(60, max(1, minutes))
+            let epoch = gate.begin(.pause(minutes: posted))
+            enqueueMutation { [weak self] in
+                guard let self else { return }
+                let ok = await self.send { token in
+                    try VisionAPIRequestBuilder.pauseRequest(
+                        origin: self.origin,
+                        token: token,
+                        minutes: posted,
+                        source: "gesture"
+                    )
+                }
+                self.gate.complete(epoch: epoch, kind: .pause(minutes: posted), succeeded: ok)
+            }
+        case .stopAlarmAndSpeech, .toggleVoiceMute, .speak:
+            onGestureEffect?(side)
         }
     }
 
@@ -834,7 +944,8 @@ final class VisionController {
         currentCaptureGeneration = capture.start(
             uniqueID: camera.uniqueID,
             preset: VisionCapturePreset.resolve(interval: interval),
-            interval: interval
+            interval: interval,
+            runHandPose: engine.shouldRunHandPose
         )
     }
 
@@ -900,9 +1011,7 @@ final class VisionController {
                         if ok { await self.sendReport() }
                     }
                 }
-                if let prompt = effect.voicePrompt {
-                    self.onVoicePrompt?(prompt)
-                }
+                self.handleEngineEffect(effect)
                 if effect.changed, self.engine.runtimeState == .deviceMissing {
                     self.lastDeviceReconcile = Date()
                 }
