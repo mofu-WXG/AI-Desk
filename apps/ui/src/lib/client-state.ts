@@ -9,6 +9,7 @@ import type {
   StreamServerMessage,
   VisionAlertBanner,
   VisionCommandEvent,
+  VisionGestureEvent,
   VisionSnapshot,
   VoiceSnapshot,
 } from "@ai-desk/shared";
@@ -44,6 +45,8 @@ export interface DeskClientState {
   latestVisionCommand: VisionCommandEvent | null;
   /** Alert ids already cleared because their expiry passed. They must not reappear. */
   expiredVisionAlertIds: readonly string[];
+  /** Gesture toast ids already cleared because their expiry passed. They must not reappear. */
+  expiredVisionGestureIds: readonly string[];
   deskVoice: DeskVoicePresentation;
 }
 
@@ -67,11 +70,13 @@ export function createInitialDeskClientState(): DeskClientState {
     latestPanelCommand: null,
     latestVisionCommand: null,
     expiredVisionAlertIds: [],
+    expiredVisionGestureIds: [],
     deskVoice: INITIAL_DESK_VOICE_PRESENTATION,
   };
 }
 
 const MAX_EXPIRED_VISION_ALERTS = 32;
+const MAX_EXPIRED_VISION_GESTURES = 32;
 
 function isOlderVisionSnapshot(current?: VisionSnapshot, incoming?: VisionSnapshot): boolean {
   if (!current?.lastUpdatedAt || !incoming?.lastUpdatedAt) return false;
@@ -86,25 +91,58 @@ function visionAlertTimedOut(alert: VisionAlertBanner, nowMs: number): boolean {
   return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
 }
 
-function rememberExpiredVisionAlert(ids: readonly string[], id: string): readonly string[] {
+function rememberExpiredId(ids: readonly string[], id: string, max: number): readonly string[] {
   if (ids.includes(id)) return ids;
   const next = [...ids, id];
-  return next.length > MAX_EXPIRED_VISION_ALERTS ? next.slice(next.length - MAX_EXPIRED_VISION_ALERTS) : next;
+  return next.length > max ? next.slice(next.length - max) : next;
+}
+
+function visionGestureTimedOut(gesture: VisionGestureEvent, nowMs: number): boolean {
+  const expiresMs = Date.parse(gesture.expiresAt);
+  return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
 }
 
 export function settleVisionSnapshot(
   vision: VisionSnapshot,
   nowMs: number,
   expiredIds: readonly string[],
-): { vision: VisionSnapshot; expiredIds: readonly string[] } {
+  expiredGestureIds: readonly string[] = [],
+): { vision: VisionSnapshot; expiredIds: readonly string[]; expiredGestureIds: readonly string[] } {
   const alert = vision.activeAlert;
-  if (!alert) return { vision, expiredIds };
-  const timedOut = visionAlertTimedOut(alert, nowMs);
-  const blocked = expiredIds.includes(alert.id);
-  const postureRecovered = alert.kind === "posture" && vision.postureState === "good";
-  if (!timedOut && !blocked && !postureRecovered) return { vision, expiredIds };
-  const nextIds = timedOut || blocked ? rememberExpiredVisionAlert(expiredIds, alert.id) : expiredIds;
-  return { vision: { ...vision, activeAlert: null }, expiredIds: nextIds };
+  let nextAlertIds = expiredIds;
+  let clearAlert = false;
+  if (alert) {
+    const timedOut = visionAlertTimedOut(alert, nowMs);
+    const blocked = expiredIds.includes(alert.id);
+    const postureRecovered = alert.kind === "posture" && vision.postureState === "good";
+    if (timedOut || blocked || postureRecovered) {
+      clearAlert = true;
+      nextAlertIds = timedOut || blocked ? rememberExpiredId(expiredIds, alert.id, MAX_EXPIRED_VISION_ALERTS) : expiredIds;
+    }
+  }
+
+  const gesture = vision.lastGesture;
+  let nextGestureIds = expiredGestureIds;
+  let clearGesture = false;
+  if (gesture) {
+    const timedOut = visionGestureTimedOut(gesture, nowMs);
+    const blocked = expiredGestureIds.includes(gesture.id);
+    if (timedOut || blocked) {
+      clearGesture = true;
+      nextGestureIds = rememberExpiredId(expiredGestureIds, gesture.id, MAX_EXPIRED_VISION_GESTURES);
+    }
+  }
+
+  if (!clearAlert && !clearGesture) return { vision, expiredIds, expiredGestureIds };
+  return {
+    vision: {
+      ...vision,
+      ...(clearAlert ? { activeAlert: null } : {}),
+      ...(clearGesture ? { lastGesture: null } : {}),
+    },
+    expiredIds: nextAlertIds,
+    expiredGestureIds: nextGestureIds,
+  };
 }
 
 export function visionAlertDeadline(alert: VisionAlertBanner | null | undefined): number | null {
@@ -113,14 +151,32 @@ export function visionAlertDeadline(alert: VisionAlertBanner | null | undefined)
   return Number.isFinite(expiresMs) ? expiresMs : null;
 }
 
+export function visionGestureDeadline(gesture: VisionGestureEvent | null | undefined): number | null {
+  if (!gesture) return null;
+  const expiresMs = Date.parse(gesture.expiresAt);
+  return Number.isFinite(expiresMs) ? expiresMs : null;
+}
+
 export function expireVisionAlerts(state: DeskClientState, nowMs: number): DeskClientState {
   const vision = state.snapshot?.vision;
   if (!vision) return state;
-  const settled = settleVisionSnapshot(vision, nowMs, state.expiredVisionAlertIds);
-  if (settled.vision === vision && settled.expiredIds === state.expiredVisionAlertIds) return state;
+  const settled = settleVisionSnapshot(
+    vision,
+    nowMs,
+    state.expiredVisionAlertIds,
+    state.expiredVisionGestureIds,
+  );
+  if (
+    settled.vision === vision &&
+    settled.expiredIds === state.expiredVisionAlertIds &&
+    settled.expiredGestureIds === state.expiredVisionGestureIds
+  ) {
+    return state;
+  }
   return {
     ...state,
     expiredVisionAlertIds: settled.expiredIds,
+    expiredVisionGestureIds: settled.expiredGestureIds,
     snapshot: state.snapshot ? { ...state.snapshot, vision: settled.vision } : state.snapshot,
   };
 }
@@ -280,7 +336,12 @@ export function applyDeskSnapshot(
     nowMs,
   );
   const settledVision = effectiveSnapshot.vision
-    ? settleVisionSnapshot(effectiveSnapshot.vision, nowMs, state.expiredVisionAlertIds)
+    ? settleVisionSnapshot(
+        effectiveSnapshot.vision,
+        nowMs,
+        state.expiredVisionAlertIds,
+        state.expiredVisionGestureIds,
+      )
     : null;
   if (settledVision && settledVision.vision !== effectiveSnapshot.vision) {
     effectiveSnapshot = { ...effectiveSnapshot, vision: settledVision.vision };
@@ -289,6 +350,7 @@ export function applyDeskSnapshot(
   return {
     ...state,
     expiredVisionAlertIds: settledVision?.expiredIds ?? state.expiredVisionAlertIds,
+    expiredVisionGestureIds: settledVision?.expiredGestureIds ?? state.expiredVisionGestureIds,
     snapshot: effectiveSnapshot,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
@@ -471,10 +533,16 @@ export function applyStreamMessage(
 
   if (message.kind === "vision") {
     if (isOlderVisionSnapshot(state.snapshot.vision, message.vision)) return state;
-    const settled = settleVisionSnapshot(message.vision, nowMs, state.expiredVisionAlertIds);
+    const settled = settleVisionSnapshot(
+      message.vision,
+      nowMs,
+      state.expiredVisionAlertIds,
+      state.expiredVisionGestureIds,
+    );
     return {
       ...state,
       expiredVisionAlertIds: settled.expiredIds,
+      expiredVisionGestureIds: settled.expiredGestureIds,
       snapshot: {
         ...state.snapshot,
         vision: settled.vision,

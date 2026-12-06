@@ -42,7 +42,13 @@ import type {
   VisionCalibrationProgress,
   VisionCalibrateRequest,
   VisionCommandEvent,
+  VisionCustomSignPhrase,
+  VisionCustomSignRecordRequest,
+  VisionCustomSignUpdateRequest,
   VisionDailySummary,
+  VisionGestureAction,
+  VisionGestureEvent,
+  VisionGestureKind,
   VisionMode,
   VisionModeConfig,
   VisionModeRequest,
@@ -53,6 +59,7 @@ import type {
   VisionRuntimeState,
   VisionSettings,
   VisionSettingsUpdateRequest,
+  VisionSignRecordingProgress,
   VisionSnapshot,
   homeInventoryDomains,
   homeInventoryMeasurements,
@@ -1390,7 +1397,31 @@ const VISION_COMMAND_ACTIONS = new Set<VisionCommandEvent["action"]>([
   "pause",
   "resume",
   "update_settings",
+  "record_sign",
 ]);
+const VISION_GESTURE_KINDS = new Set<VisionGestureKind>([
+  "open_palm",
+  "ok_sign",
+  "quiet_finger",
+  "victory",
+  "custom_sign",
+]);
+const VISION_GESTURE_ACTIONS = new Set<VisionGestureAction>([
+  "stop_alarm_or_speech",
+  "ack_alert",
+  "mute_or_pause",
+  "switch_panel_or_progress",
+  "speak_phrase",
+  "show_desk_banner",
+]);
+const VISION_SIGN_ACTIONS = new Set<VisionCustomSignPhrase["action"]>(["speak_phrase", "show_desk_banner"]);
+/** Mirrors VISION_CUSTOM_SIGN_LIMITS in @ai-desk/shared. The browser bundle stays type-only. */
+const VISION_CUSTOM_SIGN_MAX = 15;
+const VISION_TEMPLATE_VECTOR_LENGTH = 42;
+const VISION_ID_MAX = 128;
+const VISION_SIGN_NAME_MAX = 40;
+const VISION_SIGN_PHRASE_MAX = 200;
+const VISION_GESTURE_LABEL_MAX = 80;
 
 function isEnumMember<T extends string>(set: ReadonlySet<T>, value: unknown): value is T {
   return typeof value === "string" && set.has(value as T);
@@ -1515,6 +1546,86 @@ function isVisionCalibrationProgress(value: unknown): value is VisionCalibration
   );
 }
 
+function isBoundedText(value: unknown, max: number): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= max && value.length <= max;
+}
+
+function isUnitInterval(value: unknown): value is number {
+  return isFiniteNumber(value) && value >= 0 && value <= 1;
+}
+
+function isTemplateVector(value: unknown): value is number[] {
+  return (
+    Array.isArray(value) &&
+    value.length === VISION_TEMPLATE_VECTOR_LENGTH &&
+    value.every((item) => typeof item === "number" && Number.isFinite(item))
+  );
+}
+
+function isVisionCustomSignPhrase(value: unknown): value is VisionCustomSignPhrase {
+  if (!isPlainObject(value)) return false;
+  return (
+    isBoundedText(value.id, VISION_ID_MAX) &&
+    isBoundedText(value.name, VISION_SIGN_NAME_MAX) &&
+    isBoundedText(value.phrase, VISION_SIGN_PHRASE_MAX) &&
+    isEnumMember(VISION_SIGN_ACTIONS, value.action) &&
+    isTemplateVector(value.templateVector) &&
+    typeof value.enabled === "boolean" &&
+    isParseableTimestamp(value.createdAt) &&
+    isParseableTimestamp(value.updatedAt)
+  );
+}
+
+function isVisionCustomSignList(value: unknown): value is VisionCustomSignPhrase[] {
+  if (!Array.isArray(value) || value.length > VISION_CUSTOM_SIGN_MAX) return false;
+  const ids = new Set<string>();
+  for (const item of value) {
+    if (!isVisionCustomSignPhrase(item)) return false;
+    if (ids.has(item.id)) return false;
+    ids.add(item.id);
+  }
+  return true;
+}
+
+function isVisionCustomSignRecordRequest(value: unknown): value is VisionCustomSignRecordRequest {
+  if (!isPlainObject(value)) return false;
+  return (
+    isBoundedText(value.name, VISION_SIGN_NAME_MAX) &&
+    isBoundedText(value.phrase, VISION_SIGN_PHRASE_MAX) &&
+    isEnumMember(VISION_SIGN_ACTIONS, value.action)
+  );
+}
+
+function isVisionGestureEvent(value: unknown): value is VisionGestureEvent {
+  if (!isPlainObject(value)) return false;
+  if (value.customSignId !== undefined && !isBoundedText(value.customSignId, VISION_ID_MAX)) return false;
+  if (value.phrase !== undefined && !isBoundedText(value.phrase, VISION_SIGN_PHRASE_MAX)) return false;
+  return (
+    isBoundedText(value.id, VISION_ID_MAX) &&
+    isEnumMember(VISION_GESTURE_KINDS, value.kind) &&
+    isBoundedText(value.label, VISION_GESTURE_LABEL_MAX) &&
+    isEnumMember(VISION_GESTURE_ACTIONS, value.action) &&
+    isUnitInterval(value.confidence) &&
+    isParseableTimestamp(value.triggeredAt) &&
+    isParseableTimestamp(value.expiresAt)
+  );
+}
+
+function isVisionSignRecordingProgress(value: unknown): value is VisionSignRecordingProgress {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.active !== "boolean") return false;
+  if (!isBoundedText(value.name, VISION_SIGN_NAME_MAX)) return false;
+  if (!isBoundedText(value.phrase, VISION_SIGN_PHRASE_MAX)) return false;
+  if (!isEnumMember(VISION_SIGN_ACTIONS, value.action)) return false;
+  if (!isFiniteNonNegative(value.remainingSec) || !isFiniteNonNegative(value.totalSec)) return false;
+  if (!isParseableTimestamp(value.startedAt)) return false;
+  if (value.active && !(value.totalSec > 0)) return false;
+  if (value.active && value.remainingSec > value.totalSec) return false;
+  return true;
+}
+
 export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
   if (!isPlainObject(value)) return false;
   return (
@@ -1528,8 +1639,11 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     isEnumMember(VISION_POSTURE_STATES, value.postureState) &&
     (value.activeIssue === null || isEnumMember(POSTURE_ISSUES, value.activeIssue)) &&
     (value.activeAlert === null || isVisionAlertBanner(value.activeAlert)) &&
+    (value.lastGesture === undefined || value.lastGesture === null || isVisionGestureEvent(value.lastGesture)) &&
     (value.calibration === null || isVisionCalibrationProgress(value.calibration)) &&
     isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline) &&
+    (value.customSigns === undefined || isVisionCustomSignList(value.customSigns)) &&
+    (value.signRecording === undefined || value.signRecording === null || isVisionSignRecordingProgress(value.signRecording)) &&
     isStringOrNull(value.pauseUntil) &&
     (value.pauseUntil === null || isParseableTimestamp(value.pauseUntil)) &&
     isVisionSettings(value.settings) &&
@@ -1556,6 +1670,9 @@ export function isVisionCommandEvent(value: unknown): value is VisionCommandEven
   if (value.calibrations !== undefined && !isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline)) {
     return false;
   }
+  if (value.customSigns !== undefined && !isVisionCustomSignList(value.customSigns)) return false;
+  if (value.signRecord !== undefined && !isVisionCustomSignRecordRequest(value.signRecord)) return false;
+  if (value.action === "record_sign" && !isVisionCustomSignRecordRequest(value.signRecord)) return false;
   return true;
 }
 
@@ -1600,16 +1717,21 @@ export async function fetchVision(signal?: AbortSignal): Promise<VisionSnapshot>
   return vision;
 }
 
-async function postVision(path: string, payload: unknown, adminToken: string): Promise<VisionWriteResult> {
+async function postVision(
+  path: string,
+  payload: unknown,
+  adminToken: string,
+  method: "POST" | "PATCH" | "DELETE" = "POST",
+): Promise<VisionWriteResult> {
   let response: Response;
   try {
     response = await fetch(path, {
-      method: "POST",
+      method,
       headers: {
-        "Content-Type": "application/json",
+        ...(method === "DELETE" ? {} : { "Content-Type": "application/json" }),
         ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
       },
-      body: JSON.stringify(payload),
+      ...(method === "DELETE" ? {} : { body: JSON.stringify(payload ?? {}) }),
     });
   } catch {
     return {
@@ -1681,6 +1803,57 @@ export function updateVisionSettings(
   adminToken: string,
 ): Promise<VisionWriteResult> {
   return postVision("/api/v1/vision/settings", payload, adminToken);
+}
+
+function visionSignPath(id: string): string | null {
+  const trimmed = id.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") return null;
+  return `/api/v1/vision/signs/${encodeURIComponent(trimmed)}`;
+}
+
+const invalidVisionSignId: VisionWriteResult = {
+  ok: false,
+  status: 400,
+  message: "无效的自定义手语标识",
+  reason: "invalid_id",
+};
+
+export async function fetchVisionSigns(signal?: AbortSignal): Promise<VisionCustomSignPhrase[]> {
+  const response = await fetch("/api/v1/vision/signs", { cache: "no-store", signal });
+  if (!response.ok) throw new Error(`vision_http_${response.status}`);
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    throw new Error("vision_invalid_response");
+  }
+  if (!isPlainObject(body) || !isVisionCustomSignList(body.signs)) {
+    throw new Error("vision_invalid_response");
+  }
+  return body.signs;
+}
+
+export function startVisionSignRecording(
+  payload: VisionCustomSignRecordRequest,
+  adminToken: string,
+): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/signs/record", payload, adminToken, "POST");
+}
+
+export function updateVisionSign(
+  id: string,
+  payload: VisionCustomSignUpdateRequest,
+  adminToken: string,
+): Promise<VisionWriteResult> {
+  const path = visionSignPath(id);
+  if (!path) return Promise.resolve(invalidVisionSignId);
+  return postVision(path, payload, adminToken, "PATCH");
+}
+
+export function deleteVisionSign(id: string, adminToken: string): Promise<VisionWriteResult> {
+  const path = visionSignPath(id);
+  if (!path) return Promise.resolve(invalidVisionSignId);
+  return postVision(path, undefined, adminToken, "DELETE");
 }
 
 export function parseStreamMessage(raw: string): StreamServerMessage | null {

@@ -1,5 +1,11 @@
-import type { VisionAlertBanner, VisionSnapshot } from "@ai-desk/shared";
-import { visionCalibrationRemainingSec, visionModeLabel } from "../lib/format";
+import type { VisionAlertBanner, VisionGestureEvent, VisionSignRecordingProgress, VisionSnapshot } from "@ai-desk/shared";
+import {
+  visionCalibrationRemainingSec,
+  visionGestureActionLabel,
+  visionGestureKindLabel,
+  visionModeLabel,
+  visionSignRecordingRemainingSec,
+} from "../lib/format";
 
 type PillTone = "muted" | "active" | "paused" | "warn";
 type FigureKind = "sit" | "head" | "break";
@@ -62,6 +68,28 @@ function visibleAlert(vision: VisionSnapshot | undefined, nowMs: number): Vision
   const expiresMs = Date.parse(alert.expiresAt);
   if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return null;
   return alert;
+}
+
+function visibleGesture(vision: VisionSnapshot | undefined, nowMs: number): VisionGestureEvent | null {
+  const gesture = vision?.lastGesture;
+  if (!gesture) return null;
+  const expiresMs = Date.parse(gesture.expiresAt);
+  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return null;
+  return gesture;
+}
+
+function gestureTitle(gesture: VisionGestureEvent): string {
+  const canonical = visionGestureKindLabel(gesture.kind);
+  if (gesture.kind !== "custom_sign") return canonical;
+  const name = gesture.label.trim();
+  const icon = canonical.slice(0, canonical.indexOf(" "));
+  if (!name || !icon || canonical.endsWith(name)) return canonical;
+  return `${icon} ${name}`;
+}
+
+function gestureDetail(gesture: VisionGestureEvent): string {
+  const phrase = gesture.phrase?.trim();
+  return phrase || visionGestureActionLabel(gesture.action);
 }
 
 function bannerCopy(alert: VisionAlertBanner): { title: string; hint: string; figure: FigureKind } {
@@ -140,46 +168,56 @@ export function DeskVisionPill({ vision }: { vision?: VisionSnapshot }) {
   );
 }
 
-export function DeskVisionOverlay({
-  vision,
-  nowMs,
-  connected,
+function SignRecordingCard({
+  recording,
+  remaining,
 }: {
-  vision?: VisionSnapshot;
-  nowMs: number;
-  connected: boolean;
+  recording: VisionSignRecordingProgress;
+  remaining: number;
 }) {
-  const calibration = vision?.calibration?.active ? vision.calibration : null;
-  const remaining = visionCalibrationRemainingSec(calibration, nowMs, connected);
-  if (calibration && remaining !== null) {
-    const total = Math.max(1, Math.round(calibration.totalSec));
-    return (
-      <div
-        role="status"
-        aria-live="polite"
-        aria-label="坐姿校准"
-        className="mx-auto flex w-fit max-w-full shrink-0 items-center gap-[1.2cqw] rounded-[0.75cqw] border border-[#9ec7b0] bg-[#1c2c24] px-[1.5cqw] py-[0.7cqw]"
-      >
-        <span className="font-mono-tabular text-[3.1cqw] font-semibold leading-none text-[#d6f5c8]">{remaining}</span>
-        <div className="min-w-0">
-          <p className="truncate text-[2cqw] font-semibold leading-tight text-[#e7f6df]">
-            请端正坐好 · {total} 秒校准中
-          </p>
-          <p className="truncate text-[1.55cqw] leading-tight text-[#b7d2bc]">{visionModeLabel(calibration.mode)}</p>
-        </div>
+  const total = Math.max(1, Math.round(recording.totalSec));
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label="自定义手语录制"
+      className="mx-auto flex w-fit max-w-full min-w-0 shrink-0 items-center gap-[1.2cqw] overflow-hidden rounded-[0.75cqw] border border-[#9ec7d8] bg-[#1c2830] px-[1.5cqw] py-[0.7cqw]"
+    >
+      <span className="font-mono-tabular shrink-0 text-[3.1cqw] font-semibold leading-none text-[#d6eef8]">{remaining}</span>
+      <div className="min-w-0">
+        <p className="truncate text-[2cqw] font-semibold leading-tight text-[#e7f6fb]">
+          请保持自定义手势 · {total} 秒录制中
+        </p>
+        <p className="truncate text-[1.55cqw] leading-tight text-[#b7c9d4]">{recording.name}</p>
       </div>
-    );
-  }
+    </div>
+  );
+}
 
-  const alert = visibleAlert(vision, nowMs);
-  if (!alert) return null;
+function GestureToast({ gesture }: { gesture: VisionGestureEvent }) {
+  const title = gestureTitle(gesture);
+  const detail = gestureDetail(gesture);
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label={`${title} ${detail}`}
+      className="flex w-fit max-w-full min-w-0 shrink-0 items-center gap-[0.8cqw] overflow-hidden rounded-[0.7cqw] border border-[#8fb7d6] bg-[#1a2830] px-[1.15cqw] py-[0.48cqw]"
+    >
+      <span className="min-w-0 max-w-[48%] truncate text-[1.9cqw] font-semibold leading-none text-[#e7f3fb]">{title}</span>
+      <span className="min-w-0 truncate text-[1.55cqw] leading-tight text-[#c5d7e4]">{detail}</span>
+    </div>
+  );
+}
+
+function AlertBanner({ alert }: { alert: VisionAlertBanner }) {
   const copy = bannerCopy(alert);
   return (
     <div
       role="status"
       aria-live="polite"
       aria-label={copy.title}
-      className="flex min-w-0 shrink-0 items-center gap-[1.15cqw] rounded-[0.7cqw] border border-[#d7c48a] bg-[#2a2618] px-[1.2cqw] py-[0.65cqw]"
+      className="flex min-w-0 max-w-full shrink-0 items-center gap-[1.15cqw] overflow-hidden rounded-[0.7cqw] border border-[#d7c48a] bg-[#2a2618] px-[1.2cqw] py-[0.65cqw]"
     >
       <div className="desk-vision-figure">
         <PostureFigure kind={copy.figure} />
@@ -190,4 +228,56 @@ export function DeskVisionOverlay({
       </div>
     </div>
   );
+}
+
+export function DeskVisionOverlay({
+  vision,
+  nowMs,
+  connected,
+}: {
+  vision?: VisionSnapshot;
+  nowMs: number;
+  connected: boolean;
+}) {
+  const recording = vision?.signRecording?.active ? vision.signRecording : null;
+  const recordingLeft = visionSignRecordingRemainingSec(recording, nowMs, connected);
+  if (recording && recordingLeft !== null) {
+    return <SignRecordingCard recording={recording} remaining={recordingLeft} />;
+  }
+
+  const calibration = vision?.calibration?.active ? vision.calibration : null;
+  const remaining = visionCalibrationRemainingSec(calibration, nowMs, connected);
+  if (calibration && remaining !== null) {
+    const total = Math.max(1, Math.round(calibration.totalSec));
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        aria-label="坐姿校准"
+        className="mx-auto flex w-fit max-w-full min-w-0 shrink-0 items-center gap-[1.2cqw] overflow-hidden rounded-[0.75cqw] border border-[#9ec7b0] bg-[#1c2c24] px-[1.5cqw] py-[0.7cqw]"
+      >
+        <span className="font-mono-tabular shrink-0 text-[3.1cqw] font-semibold leading-none text-[#d6f5c8]">{remaining}</span>
+        <div className="min-w-0">
+          <p className="truncate text-[2cqw] font-semibold leading-tight text-[#e7f6df]">
+            请端正坐好 · {total} 秒校准中
+          </p>
+          <p className="truncate text-[1.55cqw] leading-tight text-[#b7d2bc]">{visionModeLabel(calibration.mode)}</p>
+        </div>
+      </div>
+    );
+  }
+
+  const gesture = visibleGesture(vision, nowMs);
+  const alert = visibleAlert(vision, nowMs);
+  if (!gesture && !alert) return null;
+  if (gesture && alert) {
+    return (
+      <div className="flex min-w-0 max-w-full shrink-0 flex-col items-start gap-[0.6cqw]">
+        <GestureToast gesture={gesture} />
+        <AlertBanner alert={alert} />
+      </div>
+    );
+  }
+  if (gesture) return <GestureToast gesture={gesture} />;
+  return alert ? <AlertBanner alert={alert} /> : null;
 }

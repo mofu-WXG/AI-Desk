@@ -10,6 +10,7 @@ import {
   expireVisionAlerts,
   nextReconnectDelayMs,
   visionAlertDeadline,
+  visionGestureDeadline,
   type DeskClientState,
 } from "./client-state";
 import { deskBubbleDeadline, deskPreferencesFor } from "./desk-voice-presentation";
@@ -45,13 +46,20 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   }, [bubbleDeadline]);
 
   const alertDeadline = visionAlertDeadline(state.snapshot?.vision?.activeAlert);
+  const gestureDeadline = visionGestureDeadline(state.snapshot?.vision?.lastGesture);
+  const visionDeadline =
+    alertDeadline === null
+      ? gestureDeadline
+      : gestureDeadline === null
+        ? alertDeadline
+        : Math.min(alertDeadline, gestureDeadline);
   useEffect(() => {
-    if (alertDeadline === null) return;
+    if (visionDeadline === null) return;
     const timer = window.setTimeout(() => {
       setState((current) => expireVisionAlerts(current, Date.now()));
-    }, Math.max(0, Math.ceil(alertDeadline - Date.now())));
+    }, Math.max(0, Math.ceil(visionDeadline - Date.now())));
     return () => window.clearTimeout(timer);
-  }, [alertDeadline]);
+  }, [visionDeadline]);
 
   const scheduleReconnect = useCallback(
     (generation: number, allowSeqReset: boolean) => {
@@ -248,7 +256,9 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     void startSession(false, false);
 
     const tick = window.setInterval(() => {
-      setNowMs(Date.now());
+      const now = Date.now();
+      setNowMs(now);
+      setState((current) => expireVisionAlerts(current, now));
     }, 1_000);
 
     return () => {

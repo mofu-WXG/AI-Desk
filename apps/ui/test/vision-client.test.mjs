@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  deleteVisionSign,
   fetchDesk,
   fetchVision,
+  fetchVisionSigns,
   isVisionCommandEvent,
   isVisionSnapshot,
   parseStreamMessage,
@@ -10,7 +12,9 @@ import {
   resumeVision,
   setVisionMode,
   startVisionCalibration,
+  startVisionSignRecording,
   updateVisionSettings,
+  updateVisionSign,
 } from "../dist-test/src/lib/api.js";
 import {
   applyConnectionState,
@@ -22,11 +26,14 @@ import {
 import {
   postureIssueLabel,
   visionCalibrationRemainingSec,
+  visionGestureActionLabel,
+  visionGestureKindLabel,
   visionGoodPosturePercent,
   visionModeLabel,
   visionPostureStateLabel,
   visionPresenceLabel,
   visionRuntimeStateLabel,
+  visionSignRecordingRemainingSec,
 } from "../dist-test/src/lib/format.js";
 import { voiceToolLabel } from "../dist-test/src/lib/voice.js";
 
@@ -471,6 +478,296 @@ test("vision HTTP reads and console writes reject malformed success bodies", asy
       throw new Error("offline");
     };
     const offline = await resumeVision("admin-tok");
+    assert.equal(offline.ok, false);
+    assert.equal(offline.reason, "network_error");
+    assert.equal(offline.status, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+function templateVector(length = 42) {
+  return Array.from({ length }, (_, index) => (index % 7) / 10);
+}
+
+function makeSign(overrides = {}) {
+  return {
+    id: "sign-1",
+    name: "休息",
+    phrase: "休息一下",
+    action: "speak_phrase",
+    templateVector: templateVector(),
+    enabled: true,
+    createdAt: T0,
+    updatedAt: T1,
+    ...overrides,
+  };
+}
+
+function makeGesture(overrides = {}) {
+  return {
+    id: "gesture-1",
+    kind: "open_palm",
+    label: "摊掌",
+    action: "stop_alarm_or_speech",
+    confidence: 0.94,
+    triggeredAt: T1,
+    expiresAt: "2026-12-01T10:00:15.000Z",
+    ...overrides,
+  };
+}
+
+function makeRecording(overrides = {}) {
+  return {
+    active: true,
+    name: "休息",
+    phrase: "休息一下",
+    action: "show_desk_banner",
+    remainingSec: 2,
+    totalSec: 2,
+    startedAt: T1,
+    ...overrides,
+  };
+}
+
+test("vision snapshots and record_sign commands accept gesture fields and reject malformed ones", () => {
+  const sign = makeSign();
+  const gesture = makeGesture({
+    kind: "custom_sign",
+    label: "休息",
+    action: "speak_phrase",
+    customSignId: "sign-1",
+    phrase: "休息一下",
+    confidence: 1,
+  });
+  const recording = makeRecording();
+  const vision = makeVision({ lastGesture: gesture, customSigns: [sign], signRecording: recording });
+  assert.equal(isVisionSnapshot(vision), true);
+  const parsed = parseStreamMessage(JSON.stringify({ kind: "vision", vision }));
+  assert.equal(parsed?.kind, "vision");
+  assert.equal(parsed?.vision.lastGesture?.phrase, "休息一下");
+  assert.equal(parsed?.vision.customSigns?.[0]?.id, "sign-1");
+  assert.equal(parsed?.vision.signRecording?.active, true);
+  assert.equal(isVisionSnapshot(makeVision({ lastGesture: null, customSigns: [], signRecording: null })), true);
+  assert.equal(isVisionSnapshot(makeVision({ customSigns: Array.from({ length: 15 }, (_, index) => makeSign({ id: `sign-${index}` })) })), true);
+
+  const record = {
+    id: "vision-cmd-record",
+    action: "record_sign",
+    signRecord: { name: "休息", phrase: "休息一下", action: "speak_phrase" },
+    customSigns: [sign],
+    issuedAt: T1,
+  };
+  const parsedCommand = parseStreamMessage(JSON.stringify({ kind: "vision_command", command: record }));
+  assert.equal(parsedCommand?.kind, "vision_command");
+  assert.equal(parsedCommand?.command.action, "record_sign");
+  assert.equal(parsedCommand?.command.signRecord?.phrase, "休息一下");
+  assert.equal(isVisionCommandEvent({ id: "vision-cmd-plain", action: "resume", issuedAt: T1 }), true);
+
+  const malformed = [
+    makeVision({ lastGesture: { ...makeGesture(), id: " " } }),
+    makeVision({ lastGesture: { ...makeGesture(), kind: "wave" } }),
+    makeVision({ lastGesture: { ...makeGesture(), confidence: 1.2 } }),
+    makeVision({ lastGesture: { ...makeGesture(), confidence: -0.01 } }),
+    makeVision({ lastGesture: { ...makeGesture(), phrase: "" } }),
+    makeVision({ customSigns: "nope" }),
+    makeVision({ customSigns: null }),
+    makeVision({ customSigns: [makeSign({ templateVector: templateVector(41) })] }),
+    makeVision({ customSigns: [makeSign(), makeSign({ id: "sign-1", name: "重复" })] }),
+    makeVision({ customSigns: Array.from({ length: 16 }, (_, index) => makeSign({ id: `sign-${index}` })) }),
+    makeVision({ signRecording: { ...makeRecording(), remainingSec: -1 } }),
+    makeVision({ signRecording: { ...makeRecording(), totalSec: 0 } }),
+    makeVision({ signRecording: { ...makeRecording(), remainingSec: 3, totalSec: 2 } }),
+    makeVision({ signRecording: { active: true } }),
+  ];
+  for (const item of malformed) {
+    assert.equal(isVisionSnapshot(item), false);
+    assert.equal(parseStreamMessage(JSON.stringify({ kind: "vision", vision: item })), null);
+  }
+
+  assert.equal(parseStreamMessage(JSON.stringify({
+    kind: "vision_command",
+    command: { id: "vision-cmd-record", action: "record_sign", issuedAt: T1 },
+  })), null);
+  assert.equal(parseStreamMessage(JSON.stringify({
+    kind: "vision_command",
+    command: { ...record, signRecord: { name: " ", phrase: "休息一下", action: "speak_phrase" } },
+  })), null);
+  assert.equal(parseStreamMessage(JSON.stringify({
+    kind: "vision_command",
+    command: { ...record, customSigns: [{ id: "bad" }] },
+  })), null);
+  assert.equal(parseStreamMessage(JSON.stringify({
+    kind: "vision_command",
+    command: { id: "vision-cmd-set", action: "set_mode", mode: "computer", signRecord: { name: "休息", phrase: "x", action: "lights" }, issuedAt: T1 },
+  })), null);
+});
+
+test("expired gesture toasts do not resurrect across expiry, reconnect, or replay", () => {
+  let state = runningState();
+  const gesture = makeGesture();
+  state = applyStreamMessage(
+    state,
+    { kind: "vision", vision: makeVision({ lastGesture: gesture, lastUpdatedAt: T1 }) },
+    Date.parse(T1),
+  );
+  assert.equal(state.snapshot.vision?.lastGesture?.id, gesture.id);
+  assert.deepEqual(state.expiredVisionGestureIds, []);
+
+  state = expireVisionAlerts(state, Date.parse(gesture.expiresAt));
+  assert.equal(state.snapshot.vision?.lastGesture, null);
+  assert.equal(state.snapshot.vision?.mode, "computer");
+  assert.deepEqual(state.expiredVisionGestureIds, [gesture.id]);
+
+  state = applyConnectionState(state, "disconnected", "ws_closed", Date.parse(T2));
+  const seqBefore = state.snapshot.seq;
+  const frozenBefore = state.frozenPresentation;
+  state = applyStreamMessage(
+    state,
+    {
+      kind: "vision",
+      vision: makeVision({
+        lastGesture: { ...gesture, expiresAt: "2026-12-01T10:05:00.000Z" },
+        lastUpdatedAt: T2,
+      }),
+    },
+    Date.parse(T2),
+  );
+  assert.equal(state.snapshot.vision?.lastGesture, null);
+  assert.equal(state.snapshot.seq, seqBefore);
+  assert.deepEqual(state.frozenPresentation, frozenBefore);
+
+  state = applyDeskSnapshot(
+    state,
+    makeSnapshot({
+      seq: seqBefore,
+      vision: makeVision({
+        lastGesture: { ...gesture, expiresAt: "2026-12-01T10:06:00.000Z" },
+        lastUpdatedAt: "2026-12-01T10:00:30.000Z",
+      }),
+    }),
+    Date.parse("2026-12-01T10:00:30.000Z"),
+  );
+  assert.equal(state.snapshot.vision?.lastGesture, null);
+  assert.equal(state.snapshot.seq, seqBefore);
+
+  const alreadyExpired = makeGesture({ id: "gesture-old", expiresAt: T0 });
+  state = applyStreamMessage(
+    state,
+    { kind: "vision", vision: makeVision({ lastGesture: alreadyExpired, lastUpdatedAt: "2026-12-01T10:00:31.000Z" }) },
+    Date.parse("2026-12-01T10:00:31.000Z"),
+  );
+  assert.equal(state.snapshot.vision?.lastGesture, null);
+  assert.ok(state.expiredVisionGestureIds.includes("gesture-old"));
+
+  const fresh = makeGesture({ id: "gesture-2", expiresAt: "2026-12-01T10:08:00.000Z" });
+  state = applyStreamMessage(
+    state,
+    { kind: "vision", vision: makeVision({ lastGesture: fresh, lastUpdatedAt: "2026-12-01T10:00:32.000Z" }) },
+    Date.parse("2026-12-01T10:00:32.000Z"),
+  );
+  assert.equal(state.snapshot.vision?.lastGesture?.id, "gesture-2");
+  assert.equal(state.snapshot.seq, seqBefore);
+  assert.deepEqual(state.frozenPresentation, frozenBefore);
+});
+
+test("gesture and sign-recording labels stay in Chinese and the recording countdown freezes when disconnected", () => {
+  assert.equal(visionGestureKindLabel("open_palm"), "✋ 摊掌");
+  assert.equal(visionGestureKindLabel("ok_sign"), "👌 OK");
+  assert.equal(visionGestureKindLabel("quiet_finger"), "☝️ 单指");
+  assert.equal(visionGestureKindLabel("victory"), "✌️ 比耶");
+  assert.equal(visionGestureKindLabel("custom_sign"), "🤟 自定义手语");
+  assert.equal(visionGestureActionLabel("stop_alarm_or_speech"), "已停止闹钟或播报");
+  assert.equal(visionGestureActionLabel("ack_alert"), "已确认提醒");
+  assert.equal(visionGestureActionLabel("mute_or_pause"), "已静音或暂停");
+  assert.equal(visionGestureActionLabel("switch_panel_or_progress"), "已切换面板或进度");
+  assert.equal(visionGestureActionLabel("speak_phrase"), "语音播报");
+  assert.equal(visionGestureActionLabel("show_desk_banner"), "副屏大字提示");
+
+  const recording = makeRecording();
+  assert.equal(visionSignRecordingRemainingSec(recording, Date.parse(T1) + 1_100, true), 1);
+  assert.equal(visionSignRecordingRemainingSec(recording, Date.parse(T1) + 1_100, false), 2);
+  assert.equal(visionSignRecordingRemainingSec({ ...recording, active: false }, Date.parse(T1), true), null);
+});
+
+test("custom sign HTTP reads and writes reject malformed success bodies", async () => {
+  const originalFetch = globalThis.fetch;
+  const sign = makeSign();
+  const vision = makeVision({ customSigns: [sign], signRecording: makeRecording() });
+  try {
+    globalThis.fetch = async (url) => {
+      assert.equal(url, "/api/v1/vision/signs");
+      return new Response(JSON.stringify({ signs: [sign] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    assert.equal((await fetchVisionSigns())[0]?.name, "休息");
+
+    globalThis.fetch = async () => new Response(JSON.stringify([sign]), { status: 200 });
+    await assert.rejects(fetchVisionSigns(), /vision_invalid_response/);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ signs: [makeSign({ templateVector: [1] })] }), { status: 200 });
+    await assert.rejects(fetchVisionSigns(), /vision_invalid_response/);
+
+    globalThis.fetch = async () => new Response("nope", { status: 404 });
+    await assert.rejects(fetchVisionSigns(), /vision_http_404/);
+
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push([url, init?.method, init?.headers?.Authorization, init?.body ? JSON.parse(String(init.body)) : undefined]);
+      return new Response(JSON.stringify({
+        ok: true,
+        snapshot: vision,
+        command: {
+          id: "vision-cmd-record",
+          action: "record_sign",
+          signRecord: { name: "休息", phrase: "休息一下", action: "speak_phrase" },
+          issuedAt: T1,
+        },
+        message: "开始录制",
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+
+    const started = await startVisionSignRecording({ name: "休息", phrase: "休息一下", action: "speak_phrase" }, "admin-tok");
+    const updated = await updateVisionSign("sign-1", { enabled: false }, "admin-tok");
+    const deleted = await deleteVisionSign("sign 1", "admin-tok");
+    assert.equal(started.ok && updated.ok && deleted.ok, true);
+    assert.equal(started.ok && started.command?.action, "record_sign");
+    assert.deepEqual(calls, [
+      ["/api/v1/vision/signs/record", "POST", "Bearer admin-tok", { name: "休息", phrase: "休息一下", action: "speak_phrase" }],
+      ["/api/v1/vision/signs/sign-1", "PATCH", "Bearer admin-tok", { enabled: false }],
+      ["/api/v1/vision/signs/sign%201", "DELETE", "Bearer admin-tok", undefined],
+    ]);
+
+    const blank = await deleteVisionSign("  ", "admin-tok");
+    const dotted = await updateVisionSign("..", { enabled: true }, "admin-tok");
+    assert.equal(blank.ok, false);
+    assert.equal(blank.reason, "invalid_id");
+    assert.equal(dotted.ok, false);
+    assert.equal(dotted.reason, "invalid_id");
+    assert.equal(calls.length, 3);
+
+    for (const payload of [
+      JSON.stringify({ ok: true }),
+      JSON.stringify({ ok: true, snapshot: { mode: "computer" } }),
+      JSON.stringify({ ok: true, snapshot: makeVision({ customSigns: [{ id: "x" }] }) }),
+      JSON.stringify({ ok: true, snapshot: vision, command: { id: "x", action: "record_sign", issuedAt: T1 } }),
+    ]) {
+      globalThis.fetch = async () => new Response(payload, { status: 200, headers: { "Content-Type": "application/json" } });
+      const malformed = await startVisionSignRecording({ name: "休息", phrase: "休息一下", action: "speak_phrase" }, "admin-tok");
+      assert.equal(malformed.ok, false);
+      assert.equal(malformed.reason, "invalid_response");
+    }
+
+    globalThis.fetch = async () => new Response("", { status: 401, headers: { "retry-after": "3" } });
+    const denied = await updateVisionSign("sign-1", { enabled: true }, "");
+    assert.equal(denied.ok, false);
+    assert.equal(denied.reason, "http_401");
+    assert.equal(denied.retryAfterSec, 3);
+    assert.match(denied.message, /令牌/);
+
+    globalThis.fetch = async () => {
+      throw new Error("offline");
+    };
+    const offline = await deleteVisionSign("sign-1", "admin-tok");
     assert.equal(offline.ok, false);
     assert.equal(offline.reason, "network_error");
     assert.equal(offline.status, 0);

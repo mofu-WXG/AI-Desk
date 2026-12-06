@@ -1,5 +1,7 @@
 import type {
   VisionActiveMode,
+  VisionCustomSignPhrase,
+  VisionCustomSignRecordRequest,
   VisionDailySummary,
   VisionModeConfig,
   VisionSettings,
@@ -8,11 +10,14 @@ import type {
 import { Camera, ShieldCheck } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
+  deleteVisionSign,
   pauseVision,
   resumeVision,
   setVisionMode,
   startVisionCalibration,
+  startVisionSignRecording,
   updateVisionSettings,
+  updateVisionSign,
   type VisionWriteResult,
 } from "../lib/api";
 import {
@@ -20,14 +25,28 @@ import {
   formatTimeWithSeconds,
   postureIssueLabel,
   visionCalibrationRemainingSec,
+  visionGestureActionLabel,
   visionGoodPosturePercent,
   visionModeLabel,
   visionPostureStateLabel,
   visionPresenceLabel,
   visionRuntimeStateLabel,
+  visionSignRecordingRemainingSec,
 } from "../lib/format";
 
 const FIELD = "w-24 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
+const SIGN_NAME_FIELD = "w-32 max-w-full rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
+const SIGN_PHRASE_FIELD = "w-44 max-w-full rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
+const SIGN_SELECT_FIELD = "w-32 max-w-full rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
+const CUSTOM_SIGN_LIMIT = 15;
+const SIGN_NAME_MAX = 40;
+const SIGN_PHRASE_MAX = 80;
+const BUILTIN_GESTURES = [
+  { gesture: "✋ 摊掌", computer: "停止闹钟 / 暂停播报", homework: "停止闹钟 / 静音坐姿语音" },
+  { gesture: "👌 OK", computer: "确认提醒已读", homework: "确认坐姿或休息提醒" },
+  { gesture: "☝️ 单指", computer: "切换静音 / 免打扰", homework: "暂停检测 5 分钟" },
+  { gesture: "✌️ 比耶", computer: "切换副屏右侧面板", homework: "播报已学时长和休息倒计时" },
+] as const;
 const BUTTON =
   "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2.5 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#edf2e9] disabled:cursor-not-allowed disabled:opacity-45";
 const PRIMARY =
@@ -177,7 +196,159 @@ function TodayStats({ mode, stats }: { mode: VisionActiveMode; stats?: VisionDai
       <StatLine label="坐姿提醒" value={stats ? String(stats.postureAlertCount) : "—"} />
       <StatLine label="久坐提醒" value={stats ? String(stats.sedentaryAlertCount) : "—"} />
       <StatLine label="有效休息" value={stats ? String(stats.breakCount) : "—"} />
+      <StatLine label="手势触发" value={stats ? String(stats.gestureTriggerCount) : "—"} />
     </article>
+  );
+}
+
+function GestureSignManager({
+  vision,
+  disabled,
+  busy,
+  nowMs,
+  connected,
+  onRecord,
+  onToggle,
+  onDelete,
+}: {
+  vision?: VisionSnapshot;
+  disabled: boolean;
+  busy: string | null;
+  nowMs: number;
+  connected: boolean;
+  onRecord: (payload: VisionCustomSignRecordRequest) => Promise<VisionWriteResult | undefined>;
+  onToggle: (sign: VisionCustomSignPhrase) => void;
+  onDelete: (sign: VisionCustomSignPhrase) => void;
+}) {
+  const signs = vision?.customSigns ?? [];
+  const recording = vision?.signRecording?.active ? vision.signRecording : null;
+  const remaining = visionSignRecordingRemainingSec(recording, nowMs, connected);
+  const atLimit = signs.length >= CUSTOM_SIGN_LIMIT;
+  const [name, setName] = useState("");
+  const [phrase, setPhrase] = useState("");
+  const [action, setAction] = useState<VisionCustomSignRecordRequest["action"]>("speak_phrase");
+  const trimmedName = name.trim();
+  const trimmedPhrase = phrase.trim();
+  const recordDisabled = disabled || !vision || atLimit || remaining !== null || !trimmedName || !trimmedPhrase;
+
+  return (
+    <section aria-label="本地静默手势与自定义手语短语" className="min-w-0 space-y-3 rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-sm font-semibold text-[#25322c]">本地静默手势与自定义手语短语</h3>
+        <span className="font-mono-tabular text-xs text-[#5b6864]">{signs.length} / {CUSTOM_SIGN_LIMIT}</span>
+      </div>
+      <p className="text-xs leading-relaxed text-[#5b6864]">
+        四个内置手势在开启本地手势控制后生效。自定义短语只保存骨骼模板，不保存画面。
+      </p>
+      <div className="overflow-hidden rounded-lg border border-[#e2e6de] bg-[#fffefa]">
+        <table className="w-full table-fixed text-left text-xs text-[#27362d]">
+          <thead className="bg-[#f4f6f1] text-[#5b6864]">
+            <tr>
+              <th className="w-[28%] px-2 py-1.5 font-medium">手势</th>
+              <th className="w-[36%] px-2 py-1.5 font-medium">电脑模式</th>
+              <th className="w-[36%] px-2 py-1.5 font-medium">写作业模式</th>
+            </tr>
+          </thead>
+          <tbody>
+            {BUILTIN_GESTURES.map((row) => (
+              <tr key={row.gesture} className="border-t border-[#e7ebe3]">
+                <td className="break-words px-2 py-1.5 font-medium">{row.gesture}</td>
+                <td className="break-words px-2 py-1.5">{row.computer}</td>
+                <td className="break-words px-2 py-1.5">{row.homework}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {remaining !== null && recording && (
+        <p role="status" aria-live="polite" className="rounded-lg border border-[#c6d1c3] bg-[#eaf1e6] px-3 py-2 text-xs text-[#28482f]">
+          请保持自定义手势 · {Math.max(1, Math.round(recording.totalSec))} 秒录制中 · {recording.name} · 剩余 {remaining} 秒
+        </p>
+      )}
+
+      <ul className="space-y-2">
+        {signs.length === 0 && <li className="text-xs text-[#5b6864]">还没有自定义手语短语。</li>}
+        {signs.map((sign) => (
+          <li key={sign.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e2e6de] bg-[#fffefa] px-2.5 py-2">
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-[#202928]">{sign.name}</div>
+              <div className="truncate text-xs text-[#415246]">{sign.phrase}</div>
+              <div className="text-[11px] text-[#5b6864]">{visionGestureActionLabel(sign.action)} · {sign.enabled ? "已启用" : "已停用"}</div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                className={BUTTON}
+                aria-pressed={sign.enabled}
+                disabled={disabled || busy !== null}
+                onClick={() => onToggle(sign)}
+              >
+                {busy === `sign-${sign.id}` ? "处理中..." : sign.enabled ? "停用" : "启用"}
+              </button>
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={disabled || busy !== null}
+                onClick={() => onDelete(sign)}
+              >
+                {busy === `sign-delete-${sign.id}` ? "处理中..." : "删除"}
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
+
+      <form
+        className="flex flex-wrap items-end gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (recordDisabled) return;
+          void onRecord({ name: trimmedName, phrase: trimmedPhrase, action }).then((result) => {
+            if (result?.ok) {
+              setName("");
+              setPhrase("");
+            }
+          });
+        }}
+      >
+        <label className="flex min-w-0 flex-col gap-1 text-xs text-[#415246]">
+          <span>名称</span>
+          <input
+            value={name}
+            maxLength={SIGN_NAME_MAX}
+            disabled={disabled || !vision || remaining !== null}
+            onChange={(event) => setName(event.target.value)}
+            className={SIGN_NAME_FIELD}
+          />
+        </label>
+        <label className="flex min-w-0 flex-col gap-1 text-xs text-[#415246]">
+          <span>短语</span>
+          <input
+            value={phrase}
+            maxLength={SIGN_PHRASE_MAX}
+            disabled={disabled || !vision || remaining !== null}
+            onChange={(event) => setPhrase(event.target.value)}
+            className={SIGN_PHRASE_FIELD}
+          />
+        </label>
+        <label className="flex min-w-0 flex-col gap-1 text-xs text-[#415246]">
+          <span>动作</span>
+          <select
+            value={action}
+            disabled={disabled || !vision || remaining !== null}
+            onChange={(event) => setAction(event.target.value as VisionCustomSignRecordRequest["action"])}
+            className={SIGN_SELECT_FIELD}
+          >
+            <option value="speak_phrase">语音播报</option>
+            <option value="show_desk_banner">副屏大字提示</option>
+          </select>
+        </label>
+        <button type="submit" className={PRIMARY} disabled={recordDisabled}>
+          {busy === "record-sign" ? "处理中..." : atLimit ? "已达 15 条上限" : "录制新自定义手语（2 秒）"}
+        </button>
+      </form>
+    </section>
   );
 }
 
@@ -207,7 +378,7 @@ export function ConsoleVisionSection({
     setDraft(vision.settings);
   }, [dirty, settingsKey, vision?.settings]);
 
-  async function run(key: string, action: () => Promise<VisionWriteResult>) {
+  async function run(key: string, action: () => Promise<VisionWriteResult>): Promise<VisionWriteResult | undefined> {
     if (lock.current || !token) return;
     lock.current = true;
     setBusy(key);
@@ -222,6 +393,7 @@ export function ConsoleVisionSection({
         setDirty(false);
         await onUpdated();
       }
+      return result;
     } finally {
       lock.current = false;
       setBusy(null);
@@ -346,6 +518,7 @@ export function ConsoleVisionSection({
             muteWorkVoiceInHomework: draft.muteWorkVoiceInHomework,
             suppressFeishuWhenPresent: draft.suppressFeishuWhenPresent,
             homeworkFeishuReport: draft.homeworkFeishuReport,
+            gesturesEnabled: draft.gesturesEnabled,
           };
           void run("settings", () => updateVisionSettings(payload, token));
         }}
@@ -357,10 +530,30 @@ export function ConsoleVisionSection({
           <Toggle label="电脑模式在席静默飞书推送" checked={draft.suppressFeishuWhenPresent} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, suppressFeishuWhenPresent: checked })); }} />
           <Toggle label="写作业结束推送脱敏飞书日报" checked={draft.homeworkFeishuReport} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, homeworkFeishuReport: checked })); }} />
         </div>
+        <Toggle
+          label="启用本地手势控制（21 点手部骨骼 · 零录像）"
+          checked={draft.gesturesEnabled}
+          disabled={disabled || !hasSnapshot}
+          onChange={(checked) => {
+            setDirty(true);
+            setDraft((current) => ({ ...current, gesturesEnabled: checked }));
+          }}
+        />
         <button type="submit" className={PRIMARY} disabled={disabled || !hasSnapshot || !dirty}>
           {busy === "settings" ? "保存中..." : "保存双模式设置"}
         </button>
       </form>
+
+      <GestureSignManager
+        vision={vision}
+        disabled={disabled}
+        busy={busy}
+        nowMs={nowMs}
+        connected={connected}
+        onRecord={(payload) => run("record-sign", () => startVisionSignRecording(payload, token))}
+        onToggle={(sign) => void run(`sign-${sign.id}`, () => updateVisionSign(sign.id, { enabled: !sign.enabled }, token))}
+        onDelete={(sign) => void run(`sign-delete-${sign.id}`, () => deleteVisionSign(sign.id, token))}
+      />
 
       <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
         <TodayStats mode="computer" stats={vision?.todayStats.computer} />

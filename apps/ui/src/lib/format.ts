@@ -11,10 +11,13 @@ import type {
   RunState,
   VisionCalibrationProgress,
   VisionDailySummary,
+  VisionGestureAction,
+  VisionGestureKind,
   VisionMode,
   VisionPostureState,
   VisionPresenceState,
   VisionRuntimeState,
+  VisionSignRecordingProgress,
 } from "@ai-desk/shared";
 
 export type SourceAppState = "running" | "stopped" | "unknown";
@@ -367,6 +370,38 @@ export function visionPostureStateLabel(state: VisionPostureState): string {
   }
 }
 
+export function visionGestureKindLabel(kind: VisionGestureKind): string {
+  switch (kind) {
+    case "open_palm":
+      return "✋ 摊掌";
+    case "ok_sign":
+      return "👌 OK";
+    case "quiet_finger":
+      return "☝️ 单指";
+    case "victory":
+      return "✌️ 比耶";
+    case "custom_sign":
+      return "🤟 自定义手语";
+  }
+}
+
+export function visionGestureActionLabel(action: VisionGestureAction): string {
+  switch (action) {
+    case "stop_alarm_or_speech":
+      return "已停止闹钟或播报";
+    case "ack_alert":
+      return "已确认提醒";
+    case "mute_or_pause":
+      return "已静音或暂停";
+    case "switch_panel_or_progress":
+      return "已切换面板或进度";
+    case "speak_phrase":
+      return "语音播报";
+    case "show_desk_banner":
+      return "副屏大字提示";
+  }
+}
+
 export function postureIssueLabel(issue: PostureIssueKind): string {
   switch (issue) {
     case "slouch":
@@ -419,5 +454,23 @@ export function visionCalibrationRemainingSec(
   const startedMs = Date.parse(calibration.startedAt);
   if (!Number.isFinite(startedMs)) return reported;
   const left = calibration.totalSec - (nowMs - startedMs) / 1000;
+  return Math.max(0, Math.ceil(left));
+}
+
+/**
+ * While the stream is disconnected, keep the last reported remaining seconds.
+ * A live clock counts down from the recording start.
+ */
+export function visionSignRecordingRemainingSec(
+  recording: VisionSignRecordingProgress | null | undefined,
+  nowMs: number,
+  connected: boolean,
+): number | null {
+  if (!recording?.active) return null;
+  const reported = Math.max(0, Math.ceil(recording.remainingSec));
+  if (!connected) return reported;
+  const startedMs = Date.parse(recording.startedAt);
+  if (!Number.isFinite(startedMs)) return reported;
+  const left = recording.totalSec - (nowMs - startedMs) / 1000;
   return Math.max(0, Math.ceil(left));
 }
