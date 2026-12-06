@@ -9,18 +9,21 @@ import {
   runKey, safeSummary, schemaVersion, source, VISION_CUSTOM_SIGN_LIMITS,
 } from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  HomeActionOutcome, RunIdentity, RunState, StoredEvent, VisionActiveMode, VisionCalibrationBaseline,
+  ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
+  HomeActionOutcome, RunIdentity, RunState, StoredEvent, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
   VisionCustomSignPhrase, VisionDailySummary, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
+import { FeishuQueryInbox } from "./feishu-query/inbox.js";
 import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
-import { mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
+import { deskRoleVoice, mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
 import { parseReminderFireAt } from "./voice-reminders.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
+import { initialWeatherLocation, parseWeatherLocation } from "./voice-weather.js";
+import type { WeatherLocation } from "./voice-weather.js";
 
 type Changes = Extract<WatchUpdate, { kind: "changes" }>;
 
@@ -33,6 +36,10 @@ const resyncSummaries: Record<ResyncReason, string> = {
   anchor_changed: "来源已重新同步（游标锚点变更）",
 };
 const unfinished = "('pending', 'sending', 'failed_retryable', 'uncertain')";
+const feishuTime = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
 const schema = `
   CREATE TABLE IF NOT EXISTS runs (
     source TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
@@ -64,7 +71,7 @@ const schema = `
     terminal_state TEXT NOT NULL CHECK (terminal_state IN ('completed', 'failed')),
     state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'failed_retryable', 'failed_permanent', 'uncertain')),
     attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, provider_ack_at TEXT, error_class TEXT,
-    payload_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL, reviewed_at TEXT, uncertain_at TEXT,
     PRIMARY KEY (event_key, channel),
     UNIQUE (source, project_id, run_id, attempt, terminal_state, channel)
   );
@@ -413,7 +420,7 @@ export class DeskStore {
       this.#db.pragma("synchronous = FULL");
       this.#db.pragma("foreign_keys = ON");
       this.#db.exec(schema);
-      this.#migrateDisplayColumns();
+      this.#migrateColumns();
       this.#markHealthy();
     } catch (error) {
       this.#db.close();
@@ -427,6 +434,10 @@ export class DeskStore {
 
   close(): void {
     this.#db.close();
+  }
+
+  openFeishuQueryInbox(): FeishuQueryInbox {
+    return new FeishuQueryInbox(this.#db);
   }
 
   readCheckpoint(): { cursor: WatchCursor; lastObservedAt: string } | null {
@@ -520,9 +531,20 @@ export class DeskStore {
       const enqueue = this.#db.prepare(`
         INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state,
           state, next_try_at, payload_json)
-        VALUES (@eventKey, 'feishu', @source, @projectId, @runId, @attempt, @state,
-          'pending', @updatedAt, @payloadJson)
+        SELECT @eventKey, 'feishu', @source, @projectId, @runId, @attempt, @state,
+          'pending', @updatedAt, @payloadJson
+        WHERE NOT EXISTS (
+          SELECT 1 FROM outbox
+          WHERE source = @source AND project_id = @projectId AND run_id = @runId AND channel = 'feishu'
+        )
         ON CONFLICT DO NOTHING
+      `);
+      const discardSupersededDelivery = this.#db.prepare(`
+        DELETE FROM outbox
+        WHERE source = @source AND project_id = @projectId AND run_id = @runId AND channel = 'feishu'
+          AND state IN ('pending', 'failed_retryable')
+          AND (attempt < @attempt OR (attempt = @attempt
+            AND @state IN ('completed', 'failed') AND terminal_state <> @state))
       `);
       const existingRun = this.#db.prepare<
         [string, string, string, number], Pick<DeskRunCard, "state" | "sourceTime">
@@ -573,10 +595,19 @@ export class DeskStore {
           modelId: run.modelId ?? null,
           updatedAt,
         });
+        // Keep the audit events. An unclaimed or explicitly retryable delivery can
+        // be superseded, but a request in flight or possibly received cannot.
+        if (notifiable || task.type === "task.started") discardSupersededDelivery.run(run);
         if (notifiable) {
+          const counts = task.subtaskCounts;
+          const subtaskCounts = counts && [counts.completed, counts.failed, counts.other]
+            .every((count) => Number.isSafeInteger(count) && count >= 0)
+            ? { completed: counts.completed, failed: counts.failed, other: counts.other }
+            : undefined;
           const payloadJson = JSON.stringify({
             runId: run.runId,
             summary: run.summary,
+            ...(subtaskCounts ? { subtaskCounts } : {}),
             ...(run.projectName ? { projectName: run.projectName } : {}),
             ...(run.taskTitle ? { taskTitle: run.taskTitle } : {}),
             ...(run.modelProvider ? { modelProvider: run.modelProvider } : {}),
@@ -631,7 +662,39 @@ export class DeskStore {
     if (event) this.events.emit("event", event);
   }
 
-  outboxMessage(row: ClaimedOutbox): string | undefined {
+  listUncertainNotifications(): UncertainNotificationList {
+    return this.#access(() => {
+      const rows = this.#db.prepare<[string, string], UncertainNotification & { total: number }>(`
+        WITH recent AS (
+          SELECT outbox.*, events.summary, events.seq, events.run_key, COUNT(*) OVER () AS total
+          FROM outbox JOIN events ON events.event_key = outbox.event_key
+          WHERE outbox.channel = 'feishu' AND outbox.state = 'uncertain' AND outbox.reviewed_at IS NULL
+          ORDER BY events.seq DESC LIMIT 50
+        )
+        SELECT total, event_key AS eventKey, summary, terminal_state AS terminalState,
+          CASE WHEN error_class IN ('delivery_uncertain', 'process_interrupted') THEN error_class END AS errorClass,
+          COALESCE(uncertain_at, (
+            SELECT observed_at FROM events AS delivery
+            WHERE delivery.run_key = recent.run_key AND delivery.seq > recent.seq
+              AND delivery.state = recent.terminal_state AND delivery.type = 'notify.delivery'
+              AND delivery.summary = CASE recent.error_class WHEN 'delivery_uncertain' THEN ? WHEN 'process_interrupted' THEN ? END
+            ORDER BY delivery.seq LIMIT 1
+          )) AS uncertainAt
+        FROM recent ORDER BY seq DESC
+      `).all(deliverySummaries.delivery_uncertain, deliverySummaries.process_interrupted);
+      return { total: rows[0]?.total ?? 0, notifications: rows.map(({ total: _total, ...notification }) => notification) };
+    });
+  }
+
+  reviewUncertainNotification(eventKey: string): string | undefined {
+    return this.#write(() => this.#db.prepare<[string, string], { reviewedAt: string }>(`
+      UPDATE outbox SET reviewed_at = COALESCE(reviewed_at, ?)
+      WHERE event_key = ? AND channel = 'feishu' AND state = 'uncertain'
+      RETURNING reviewed_at AS reviewedAt
+    `).get(new Date(this.#now()).toISOString(), eventKey)?.reviewedAt);
+  }
+
+  outboxMessage(row: ClaimedOutbox, attemptedAt = this.#now()): string | undefined {
     let payload: unknown;
     try {
       payload = JSON.parse(row.payloadJson);
@@ -659,7 +722,25 @@ export class DeskStore {
     const modelId = "modelId" in payload ? cleanPublicModelToken(payload.modelId, true) : undefined;
     const modelProvider = "modelProvider" in payload ? cleanPublicModelToken(payload.modelProvider) : undefined;
     const emoji = modelBrandEmoji(modelId, modelProvider);
-    return `AI Desk · 【${state === "completed" ? "完成" : "失败"}】${delayed}${emoji} ${summary}`;
+    const lines = [`AI Desk · 【${state === "completed" ? "完成" : "失败"}】${delayed}${emoji} ${summary}`];
+    const counts = "subtaskCounts" in payload ? payload.subtaskCounts : undefined;
+    if (counts && typeof counts === "object" && "completed" in counts && "failed" in counts && "other" in counts) {
+      const { completed, failed, other } = counts;
+      if (typeof completed === "number" && typeof failed === "number" && typeof other === "number"
+        && [completed, failed, other, completed + failed + other].every((count) => Number.isSafeInteger(count) && count >= 0)) {
+        lines.push(`子任务 ${completed + failed + other} 个 · 完成 ${completed} · 失败 ${failed}${other ? ` · 其他状态 ${other}` : ""}`);
+      }
+    }
+    if (delayed) {
+      const eventTime = this.#db.prepare<[string], { sourceTime: string | null }>(
+        "SELECT source_time AS sourceTime FROM events WHERE event_key = ?",
+      ).get(row.eventKey)?.sourceTime;
+      if (typeof eventTime === "string" && isTimestamp(eventTime)) {
+        lines.push(`任务结束 ${feishuTime.format(new Date(eventTime))}（北京时间）`);
+      }
+    }
+    lines.push(`推送于 ${feishuTime.format(new Date(attemptedAt))}（北京时间）`);
+    return lines.join("\n");
   }
 
   recordNotifierDiagnostic(result: "accepted" | "auth_failed", at: string): void {
@@ -1191,10 +1272,22 @@ export class DeskStore {
       const nowIso = new Date(this.#now()).toISOString();
       this.#db.prepare(`
         INSERT INTO voice_settings (key, value, updated_at)
-        VALUES ('tts_voice', ?, ?)
+        VALUES ('tts_voice', @voice, @nowIso), ('wake_tts_voice', @voice, @nowIso)
         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `).run(voice, nowIso);
+      `).run({ voice, nowIso });
       return voice;
+    });
+  }
+
+  getWakeTtsVoice(): DeskRoleVoice {
+    return this.#access(() => {
+      const row = this.#db.prepare<[], { value: string }>(
+        "SELECT value FROM voice_settings WHERE key = 'wake_tts_voice'",
+      ).get();
+      const saved = deskRoleVoice(row?.value);
+      if (saved) return saved;
+      const other = this.#readDeskPreferences().roles.other.voice;
+      return other === defaultDeskPreferences.roles.other.voice ? this.getVoiceTtsVoice() : other;
     });
   }
 
@@ -1219,6 +1312,30 @@ export class DeskStore {
       VALUES ('console_wake_words', ?, ?)
       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
     `).run(JSON.stringify(words), new Date(this.#now()).toISOString()));
+  }
+
+  getDefaultWeatherLocation(): WeatherLocation {
+    return this.#access(() => {
+      const row = this.#db.prepare<[], { value: string }>(
+        "SELECT value FROM voice_settings WHERE key = 'default_weather_location'",
+      ).get();
+      if (row) {
+        try {
+          return parseWeatherLocation(JSON.parse(row.value)) ?? initialWeatherLocation();
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+      }
+      return initialWeatherLocation();
+    });
+  }
+
+  setDefaultWeatherLocation(location: WeatherLocation): void {
+    this.#write(() => this.#db.prepare(`
+      INSERT INTO voice_settings (key, value, updated_at)
+      VALUES ('default_weather_location', ?, ?)
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(JSON.stringify(location), new Date(this.#now()).toISOString()));
   }
 
   #readDeskPreferences(): DeskPreferences {
@@ -1260,6 +1377,14 @@ export class DeskStore {
         binding.avatarRevision = image.revision;
       }
       this.#writeDeskPreferences(next);
+      const wakeVoice = patch.roles?.other?.voice;
+      if (wakeVoice !== undefined) {
+        this.#db.prepare(`
+          INSERT INTO voice_settings (key, value, updated_at)
+          VALUES ('wake_tts_voice', ?, ?)
+          ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        `).run(wakeVoice, new Date(this.#now()).toISOString());
+      }
       return true;
     });
   }
@@ -1483,13 +1608,16 @@ export class DeskStore {
     `).run({ source, cursorJson: JSON.stringify(cursor), snapshotAt: snapshotAt ?? null, observedAt });
   }
 
-  #migrateDisplayColumns(): void {
+  #migrateColumns(): void {
     this.#db.transaction(() => {
-      for (const table of ["runs", "events"] as const) {
+      const displayColumns = ["project_name", "task_title", "model_provider", "model_id"];
+      for (const [table, columns] of [
+        ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at", "uncertain_at"]],
+      ] as const) {
         const existing = new Set(
           (this.#db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()).map((col) => col.name),
         );
-        for (const column of ["project_name", "task_title", "model_provider", "model_id"]) {
+        for (const column of columns) {
           if (!existing.has(column)) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
         }
       }
@@ -1714,7 +1842,7 @@ export class DeskStore {
   #completeOutbox(row: ClaimedOutbox, completion: OutboxCompletion): StoredEvent | undefined {
     const accepted = completion.state === "accepted";
     const changed = this.#db.prepare(`
-      UPDATE outbox SET state = @state, provider_ack_at = @providerAckAt, next_try_at = @nextTryAt,
+      UPDATE outbox SET state = @state, provider_ack_at = @providerAckAt, next_try_at = @nextTryAt, uncertain_at = @uncertainAt,
         error_class = @errorClass
       WHERE event_key = @eventKey AND channel = @channel AND state = 'sending' AND attempts = @attempts
     `).run({
@@ -1722,6 +1850,7 @@ export class DeskStore {
       state: completion.state, providerAckAt: accepted ? completion.at : null,
       nextTryAt: completion.state === "failed_retryable" ? completion.nextTryAt : null,
       errorClass: accepted ? null : completion.errorClass,
+      uncertainAt: completion.state === "uncertain" ? completion.at : null,
     }).changes;
     if (changed) {
       return this.#deliveryEvent(completion.at, deliverySummaries[accepted ? "accepted" : completion.errorClass], row);
@@ -1755,7 +1884,7 @@ export class DeskStore {
   #outboxCounts(): NotifierStoreStatus {
     const counts = this.#db.prepare<[], Pick<NotifierStoreStatus, "pendingCount" | "uncertainCount" | "providerAckAt">>(`
       SELECT COUNT(CASE WHEN state IN ('pending', 'sending', 'failed_retryable') THEN 1 END) AS pendingCount,
-        COUNT(CASE WHEN state = 'uncertain' THEN 1 END) AS uncertainCount,
+        COUNT(CASE WHEN state = 'uncertain' AND reviewed_at IS NULL THEN 1 END) AS uncertainCount,
         MAX(CASE WHEN state = 'accepted' THEN provider_ack_at END) AS providerAckAt
       FROM outbox WHERE channel = 'feishu'
     `).get()!;

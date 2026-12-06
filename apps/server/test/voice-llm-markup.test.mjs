@@ -1,0 +1,224 @@
+import { equal, match, ok } from "node:assert/strict";
+import test from "node:test";
+import { formatSpeechText, VoiceEngine } from "../dist/voice-engine.js";
+
+const dsmlCall = (name, parameters = {}) => [
+  "",
+  "<｜｜DSML｜｜ calls>",
+  `<｜｜DSML｜｜ invoke name="${name}">`,
+  ...Object.entries(parameters).map(([key, value]) =>
+    `<｜｜DSML｜｜ parameter name="${key}" string="true">${value}</｜｜DSML｜｜ parameter>`),
+  "</｜｜DSML｜｜ invoke>",
+  "</｜｜DSML｜｜ calls>",
+].join("\n");
+
+const chatResponse = (message) => new Response(JSON.stringify({ choices: [{ message }] }), {
+  status: 200,
+  headers: { "Content-Type": "application/json" },
+});
+
+const deskStatus = () => ({
+  sourceApp: { status: "healthy" },
+  freshness: { status: "fresh" },
+  visualState: "active",
+  activeCount: 1,
+  focusRun: null,
+  runs: [],
+});
+
+const homeSnapshot = (devices = []) => ({
+  status: "healthy", sampledAt: "2026-12-04T15:00:00.000Z", lastOkAt: "2026-12-04T15:00:00.000Z",
+  devices, configuredCount: devices.length, onlineCount: devices.length,
+  inventory: { areas: [], entities: [], devices: [] },
+});
+
+const climateDevice = (overrides = {}) => ({
+  entityId: "climate.ac", alias: "客厅空调", room: "客厅", category: "climate",
+  permissionLevel: "L2", available: true, state: "auto", readback: "confirmed",
+  hvacMode: "auto", currentTemperature: 21, targetTemperature: 23,
+  brightnessPercent: null, positionPercent: null, ...overrides,
+});
+
+const homeActionResult = (overrides = {}) => ({
+  ok: true, actionId: "action-1", entityId: "climate.ac", permissionLevel: "L2",
+  outcome: "confirmed", requestedAt: "2026-12-04T15:00:00.000Z",
+  haAcceptedAt: "2026-12-04T15:00:00.100Z", confirmedAt: "2026-12-04T15:00:00.200Z",
+  message: "设备状态已确认", device: climateDevice(), ...overrides,
+});
+
+function makeEngine(fetchImpl, { homeAction = async () => homeActionResult(), home = homeSnapshot() } = {}) {
+  return new VoiceEngine({
+    context: {
+      getDeskStatus: deskStatus,
+      getSmartHomeStatus: () => home,
+      executeSmartHomeAction: (input) => homeAction(input),
+    },
+    credentialProvider: {
+      async read() {
+        return { apiKey: "sk-synthetic-markup-key-0123456789", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
+      },
+    },
+    fetch: fetchImpl,
+  });
+}
+
+test("voice LLM keeps tools on every round so DeepSeek never prints DSML markup as content", async () => {
+  const bodies = [];
+  const engine = makeEngine(async (_url, init) => {
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    if (bodies.length <= 3) {
+      return chatResponse({
+        content: null,
+        tool_calls: [{
+          id: `call-${bodies.length}`,
+          type: "function",
+          function: { name: "get_desk_status", arguments: "{}" },
+        }],
+      });
+    }
+    return chatResponse({ content: "当前有一个活动任务正在运行。" });
+  });
+
+  const result = await engine.handleTurn({ text: "帮我看一下电脑资源", source: "console" });
+  equal(result.ok, true);
+  equal(bodies.length, 4);
+  for (const [index, body] of bodies.entries()) {
+    equal(Array.isArray(body.tools), true, `round ${index + 1} must carry tools`);
+    equal(body.tools.length, 20, `round ${index + 1} tool count`);
+    equal(body.tool_choice, "auto", `round ${index + 1} tool_choice`);
+  }
+  equal(result.turn.mode, "llm");
+  equal(result.replyText, "当前有一个活动任务正在运行。");
+});
+
+test("voice LLM parses DSML content into a real tool call instead of speaking the markup", async () => {
+  const bodies = [];
+  const engine = makeEngine(async (_url, init) => {
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    if (bodies.length === 1) {
+      return chatResponse({ content: dsmlCall("get_desk_status") });
+    }
+    return chatResponse({ content: "T3 Code 正在运行，当前没有失败任务。" });
+  });
+
+  const result = await engine.handleTurn({ text: "帮我看一下电脑资源", source: "console" });
+  equal(result.ok, true);
+  equal(bodies.length, 2);
+  equal(result.replyText, "T3 Code 正在运行，当前没有失败任务。");
+  ok(!result.replyText.includes("DSML"));
+  ok(!result.speechText.includes("DSML"));
+  equal(result.turn.toolCalls[0].name, "get_desk_status");
+  equal(result.turn.toolCalls[0].ok, true);
+  const toolMessage = bodies[1].messages.find(({ role }) => role === "tool");
+  ok(toolMessage, "second round must include the tool result");
+  ok(!JSON.stringify(bodies[1].messages).includes("DSML"), "markup must not be replayed to the model");
+});
+
+test("voice reply strips malformed tool markup and never feeds it back into history", async () => {
+  const bodies = [];
+  const engine = makeEngine(async (_url, init) => {
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    if (bodies.length === 1) {
+      return chatResponse({ content: "好的，一切正常。<｜｜DSML｜｜ calls>" });
+    }
+    return chatResponse({ content: "好的，收到。" });
+  });
+
+  const first = await engine.handleTurn({ text: "帮我看一下电脑资源", source: "console" });
+  equal(first.replyText, "好的，一切正常。");
+  ok(!first.speechText.includes("DSML"));
+  await engine.handleTurn({ text: "帮我看一下电脑资源", source: "console" });
+  ok(!JSON.stringify(bodies[1].messages).includes("DSML"), "history must carry the sanitized reply");
+});
+
+test("formatSpeechText removes provider tool-call markup before speaking", () => {
+  match(formatSpeechText(`好的${dsmlCall("get_smart_home_status", { domain: "climate" })}`), /^好的[，。]?$/);
+  equal(formatSpeechText("正常<|endoftext|>"), "正常");
+  equal(formatSpeechText("<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"get_desk_status\"></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"), "已处理完成。");
+});
+
+test("control replies report only tool facts and never infer an AC mode", async () => {
+  let step = 0;
+  const engine = makeEngine(async () => {
+    step += 1;
+    if (step === 1) {
+      return chatResponse({
+        content: null,
+        tool_calls: [{
+          id: "control-1", type: "function",
+          function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: "climate.ac", action: "turn_on" }) },
+        }],
+      });
+    }
+    return chatResponse({ content: "已经打开，切到制热模式了。" });
+  }, { homeAction: async () => homeActionResult() });
+
+  const result = await engine.handleTurn({ text: "帮我打开客厅空调", source: "console" });
+  equal(result.turn.mode, "llm");
+  equal(result.turn.toolCalls[0].name, "control_smart_home");
+  ok(!result.replyText.includes("制热"), "model-invented mode must not be spoken");
+  match(result.replyText, /自动模式/);
+  match(result.replyText, /室温 21 度/);
+  match(result.replyText, /目标 23 度/);
+});
+
+test("unconfirmed control replies never claim the device already changed", async () => {
+  let step = 0;
+  const engine = makeEngine(async () => {
+    step += 1;
+    if (step === 1) {
+      return chatResponse({
+        content: null,
+        tool_calls: [{
+          id: "control-2", type: "function",
+          function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: "climate.ac", action: "turn_on" }) },
+        }],
+      });
+    }
+    return chatResponse({ content: "已经打开了，切到制热模式了。" });
+  }, {
+    homeAction: async () => homeActionResult({
+      outcome: "accepted_unconfirmed", confirmedAt: null, message: "已发送，设备状态未确认",
+      device: climateDevice({ state: "off", hvacMode: "off", unconfirmed: true }),
+    }),
+  });
+
+  const result = await engine.handleTurn({ text: "帮我打开客厅空调", source: "console" });
+  equal(result.replyText, "客厅空调：已发送开启指令，设备状态尚未确认。");
+  ok(!result.replyText.includes("制热"));
+  ok(!result.replyText.includes("已经打开"));
+  match(result.speechText, /尚未确认/);
+});
+
+test("a whitelist miss tells the model how to resolve the entity instead of guessing", async () => {
+  const bodies = [];
+  const engine = makeEngine(async (_url, init) => {
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    if (bodies.length === 1) {
+      return chatResponse({
+        content: null,
+        tool_calls: [{
+          id: "control-3", type: "function",
+          function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: "ha-wrong-group", action: "set_hvac_mode", hvacMode: "off" }) },
+        }],
+      });
+    }
+    return chatResponse({ content: "已经关掉了。" });
+  }, {
+    homeAction: async () => ({
+      ok: false, actionId: "action-3", entityId: "", permissionLevel: "L0", outcome: "rejected",
+      requestedAt: "2026-12-04T15:00:00.000Z", haAcceptedAt: null, confirmedAt: null,
+      message: "家居动作已拦截", reason: "entity_not_allowed",
+    }),
+  });
+
+  const result = await engine.handleTurn({ text: "帮我关掉客厅空调", source: "console" });
+  const toolResult = JSON.parse(bodies[1].messages.find(({ role }) => role === "tool").content);
+  equal(toolResult.reason, "entity_not_allowed");
+  match(toolResult.hint, /get_smart_home_status/);
+  equal(result.replyText, "家居设备：家居动作已拦截。");
+});

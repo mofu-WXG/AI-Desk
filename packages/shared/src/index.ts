@@ -48,6 +48,8 @@ export interface TaskEvent extends RunObservation {
   eventKey: string;
   sourceSequence: number;
   shouldNotify: boolean;
+  /** Consumed by the local outbox. Child identities remain in the source database. */
+  subtaskCounts?: { completed: number; failed: number; other: number };
 }
 
 export type NormalizedTaskEvent = TaskEvent & { seq: number };
@@ -201,6 +203,8 @@ export interface HomeInventoryEntity {
   area: string | null;
   domain: (typeof homeInventoryDomains)[number];
   available: boolean;
+  /** Only HA's explicit connectivity sensor, never inferred from availability. */
+  connected?: boolean;
   state: (typeof homeInventoryStates)[number];
   measurements: Array<{
     kind: (typeof homeInventoryMeasurements)[number];
@@ -212,9 +216,12 @@ export interface HomeInventoryEntity {
 export interface HomeInventoryDevice {
   id: string;
   alias: string;
+  aliases?: string[];
   area: string | null;
   entityIds: string[];
   available: boolean;
+  /** For an unavailable record, whether its primary state lacks sufficient evidence. */
+  availabilityUnknown?: boolean;
   activity: "idle" | "working" | "fault" | null;
 }
 
@@ -224,6 +231,7 @@ export interface SmartHomeSnapshot {
   lastOkAt: string | null;
   configuredCount: number;
   onlineCount: number;
+  temperatureControlAvailable?: boolean;
   devices: SmartHomeDevice[];
   inventory?: { areas: string[]; entities: HomeInventoryEntity[]; devices?: HomeInventoryDevice[] };
   reason?: string;
@@ -257,6 +265,21 @@ export interface HomeActionResponse {
   device?: SmartHomeDevice;
   reason?: string;
 }
+
+export type HomeSceneId = "work" | "sleep";
+
+export interface HomeSceneStepResult {
+  step: number;
+  status: "confirmed" | "accepted_unconfirmed" | "skipped" | "failed";
+  message: string;
+  reason?: string;
+  outcome?: HomeActionOutcome;
+  device?: SmartHomeDevice;
+}
+
+export type HomeSceneResult =
+  | { status: "busy" | "unconfigured" | "preflight_rejected"; message: string }
+  | { status: "finished"; message: string; steps: HomeSceneStepResult[] };
 
 export interface HomeAllowlistEntry {
   entityId: string;
@@ -895,6 +918,19 @@ export interface NotifyTestResponse {
   diagnosticId: string;
   status: "queued" | "dry_run" | "rejected";
   message: string;
+}
+
+export interface UncertainNotification {
+  eventKey: string;
+  summary: string;
+  terminalState: "completed" | "failed";
+  uncertainAt: string | null;
+  errorClass: "delivery_uncertain" | "process_interrupted" | null;
+}
+
+export interface UncertainNotificationList {
+  notifications: UncertainNotification[];
+  total: number;
 }
 
 export type StreamServerMessage =

@@ -104,6 +104,41 @@ test("run models come from both supported run fields and never from the thread d
   assert.deepEqual(events.map(({ runId }) => fields(snapshot.runs.find((run) => run.runId === runId))), expected);
 });
 
+test("only the active main-task terminal is notifiable and it carries aggregate subtask outcomes", async (t) => {
+  const fixture = makeSource(t);
+  const { db } = fixture;
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_subagents (run_id TEXT, thread_id TEXT, child_thread_id TEXT, status TEXT);
+    INSERT INTO orchestration_v2_projection_subagents VALUES
+      ('main-run', 'test-thread-id', 'child-1', 'completed'),
+      ('main-run', 'test-thread-id', 'child-2', 'failed'),
+      ('main-run', 'test-thread-id', 'child-3', 'running'),
+      ('different-run', 'test-thread-id', 'unrelated-child', 'completed');
+  `);
+  const watcher = createWatcher(fixture);
+  const updates = subscribe(t, watcher, baseline(watcher).cursor);
+  addRun(db, "main-run", "failed", { attempt: 1 });
+  addRun(db, "main-run", "completed", { attempt: 2, time: T2 });
+  addRun(db, "inline-child", "completed", { model: { delegatedTaskId: "private-child-task-id" } });
+  addRun(db, "retry-source", "failed");
+  addRun(db, "retry-continuation", "completed", { model: { usageLimitContinuationOfRunId: "retry-source" } });
+  const childThread = "child-1";
+  db.prepare("INSERT INTO orchestration_v2_projection_threads (thread_id, project_id) VALUES (?, ?)").run(childThread, projectId);
+  const childEvent = addRun(db, "child-run", "failed");
+  for (const table of ["orchestration_events", "orchestration_v2_projection_runs", "orchestration_v2_projection_run_attempts"]) {
+    const key = table === "orchestration_events" ? "sequence" : "run_id";
+    const value = table === "orchestration_events" ? childEvent : "child-run";
+    const threadColumn = table === "orchestration_events" ? "stream_id" : "thread_id";
+    db.prepare(`UPDATE ${table} SET ${threadColumn} = ?, payload_json = json_set(payload_json, '$.threadId', ?) WHERE ${key} = ?`)
+      .run(childThread, childThread, value);
+  }
+  const { events } = await next(updates, "changes");
+  assert.deepEqual(events.map(({ shouldNotify }) => shouldNotify), [false, true, false, false, true, false]);
+  assert.deepEqual(events[1].subtaskCounts, { completed: 1, failed: 1, other: 1 });
+  assert.equal(events[2].subtaskCounts, undefined);
+  assertRedacted(events, [childThread, "private-child-task-id"]);
+});
+
 test("running, failed command step, completion, direct failure and interruption map separately", async (t) => {
   const fixture = makeSource(t);
   const watcher = createWatcher(fixture, { pageSize: 2, projectAliases: new Map([[projectId, "契约项目"]]) });
@@ -155,7 +190,7 @@ test("deduplicates event-id replay and terminal updates, rejects late running, a
   const page = await next(subscribe(t, watcher, initial.cursor), "changes");
   assert.equal(page.cursor.sequence, late);
   assert.deepEqual(page.events.map((event) => [event.sourceSequence, event.attempt, event.type, event.shouldNotify]), [
-    [first, 1, "task.completed", true],
+    [first, 1, "task.completed", false],
     [duplicate, 1, "task.completed", false],
     [retry, 2, "task.started", false],
     [interrupted, 2, "task.updated", false],
@@ -409,7 +444,7 @@ test("resync preserves prior terminal deduplication across anchor_changed, histo
       const first = await next(updates, "changes");
       assert.deepEqual(
         first.events.map((event) => [event.state, event.shouldNotify]),
-        [["failed", true], ["completed", true]],
+        [["failed", false], ["completed", true]],
       );
       const attemptKey = Object.keys(first.cursor.attempts)[0];
       assert.equal(first.cursor.attempts[attemptKey].terminalTimes.failed, T1);

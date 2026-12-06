@@ -48,8 +48,12 @@ interface SourceStatements {
   attempts: Database.Statement<[], AttemptRow>;
   resolveAttempt: Database.Statement<
     [string, string, string],
-    { attempt_ordinal: number; project_id: string; project_title: string | null; thread_title: string | null }
+    { attempt_ordinal: number; project_id: string; project_title: string | null; thread_title: string | null;
+      run_status: string; active_attempt: number }
   >;
+  isChildThread?: Database.Statement<[string], { present: number }>;
+  subtaskStatuses?: Database.Statement<[string], { status: string; count: number }>;
+  hasUsageLimitContinuation: Database.Statement<[string, string], { present: number }>;
 }
 
 export interface SourceRead {
@@ -118,6 +122,9 @@ export function anchorFor(row: EventHeader): EventAnchor {
 }
 
 function prepareSource(db: Database.Database): SourceStatements {
+  const subagentColumns = db.prepare("PRAGMA table_info(orchestration_v2_projection_subagents)").all() as { name: string }[];
+  const supported = ["child_thread_id", "thread_id", "run_id", "status"]
+    .every((name) => subagentColumns.some((column) => column.name === name));
   return {
     first: db.prepare(`
       SELECT e.sequence FROM orchestration_events e ORDER BY e.sequence LIMIT 1`),
@@ -150,12 +157,26 @@ function prepareSource(db: Database.Database): SourceStatements {
       SELECT a.attempt_id, a.thread_id, a.run_id, a.attempt_ordinal, a.status, a.payload_json
       FROM orchestration_v2_projection_run_attempts a ORDER BY a.run_id, a.attempt_ordinal`),
     resolveAttempt: db.prepare(`
-      SELECT a.attempt_ordinal, p.project_id, p.title AS project_title, t.title AS thread_title
+      SELECT a.attempt_ordinal, p.project_id, p.title AS project_title, t.title AS thread_title,
+        r.status AS run_status, a.attempt_id = json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt
       FROM orchestration_v2_projection_runs r
       JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id AND a.thread_id = r.thread_id
       JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
       JOIN projection_projects p ON p.project_id = t.project_id
       WHERE r.run_id = ? AND a.attempt_id = ? AND r.thread_id = ?`),
+    ...(supported ? {
+      isChildThread: db.prepare(`
+        SELECT 1 AS present FROM orchestration_v2_projection_subagents
+        WHERE child_thread_id = ? AND child_thread_id <> thread_id LIMIT 1`),
+      subtaskStatuses: db.prepare(`
+        SELECT status, COUNT(*) AS count FROM orchestration_v2_projection_subagents
+        WHERE run_id = ? GROUP BY status`),
+    } : {}),
+    hasUsageLimitContinuation: db.prepare(`
+      SELECT 1 AS present FROM orchestration_v2_projection_runs
+      WHERE thread_id = ?
+        AND json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.usageLimitContinuationOfRunId') = ?
+      LIMIT 1`),
   };
 }
 

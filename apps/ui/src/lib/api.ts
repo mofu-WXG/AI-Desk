@@ -9,12 +9,16 @@ import type {
   HomeActionOutcome,
   HomeActionRequest,
   HomeActionResponse,
+  HomeSceneId,
+  HomeSceneResult,
   NotifyTestResponse,
   PermissionLevel,
   PostureIssueKind,
   SmartHomeDevice,
   SmartHomeSnapshot,
   StreamServerMessage,
+  UncertainNotification,
+  UncertainNotificationList,
   VoiceLifecycleState,
   VoiceLlmStatus,
   VoiceMemoryCategory,
@@ -185,6 +189,77 @@ export async function sendTestNotification(
             ? "触发限流，请稍后再试"
             : "测试通知请求被拒绝"),
   };
+}
+
+function notificationReviewError(status: number): Error {
+  if (status === 401) return new Error("需要输入正确的本地管理员令牌");
+  if (status === 403) return new Error("请求来源未通过同源校验");
+  if (status === 404) return new Error("未找到对应记录，请刷新列表");
+  if (status === 429) return new Error("核对操作过于频繁，请稍后再试");
+  return new Error("暂时无法读取或更新通知核对记录");
+}
+
+function isUncertainNotification(value: unknown): value is UncertainNotification {
+  if (!value || typeof value !== "object") return false;
+  const { eventKey, summary, terminalState, uncertainAt, errorClass } = value as Partial<UncertainNotification>;
+  return typeof eventKey === "string" && /^[0-9a-f]{64}$/.test(eventKey) && typeof summary === "string"
+    && (terminalState === "completed" || terminalState === "failed")
+    && (uncertainAt === null || (typeof uncertainAt === "string" && Number.isFinite(Date.parse(uncertainAt))))
+    && (errorClass === null || errorClass === "delivery_uncertain" || errorClass === "process_interrupted");
+}
+
+export async function fetchUncertainNotifications(adminToken: string): Promise<UncertainNotificationList> {
+  const res = await fetch("/api/v1/notify/uncertain", {
+    cache: "no-store",
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  if (!res.ok) throw notificationReviewError(res.status);
+  const body = await res.json();
+  if (body?.ok !== true || !Array.isArray(body.notifications) || !body.notifications.every(isUncertainNotification)
+    || !Number.isSafeInteger(body.total) || body.total < body.notifications.length) {
+    throw notificationReviewError(res.status);
+  }
+  return { notifications: body.notifications, total: body.total };
+}
+
+export async function reviewUncertainNotification(eventKey: string, adminToken: string): Promise<void> {
+  const res = await fetch("/api/v1/notify/uncertain/review", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ eventKey }),
+  });
+  if (!res.ok) throw notificationReviewError(res.status);
+  const body = await res.json();
+  if (body?.ok !== true || typeof body.reviewedAt !== "string" || !Number.isFinite(Date.parse(body.reviewedAt))) {
+    throw notificationReviewError(res.status);
+  }
+}
+
+export async function fetchHomeSceneAvailability(signal: AbortSignal): Promise<Record<HomeSceneId, boolean>> {
+  const res = await fetch("/api/v1/home/scenes", { cache: "no-store", signal });
+  const result = res.ok && await res.json();
+  if (typeof result?.work !== "boolean" || typeof result?.sleep !== "boolean") {
+    throw new Error("无法读取场景配置");
+  }
+  return result;
+}
+
+export async function runHomeScene(scene: HomeSceneId, adminToken: string): Promise<HomeSceneResult> {
+  const res = await fetch("/api/v1/home/scenes/run", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ scene }),
+  });
+  if (res.status === 401 || res.status === 403) throw new Error("请检查本地管理会话");
+  if (res.status === 429) throw new Error("场景操作过于频繁，请稍后再试");
+  const result = res.ok && await res.json();
+  if (typeof result?.message !== "string" || !["busy", "unconfigured", "preflight_rejected", "finished"].includes(result.status)
+    || (result.status === "finished" && (!Array.isArray(result.steps) || !result.steps.every(
+      (step: unknown) => step && typeof step === "object" && "step" in step && typeof step.step === "number"
+        && "message" in step && typeof step.message === "string"
+        && (!("device" in step) || isSmartHomeDevice(step.device)),
+    )))) throw new Error("场景执行结果未知，请核对设备");
+  return result;
 }
 
 const VALID_HOME_STATUSES = new Set(["healthy", "degraded", "offline", "unconfigured"]);

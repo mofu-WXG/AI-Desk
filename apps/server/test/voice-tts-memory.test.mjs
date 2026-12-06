@@ -1,6 +1,7 @@
 import { deepEqual, equal, match, ok } from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import WebSocket from "ws";
@@ -18,6 +19,11 @@ import {
 import { json, setup, until } from "./support.mjs";
 
 const adminToken = "synthetic-tts-memory-admin-token";
+
+function wakeCacheFile(dir, voice, index) {
+  const phraseHash = createHash("sha256").update(WAKE_PHRASES[index]).digest("hex").slice(0, 12);
+  return join(dir, `${voice}-wake-${index}-${phraseHash}.mp3`);
+}
 const fakeLlmApiKey = "sk-synthetic-memory-key-1234567890abcdef";
 const fakeLlmBaseUrl = "https://api.deepseek.com/v1";
 
@@ -190,9 +196,11 @@ test("EdgeTtsService reuses hot WebSocket across syntheses, auto-corrects 403 Da
   equal(secondAudio.toString("utf8"), "ID3-MOCK:zh-CN-YunxiNeural:第二句复用热连接");
 
   // 2. Wake audio disk cache persistence with 0600 permissions
+  mkdirSync(cacheDir, { mode: 0o700 });
+  writeFileSync(join(cacheDir, "zh-CN-XiaoxiaoNeural-wake-1.mp3"), "ID3-MOCK:嗯，请说");
   await tts.ensureWakeCache("zh-CN-XiaoxiaoNeural");
   for (const idx of [0, 1, 2]) {
-    const filePath = join(cacheDir, `zh-CN-XiaoxiaoNeural-wake-${idx}.mp3`);
+    const filePath = wakeCacheFile(cacheDir, "zh-CN-XiaoxiaoNeural", idx);
     ok(existsSync(filePath), `expected wake cache file ${filePath}`);
     equal(statSync(filePath).mode & 0o777, 0o600);
     const cached = tts.getWakeAudio("zh-CN-XiaoxiaoNeural", idx);
@@ -480,7 +488,7 @@ test("LLM dialogue auto-injects memories, executes all 4 new tools + weather/tim
   ]);
 
   // Wake cache for Yunxi must be prewarmed after set_voice_persona
-  await until(() => existsSync(join(cacheDir, "zh-CN-YunxiNeural-wake-0.mp3")));
+  await until(() => existsSync(wakeCacheFile(cacheDir, "zh-CN-YunxiNeural", 0)));
 
   // Turn 2: system prompt must now contain BOTH "常驻上海徐汇区" and "我喜欢喝美式咖啡"
   now += 11_000;
@@ -561,7 +569,7 @@ test("HTTP TTS, wake-audio, memories, settings routes enforce auth, loopback, ra
   await until(() => harness.connections.length >= 1);
 
   // GET /api/v1/voice/wake-audio returns 200 audio/mpeg once prewarmed
-  await until(() => existsSync(join(cacheDir, "zh-CN-XiaoxiaoNeural-wake-0.mp3")));
+  await until(() => existsSync(wakeCacheFile(cacheDir, "zh-CN-XiaoxiaoNeural", 0)));
   const wakeRes = await app.inject({ method: "GET", url: "/api/v1/voice/wake-audio?index=0" });
   equal(wakeRes.statusCode, 200);
   equal(wakeRes.headers["content-type"], "audio/mpeg");
@@ -579,6 +587,13 @@ test("HTTP TTS, wake-audio, memories, settings routes enforce auth, loopback, ra
   equal(settingsRes.statusCode, 200);
   equal(settingsRes.json().ttsVoice, "zh-CN-YunxiNeural");
   equal((await json(app, "/api/v1/voice")).ttsVoice, "zh-CN-YunxiNeural");
+  await until(() => existsSync(wakeCacheFile(cacheDir, "zh-CN-YunxiNeural", 1)));
+  const cachedReady = await app.inject({ method: "GET", url: "/api/v1/voice/wake-audio?index=1&voice=zh-CN-YunxiNeural" });
+  equal(cachedReady.statusCode, 200);
+  equal(cachedReady.headers["content-type"], "audio/mpeg");
+  equal(cachedReady.headers["x-voice-id"], "zh-CN-YunxiNeural");
+  equal(cachedReady.rawPayload.toString("utf8"), "ID3-MOCK:zh-CN-YunxiNeural:我在，请说");
+  equal((await app.inject({ method: "GET", url: "/api/v1/voice/wake-audio?index=1&voice=macos" })).statusCode, 400);
 
   // POST /api/v1/voice/tts uses persisted voice by default & supports explicit override
   const ttsRes = await app.inject({

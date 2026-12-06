@@ -315,13 +315,24 @@ export function readPage(
       taskTitle: cleanDisplayText(resolved.thread_title, 72),
       ...modelIdentity(payload),
     };
+    // Historical attempts remain visible even when the current projection has superseded them.
+    const shouldNotify = change.shouldNotify && resolved.active_attempt === 1 && resolved.run_status === payload.status
+      && !isSourceId(payload.delegatedTaskId)
+      && !read.statements.isChildThread?.get(row.stream_id)
+      && (state !== "failed" || !read.statements.hasUsageLimitContinuation.get(row.stream_id, payload.id));
+    const statuses = shouldNotify ? read.statements.subtaskStatuses?.all(payload.id) : undefined;
+    const subtaskCounts = statuses?.length ? { completed: 0, failed: 0, other: 0 } : undefined;
+    for (const { status, count } of statuses ?? []) {
+      if (subtaskCounts) subtaskCounts[status === "completed" || status === "failed" ? status : "other"] += count;
+    }
     events.push({
       ...observe(run, state, change.time, read.observedAt, alias, payload.failure, display),
       schemaVersion,
       type: eventTypes[state],
       eventKey: eventAnchor.eventId,
       sourceSequence: sequence,
-      shouldNotify: change.shouldNotify,
+      shouldNotify,
+      ...(subtaskCounts ? { subtaskCounts } : {}),
     });
   }
 

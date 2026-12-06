@@ -50,8 +50,14 @@ interface Session {
 }
 
 const readbackBudgetMs = 1_500;
+const pendingConfirmMs = 90_000;
 const metadataCacheMs = 30_000;
 const metadataRetryMs = 5_000;
+
+interface PendingConfirmation {
+  request: HomeActionRequest;
+  deadline: number;
+}
 
 interface MetadataCache<T> {
   value?: T;
@@ -74,6 +80,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
   readonly #now: () => number;
   readonly #restricted = new Set<string>();
   readonly #devices = new Map<string, SmartHomeDevice>();
+  readonly #pending = new Map<string, PendingConfirmation>();
   #entities: HomeEntityList = { allowed: new Map(), forbidden: new Set(), invalid: false };
   #snapshot = emptyHomeSnapshot;
   #timer?: NodeJS.Timeout;
@@ -198,6 +205,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
 
     response.permissionLevel = decision.permissionLevel;
     session.actionPending = true;
+    this.#pending.delete(checked.entityId);
     clearTimeout(this.#timer);
     try {
 
@@ -222,7 +230,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
         return rejectHomeAction(response, "capability_unsupported", decision.permissionLevel);
       }
 
-      const service = homeService(checked, session.unit);
+      const service = homeService(checked, session.unit, currentEntry.category);
       const sent = await session.transport.request(
         connection, service.path, this.#timeoutMs, session.lifecycle.signal, service.data,
       );
@@ -243,6 +251,11 @@ class HomeAssistantProvider implements SmartHomeProvider {
       }
       let device: SmartHomeDevice | undefined;
       if (this.#session === session) {
+        // Slow cloud integrations may confirm after the synchronous readback window;
+        // keep tracking the request so a later poll can clear the pending badge.
+        if (currentEntry.readback === "confirmed") {
+          this.#pending.set(checked.entityId, { request: checked, deadline: performance.now() + pendingConfirmMs });
+        }
         const observed = this.#devices.get(checked.entityId);
         if (observed) {
           device = { ...observed, unconfirmed: true };
@@ -381,6 +394,18 @@ class HomeAssistantProvider implements SmartHomeProvider {
       return;
     }
     if (this.#devices.get(entity.entityId)?.unconfirmed) device.unconfirmed = true;
+    const pending = this.#pending.get(entity.entityId);
+    if (pending) {
+      if (matchesHomeAction(pending.request, device)) {
+        this.#pending.delete(entity.entityId);
+        delete device.unconfirmed;
+      } else if (performance.now() >= pending.deadline) {
+        // Stop showing a stale pending badge once tracking expires; the snapshot
+        // then reflects the latest observed HA state.
+        this.#pending.delete(entity.entityId);
+        delete device.unconfirmed;
+      }
+    }
     this.#devices.set(entity.entityId, device);
     if (session.actionPending && session.inventory) {
       const { areas, observations } = session.inventory;
@@ -404,7 +429,9 @@ class HomeAssistantProvider implements SmartHomeProvider {
     const inventory = session.inventory && projectHomeInventory(session.inventory, (id) => this.#isForbidden(id));
     this.#publish({
       status: reason ? "degraded" : "healthy", sampledAt: at, lastOkAt: at,
-      configuredCount: devices.length, onlineCount, devices, inventory, ...(reason && { reason }),
+      configuredCount: devices.length, onlineCount,
+      ...(unitMissing && { temperatureControlAvailable: false }),
+      devices, inventory, ...(reason && { reason }),
     });
   }
 

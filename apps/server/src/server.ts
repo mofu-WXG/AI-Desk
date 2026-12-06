@@ -23,12 +23,18 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { SourceCollector } from "./collector.js";
 import { defaultTiming, deskFreshness, deskState, worstHealth } from "./desk-state.js";
 import type { DeskTiming } from "./desk-state.js";
+import { FeishuTaskQuery } from "./feishu-query/index.js";
+import type { FeishuTaskQueryOptions } from "./feishu-query/index.js";
 import type { FeishuFetch } from "./feishu.js";
+import { HomeScenes } from "./home-scenes.js";
+import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
+import { MemoDrafts, isMemoCommand, memoCleanupIntervalMs, memoPath, memoRequestLimit, parseMemoInput, voiceMemoPath } from "./memos.js";
+import type { MemoDirectories } from "./memos.js";
 import { FeishuNotifier } from "./notifier.js";
 import {
-  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
+  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
   safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
 import { streamEvents } from "./stream.js";
@@ -43,6 +49,7 @@ import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import type { VoiceTtsService, WakeAudioIndex } from "./voice-tts.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
+import { cleanWeatherCity, resolveWeatherLocation } from "./voice-weather.js";
 
 const loopback = "127.0.0.1";
 const defaultPort = 4170;
@@ -79,6 +86,7 @@ export interface ServerOptions {
   metricsProvider?: HostMetricsProvider;
   modelUsageProvider?: ModelUsageProvider;
   homeProvider?: SmartHomeProvider;
+  homeSceneConfig?: HomeSceneConfig;
   sourceAppProvider?: SourceAppProvider;
   adminToken?: string;
   uiDistDir?: string;
@@ -89,6 +97,7 @@ export interface ServerOptions {
   feishuFetch?: FeishuFetch;
   feishuAllowLoopback?: boolean;
   feishuTimeoutMs?: number;
+  feishuQuery?: FeishuTaskQueryOptions;
   voiceEnabled?: boolean;
   voiceBridgeTokenPath?: string;
   voiceLlmCredentialProvider?: VoiceLlmCredentialProvider;
@@ -98,6 +107,7 @@ export interface ServerOptions {
   reminderTickMs?: number;
   ttsCacheDir?: string;
   visionReportStaleAfterMs?: number;
+  memoDirectories?: MemoDirectories;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -190,7 +200,8 @@ function parseVoiceStateUpdate(body: unknown): VoiceStateUpdateRequest | undefin
     update.inputDeviceName = input.inputDeviceName;
   }
   if (input.liveTranscript !== undefined) {
-    if (input.liveTranscript !== null && (typeof input.liveTranscript !== "string" || input.liveTranscript.length > 500)) return;
+    if (input.liveTranscript !== null && (typeof input.liveTranscript !== "string"
+      || (input.liveTranscript.length > 500 && !isMemoCommand(input.liveTranscript)))) return;
     update.liveTranscript = input.liveTranscript;
   }
   if (input.reason !== undefined) {
@@ -221,6 +232,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     credentialProvider: options.feishuCredentialProvider ?? createMacKeychainFeishuCredentialProvider(),
     fetch: options.feishuFetch, allowLoopback: options.feishuAllowLoopback, timeoutMs: options.feishuTimeoutMs, now,
   });
+  const feishuQuery = options.feishuQuery && new FeishuTaskQuery(
+    options.feishuQuery,
+    () => store.openFeishuQueryInbox(),
+    () => deskFreshness(now(), collector.lastObservedAt, collector.sourceKnown, timing).status === "fresh"
+      ? store.readDesk().runs : null,
+  );
   const adminDigest = options.adminToken ? tokenDigest(options.adminToken) : undefined;
   const ttsService = options.voiceTtsService;
   const voiceHealthEnabled = Boolean(
@@ -233,6 +250,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       ? ensureVoiceBridgeToken(defaultVoiceBridgeTokenPath)
       : randomBytes(32).toString("hex");
   const voiceBridgeDigest = tokenDigest(voiceBridgeToken);
+  const memos = new MemoDrafts(options.memoDirectories, now);
+  let memoTimer: ReturnType<typeof setInterval> | undefined;
   const voiceSecrets = [voiceBridgeToken, ...(options.adminToken ? [options.adminToken] : [])];
   let lastNotifyAt = -Infinity;
   let metrics = emptyMetrics;
@@ -265,7 +284,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   }>().setMaxListeners(0);
   let lastKnownSeq = 0;
 
-  async function executeHomeAction(input: unknown): Promise<{
+  async function executeHomeAction(input: unknown, ownsSceneLock = false): Promise<{
     result: HomeActionResponse;
     invalid?: boolean;
     auditFailed?: boolean;
@@ -283,8 +302,11 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       result = rejectHomeAction(fallback, "home_unavailable");
     } else {
       try {
-        const executed = await homeProvider.executeAction(action);
-        result = safeHomeActionResponse({ ...executed, entityId: action.entityId });
+        const provider = homeProvider;
+        const executed = ownsSceneLock ? await provider.executeAction(action)
+          : await homeScenes.runExclusive(() => provider.executeAction(action));
+        result = executed ? safeHomeActionResponse({ ...executed, entityId: action.entityId })
+          : rejectHomeAction(fallback, "home_busy");
       } catch {
         result = { ...fallback, outcome: "failed", reason: "ha_request_failed", message: homeOutcomeMessages.failed };
       }
@@ -330,6 +352,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     visionBus.emit("vision_command", { kind: "vision_command", command });
   });
 
+  const homeScenes = new HomeScenes(options.homeSceneConfig ?? {}, {
+    readHome: () => home,
+    execute: (action) => executeHomeAction(action, true),
+    isForbidden: (entityId) => restrictedHomeIds.has(entityId),
+  });
+
   const voiceEngine = new VoiceEngine({
     credentialProvider: options.voiceLlmCredentialProvider
       ?? (options.voiceEnabled ? createMacKeychainVoiceLlmCredentialProvider() : undefined),
@@ -338,6 +366,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     now,
     extraSecrets: voiceSecrets,
     context: {
+      getDefaultWeatherLocation: () => store.getDefaultWeatherLocation(),
+      runHomeScene: (scene) => homeScenes.run(scene),
       getDeskStatus() {
         const checkedAt = now();
         const freshness = deskFreshness(checkedAt, collector.lastObservedAt, collector.sourceKnown, timing);
@@ -537,6 +567,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     if (!bridgeMatch && !adminMatch) return 401;
   }
 
+  function hasVoiceBridgeToken(request: FastifyRequest): boolean {
+    const authorization = request.headers.authorization;
+    return authorization?.startsWith("Bearer ") === true
+      && timingSafeEqual(voiceBridgeDigest, tokenDigest(authorization.slice(7)));
+  }
+
   function rateLimitedVoiceWrite(authorize: typeof voiceWriteAccess) {
     let windowStart = -Infinity;
     let count = 0;
@@ -561,6 +597,20 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const guardVoicePresentationWrite = rateLimitedVoiceWrite(writeAccess);
   const guardConsoleSettingsWrite = rateLimitedVoiceWrite(writeAccess);
   const guardVisionWrite = rateLimitedVoiceWrite(visionControlAccess);
+  const guardNotificationReview = rateLimitedVoiceWrite(writeAccess);
+  const guardMemoWrite = rateLimitedVoiceWrite(writeAccess);
+  const guardMemoIngest = rateLimitedVoiceWrite((request) => {
+    if (request.headers.origin !== undefined) return 403;
+    if (!hasVoiceBridgeToken(request)) return 401;
+  });
+
+  function cleanMemos() {
+    try {
+      memos.clean();
+    } catch {
+      // An unavailable private journal can be retried without disrupting other services.
+    }
+  }
 
   function updateVoice(snapshot: VoiceSnapshot, force = false) {
     let safe = emptyVoiceSnapshot;
@@ -656,6 +706,11 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         // Source app status probe is advisory and must not block core startup.
       }
     }
+    if (options.memoDirectories) {
+      cleanMemos();
+      memoTimer = setInterval(cleanMemos, memoCleanupIntervalMs);
+      memoTimer.unref();
+    }
     detachVoice = voiceEngine.onUpdate(updateVoice);
     tickReminders();
     reminderTimer = setInterval(tickReminders, options.reminderTickMs ?? 1_000);
@@ -672,22 +727,27 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     updateVoice(voiceEngine.getSnapshot());
     if (ttsService) {
       try {
-        ttsService.start(store.getVoiceTtsVoice());
+        const defaultVoice = store.getWakeTtsVoice();
+        ttsService.start(defaultVoice === "macos" ? store.getVoiceTtsVoice() : defaultVoice);
       } catch {
         // TTS prewarm is advisory and must not block core startup.
       }
     }
     collector.start();
     await notifier.start();
+    void feishuQuery?.start();
   });
 
   app.addHook("onClose", async () => {
     clearInterval(reminderTimer);
     clearInterval(visionTimer);
+    clearInterval(memoTimer);
+    memos.close();
     try {
       const stopped = await Promise.allSettled([
         collector.stop(),
         notifier.stop(),
+        feishuQuery?.stop(),
         Promise.resolve().then(() => ttsService?.stop()),
       ]);
       try {
@@ -808,6 +868,21 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
 
+    routes.get("/api/v1/home/scenes", () => ({
+      work: homeScenes.isConfigured("work"),
+      sleep: homeScenes.isConfigured("sleep"),
+    }));
+
+    routes.post<{ Body: { scene?: unknown } }>("/api/v1/home/scenes/run", {
+      onRequest: guardConsoleSettingsWrite,
+    }, (request, reply) => {
+      const scene = request.body?.scene;
+      if (scene !== "work" && scene !== "sleep") {
+        return reply.code(400).send({ ok: false, reason: "invalid_scene" });
+      }
+      return homeScenes.run(scene);
+    });
+
     routes.get("/api/v1/home/allowlist", async (request, reply) => {
       const denied = writeAccess(request, true);
       if (denied) return reply.code(denied).send({ reason: denied === 403 ? "origin_rejected" : "session_required" });
@@ -820,9 +895,28 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       return sendAllowlistResult(reply, await homeProvider?.editAllowlist?.(change) ?? { reason: "allowlist_unavailable" });
     });
 
-    routes.get("/api/v1/voice", (): VoiceSnapshot => voice);
+    routes.get("/api/v1/voice", () => ({ ...voice, wakeTtsVoice: store.getWakeTtsVoice() }));
 
     routes.get("/api/v1/voice/wake-words", () => ({ words: store.getConsoleWakeWords() }));
+
+    routes.get("/api/v1/voice/weather-settings", (_request, reply) =>
+      reply.header("Cache-Control", "no-store").send(store.getDefaultWeatherLocation()));
+
+    routes.post<{ Body: { city?: unknown } }>("/api/v1/voice/weather-settings", {
+      onRequest: guardConsoleSettingsWrite,
+    }, async (request, reply) => {
+      const city = cleanWeatherCity(request.body?.city);
+      if (!city) return reply.code(400).send({ reason: "invalid_weather_city" });
+      let location;
+      try {
+        location = await resolveWeatherLocation(city, options.voiceFetch);
+      } catch {
+        return reply.code(503).send({ reason: "weather_city_lookup_failed" });
+      }
+      if (!location) return reply.code(422).send({ reason: "weather_city_not_found" });
+      store.setDefaultWeatherLocation(location);
+      return location;
+    });
 
     routes.post<{ Body: unknown }>("/api/v1/voice/wake-words", { onRequest: guardConsoleSettingsWrite }, (request, reply) => {
       const body = request.body;
@@ -838,6 +932,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       const patch = parseDeskPreferencesPatch(request.body);
       if (!patch || !store.updateDeskPreferences(patch)) {
         return reply.code(400).send({ ok: false, reason: "invalid_desk_preferences" });
+      }
+      const defaultVoice = patch.roles?.other?.voice;
+      if (defaultVoice && defaultVoice !== "macos") {
+        void ttsService?.ensureWakeCache(defaultVoice).catch(() => {});
       }
       voiceEngine.syncMetadata(true);
       return reply.code(200).send({ ok: true });
@@ -965,6 +1063,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       });
     });
 
+    let privateVoiceReport: "listening" | "thinking" | undefined;
     routes.post<{ Body: unknown }>("/api/v1/voice/state", {
       onRequest: async (request, reply) => {
         const denied = voiceWriteAccess(request);
@@ -973,6 +1072,16 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     }, (request, reply) => {
       const update = parseVoiceStateUpdate(request.body);
       if (!update) return reply.code(400).send({ error: "invalid_voice_state" });
+      // Older clients send the final revision again as a thinking update.
+      const continuesPrivateCapture = privateVoiceReport !== undefined
+        && !(privateVoiceReport === "thinking" && update.state === "listening");
+      const privateCapture = continuesPrivateCapture || update.reason === "memo_listening"
+        || update.reason === "memo_submitting"
+        || (update.state === "listening" && update.reason === "memo_mode_required")
+        || (typeof update.liveTranscript === "string" && isMemoCommand(update.liveTranscript));
+      privateVoiceReport = privateCapture && (update.state === "listening" || update.state === "thinking")
+        ? update.state : undefined;
+      if (privateCapture) update.liveTranscript = null;
       voiceEngine.updateState(update);
       if (update.state === "listening") {
         ttsService?.prewarm();
@@ -1182,6 +1291,52 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       return reply.code(200).send({ ok: true, ttsVoice: saved, voice });
     });
 
+    routes.get(memoPath, (request, reply) => {
+      const denied = writeAccess(request, true);
+      if (denied) return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+      return { ok: true, ...memos.list() };
+    });
+
+    routes.post<{ Body: unknown }>(memoPath, { onRequest: guardMemoWrite }, (request, reply) => {
+      if (request.body !== undefined && (!request.body || typeof request.body !== "object"
+        || Array.isArray(request.body) || Object.keys(request.body).length !== 0)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_memo" });
+      }
+      cleanMemos();
+      const result = memos.create();
+      if ("reason" in result) return reply.code(result.reason === "memo_limit" ? 409 : 503).send({ ok: false, ...result });
+      return reply.code(201).send({ ok: true, draft: result });
+    });
+
+    routes.post<{ Body: unknown }>(voiceMemoPath, {
+      onRequest: guardMemoIngest,
+      bodyLimit: memoRequestLimit,
+    }, (request, reply) => {
+      const body = request.body;
+      const input = body && typeof body === "object" && Object.keys(body).length === 1 && "body" in body
+        ? parseMemoInput({ title: "语音备忘", body: body.body }) : undefined;
+      if (!input) return reply.code(400).send({ ok: false, reason: "invalid_memo" });
+      cleanMemos();
+      const result = memos.create(input);
+      if ("reason" in result) return reply.code(result.reason === "memo_limit" ? 409 : 503).send({ ok: false, ...result });
+      return reply.code(201).send({ ok: true });
+    });
+
+    routes.post<{ Body: unknown; Params: { id: string } }>(`${memoPath}/:id/save`, {
+      onRequest: guardMemoWrite,
+      bodyLimit: memoRequestLimit,
+    }, (request, reply) => {
+      const input = parseMemoInput(request.body);
+      if (!input) return reply.code(400).send({ ok: false, reason: "invalid_memo" });
+      const result = memos.save(request.params.id, input);
+      if ("reason" in result) {
+        const code = result.reason === "memo_not_found" ? 404 : result.reason === "memo_conflict" ? 409 : 503;
+        return reply.code(code).send({ ok: false, ...result });
+      }
+      cleanMemos();
+      return { ok: true, ...result };
+    });
+
     routes.post<{ Body: unknown }>(voiceTurnPath, {
       onRequest: async (request, reply) => {
         const denied = voiceWriteAccess(request);
@@ -1214,6 +1369,11 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         : undefined;
       if (!text || !text.trim() || text.length > 1_000 || !triggerSource) {
         return rejectedVoiceTurn(reply, 400, "invalid_voice_turn", "语音请求格式无效。");
+      }
+
+      const privateNativeTurn = privateVoiceReport !== undefined && hasVoiceBridgeToken(request);
+      if (privateNativeTurn || isMemoCommand(text)) {
+        return rejectedVoiceTurn(reply, 400, "memo_mode_required", "请通过语音菜单的「口述备忘」录入。");
       }
 
       voiceTurnCount++;
@@ -1283,6 +1443,33 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       if (invalid) return reply.code(400).send(result);
       if (auditFailed) return reply.code(503).send({ ...result, reason: "audit_unavailable" });
       return reply.code(homeActionStatus(result)).send(result);
+    });
+
+    routes.get("/api/v1/notify/uncertain", (request, reply) => {
+      const denied = writeAccess(request, true);
+      reply.header("Cache-Control", "no-store");
+      if (denied) return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+      try {
+        return { ok: true, ...store.listUncertainNotifications() };
+      } catch {
+        return reply.code(503).send({ ok: false, reason: "storage_unavailable" });
+      }
+    });
+
+    routes.post<{ Body: { eventKey?: unknown } }>("/api/v1/notify/uncertain/review", {
+      onRequest: guardNotificationReview,
+    }, (request, reply) => {
+      const eventKey = request.body?.eventKey;
+      if (typeof eventKey !== "string" || !isDigest(eventKey)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_event_key" });
+      }
+      try {
+        const reviewedAt = store.reviewUncertainNotification(eventKey);
+        if (!reviewedAt) return reply.code(404).send({ ok: false, reason: "notification_not_found" });
+        return { ok: true, reviewedAt };
+      } catch {
+        return reply.code(503).send({ ok: false, reason: "storage_unavailable" });
+      }
     });
 
     routes.post<{ Body: { confirmed?: boolean } }>("/api/v1/notify/test", {

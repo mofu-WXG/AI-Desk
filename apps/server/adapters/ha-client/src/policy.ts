@@ -115,6 +115,7 @@ export function evaluateHomeActionPolicy(
       if (!isPercent(request.brightnessPercent)) return reject("brightness_out_of_range");
       return capabilities.supportsBrightness === false ? reject("capability_unsupported") : allow;
     case "climate":
+      if (request.action === "turn_on" || request.action === "turn_off") return allow;
       if (request.action === "set_hvac_mode") {
         return isHomeHvacMode(request.hvacMode) && capabilities.supportedHvacModes?.includes(request.hvacMode)
           ? allow : reject("hvac_mode_unsupported");

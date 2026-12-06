@@ -60,6 +60,8 @@ export async function mockHa(t, directory, { entries, states, handle, unit = "°
         if (body.brightness_pct !== undefined) observed.attributes.brightness = Math.round(body.brightness_pct * 2.55);
         break;
       case "/api/services/light/turn_off": observed.state = "off"; break;
+      case "/api/services/climate/turn_on": observed.state = "auto"; break;
+      case "/api/services/climate/turn_off": observed.state = "off"; break;
       case "/api/services/climate/set_hvac_mode": observed.state = body.hvac_mode; break;
       case "/api/services/climate/set_temperature": observed.attributes.temperature = body.temperature; break;
       case "/api/services/cover/open_cover":

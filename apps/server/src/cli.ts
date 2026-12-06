@@ -1,7 +1,10 @@
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { readMacAdminToken } from "./admin-keychain.js";
+import { readFeishuQueryPolicy } from "./feishu-query/policy.js";
+import { parseHomeSceneConfig } from "./home-scenes.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startServer } from "./server.js";
@@ -11,19 +14,40 @@ import { defaultTtsCacheDir, EdgeTtsService } from "./voice-tts.js";
 
 const defaultUiDist = fileURLToPath(new URL("../../ui/dist", import.meta.url));
 
+function readSceneConfig() {
+  const configPath = process.env.AI_DESK_HOME_SCENES?.trim();
+  if (!configPath) return;
+  try {
+    const config = parseHomeSceneConfig(JSON.parse(readFileSync(configPath, "utf8")));
+    if (config) return config;
+  } catch {
+    // Report a fixed error without exposing paths or file contents.
+  }
+  process.stderr.write("家居场景配置无法载入，工作与睡眠场景暂不可用。\n");
+}
+
 try {
   const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
   if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
     throw new RangeError("invalid_port");
   }
   const ttsCacheDir = process.env.AI_DESK_TTS_CACHE?.trim() || defaultTtsCacheDir;
+  const { AI_DESK_MEMO_VAULT, AI_DESK_MEMO_DIR, AI_DESK_MEMO_STAGING } = process.env;
+  const feishuQueryPolicy = readFeishuQueryPolicy(process.env);
+  if (process.env.AI_DESK_FEISHU_QUERY_ENABLED === "1" && !feishuQueryPolicy) {
+    process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
+  }
   const app = await startServer({
+    memoDirectories: AI_DESK_MEMO_VAULT && AI_DESK_MEMO_DIR && AI_DESK_MEMO_STAGING
+      ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
+      : undefined,
     port,
     storePath: process.env.AI_DESK_STORE,
     watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
     metricsProvider: createMacHostMetricsProvider(),
     modelUsageProvider: createT3ModelUsageProvider(),
     homeProvider: createHomeAssistantProvider(),
+    homeSceneConfig: readSceneConfig(),
     sourceAppProvider: createT3CodeAppProvider(),
     voiceEnabled: true,
     voiceBridgeTokenPath: process.env.AI_DESK_VOICE_BRIDGE_TOKEN?.trim() || defaultVoiceBridgeTokenPath,
@@ -31,6 +55,10 @@ try {
     ttsCacheDir,
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
     adminToken: process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken(),
+    feishuQuery: feishuQueryPolicy && {
+      policy: feishuQueryPolicy,
+      report: (failure) => { process.stderr.write(`飞书任务查询异常（${failure}）\n`); },
+    },
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();

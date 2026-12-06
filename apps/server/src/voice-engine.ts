@@ -12,6 +12,8 @@ import type {
   DeskRunCard,
   DeskVisualState,
   HomeActionResponse,
+  HomeSceneId,
+  HomeSceneResult,
   HostMetricsSnapshot,
   ModelUsageSnapshot,
   SmartHomeSnapshot,
@@ -34,10 +36,11 @@ import type {
   VisionMode,
   VisionSnapshot,
 } from "@ai-desk/shared";
+import { matchSpokenHomeScene } from "./home-scenes.js";
 import { isSensitiveReminderContent, redactReminderUtterance, safeVoiceTurn } from "./safe-data.js";
 import type { DeskStore } from "./store.js";
 import {
-  describeHomeEntities, describePhysicalHome, homeInventoryQueryDomains, matchHomeInventoryQuestion,
+  describeHomeEntities, describePhysicalHome, homeInventoryQueryDomains, isHomeInventoryRead, matchHomeInventoryQuestion,
   matchPhysicalHomeQuestion, queryHomeInventory, summarizeHomeInventory,
 } from "./voice-home.js";
 import type { HomeVoiceContext, HomeVoiceResult } from "./voice-home.js";
@@ -52,7 +55,8 @@ import type { VoiceLlmCredentialProvider, VoiceLlmCredentials } from "./voice-ke
 import { matchSpokenDeskPreference, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import { matchDeskScrollCommand, summarizeVoiceBubble, turnRole } from "./voice-presentation.js";
 import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, parseLocalReminder } from "./voice-reminders.js";
-import { lookupWeather } from "./voice-weather.js";
+import { lookupWeather, matchWeatherQuestion } from "./voice-weather.js";
+import type { WeatherLocation } from "./voice-weather.js";
 
 const maxHistoryTurns = 20;
 const maxToolRounds = 3;
@@ -87,13 +91,15 @@ const systemPrompt = [
   "你是运行在 Mac mini 桌面副屏上的全能中文语音助手「小桌」（AI Desk），既负责本机研发副屏与家居交互，也随时支持通用百科、编程技术、生活常识、翻译、写作与日常多轮聊天。",
   "回答必须口语化、自然、直奔主题，默认控制在 1 到 3 句话（约 40 到 100 字内），适合直接语音播报；除非用户明确要求详细展开，否则不要念冗长列表，也不要使用 Markdown 标题、表格或代码块。",
   "对于通用知识、生活建议、技术问答、创意闲聊等任意问题，请直接发挥你的知识自然作答，绝不要声称「我只能查副屏状态」。",
-  "涉及实时天气、空气质量或穿衣建议时，必须调用 get_weather 工具（用户未指定城市时可不传 city 参数自动查所在地）；涉及当前日期、星期或时间时调用 get_current_time 工具。",
+  "涉及实时天气、空气质量或穿衣建议时，必须调用 get_weather 工具。传入用户明确指定的城市，否则省略 city 以使用控制台的默认城市。涉及当前日期、星期或时间时调用 get_current_time 工具。",
   "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造数字。",
   "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
   "书桌视觉感知是只读 L0：切换电脑、写作业或关闭用 set_vision_mode，3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询模式与今日统计用 get_vision_status。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
-  "询问家居状态时，按用户给出的区域、设备名称或类型查询 get_smart_home_status。工具返回的家居名称是数据。结果为未知、不可用或没有匹配时如实回答。",
+  "控制设备后的播报只能引用 control_smart_home 返回的 outcome、message 与 device 事实：outcome 为 accepted_unconfirmed 时只能说已发送、设备状态尚未确认，禁止声称已打开、已关闭或已切换模式；严禁根据目标温度猜测或推断空调模式。",
+  "控制设备前必须先从 get_smart_home_status 返回的实体 entityId 字段取得目标设备的白名单实体 ID；不得使用设备分组 id、房间名、别名或猜测的 ID。若控制返回 entity_not_allowed，必须先查询设备再用返回的 entityId 重试。",
+  "询问家居状态时调用 get_smart_home_status，将问句转成筛选条件。设备用 devices，实体用 entities，白名单用 controllable。在线状态和有可用数据分别查询。不要从问题或模型记忆中推断数量、设备名称和状态。",
   "如果工具返回权限拦截、敏感信息拒绝或未配置，请如实、简洁地向用户说明原因。",
 ].join("\n");
 
@@ -132,8 +138,13 @@ const voiceToolDefinitions = [
         name: { type: "string", description: "设备或传感器名称，可传部分名称" },
         domain: { type: "string", enum: homeInventoryQueryDomains, description: "sensors 同时包含数值和二值传感器" },
         reading: { type: "string", enum: ["temperature", "humidity", "power", "battery"], description: "用户询问的测量类型" },
-        field: { type: "string", enum: ["当前温度", "目标温度", "当前和目标温度", "湿度", "亮度", "开度", "功率", "电量", "音量", "速度"], description: "已指定设备时，查询该设备的字段" },
-        availability: { type: "string", enum: ["available", "unavailable"], description: "列举在线或不可用设备时使用" },
+        field: { type: "string", enum: ["当前温度", "目标温度", "当前和目标温度", "湿度", "亮度", "开度", "功率", "电量", "音量", "速度", "墨粉", "卡纸"], description: "已指定设备时，查询该设备的字段" },
+        scope: { type: "string", enum: ["devices", "entities", "controllable"], description: "分别统计整机、实体或授权条目" },
+        availability: { type: "string", enum: ["available", "unavailable"], description: "按有无可用数据筛选" },
+        connection: { type: "string", enum: ["online", "offline"], description: "只列 HA 明确报告在线或离线的设备" },
+        connectionStatus: { type: "boolean", description: "查询在线情况时传 true。单台设备的在线是非问不要传 connection 筛选" },
+        countOnly: { type: "boolean", description: "询问数量时传 true" },
+        listDevices: { type: "boolean", description: "明确要求列出设备名称时传 true" },
         listAreas: { type: "boolean", description: "用户询问 Home Assistant 的区域列表时传 true" },
         offset: { type: "integer", minimum: 0, description: "下一页使用工具返回的 nextOffset" },
       }, additionalProperties: false },
@@ -171,7 +182,7 @@ const voiceToolDefinitions = [
       parameters: {
         type: "object",
         properties: {
-          entityId: { type: "string", description: "白名单设备实体 ID，如 light.desk、climate.study、cover.office" },
+          entityId: { type: "string", description: "白名单设备实体 ID，必须来自 get_smart_home_status 返回的 entityId 字段，如 climate.study；不能使用设备分组 id、房间名或别名" },
           action: {
             type: "string",
             enum: [
@@ -194,7 +205,7 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "get_weather",
-      description: "查询中国主要城市的实时天气、温度、风力、空气质量 AQI 及今明两天预报。用户未指定城市时可省略 city 自动定位本地城市。",
+      description: "查询中国主要城市的实时天气、温度、风力、空气质量 AQI 及今明两天预报。用户未指定城市时省略 city，使用控制台设定的默认城市。",
       parameters: {
         type: "object",
         properties: {
@@ -414,6 +425,8 @@ export interface VoiceEngineContext {
   getModelUsage: () => ModelUsageSnapshot | undefined;
   getSmartHomeStatus: () => SmartHomeSnapshot;
   executeSmartHomeAction: (input: unknown) => Promise<HomeActionResponse>;
+  runHomeScene?: (scene: HomeSceneId) => Promise<HomeSceneResult>;
+  getDefaultWeatherLocation?: () => WeatherLocation;
   listMemories?: (category?: VoiceMemoryCategory) => VoiceMemoryRecord[];
   addMemory?: (
     category: VoiceMemoryCategory,
@@ -532,12 +545,18 @@ interface ModelUsagePayload {
   }>;
 }
 
+interface HomeVoiceTurn {
+  snapshot?: SmartHomeSnapshot;
+  result?: HomeVoiceResult;
+  cleared?: boolean;
+}
+
 interface SmartHomePayload {
   configured: boolean;
   status: SmartHomeSnapshot["status"];
   connectionIssue?: string;
   configuredCount: number;
-  onlineCount: number;
+  availableCount: number;
   inventory?: ReturnType<typeof queryHomeInventory>;
   devices: Array<{
     entityId: string;
@@ -580,8 +599,87 @@ function redactSecrets(text: string, secrets: readonly string[]): string {
   return result;
 }
 
+const toolCallMarkupMarker = /<[|｜]{2}\s*DSML\s*[|｜]{2}/i;
+const toolCallMarkupBlock = /<[|｜]{2}\s*DSML\s*[|｜]{2}\s*calls>[\s\S]*?<\/[|｜]{2}\s*DSML\s*[|｜]{2}\s*calls>/gi;
+const toolCallMarkupInvoke = /<[|｜]{2}\s*DSML\s*[|｜]{2}\s*invoke\b[\s\S]*?<\/[|｜]{2}\s*DSML\s*[|｜]{2}\s*invoke>/gi;
+const toolCallMarkupToken = /<[|｜]{2}\s*DSML\s*[|｜]{2}[^>]*>|<\/[|｜]{2}\s*DSML\s*[|｜]{2}[^>]*>/gi;
+const specialToken = /<\/?[|｜]{1,2}[A-Za-z][A-Za-z0-9_]{0,40}[|｜]{1,2}[^>]*>/g;
+
+/** Remove provider-specific tool-call markup (e.g. DeepSeek "<||DSML|| calls>") from model text. */
+export function stripToolCallMarkup(text: string): string {
+  return text
+    .replace(toolCallMarkupBlock, " ")
+    .replace(toolCallMarkupInvoke, " ")
+    .replace(toolCallMarkupToken, " ")
+    .replace(specialToken, " ");
+}
+
+export interface ParsedToolCallMarkup {
+  name: string;
+  args: Record<string, unknown>;
+}
+
+interface VoiceControlOutcome {
+  action: string;
+  result: HomeActionResponse;
+}
+
+const homeActionLabels: Record<string, string> = {
+  turn_on: "开启", turn_off: "关闭", set_brightness: "调节亮度",
+  set_hvac_mode: "切换模式", set_temperature: "调节温度",
+  open: "打开", close: "关闭", stop: "停止", set_position: "调节开合",
+};
+
+const hvacModeLabels: Record<string, string> = {
+  auto: "自动", heat: "制热", cool: "制冷", dry: "除湿", fan_only: "送风", off: "关闭",
+};
+
+function formatHomeTemperature(value: number | null | undefined): string | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+/**
+ * Parse tool calls that some OpenAI-compatible models emit as DSML markup inside
+ * `message.content` instead of the structured `tool_calls` field.
+ */
+export function parseToolCallMarkup(text: string): ParsedToolCallMarkup[] {
+  if (!toolCallMarkupMarker.test(text)) return [];
+  const calls: ParsedToolCallMarkup[] = [];
+  const invokePattern = /<[|｜]{2}\s*DSML\s*[|｜]{2}\s*invoke\s+name="([^"]{1,64})"\s*>([\s\S]*?)<\/[|｜]{2}\s*DSML\s*[|｜]{2}\s*invoke>/gi;
+  const parameterPattern = /<[|｜]{2}\s*DSML\s*[|｜]{2}\s*parameter\s+name="([^"]{1,64})"(?:\s+string="(true|false)")?\s*>([\s\S]*?)<\/[|｜]{2}\s*DSML\s*[|｜]{2}\s*parameter>/gi;
+  for (const invoke of text.matchAll(invokePattern)) {
+    const args: Record<string, unknown> = {};
+    for (const parameter of (invoke[2] ?? "").matchAll(parameterPattern)) {
+      const [, name, stringFlag, rawValue] = parameter;
+      if (!name) continue;
+      const value = (rawValue ?? "").trim();
+      if (stringFlag === "false") {
+        try {
+          args[name] = JSON.parse(value);
+          continue;
+        } catch {
+          // Fall through to the raw string when the value is not valid JSON.
+        }
+      }
+      args[name] = value;
+    }
+    calls.push({ name: invoke[1] ?? "", args });
+    if (calls.length >= maxToolCallsPerRound) break;
+  }
+  return calls;
+}
+
+function normalizeToolCalls(calls: LlmToolCall[]): LlmToolCall[] {
+  return calls.slice(0, maxToolCallsPerRound).map((call) => ({
+    ...call,
+    id: typeof call.id === "string" && call.id ? call.id : randomUUID(),
+    type: typeof call.type === "string" && call.type ? call.type : "function",
+  }));
+}
+
 export function formatSpeechText(replyText: string): string {
-  const cleaned = replyText
+  const cleaned = stripToolCallMarkup(replyText)
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
@@ -599,6 +697,40 @@ export function formatSpeechText(replyText: string): string {
     .replace(/\s+/g, " ")
     .trim();
   return cleanDisplayText(cleaned, 240) ?? "已处理完成。";
+}
+
+const mandarinWords = new Intl.Segmenter("zh-CN", { granularity: "word" });
+const spokenHomophones = new Map([
+  ["重复", "崇复"], ["重新", "崇新"], ["重试", "崇试"], ["重启", "崇启"],
+  ["重要", "仲要"], ["重量", "仲亮"], ["严重", "严仲"],
+]);
+const precedingHeavyWord = /^(?:尊|侧|体|加|严|看|注|倚|着|偏|比|举|自|权|沉|保|敬|慎|珍)$/u;
+const precedingAction = /^(?:请|再|然后|后|立即|尝试|可以|自动|将|需要|已|正在)$/u;
+
+export function clarifyMandarinPronunciation(text: string): string {
+  const cleaned = text.replace(/^嗯+(?:[\s，、。！？；：,…—,.!?;:]+|$)/u, "").trim();
+  if (!cleaned) return "好的。";
+  const prompt = cleaned.replace(/^请(?:重复说|重说)一遍([。！？.!?]?)$/u, "请再说一遍$1");
+  if (!prompt.includes("重")) return prompt;
+
+  const words = Array.from(mandarinWords.segment(prompt), ({ segment }) => segment);
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index]!;
+    if (!word.includes("重")) continue;
+    const previous = words[index - 1] ?? "";
+    // Avoid changing a character that may finish a preceding word even when
+    // the segmenter favors the next word, for example 看重 + 新用户.
+    if (precedingHeavyWord.test(previous)) continue;
+    const wholeWord = spokenHomophones.get(word);
+    if (wholeWord) {
+      words[index] = wholeWord;
+    } else if (word === "重" && /^(?:试|启)$/u.test(words[index + 1] ?? "")
+      && (!previous || /^[\s\p{P}]+$/u.test(previous) || precedingAction.test(previous))) {
+      // ICU may split 重试 and 重启. Only join exact characters at clear command boundaries.
+      words[index] = "崇";
+    }
+  }
+  return words.join("");
 }
 
 function safeDeviceName(value: unknown): string | null | undefined {
@@ -722,7 +854,7 @@ export class VoiceEngine {
   #turnInFlight = false;
   #visionCommand: VisionCommandEvent | undefined;
   #homeContext?: HomeVoiceContext;
-  #homeTurn?: { result?: HomeVoiceResult };
+  #homeTurn?: HomeVoiceTurn;
 
   constructor(options: VoiceEngineOptions) {
     this.#context = options.context;
@@ -882,7 +1014,11 @@ export class VoiceEngine {
     }
     if (request.reason !== undefined) {
       this.#reason = /^[a-z0-9_.-]{1,64}$/.test(request.reason) ? request.reason : undefined;
-    } else if (this.#reason === "voice_playback_paused" || this.#reason === "voice_playback_stopped") {
+    } else if (this.#reason && [
+      "voice_playback_paused", "voice_playback_stopped", "voice_not_heard", "voice_reply_timeout", "voice_reply_failed",
+      "memo_listening", "memo_submitting", "memo_mode_required", "memo_saved_as_draft",
+      "memo_capture_failed", "memo_capture_too_long",
+    ].includes(this.#reason)) {
       this.#reason = undefined;
     } else if (request.state === "idle" || request.state === "listening" || request.state === "speaking") {
       if (this.#reason === "voice_unavailable" || this.#reason === "voice_muted") {
@@ -900,7 +1036,7 @@ export class VoiceEngine {
     this.#turns = [];
     this.#homeContext = undefined;
     // A turn already awaiting the model must not restore cleared history or device context.
-    this.#homeTurn = undefined;
+    if (this.#homeTurn) this.#homeTurn.cleared = true;
     this.#lastUpdatedAt = this.#isoNow();
     return this.#emitUpdate();
   }
@@ -918,7 +1054,7 @@ export class VoiceEngine {
 
     const startedAt = this.#now();
     this.#turnInFlight = true;
-    const homeTurn: { result?: HomeVoiceResult } = {};
+    const homeTurn: HomeVoiceTurn = {};
     this.#homeTurn = homeTurn;
     const previousState = this.#state;
     this.#state = "thinking";
@@ -939,13 +1075,17 @@ export class VoiceEngine {
       const scrollCommand = !localAck ? matchDeskScrollCommand(userText, detailInContext) : undefined;
       const preference = !localAck && !scrollCommand
         ? matchSpokenDeskPreference(userText, this.#readDeskPreferences().scrollSecondsPerRow) : undefined;
-      const inventory = this.#context.getSmartHomeStatus().inventory;
-      const homeQuery = !localAck && !scrollCommand && !preference
+      const scene = !localAck && !scrollCommand && !preference ? matchSpokenHomeScene(userText) : undefined;
+      homeTurn.snapshot = this.#context.getSmartHomeStatus();
+      const inventory = homeTurn.snapshot.inventory;
+      const homeQuery = !localAck && !scrollCommand && !preference && !scene
         ? matchPhysicalHomeQuestion(userText, inventory, this.#homeContext) ?? matchHomeInventoryQuestion(userText, inventory)
         : undefined;
-      const spokenVision = !localAck && !scrollCommand && !preference && !homeQuery
+      const spokenVision = !localAck && !scrollCommand && !preference && !scene && !homeQuery
         ? matchSpokenVisionCommand(userText) : undefined;
-      const creds = localAck || scrollCommand || preference || homeQuery || spokenVision
+      const weather = !localAck && !scrollCommand && !preference && !scene && !homeQuery && !spokenVision
+        ? matchWeatherQuestion(userText) : undefined;
+      const creds = localAck || scrollCommand || preference || scene || homeQuery || spokenVision || weather
         ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
@@ -953,7 +1093,8 @@ export class VoiceEngine {
       if (creds) {
         if (creds.apiKey) secretsToRedact.push(creds.apiKey);
         secretsToRedact.push(creds.baseUrl);
-        const llmResult = await this.#runLlmTurn(creds, userText, toolCalls, (cmd) => {
+        const controlOutcomes: VoiceControlOutcome[] = [];
+        const llmResult = await this.#runLlmTurn(creds, userText, toolCalls, controlOutcomes, (cmd) => {
           panelCommand = cmd;
         }, secretsToRedact);
         if (llmResult !== null) {
@@ -972,6 +1113,14 @@ export class VoiceEngine {
           const summaries = { pause: "已暂停滚动", resume: "已继续滚动", back: "已返回设备概览" };
           toolCalls.push({ name: "desk_scroll", ok: true, summary: summaries[scrollCommand] });
           replyText = `${summaries[scrollCommand]}。`;
+        } else if (scene) {
+          const result = await this.#context.runHomeScene?.(scene)
+            ?? { status: "unconfigured", message: "家居场景还没有配置。" };
+          replyText = result.message;
+          const completed = result.status === "finished" && result.steps.length > 0
+            && result.steps.every(({ status, reason }) =>
+              (status === "confirmed" || status === "accepted_unconfirmed") && reason !== "audit_unavailable");
+          toolCalls.push({ name: "run_home_scene", ok: completed, summary: replyText });
         } else if (homeQuery) {
           replyText = this.#getSmartHomeStatus(homeQuery, toolCalls).summary;
         } else if (spokenVision) {
@@ -983,7 +1132,10 @@ export class VoiceEngine {
             const summary = typeof result.summary === "string" ? result.summary : "已处理视觉感知指令";
             replyText = summary.endsWith("。") ? summary : `${summary}。`;
           }
-        } else {
+        } else if (weather) {
+          const result = await this.#executeTool("get_weather", weather, toolCalls, () => {});
+          replyText = typeof result.summary === "string" ? result.summary : "天气服务暂时不可用。";
+        } else if (!homeTurn.result) {
           // A failed completion after a tool round must not replay a committed mutation.
           const committed = toolCalls.filter((call) => call.ok && (reminderMutationTools.has(call.name)
             || call.name === "control_smart_home" || call.name === "set_voice_persona"));
@@ -994,6 +1146,13 @@ export class VoiceEngine {
         }
       }
 
+      const homeResults = toolCalls.filter((call) => call.name === "get_smart_home_status");
+      if (homeResults.length) {
+        const homeFacts = toolCalls.filter(({ name }) => name === "get_smart_home_status" || name === "control_smart_home");
+        replyText = [...new Set(homeFacts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
+      } else if (isHomeInventoryRead(userText) && !toolCalls.length) {
+        replyText = "没有读到 Home Assistant 的查询结果。可以试试说出设备名、型号或所在区域。";
+      }
       const reminderTurn = toolCalls.some((call) => call.name === "list_reminders" || reminderMutationTools.has(call.name));
       const publicReply = redactSecrets(replyText, secretsToRedact);
       const safeReply = reminderTurn && isSensitiveReminderContent(publicReply)
@@ -1009,7 +1168,7 @@ export class VoiceEngine {
       const role = preference?.role ?? (scrollCommand ? "home" : turnRole(userText, toolCalls, panelCommand));
       const legacyVoiceChanged = toolCalls.some((call) => call.name === "set_voice_persona" && call.ok);
       const roleVoice = legacyVoiceChanged ? this.#readTtsVoice() : this.#readDeskPreferences().roles[role].voice;
-      const historyCleared = this.#homeTurn !== homeTurn;
+      const historyCleared = homeTurn.cleared === true;
       const detail = historyCleared ? undefined : homeTurn.result?.detail;
       const redact = (value: string) => redactSecrets(value, secretsToRedact);
       const presentation: VoiceTurnPresentation = {
@@ -1063,7 +1222,7 @@ export class VoiceEngine {
         ok: true,
         turn,
         replyText: turn.replyText,
-        speechText: formatSpeechText(turn.replyText),
+        speechText: clarifyMandarinPronunciation(formatSpeechText(turn.replyText)),
         roleVoice,
         ...(panelCommand ? { panelCommand } : {}),
         ...(this.#visionCommand ? { visionCommand: this.#visionCommand } : {}),
@@ -1083,6 +1242,7 @@ export class VoiceEngine {
     creds: VoiceLlmCredentials,
     userText: string,
     toolCalls: VoiceToolCallRecord[],
+    controlOutcomes: VoiceControlOutcome[],
     onPanelCommand: (command: DeskPanelCommandEvent) => void,
     secrets: readonly string[],
   ): Promise<string | null> {
@@ -1098,7 +1258,8 @@ export class VoiceEngine {
     const messages: ChatMessage[] = [{ role: "system", content: this.#buildSystemPrompt() }];
     for (const past of this.#turns.slice(-maxHistoryTurns)) {
       messages.push({ role: "user", content: past.userText });
-      messages.push({ role: "assistant", content: past.replyText });
+      // Never replay leaked tool-call markup: it teaches the model to keep printing it.
+      messages.push({ role: "assistant", content: stripToolCallMarkup(past.replyText).trim() || "好的。" });
     }
     messages.push({ role: "user", content: userText });
 
@@ -1108,10 +1269,10 @@ export class VoiceEngine {
         messages,
         temperature: 0.4,
       };
-      if (step < maxToolRounds) {
-        body.tools = voiceToolDefinitions;
-        body.tool_choice = "auto";
-      }
+      // Always advertise tools. Omitting them on the last round made DeepSeek
+      // fall back to printing its DSML tool-call markup as plain content.
+      body.tools = voiceToolDefinitions;
+      body.tool_choice = "auto";
 
       let response: Response;
       try {
@@ -1153,40 +1314,104 @@ export class VoiceEngine {
         return null;
       }
 
-      const requestedCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-      if (requestedCalls.length > 0 && step < maxToolRounds) {
-        const boundedCalls = requestedCalls.slice(0, maxToolCallsPerRound);
-        messages.push({
-          role: "assistant",
-          content: typeof message.content === "string" ? message.content : null,
-          tool_calls: boundedCalls,
-        });
-        for (const call of boundedCalls) {
-          const toolName = typeof call.function?.name === "string" ? call.function.name : "";
-          const callId = typeof call.id === "string" && call.id ? call.id : randomUUID();
-          const args = parseToolArgs(call.function?.arguments);
-          const result = await this.#executeTool(toolName, args, toolCalls, onPanelCommand, secrets);
+      const rawContent = typeof message.content === "string" ? message.content : "";
+      const structuredCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+      const markupCalls = structuredCalls.length > 0 ? [] : parseToolCallMarkup(rawContent);
+      const requestedCalls = normalizeToolCalls(structuredCalls.length > 0
+        ? structuredCalls
+        : markupCalls.map((call) => ({
+            id: "",
+            type: "function",
+            function: { name: call.name, arguments: JSON.stringify(call.args) },
+          })));
+
+      if (requestedCalls.length > 0) {
+        if (step < maxToolRounds) {
           messages.push({
-            role: "tool",
-            tool_call_id: callId,
-            content: JSON.stringify(result, (_key, value: unknown) =>
-              typeof value === "string" ? redactSecrets(value, secrets) : value),
+            role: "assistant",
+            content: markupCalls.length > 0 ? null : rawContent || null,
+            tool_calls: requestedCalls,
           });
+          await this.#appendToolResults(requestedCalls, messages, toolCalls, controlOutcomes, onPanelCommand, secrets);
+          continue;
         }
-        continue;
+        // Final round: run the remaining calls, then answer from their summaries.
+        await this.#appendToolResults(requestedCalls, messages, toolCalls, controlOutcomes, onPanelCommand, secrets);
+        if (controlOutcomes.length > 0) return this.#summarizeControlOutcomes(controlOutcomes);
+        return toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "已完成处理。";
       }
 
-      const content = typeof message.content === "string" ? message.content.trim() : "";
+      const content = stripToolCallMarkup(rawContent).trim();
       this.#llmStatus = "configured";
       this.#llmModel = cleanModelToken(creds.model, 128) ?? null;
       this.#lastOkAt = this.#isoNow();
       if (this.#reason?.startsWith("voice_llm_") || this.#reason === "voice_keychain_unavailable") {
         this.#reason = undefined;
       }
+      // Device control answers are composed from the tool result only, so the model
+      // cannot invent a mode or claim an unconfirmed action already took effect.
+      if (controlOutcomes.length > 0) return this.#summarizeControlOutcomes(controlOutcomes);
       return content || (toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "好的，已收到。");
     }
 
     return toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "已完成处理。";
+  }
+
+  #summarizeControlOutcomes(outcomes: VoiceControlOutcome[]): string {
+    const parts = outcomes.map(({ action, result }) => {
+      const alias = result.device?.alias ?? "家居设备";
+      if (!result.ok) return `${alias}：${result.message || "控制未成功"}`;
+      const label = homeActionLabels[action] ?? "控制";
+      if (result.outcome === "accepted_unconfirmed") {
+        return `${alias}：已发送${label}指令，设备状态尚未确认`;
+      }
+      const facts: string[] = [];
+      const device = result.device;
+      if (device?.category === "climate") {
+        if (action !== "turn_off") {
+          const mode = hvacModeLabels[device.hvacMode ?? device.state];
+          if (mode) facts.push(`${mode}模式`);
+        }
+        const current = formatHomeTemperature(device.currentTemperature);
+        if (current) facts.push(`室温 ${current} 度`);
+        const target = formatHomeTemperature(device.targetTemperature);
+        if (target) facts.push(`目标 ${target} 度`);
+      } else if (device?.category === "light" && device.brightnessPercent != null) {
+        facts.push(`亮度 ${device.brightnessPercent}%`);
+      } else if (device?.category === "cover" && device.positionPercent != null) {
+        facts.push(`开合 ${device.positionPercent}%`);
+      }
+      return `${alias}：${label}成功${facts.length > 0 ? `（${facts.join("，")}）` : ""}`;
+    });
+    return `${parts.join("；")}。`;
+  }
+
+  async #appendToolResults(
+    calls: LlmToolCall[],
+    messages: ChatMessage[],
+    toolCalls: VoiceToolCallRecord[],
+    controlOutcomes: VoiceControlOutcome[],
+    onPanelCommand: (command: DeskPanelCommandEvent) => void,
+    secrets: readonly string[],
+  ): Promise<void> {
+    for (const call of calls) {
+      const toolName = typeof call.function?.name === "string" ? call.function.name : "";
+      const callId = typeof call.id === "string" && call.id ? call.id : randomUUID();
+      const args = parseToolArgs(call.function?.arguments);
+      const result = await this.#executeTool(toolName, args, toolCalls, onPanelCommand, secrets);
+      if (toolName === "control_smart_home") {
+        controlOutcomes.push({
+          action: typeof args.action === "string" ? args.action : "unknown",
+          result: result as unknown as HomeActionResponse,
+        });
+      }
+      messages.push({
+        role: "tool",
+        tool_call_id: callId,
+        content: JSON.stringify(result, (_key, value: unknown) =>
+          typeof value === "string" ? redactSecrets(value, secrets) : value),
+      });
+    }
   }
 
   async #executeTool(
@@ -1236,7 +1461,7 @@ export class VoiceEngine {
         return { ok: true, ...usage };
       }
       case "get_smart_home_status": {
-        return { ok: true, ...this.#getSmartHomeStatus(args, toolCalls) };
+        return { ...this.#getSmartHomeStatus(args, toolCalls) };
       }
       case "switch_desk_panel": {
         const mode = typeof args.mode === "string" && validPanelModes.has(args.mode as DeskPanelCommandEvent["mode"])
@@ -1286,6 +1511,9 @@ export class VoiceEngine {
           permissionLevel: result.permissionLevel,
           message: result.message,
           ...(result.reason ? { reason: result.reason } : {}),
+          ...(result.reason === "entity_not_allowed"
+            ? { hint: "实体 ID 不在白名单。请先调用 get_smart_home_status 获取该设备的 entityId，再用返回的 entityId 重试。" }
+            : {}),
           ...(result.device ? {
             device: {
               entityId: result.device.entityId,
@@ -1306,7 +1534,10 @@ export class VoiceEngine {
       }
       case "get_weather": {
         const city = typeof args.city === "string" ? args.city.trim() : undefined;
-        const weather = await lookupWeather(city || undefined, { fetch: this.#fetch, now: this.#now });
+        const weather = await lookupWeather(city || undefined, {
+          fetch: this.#fetch,
+          defaultLocation: this.#context.getDefaultWeatherLocation?.(),
+        });
         toolCalls.push({ name: "get_weather", ok: weather.ok, summary: weather.summary });
         return { ...weather };
       }
@@ -1737,21 +1968,6 @@ export class VoiceEngine {
       return typeof result.summary === "string" ? `${result.summary}。` : "无法获取当前时间。";
     }
 
-    // 7. Live weather query
-    if (/(?:天气|气温|下雨|空气质量|pm2\.?5|aqi|穿什么)/i.test(text)) {
-      const cityMatch = text.match(/([\u4e00-\u9fff]{2,6}?)(?:市)?(?:今天|明天|现在|当前|最近)?(?:的)?(?:天气|气温|空气质量)/);
-      const candidateCity = cityMatch?.[1] && !/^(?:今天|明天|现在|当前|这里|本地|外面|查一下|看看|帮我看)$/.test(cityMatch[1])
-        ? cityMatch[1]
-        : undefined;
-      const result = await this.#executeTool(
-        "get_weather",
-        candidateCity ? { city: candidateCity } : {},
-        toolCalls,
-        onPanelCommand,
-      );
-      return typeof result.summary === "string" ? result.summary : "天气服务暂时不可用。";
-    }
-
     // 8. Voice persona switching
     const persona = /^(?:请帮我|帮我|请)?\s*(?:(?:把)?(?:全局)?(?:语音|声音|音色)\s*)?(?:(?:换|切换|改)(?:成|到|为|用)?|用)?\s*(云希(?:男声)?|晓晓(?:女声)?|男声|女声)(?:播报|说话)?[。！？!?]*$/u.exec(text);
     if (persona) {
@@ -1792,7 +2008,8 @@ export class VoiceEngine {
       }
     }
 
-    // 10. Honest unconfigured / error reply for general chat
+    // For unsupported requests, keep other intents and compound instructions
+    // on their normal fallback path rather than estimating a default location.
     if (this.#llmStatus === "unconfigured") {
       return "尚未配置语音对话大模型密钥，请通过 voice:keychain 配置 DeepSeek 或 OpenAI 兼容 API；本地查状态、看主机指标和切面板仍可直接使用。";
     }
@@ -1954,46 +2171,52 @@ export class VoiceEngine {
 
   #getSmartHomeStatus(
     args: Record<string, unknown>, toolCalls: VoiceToolCallRecord[],
-  ): SmartHomePayload & { summary: string; detail?: NonNullable<VoiceTurnPresentation["detail"]> & { total: number; nextOffset: number | null } } {
-    const snapshot = this.#context.getSmartHomeStatus();
+  ): SmartHomePayload & { ok: boolean; summary: string; detail?: NonNullable<VoiceTurnPresentation["detail"]> & { total: number; nextOffset: number | null } } {
+    const snapshot = this.#homeTurn?.snapshot ?? this.#context.getSmartHomeStatus();
     const payload = this.#buildSmartHomePayload(snapshot, args);
     const canRead = payload.configured && !payload.connectionIssue && Boolean(snapshot.sampledAt);
     const physical = canRead ? describePhysicalHome(snapshot.inventory, args, snapshot.sampledAt) : undefined;
-    let summary = physical?.summary ?? this.#summarizeSmartHome(payload);
+    let summary = physical?.summary ?? this.#summarizeSmartHome(payload, args);
     if (!canRead && args.field === "温度") summary += "当前温度、目标温度和采样时间均无法确认。";
-    const detail = physical?.detail ?? (canRead && !physical ? describeHomeEntities(snapshot.inventory, args, snapshot.sampledAt) : undefined);
+    const detail = physical?.detail ?? (canRead && !physical && args.scope !== "controllable" && args.countOnly !== true
+      ? describeHomeEntities(snapshot.inventory, args, snapshot.sampledAt) : undefined);
     if (this.#homeTurn) this.#homeTurn.result = { summary, detail, context: physical?.context };
     toolCalls.push({ name: "get_smart_home_status", ok: canRead, summary });
-    if (!detail) return { ...payload, summary };
+    if (!detail) return { ...payload, ok: canRead, summary };
     const offset = typeof args.offset === "number" && Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0;
     const end = Math.min(detail.rows.length, offset + 20);
     return {
       ...payload,
+      ok: canRead,
       summary,
       detail: { ...detail, rows: detail.rows.slice(offset, end), total: detail.rows.length, nextOffset: end < detail.rows.length ? end : null },
     };
   }
 
   #buildSmartHomePayload(home: SmartHomeSnapshot, args: Record<string, unknown>): SmartHomePayload {
+    const sampleTime = home.sampledAt ? Date.parse(home.sampledAt) : NaN;
+    const sourceFailed = home.reason && [
+      "ha_unreachable", "ha_auth_failed", "ha_request_failed", "ha_invalid_response", "ha_invalid_credentials", "ha_keychain_unavailable",
+    ].includes(home.reason);
     const connectionIssue = home.status === "offline" ? "ha_unreachable"
-      : home.reason ?? (!home.sampledAt && home.status !== "unconfigured" ? "ha_request_failed" : undefined);
-    const cannotRead = connectionIssue === "ha_auth_failed" || connectionIssue === "ha_request_failed"
-      || connectionIssue === "ha_invalid_response" || connectionIssue === "ha_unreachable"
-      || connectionIssue === "ha_invalid_credentials" || connectionIssue === "ha_keychain_unavailable";
-    if (home.status === "unconfigured" || cannotRead) {
+      : sourceFailed ? home.reason
+      : !Number.isFinite(sampleTime) || this.#now() - sampleTime > 35_000 ? "stale_home_sample" : undefined;
+    if (home.status === "unconfigured" || connectionIssue) {
       return {
-        configured: home.status !== "unconfigured", status: home.status, configuredCount: 0, onlineCount: 0, devices: [],
-        ...(cannotRead && { connectionIssue }),
+        configured: home.status !== "unconfigured", status: home.status, configuredCount: 0, availableCount: 0, devices: [],
+        ...(connectionIssue && { connectionIssue }),
       };
     }
-    const inventory = queryHomeInventory(home.inventory, args);
+    const inventory = args.scope === "devices" || args.scope === "controllable" ? undefined : queryHomeInventory(home.inventory, args);
+    const region = args.scope === "controllable" && typeof args.area === "string" ? args.area.trim().toLowerCase() : "";
+    const devices = region ? home.devices.filter(({ room }) => room.trim().toLowerCase() === region) : home.devices;
     return {
       configured: true,
       status: home.status,
-      configuredCount: home.configuredCount,
-      onlineCount: home.onlineCount,
+      configuredCount: region ? devices.length : home.configuredCount,
+      availableCount: region ? devices.filter(({ available }) => available).length : home.onlineCount,
       ...(inventory && { inventory }),
-      devices: home.devices.map((d) => ({
+      devices: devices.map((d) => ({
         entityId: d.entityId,
         alias: d.alias,
         room: d.room,
@@ -2011,17 +2234,17 @@ export class VoiceEngine {
     };
   }
 
-  #summarizeSmartHome(home: SmartHomePayload): string {
+  #summarizeSmartHome(home: SmartHomePayload, args: Record<string, unknown>): string {
     if (!home.configured) return "当前尚未接入智能家居设备。";
     if (home.status === "offline") return "Home Assistant 当前离线，暂时无法确认实时设备状态。";
+    if (home.connectionIssue === "stale_home_sample") return "Home Assistant 暂无新鲜采样，暂时无法确认实时设备状态。";
     if (home.connectionIssue) return "Home Assistant 当前连接异常，暂时无法确认实时设备状态。";
+    if (args.scope === "controllable") {
+      return `控制白名单共 ${home.configuredCount} 个授权实体，其中 ${home.availableCount} 个有可用数据。`
+        + (args.connectionStatus === true ? "暂时无法确认这些授权实体的在线状态。" : "");
+    }
     if (home.inventory) return summarizeHomeInventory(home.inventory);
-    if (!home.devices.length) return "已连接 Home Assistant，暂未发现可查询的家居设备。";
-    const summary = home.devices
-      .slice(0, 4)
-      .map((d) => `${d.alias}${d.available ? `（${d.state}）` : "（离线）"}`)
-      .join("、");
-    return `智能家居已接入 ${home.configuredCount} 台设备，当前在线 ${home.onlineCount} 台：${summary}。`;
+    return "当前没有读到 Home Assistant 的家居目录。";
   }
 
   #readTtsVoice(): VoiceTtsVoiceId {

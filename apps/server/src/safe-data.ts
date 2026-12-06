@@ -287,6 +287,8 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
       entityId: entity.entityId, domain: entity.domain, alias: cleanHomeLabel(entity.alias, 48) ?? "家居设备",
       area: area && areas.has(area) ? area : null, available,
       state: offline || (!available && state !== "unknown") ? "unavailable" : state, measurements,
+      ...(available && entity.domain === "binary_sensor" && (state === "on" || state === "off")
+        && entity.connected === (state === "on") && { connected: entity.connected }),
     });
   }
   if (!Array.isArray(inventory.devices)) return { areas: [...areas], entities };
@@ -301,14 +303,22 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
       || !Array.isArray(device.entityIds) || device.entityIds.length > 2048) continue;
     const entityIds = [...new Set(device.entityIds.filter((id) => seen.has(id)))];
     if (!entityIds.length || entityIds.some((id) => grouped.has(id))) continue;
-    const available = device.available === true && entityIds.some((id) => online.has(id))
-      && device.entityIds.every((id) => seen.has(id));
+    const allMembersVisible = device.entityIds.every((id) => seen.has(id));
+    const available = !offline && device.available === true && allMembersVisible && entityIds.some((id) => online.has(id));
+    const availabilityUnknown = !allMembersVisible
+      ? true : typeof device.availabilityUnknown === "boolean" ? device.availabilityUnknown : undefined;
     const area = cleanHomeLabel(device.area, 48);
     const { activity } = device;
     deviceIds.add(device.id);
     for (const id of entityIds) grouped.add(id);
+    const aliases = Array.isArray(device.aliases) ? device.aliases.slice(0, 8).flatMap((item) => {
+      const label = cleanHomeLabel(item, 48);
+      return label && !isForbiddenHomeDevice(item) && !isPrivateHomeInventoryEntity(item) ? [label] : [];
+    }) : [];
     devices.push({
       id: device.id, alias: cleanHomeLabel(device.alias, 48) ?? "家居设备", area: area && areas.has(area) ? area : null,
+      ...(aliases.length && { aliases }),
+      ...(!offline && !available && availabilityUnknown !== undefined && { availabilityUnknown }),
       entityIds, available, activity: available && (activity === "idle" || activity === "working" || activity === "fault") ? activity : null,
     });
   }
@@ -329,6 +339,7 @@ export function safeHomeSnapshot(snapshot: SmartHomeSnapshot): SmartHomeSnapshot
   return {
     status, sampledAt: metricTime(snapshot.sampledAt), lastOkAt: metricTime(snapshot.lastOkAt), devices,
     configuredCount: devices.length, onlineCount: devices.filter(({ available }) => available).length,
+    ...(snapshot.temperatureControlAvailable === false && { temperatureControlAvailable: false }),
     ...(reason && { reason }),
     ...(inventory && { inventory }),
   };
@@ -398,6 +409,7 @@ const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", 
 const voicePanelIds = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
 const voicePanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
 const voiceToolNames = new Set([
+  "run_home_scene",
   "get_desk_status", "get_host_metrics", "get_model_usage", "get_smart_home_status",
   "switch_desk_panel", "control_smart_home", "get_weather", "get_current_time",
   "remember_memory", "forget_memory", "list_memories", "set_voice_persona",
@@ -827,6 +839,7 @@ const voiceReasons = new Set([
   "voice_llm_unconfigured", "voice_llm_auth_failed", "voice_llm_error", "voice_llm_invalid_credentials",
   "voice_keychain_unavailable", "voice_mic_denied", "voice_speech_denied", "voice_unavailable", "voice_muted",
   "voice_playback_paused", "voice_playback_stopped",
+  "voice_not_heard", "voice_reply_timeout", "voice_reply_failed",
 ]);
 
 function scrubVoiceText(value: unknown, maxLength: number): string | undefined {

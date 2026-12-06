@@ -124,6 +124,8 @@ export function voiceToolLabel(name: string): string {
       return "调整副屏设置";
     case "desk_scroll":
       return "控制副屏滚动";
+    case "run_home_scene":
+      return "执行家居场景";
     case "control_smart_home":
       return "家居控制";
     case "get_weather":
@@ -329,19 +331,10 @@ export function resolveDeskVoiceCapsule(
     };
   }
 
-  if (voice.state === "muted") {
-    return {
-      tone: "muted",
-      label: "已静音",
-      micActive: false,
-      pulse: false,
-    };
-  }
-
   if (voice.state === "listening" && voice.micPermission === "granted" && voice.speechPermission === "granted") {
     return {
       tone: "listening",
-      label: "聆听中",
+      label: voice.reason === "voice_not_heard" ? "没听清，请再说一次" : "聆听中",
       micActive: true,
       pulse: true,
     };
@@ -365,10 +358,22 @@ export function resolveDeskVoiceCapsule(
     };
   }
 
+  if ((voice.state === "idle" || voice.state === "muted") && hasVoicePermissionsGranted(voice)) {
+    const feedback = voice.reason === "voice_not_heard" ? "没听清，请再说一次"
+      : voice.reason === "voice_reply_timeout" ? "回复超时"
+        : voice.reason === "voice_reply_failed" ? "暂时无法回复"
+          : voice.reason === "voice_playback_stopped" ? "已停止播报" : undefined;
+    if (feedback) return { tone: voice.state, label: feedback, micActive: voice.state === "idle", pulse: false };
+  }
+
+  if (voice.state === "muted") {
+    return { tone: "muted", label: "已静音", micActive: false, pulse: false };
+  }
+
   if (voice.state === "idle" && voice.wakeWordEnabled && hasVoicePermissionsGranted(voice)) {
     return {
       tone: "idle",
-      label: voice.reason === "voice_playback_stopped" ? "已停止播报" : "小桌待命",
+      label: "小桌待命",
       micActive: true,
       pulse: false,
     };

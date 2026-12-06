@@ -103,11 +103,13 @@ export function parseDevice(
   return device;
 }
 
-export function homeService(request: HomeActionRequest, unit: TemperatureUnit | undefined) {
+export function homeService(request: HomeActionRequest, unit: TemperatureUnit | undefined, category: HomeEntity["category"]) {
   const data: ServiceData = { entity_id: request.entityId };
   switch (request.action) {
-    case "turn_on": return { path: "/api/services/light/turn_on", data };
-    case "turn_off": return { path: "/api/services/light/turn_off", data };
+    // Route power actions to the entity's own domain (climate.turn_on for ACs),
+    // instead of always calling the light domain.
+    case "turn_on": return { path: `/api/services/${category}/turn_on`, data };
+    case "turn_off": return { path: `/api/services/${category}/turn_off`, data };
     case "set_brightness":
       if (request.brightnessPercent === 0) return { path: "/api/services/light/turn_off", data };
       data.brightness_pct = request.brightnessPercent;
@@ -134,7 +136,8 @@ function near(value: number | null | undefined, target: number, tolerance: numbe
 export function matchesHomeAction(request: HomeActionRequest, device: SmartHomeDevice): boolean {
   if (!device.available) return false;
   switch (request.action) {
-    case "turn_on": return device.state === "on";
+    // Climate entities report an HVAC mode ("auto"/"heat"/"cool"/...) instead of "on".
+    case "turn_on": return device.category === "climate" ? device.state !== "off" : device.state === "on";
     case "turn_off": return device.state === "off";
     case "set_brightness":
       return request.brightnessPercent === 0 ? device.state === "off"

@@ -31,6 +31,138 @@ function assertSanitized(value) {
   }
 }
 
+test("a main run keeps one notification, aggregated child counts and Beijing send time", (t) => {
+  const { store, db } = workerFixture(t, { now: () => fixedTime });
+  let cursor = store.readCheckpoint().cursor;
+  const result = task("root-summary", "completed", cursor.sequence + 1, dateAt(fixedTime - 10_000));
+  store.commitBatch(batch(cursor, [{ ...result, subtaskCounts: { completed: 2, failed: 1, other: 1 } }]));
+  const row = store.claimNextOutbox(dateAt(fixedTime));
+  ok(row);
+  store.completeOutboxDelivery(row, { state: "accepted", at: dateAt(fixedTime) });
+  cursor = store.readCheckpoint().cursor;
+  const secondAttempt = task("root-summary", "failed", cursor.sequence + 1, dateAt(fixedTime - 500));
+  store.commitBatch(batch(cursor, [{ ...secondAttempt, attempt: 2 }]));
+  equal(outboxRows(db).length, 1);
+  const message = store.outboxMessage(row, fixedTime);
+  match(message, /子任务 4 个 · 完成 2 · 失败 1 · 其他状态 1/);
+  match(message, /推送于 2023-11-15 06:13:20（北京时间）$/);
+  assertSanitized(message);
+});
+
+test("new terminal replaces only an unsent obsolete delivery", async (t) => {
+  for (const priorState of ["pending", "failed_retryable", "sending", "accepted", "uncertain"]) {
+    await t.test(priorState, (subtest) => {
+      const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+      let cursor = store.readCheckpoint().cursor;
+      const failed = task("retried-root", "failed", cursor.sequence + 1, dateAt(fixedTime - 2_000));
+      store.commitBatch(batch(cursor, [failed]));
+      const at = dateAt(fixedTime);
+      if (priorState !== "pending") {
+        const row = store.claimNextOutbox(at);
+        ok(row);
+        if (priorState === "accepted") store.completeOutboxDelivery(row, { state: "accepted", at });
+        if (priorState === "uncertain") {
+          store.completeOutboxDelivery(row, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+        }
+        if (priorState === "failed_retryable") {
+          store.completeOutboxDelivery(row, { state: "failed_retryable", at, errorClass: "retryable", nextTryAt: dateAt(fixedTime + 5_000) });
+        }
+      }
+
+      cursor = store.readCheckpoint().cursor;
+      const completed = task("retried-root", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000),
+        { attempt: priorState === "pending" ? 1 : 2 });
+      store.commitBatch(batch(cursor, [completed]));
+      const [delivery, ...extra] = outboxRows(db);
+      equal(extra.length, 0);
+      const replace = priorState === "pending" || priorState === "failed_retryable";
+      equal(delivery.event_key, replace ? completed.eventKey : failed.eventKey);
+      equal(delivery.state, replace ? "pending" : priorState);
+      if (replace) {
+        equal(delivery.attempts, 0);
+        equal(delivery.next_try_at, at);
+        equal(store.claimNextOutbox(at)?.terminalState, "completed");
+      }
+    });
+  }
+});
+
+test("a newer attempt that is already running cancels an older pending result", (t) => {
+  const { store, db } = workerFixture(t, { now: () => fixedTime });
+  let cursor = store.readCheckpoint().cursor;
+  store.commitBatch(batch(cursor, [task("retry-started", "failed", cursor.sequence + 1, dateAt(fixedTime - 2_000))]));
+  equal(outboxRows(db).length, 1);
+  cursor = store.readCheckpoint().cursor;
+  store.commitBatch(batch(cursor, [
+    task("retry-started", "running", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 2 }),
+  ]));
+  equal(outboxRows(db).length, 0);
+  equal(store.readEvents(0, 10).events.filter(({ type }) => type === "task.failed").length, 1);
+});
+
+test("an administrator can archive an uncertain notification once, without retrying it", async (t) => {
+  const f = setup(t);
+  const now = () => fixedTime;
+  const at = dateAt(fixedTime);
+  const uncertainAt = dateAt(fixedTime + 120_000);
+  const store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
+  store.writeSnapshot(new T3CodeWatcher({ databasePath: f.sourcePath }).snapshot());
+  const cursor = store.readCheckpoint().cursor;
+  const event = task("reviewed-notice", "completed", cursor.sequence + 1, at);
+  store.commitBatch(batch(cursor, [event]));
+  store.completeOutboxDelivery(store.claimNextOutbox(at), {
+    state: "uncertain", errorClass: "delivery_uncertain", at: uncertainAt,
+  });
+  store.close();
+
+  const db = f.reader();
+  db.exec("ALTER TABLE outbox DROP COLUMN reviewed_at; ALTER TABLE outbox DROP COLUMN uncertain_at");
+  const token = "review-fixture-admin";
+  const app = await f.start({ now, adminToken: token, voiceBridgeToken: "review-fixture-native" });
+  const url = "/api/v1/notify/uncertain";
+  const authorization = `Bearer ${token}`;
+  const mark = (headers, eventKey = event.eventKey) => app.inject({
+    method: "POST", url: `${url}/review`, headers, payload: { eventKey },
+  });
+  equal((await app.inject(url)).statusCode, 401);
+  equal((await app.inject({ url, headers: { authorization, origin: "https://example.test" } })).statusCode, 403);
+  equal((await mark({ authorization })).statusCode, 403);
+  const headers = { authorization, origin: "http://localhost" };
+  equal((await mark({ ...headers, authorization: "Bearer review-fixture-native" })).statusCode, 401);
+  equal((await mark(headers, "bad-key")).statusCode, 400);
+  equal((await mark(headers, "0".repeat(64))).statusCode, 404);
+  const list = await app.inject({ url, headers: { authorization } });
+  equal(list.headers["cache-control"], "no-store");
+  const [row] = list.json().notifications;
+  equal(row.eventKey, event.eventKey);
+  equal(list.json().total, 1);
+  equal(row.uncertainAt, uncertainAt);
+  equal(row.errorClass, "delivery_uncertain");
+  equal(row.terminalState, "completed");
+  deepEqual(Object.keys(row).sort(), ["errorClass", "eventKey", "summary", "terminalState", "uncertainAt"]);
+  assertSanitized(list.body);
+
+  deepEqual((await mark(headers)).json(), { ok: true, reviewedAt: at });
+  deepEqual((await mark(headers)).json(), { ok: true, reviewedAt: at });
+  deepEqual((await app.inject({ url, headers: { authorization } })).json(), { ok: true, notifications: [], total: 0 });
+  equal((await app.inject("/api/v1/desk")).json().health.notifier.uncertainCount, 0);
+
+  const reopened = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
+  t.after(() => reopened.close());
+  reopened.pruneRetention(fixedTime + 31 * 86_400_000);
+  deepEqual(reopened.listUncertainNotifications(), { notifications: [], total: 0 });
+  const next = reopened.readCheckpoint().cursor;
+  reopened.commitBatch(batch(next, [
+    task("reviewed-notice", "failed", next.sequence + 1, dateAt(fixedTime + 60_000), { attempt: 2 }),
+  ]));
+  equal(reopened.claimNextOutbox(dateAt(fixedTime + 60_000)), undefined);
+  const [archived, ...extras] = outboxRows(db);
+  equal(extras.length, 0);
+  equal(archived.state, "uncertain");
+  equal(archived.attempts, 1);
+  equal(archived.provider_ack_at, null);
+});
+
 async function safeGet(app, url) {
   const response = await app.inject(url);
   assertSanitized(response.body);
@@ -187,7 +319,9 @@ test("outbox commits T3 and publishes a sanitized delivery audit to the websocke
   equal(row.attempts, 1);
   equal(row.provider_ack_at, dateAt(acknowledgedAt));
   assertSanitized(requestText);
-  equal(requestText, "AI Desk · 【失败】🟠 AI-DESK · 副屏状态与飞书推送联调 · 任务失败（超时）");
+  const [summary, pushed] = requestText.split("\n");
+  equal(summary, "AI Desk · 【失败】🟠 AI-DESK · 副屏状态与飞书推送联调 · 任务失败（超时）");
+  match(pushed, /^推送于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）$/);
   const expected = {
     channel: "feishu", pendingCount: 0, uncertainCount: 0, status: "healthy", lastOkAt: dateAt(acknowledgedAt),
   };
@@ -225,7 +359,10 @@ test("retry respects Retry-After, preserves the delayed label and stops at the a
   equal(exhausted.error_class, "retry_exhausted");
   equal(calls.length, 2);
   ok(calls[1].time >= Date.parse(retry.next_try_at));
-  equal(calls[1].text, `AI Desk · 【完成】【延迟通知】🤖 项目 ${project.slice(0, 12)} · #${runId("delayed-run").slice(0, 12)} · 任务已完成`);
+  const [summary, completed, pushed] = calls[1].text.split("\n");
+  equal(summary, `AI Desk · 【完成】【延迟通知】🤖 项目 ${project.slice(0, 12)} · #${runId("delayed-run").slice(0, 12)} · 任务已完成`);
+  match(completed, /^任务结束 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）$/);
+  match(pushed, /^推送于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）$/);
 });
 
 test("auth failure pauses new jobs across restart and a successful protected test resumes delivery", async (t) => {

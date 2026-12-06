@@ -15,6 +15,9 @@ import {
   Server,
 } from "lucide-react";
 import { useState } from "react";
+import { ConsoleHomeScenes } from "../components/ConsoleHomeScenes";
+import { ConsoleMemos } from "../components/ConsoleMemos";
+import { ConsoleNotificationReview } from "../components/ConsoleNotificationReview";
 import { ConsoleSmartHomeSection } from "../components/ConsoleSmartHomeSection";
 import { ConsoleVisionSection } from "../components/ConsoleVisionSection";
 import { ConsoleVoiceSection } from "../components/ConsoleVoiceSection";
@@ -680,6 +683,12 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                 </div>
               )}
             </div>
+            <ConsoleNotificationReview
+              key={adminToken}
+              adminToken={adminToken.trim()}
+              count={health?.notifier.uncertainCount}
+              onReviewed={refreshSnapshot}
+            />
           </aside>
         </div>
 
@@ -691,12 +700,15 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           onTurnComplete={refreshSnapshot}
         />
 
+        <ConsoleMemos key={adminToken} adminToken={adminToken.trim()} />
+
         {/* Smart Home Hub (L0-L2 Controlled Panel) */}
         <ConsoleSmartHomeSection
           home={snapshot?.home}
           adminToken={adminToken}
           onActionComplete={refreshSnapshot}
         />
+        <ConsoleHomeScenes adminToken={adminToken.trim()} onComplete={refreshSnapshot} />
 
         <ConsoleVisionSection
           vision={snapshot?.vision}

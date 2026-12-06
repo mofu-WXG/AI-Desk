@@ -42,6 +42,7 @@ struct VoiceWakeMatch: Equatable, Sendable {
 }
 
 enum VoiceEndpointTimings {
+    static let completeQuestionSubmitSeconds: TimeInterval = 0.65
     static let silenceSubmitSeconds: TimeInterval = 1.05
     static let shortFragmentSubmitSeconds: TimeInterval = 1.65
     static let noSpeechTimeoutSeconds: TimeInterval = 8.0
@@ -49,12 +50,22 @@ enum VoiceEndpointTimings {
     static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
     static let wakeCommandGraceMilliseconds = 280
-    static let wakeRetryListeningSeconds: TimeInterval = 6.5
     static let postReminderEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
-    static let transcriptThrottleMilliseconds: Int = 250
+    static let transcriptThrottleMilliseconds = 250
     static let playbackCommandSettleMilliseconds = 300
     static let playbackPauseLimitSeconds = 60
+
+    static func submissionDelay(for text: String) -> TimeInterval {
+        let cleaned = VoiceTextCleaner.clean(text).trimmingCharacters(in: .punctuationCharacters)
+        if cleaned.count <= 2 { return shortFragmentSubmitSeconds }
+        if text.hasSuffix("？") || text.hasSuffix("?")
+            || cleaned.range(of: #"(?:(?:多少|几)(?:度|点|个|台|次|条|分钟|秒)|怎么样|在哪里|在哪儿|是什么|了吗|了吗呢|对不对|好不好)$"#,
+                             options: .regularExpression) != nil {
+            return completeQuestionSubmitSeconds
+        }
+        return silenceSubmitSeconds
+    }
 }
 
 enum VoiceGestureSilence {
@@ -128,24 +139,24 @@ enum VoicePlaybackCommand: Equatable, Sendable {
 }
 
 enum VoiceWakeFeedback: String, Equatable {
-    case ready = "嗯"
-    case received = "收到了"
-    case retry = "请重说"
+    case ready = "我在，请说"
+
+    // Index 1 in the server's fixed WAKE_PHRASES table.
+    static let readyAudioIndex = 1
 
     func commandText(from transcript: String) -> String {
         let ignored = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        func compact(_ value: String) -> String {
+            String(String.UnicodeScalarView(value.unicodeScalars.filter { !ignored.contains($0) }))
+        }
         let text = VoiceTextCleaner.clean(transcript)
-        let variants = self == .retry
-            ? ["请重新说", "请重复说", "请再说一遍", "重新说", "重复说", "再说一遍", rawValue, "重说"]
-            : [rawValue]
-        let compact = String(String.UnicodeScalarView(text.unicodeScalars.filter { !ignored.contains($0) }))
+        let prompt = compact(rawValue)
+        let compact = compact(text)
         guard !compact.isEmpty else { return "" }
-        if variants.contains(where: { $0.contains(compact) }) { return "" }
-        let retryEcho = self == .retry
-            ? compact.range(of: #"^(?:(?:嗯|好的)?请?(?:(?:重新|重复|重)说|再说)(?:一遍|一下)?)+"#, options: .regularExpression)
-            : nil
-        var remaining = retryEcho.map { compact[$0].unicodeScalars.count }
-            ?? variants.first(where: compact.hasPrefix)?.unicodeScalars.count ?? 0
+        var tail = compact[...]
+        while tail.hasPrefix(prompt) { tail = tail.dropFirst(prompt.count) }
+        if tail.isEmpty || prompt.contains(tail) { return "" }
+        var remaining = compact.unicodeScalars.count - tail.unicodeScalars.count
         guard remaining > 0 else { return text }
         var offset = text.unicodeScalars.startIndex
         while remaining > 0 {
@@ -157,21 +168,61 @@ enum VoiceWakeFeedback: String, Equatable {
 }
 
 struct VoiceWakeExchange {
-    private(set) var listeningFeedback: VoiceWakeFeedback?
-    private var acknowledged = false
+    let quietDeadline: ContinuousClock.Instant
+    private(set) var command: String?
+    private(set) var acknowledged = false
 
-    init(hasQuestion: Bool) {
-        listeningFeedback = hasQuestion ? nil : .ready
+    init(startedAt: ContinuousClock.Instant = .now) {
+        quietDeadline = startedAt.advanced(by: .seconds(VoiceEndpointTimings.noSpeechTimeoutSeconds))
     }
 
-    var replyAcknowledgement: VoiceWakeFeedback? { acknowledged ? nil : .received }
+    mutating func revise(transcript: String?, wakeMatch: VoiceWakeMatch?, includesAcceptedWake: Bool = false) {
+        guard let transcript else { return }
+        let remainder = wakeMatch?.remainder ?? transcript
+        let text = VoiceTextCleaner.clean(includesAcceptedWake
+            ? VoiceWakeMatcher.stripAddressRevisionPrefix(remainder) : remainder)
+        let candidate = acknowledged ? VoiceWakeFeedback.ready.commandText(from: text) : text
+        // Each ASR result replaces the previous hypothesis, even when the new result is empty.
+        command = VoiceTextCleaner.isNoiseFragment(candidate)
+            || VoiceWakeMatcher.isAddressOnlyRevision(transcript)
+            || VoiceWakeMatcher.isAddressOnlyRevision(candidate) ? nil : candidate
+    }
 
-    mutating func markAcknowledged() { acknowledged = true }
+    var shouldAcknowledge: Bool { command == nil && !acknowledged }
 
-    mutating func retryAfterMiss() -> Bool {
-        guard listeningFeedback != .retry else { return false }
-        listeningFeedback = .retry
+    mutating func takeAcknowledgement(now: ContinuousClock.Instant = .now) -> Bool {
+        guard shouldAcknowledge, now < quietDeadline else { return false }
+        acknowledged = true
         return true
+    }
+
+    func canFallbackToLocal(now: ContinuousClock.Instant = .now) -> Bool {
+        acknowledged && command == nil && now < quietDeadline
+    }
+}
+
+enum VoiceListeningInterruption: Equatable {
+    case submit
+    case resumeWakeCapture
+    case finishWithoutCommand
+
+    static func resolve(
+        command: String?, wakeDeadline: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now
+    ) -> Self {
+        if let command, !VoiceTextCleaner.isNoiseFragment(command) { return .submit }
+        if let wakeDeadline, now < wakeDeadline { return .resumeWakeCapture }
+        return .finishWithoutCommand
+    }
+}
+
+enum VoiceReplyParts {
+    static func split(_ text: String) -> (first: String, remainder: String?) {
+        guard let boundary = text.firstIndex(where: { "。！？!?；".contains($0) }),
+              (4...60).contains(text.distance(from: text.startIndex, to: boundary)) else { return (text, nil) }
+        let startOfTail = text.index(after: boundary)
+        let tail = String(text[startOfTail...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard tail.count >= 12 else { return (text, nil) }
+        return (String(text[...boundary]), tail)
     }
 }
 
@@ -296,7 +347,7 @@ enum VoiceTextCleaner {
         return dismissalPhrases.contains(where: { cleaned.contains($0) })
     }
 
-    static func clean(_ raw: String, maxLength: Int = 500) -> String {
+    static func clean(_ raw: String, maxLength: Int? = 500) -> String {
         var normalized = String()
         normalized.reserveCapacity(raw.count)
         var lastWasSpace = true
@@ -320,7 +371,7 @@ enum VoiceTextCleaner {
             normalized.removeLast()
         }
 
-        if normalized.count <= maxLength {
+        guard let maxLength, normalized.count > maxLength else {
             return normalized
         }
         return String(normalized.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -391,16 +442,49 @@ enum VoiceWakeMatcher {
         }
     }
 
-    static func matchAddress(transcript: String, wakeWords: [String]) -> VoiceWakeMatch? {
-        if let match = match(transcript: transcript, wakeWords: wakeWords) { return match }
+    static func matchAddress(
+        transcript: String, wakeWords: [String], allowNonLeading: Bool = true
+    ) -> VoiceWakeMatch? {
+        if let match = match(transcript: transcript, wakeWords: wakeWords, allowNonLeading: allowNonLeading) {
+            return isAddressOnlyRevision(transcript) ? VoiceWakeMatch(matchedWord: match.matchedWord, remainder: "") : match
+        }
         let normalized = normalizeWithIndices(transcript)
-        guard normalized.prefix(2).map(\.char) == ["小", "桌"] else { return nil }
-        let end = normalized[1].range.upperBound
-        guard end == transcript.endIndex || normalizeWithIndices(String(transcript[end])).isEmpty else { return nil }
-        return match(transcript: transcript, wakeWords: ["小桌"])
+        if normalized.prefix(2).map(\.char) == ["小", "桌"] {
+            let end = normalized[1].range.upperBound
+            if end == transcript.endIndex || normalizeWithIndices(String(transcript[end])).isEmpty {
+                return match(transcript: transcript, wakeWords: ["小桌"], allowNonLeading: false)
+            }
+        }
+        if isAddressOnlyRevision(transcript) {
+            let text = String(normalized.map(\.char))
+            if let name = text.range(of: #"小[桌卓周酌洲猪左作]"#, options: .regularExpression).map({ String(text[$0]) }),
+               name == "小桌" || wakeWords.contains(where: { $0.contains(name) }) {
+                return VoiceWakeMatch(matchedWord: name, remainder: "")
+            }
+        }
+        return nil
     }
 
-    static func match(transcript: String, wakeWords: [String] = defaultWakeWords) -> VoiceWakeMatch? {
+    static func isAddressOnlyRevision(_ transcript: String) -> Bool {
+        let text = String(normalizeWithIndices(transcript).map(\.char))
+        return text.range(
+            of: #"^(?:(?:(?:你好|嘿)?小[桌卓周酌洲猪左作])+(?:你好小?|嘿小?|小)?|你好小|嘿小)[嗯啊哦呀呃]*$"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    static func stripAddressRevisionPrefix(_ transcript: String) -> String {
+        var remainder = transcript[...]
+        while let separator = remainder.firstIndex(where: { "，。！？、；：,.!?".contains($0) }),
+              isAddressOnlyRevision(String(remainder[..<separator])) {
+            remainder = remainder[remainder.index(after: separator)...]
+        }
+        return stripLeadingPunctuationAndWhitespace(String(remainder))
+    }
+
+    static func match(
+        transcript: String, wakeWords: [String] = defaultWakeWords, allowNonLeading: Bool = true
+    ) -> VoiceWakeMatch? {
         let normalizedTranscript = normalizeWithIndices(transcript)
         guard !normalizedTranscript.isEmpty else { return nil }
 
@@ -469,6 +553,7 @@ enum VoiceWakeMatcher {
                         break
                     }
                 }
+                if !allowNonLeading { break }
                 start += 1
             }
         }
@@ -476,16 +561,16 @@ enum VoiceWakeMatcher {
         guard let bestMatch else { return nil }
         let rawRemainder = String(transcript[bestMatch.originalEnd...])
         var remainder = stripLeadingPunctuationAndWhitespace(rawRemainder)
-        // Strip repeated wake/homophone address prefixes (e.g. "你好小桌，小猪今天天气" -> "今天天气").
+        // A short address can also be a noun. A separator or the end of the result disambiguates it.
         var strippedPrefix = true
         while strippedPrefix && !remainder.isEmpty {
             strippedPrefix = false
-            for prefix in repeatedAddressPrefixes {
-                if remainder.hasPrefix(prefix) {
-                    remainder = stripLeadingPunctuationAndWhitespace(String(remainder.dropFirst(prefix.count)))
-                    strippedPrefix = true
-                    break
-                }
+            for prefix in repeatedAddressPrefixes where remainder.hasPrefix(prefix) {
+                let tail = String(remainder.dropFirst(prefix.count))
+                if prefix.count == 2, let next = tail.first, !normalizeWithIndices(String(next)).isEmpty { continue }
+                remainder = stripLeadingPunctuationAndWhitespace(tail)
+                strippedPrefix = true
+                break
             }
         }
         return VoiceWakeMatch(matchedWord: bestMatch.word, remainder: remainder)
@@ -624,6 +709,63 @@ extension VoiceTurnRecord: Codable {
     }
 }
 
+enum VoiceMemoCapture {
+    private static let command = "记一条备忘"
+    static let maxTranscriptCharacters = 500
+    static let maxBodyBytes = 16_384
+
+    static func matches(_ text: String) -> Bool {
+        VoiceTextCleaner.clean(text).hasPrefix(command)
+    }
+
+    static func body(_ text: String) throws -> String {
+        let cleaned = VoiceTextCleaner.clean(text, maxLength: nil)
+        guard cleaned.count <= maxTranscriptCharacters else { throw VoiceAPIError.textTooLong }
+        guard cleaned.hasPrefix(command) else { throw VoiceAPIError.emptyText }
+        let delimiters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。"))
+        let body = String(cleaned.dropFirst(command.count).drop { character in
+            character.unicodeScalars.allSatisfy { delimiters.contains($0) }
+        })
+        guard !body.isEmpty else { throw VoiceAPIError.emptyText }
+        guard body.utf8.count <= maxBodyBytes else { throw VoiceAPIError.textTooLong }
+        return body
+    }
+
+    static func status(_ reason: String?) -> String? {
+        switch reason {
+        case "memo_listening": return "请说「记一条备忘」和正文"
+        case "memo_submitting": return "正在录入备忘草稿…"
+        case "memo_mode_required": return "请从语音菜单选择「口述备忘」"
+        case "memo_saved_as_draft": return "草稿已录入，请到控制台确认"
+        case "memo_capture_failed": return "备忘草稿录入失败"
+        case "memo_capture_too_long": return "口述备忘太长，请分段录入"
+        default: return nil
+        }
+    }
+}
+
+struct VoiceCapturePrivacy {
+    private(set) var isMemoMode = false
+    private(set) var heardMemoCommand = false
+    var suppressesTranscript: Bool { isMemoMode || heardMemoCommand }
+
+    mutating func begin(memo: Bool) {
+        isMemoMode = isMemoMode || memo
+    }
+
+    mutating func stateChanged(to state: VoiceLifecycleState) {
+        if state != .listening { self = VoiceCapturePrivacy() }
+    }
+
+    mutating func observe(_ transcript: String?) {
+        if let transcript, VoiceMemoCapture.matches(transcript) { heardMemoCommand = true }
+    }
+
+    func publicTranscript(_ transcript: String?) -> String? {
+        suppressesTranscript ? nil : transcript
+    }
+}
+
 struct VoiceTurnRequest: Codable, Equatable, Sendable {
     let text: String
     let source: VoiceTriggerSource
@@ -670,17 +812,21 @@ struct VoiceTurnResponse: Codable, Equatable, Sendable {
     let turn: VoiceTurnRecord?
 
     var playbackVoice: VoiceTurnPlaybackVoice {
-        if roleVoice == "macos" { return .local }
-        if let roleVoice, let edgeVoice = VoiceTtsVoice(rawValue: roleVoice) {
-            return .edge(edgeVoice)
-        }
-        return .edge(nil)
+        VoiceTurnPlaybackVoice(id: roleVoice)
     }
 }
 
 enum VoiceTurnPlaybackVoice: Equatable, Sendable {
     case local
     case edge(VoiceTtsVoice?)
+
+    init(id: String?) {
+        if id == "macos" {
+            self = .local
+        } else {
+            self = .edge(id.flatMap(VoiceTtsVoice.init(rawValue:)))
+        }
+    }
 }
 
 struct VoiceTtsRequest: Codable, Equatable, Sendable {
@@ -693,22 +839,32 @@ struct VoiceSettingsUpdateRequest: Codable, Equatable, Sendable {
 }
 
 struct VoiceSnapshotSummary: Decodable, Equatable, Sendable {
-    let ttsVoice: VoiceTtsVoice?
+    private struct Role: Decodable, Equatable, Sendable {
+        let voice: String
+    }
+
+    private struct Preferences: Decodable, Equatable, Sendable {
+        let roles: [String: Role]
+    }
+
+    private let deskPreferences: Preferences?
+    private let ttsVoiceID: String?
+    private let wakeTtsVoice: String?
 
     private enum CodingKeys: String, CodingKey {
-        case ttsVoice
+        case ttsVoiceID = "ttsVoice"
+        case deskPreferences
+        case wakeTtsVoice
     }
 
-    init(ttsVoice: VoiceTtsVoice?) {
-        self.ttsVoice = ttsVoice
-    }
+    var ttsVoice: VoiceTtsVoice? { ttsVoiceID.flatMap(VoiceTtsVoice.init(rawValue:)) }
 
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        if let raw = try container.decodeIfPresent(String.self, forKey: .ttsVoice) {
-            self.ttsVoice = VoiceTtsVoice(rawValue: raw)
-        } else {
-            self.ttsVoice = nil
+    var wakePlaybackVoice: VoiceTurnPlaybackVoice {
+        let other = deskPreferences?.roles["other"]?.voice
+        let legacy = other == nil || other == VoiceTtsVoice.xiaoxiao.rawValue ? ttsVoiceID ?? other : other
+        switch VoiceTurnPlaybackVoice(id: wakeTtsVoice ?? legacy) {
+        case .edge(nil): return .local
+        case let voice: return voice
         }
     }
 }
@@ -778,6 +934,7 @@ enum VoiceAPIError: Error, Equatable, Sendable {
     case invalidEndpoint
     case invalidToken
     case emptyText
+    case textTooLong
 }
 
 enum VoiceAPIRequestBuilder {
@@ -833,6 +990,18 @@ enum VoiceAPIRequestBuilder {
         )
     }
 
+    static func memoDraftRequest(origin: LoopbackOrigin, token: String, body: String) throws -> URLRequest {
+        guard body.utf8.count <= VoiceMemoCapture.maxBodyBytes else { throw VoiceAPIError.textTooLong }
+        guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw VoiceAPIError.emptyText }
+        return try makePostRequest(
+            origin: origin,
+            path: "/api/v1/memos/voice",
+            token: token,
+            timeout: 5,
+            body: JSONEncoder().encode(["body": body])
+        )
+    }
+
     static func buildTtsRequest(
         origin: LoopbackOrigin,
         text: String,
@@ -885,6 +1054,19 @@ enum VoiceAPIRequestBuilder {
             queryItems: nil,
             timeout: 5,
             accept: "application/json"
+        )
+    }
+
+    static func buildWakeAudioRequest(origin: LoopbackOrigin, voice: VoiceTtsVoice) throws -> URLRequest {
+        try makeGetRequest(
+            origin: origin,
+            path: "/api/v1/voice/wake-audio",
+            queryItems: [
+                URLQueryItem(name: "index", value: String(VoiceWakeFeedback.readyAudioIndex)),
+                URLQueryItem(name: "voice", value: voice.rawValue),
+            ],
+            timeout: 1,
+            accept: "audio/mpeg"
         )
     }
 
@@ -958,47 +1140,6 @@ enum VoiceAPIRequestBuilder {
     }
 }
 
-struct VoiceTranscriptDeduplicator: Sendable {
-    private let windowSeconds: TimeInterval
-    private var lastNormalizedText: String?
-    private var lastSubmittedAt: Date?
-
-    init(windowSeconds: TimeInterval = 3.0) {
-        self.windowSeconds = windowSeconds
-    }
-
-    mutating func shouldSubmit(_ rawText: String, at now: Date) -> Bool {
-        let cleaned = VoiceTextCleaner.clean(rawText)
-        guard !cleaned.isEmpty else { return false }
-        let normalized = Self.canonicalKey(cleaned)
-        guard !normalized.isEmpty else { return false }
-
-        if let lastNormalizedText,
-           let lastSubmittedAt,
-           lastNormalizedText == normalized,
-           now.timeIntervalSince(lastSubmittedAt) >= 0,
-           now.timeIntervalSince(lastSubmittedAt) < windowSeconds {
-            return false
-        }
-
-        self.lastNormalizedText = normalized
-        self.lastSubmittedAt = now
-        return true
-    }
-
-    mutating func reset() {
-        lastNormalizedText = nil
-        lastSubmittedAt = nil
-    }
-
-    private static func canonicalKey(_ text: String) -> String {
-        let ignored = Set("，。！？、；：,.!? ".unicodeScalars)
-        return String(
-            text.lowercased().unicodeScalars.filter { !ignored.contains($0) }
-        )
-    }
-}
-
 struct VoiceStandbyResolution: Equatable, Sendable {
     let state: VoiceLifecycleState
     let reason: String?
@@ -1059,10 +1200,15 @@ enum VoiceStatusResolver {
         speechPermission: VoicePermissionState,
         reason: String?
     ) -> String {
+        if let memoStatus = VoiceMemoCapture.status(reason) { return "状态：\(memoStatus)" }
         switch state {
         case .idle:
+            if reason == "voice_not_heard" { return "状态：没听清，请再说一次" }
+            if reason == "voice_reply_timeout" { return "状态：回复超时" }
+            if reason == "voice_reply_failed" { return "状态：暂时无法回复" }
             return "状态：待命监听（\(wakeWord)）"
         case .listening:
+            if reason == "voice_not_heard" { return "状态：没听清，请再说一次" }
             return "状态：正在聆听…"
         case .thinking:
             return "状态：思考中…"

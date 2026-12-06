@@ -384,6 +384,76 @@ expect(stateReq.httpMethod == "POST", "uses POST for voice state")
 expect(stateReq.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)", "sets Bearer bridge token")
 expect(stateReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header for native bridge request")
 
+let publishedState = try JSONSerialization.jsonObject(with: stateReq.httpBody!) as? [String: Any]
+expect(publishedState?["liveTranscript"] as? String == "现在有什么任务", "publishes a normal native subtitle")
+expect(VoiceEndpointTimings.transcriptThrottleMilliseconds == 250, "keeps the normal incremental subtitle interval")
+
+func subtitlePayload(_ transcript: String?, privacy: VoiceCapturePrivacy) throws -> [String: Any]? {
+    let payload = VoiceStateUpdateRequest(
+        state: .listening, wakeWordEnabled: true, wakeWord: "你好小桌",
+        micPermission: .granted, speechPermission: .granted, inputDeviceName: nil,
+        liveTranscript: privacy.publicTranscript(transcript), reason: nil
+    )
+    let request = try VoiceAPIRequestBuilder.stateRequest(origin: defaults.origin, token: validHexToken, payload: payload)
+    return try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+}
+
+var capturePrivacy = VoiceCapturePrivacy()
+capturePrivacy.begin(memo: false)
+for subtitle in ["帮我看", "帮我看现在的任务"] {
+    capturePrivacy.observe(subtitle)
+    let payload = try subtitlePayload(subtitle, privacy: capturePrivacy)
+    expect(payload?["liveTranscript"] as? String == subtitle, "retains ordinary recognition revisions")
+}
+for revision in ["  记一条备忘：私密内容", "去掉口令后的私密内容"] {
+    capturePrivacy.observe(revision)
+    let payload = try subtitlePayload(revision, privacy: capturePrivacy)
+    expect(payload?["liveTranscript"] is NSNull, "hides the command and its later recognition revisions")
+    expect(capturePrivacy.heardMemoCommand, "blocks a memo revision from the ordinary turn")
+}
+capturePrivacy.stateChanged(to: .listening)
+expect(capturePrivacy.heardMemoCommand, "retains the memo latch through listening restarts")
+capturePrivacy.stateChanged(to: .idle)
+capturePrivacy.begin(memo: false)
+let nextSubtitle = try subtitlePayload("下一轮普通字幕", privacy: capturePrivacy)
+expect(nextSubtitle?["liveTranscript"] as? String == "下一轮普通字幕", "restores subtitles after leaving listening")
+capturePrivacy.stateChanged(to: .speaking)
+capturePrivacy.begin(memo: true)
+let privateSubtitle = try subtitlePayload("尚未识别出口令的私密内容", privacy: capturePrivacy)
+expect(privateSubtitle?["liveTranscript"] is NSNull, "hides all dedicated memo recognition")
+
+expect(VoiceMemoCapture.matches("  记一条备忘：私密内容"), "recognizes the explicit memo prefix")
+let spokenMemo = try VoiceMemoCapture.body("记一条备忘：私密内容。")
+expect(spokenMemo == "私密内容。", "removes the command and retains final punctuation")
+expect((try? VoiceMemoCapture.body("记录一条备忘")) == nil, "private capture requires the exact command")
+expect((try? VoiceMemoCapture.body("记一条备忘：")) == nil, "requires a body after the command")
+let maxSpokenBody = String(repeating: "字", count: VoiceMemoCapture.maxTranscriptCharacters - "记一条备忘：".count)
+let maxSpokenMemo = try VoiceMemoCapture.body("记一条备忘：" + maxSpokenBody)
+expect(maxSpokenMemo == maxSpokenBody, "accepts the entire body at the spoken transcript limit")
+do {
+    _ = try VoiceMemoCapture.body("记一条备忘：" + maxSpokenBody + " 字")
+    expect(false, "rejects an overlong spoken memo without truncating it")
+} catch VoiceAPIError.textTooLong {
+    expect(true, "rejects an overlong spoken memo without truncating it")
+}
+expect(VoiceMemoCapture.status("memo_submitting") == "正在录入备忘草稿…", "displays a generic draft submission status")
+expect(VoiceMemoCapture.status("memo_capture_too_long") == "口述备忘太长，请分段录入", "shows the native transcript limit failure")
+
+let memoRequest = try VoiceAPIRequestBuilder.memoDraftRequest(origin: defaults.origin, token: validHexToken, body: "私密内容")
+expect(memoRequest.url?.absoluteString == "http://127.0.0.1:4170/api/v1/memos/voice", "memo uses the private loopback draft route")
+expect(memoRequest.value(forHTTPHeaderField: "Origin") == nil, "uses native authentication only")
+expect(memoRequest.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)", "authenticates draft submission")
+let memoPayload = try JSONDecoder().decode([String: String].self, from: memoRequest.httpBody!)
+expect(memoPayload == ["body": "私密内容"], "memo request carries only the private draft body")
+let maxMemoBody = String(repeating: "😀", count: VoiceMemoCapture.maxBodyBytes / 4)
+_ = try VoiceAPIRequestBuilder.memoDraftRequest(origin: defaults.origin, token: validHexToken, body: maxMemoBody)
+do {
+    _ = try VoiceAPIRequestBuilder.memoDraftRequest(origin: defaults.origin, token: validHexToken, body: maxMemoBody + "字")
+    expect(false, "rejects a draft body beyond the server UTF-8 byte limit")
+} catch VoiceAPIError.textTooLong {
+    expect(true, "rejects a draft body beyond the server UTF-8 byte limit")
+}
+
 let turnURLReq = try VoiceAPIRequestBuilder.turnRequest(
     origin: defaults.origin,
     token: validHexToken,
@@ -403,16 +473,8 @@ do {
 }
 expect(rejectedBadToken, "rejects invalid token in VoiceAPIRequestBuilder")
 
-// 6. Text cleaning, deduplication, and honest standby status resolution
+// 6. Text cleaning and honest standby status resolution
 expect(VoiceTextCleaner.clean("  你好\u{0000}\t世界 \n ") == "你好 世界", "cleans control characters and collapses whitespace")
-
-var deduper = VoiceTranscriptDeduplicator(windowSeconds: 3.0)
-let t0 = Date(timeIntervalSince1970: 1_000)
-expect(deduper.shouldSubmit("现在有什么任务？", at: t0), "allows first submission")
-expect(!deduper.shouldSubmit("现在有什么任务", at: t0.addingTimeInterval(1.0)), "blocks duplicate normalized transcript within window")
-expect(deduper.shouldSubmit("现在有什么任务", at: t0.addingTimeInterval(3.5)), "allows same transcript after window expires")
-expect(deduper.shouldSubmit("切换面板", at: t0.addingTimeInterval(3.6)), "allows distinct transcript immediately")
-expect(!deduper.shouldSubmit("   ", at: t0.addingTimeInterval(4.0)), "rejects empty transcript")
 
 let notDeterminedStatus = VoiceStatusResolver.resolveStandby(
     wakeWordEnabled: true,
@@ -458,7 +520,7 @@ let readyStatus = VoiceStatusResolver.resolveStandby(
 expect(readyStatus.state == .idle && readyStatus.reason == nil, "resolves idle when permissions, recognizer, and input device are ready")
 
 // Homophone wake words & repeated address stripping
-if let m = VoiceWakeMatcher.match(transcript: "你好小桌，小猪今天天气怎么样") {
+if let m = VoiceWakeMatcher.match(transcript: "你好小桌，小猪，今天天气怎么样") {
     expect(m.matchedWord == "你好小桌", "matched primary wake word")
     expect(m.remainder == "今天天气怎么样", "strips repeated homophone address prefix")
 } else {
@@ -510,7 +572,7 @@ expect(
     "matches homophone wake word 小洲小洲"
 )
 expect(
-    VoiceWakeMatcher.match(transcript: "你好小桌，小周今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
+    VoiceWakeMatcher.match(transcript: "你好小桌，小周，今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
     "strips repeated homophone prefix 小周 from remainder"
 )
 expect(
@@ -518,11 +580,11 @@ expect(
     "strips repeated homophone prefix 小周小周 from remainder"
 )
 expect(
-    VoiceWakeMatcher.match(transcript: "你好小桌，小酌今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
+    VoiceWakeMatcher.match(transcript: "你好小桌，小酌，今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
     "strips repeated homophone prefix 小酌 from remainder"
 )
 expect(
-    VoiceWakeMatcher.match(transcript: "你好小桌，小洲今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
+    VoiceWakeMatcher.match(transcript: "你好小桌，小洲，今天天气") == VoiceWakeMatch(matchedWord: "你好小桌", remainder: "今天天气"),
     "strips repeated homophone prefix 小洲 from remainder"
 )
 expect(VoiceTextCleaner.isNoiseFragment("周"), "single char 周 is treated as noise fragment")
@@ -545,6 +607,25 @@ let snapshotWithUnknownVoice = try JSONDecoder().decode(
     from: Data(#"{"state":"idle","ttsVoice":"zh-CN-UnknownNeural"}"#.utf8)
 )
 expect(snapshotWithUnknownVoice.ttsVoice == nil, "ignores unknown ttsVoice without failing decode")
+expect(snapshotWithYunxi.wakePlaybackVoice == .edge(.yunxi), "older snapshots use the configured neural voice")
+for (json, expected) in [
+    (#"{"ttsVoice":"zh-CN-XiaoxiaoNeural","wakeTtsVoice":"zh-CN-YunxiNeural"}"#, VoiceTurnPlaybackVoice.edge(.yunxi)),
+    (#"{"ttsVoice":"zh-CN-XiaoxiaoNeural","wakeTtsVoice":"macos"}"#, .local),
+    (#"{"ttsVoice":"zh-CN-YunxiNeural","deskPreferences":{"roles":{"other":{"voice":"macos"}}}}"#, .local),
+    (#"{"ttsVoice":"zh-CN-YunxiNeural","deskPreferences":{"roles":{"other":{"voice":"zh-CN-XiaoxiaoNeural"}}}}"#, .edge(.yunxi)),
+    (#"{"wakeTtsVoice":"unknown"}"#, .local),
+] {
+    let snapshot = try JSONDecoder().decode(VoiceSnapshotSummary.self, from: Data(json.utf8))
+    expect(snapshot.wakePlaybackVoice == expected, "resolves the configured wake voice from the snapshot")
+}
+let wakeAudioRequest = try VoiceAPIRequestBuilder.buildWakeAudioRequest(origin: defaults.origin, voice: .yunxi)
+expect(wakeAudioRequest.url?.absoluteString
+       == "http://127.0.0.1:4170/api/v1/voice/wake-audio?index=1&voice=zh-CN-YunxiNeural",
+       "downloads the fixed phrase for the selected voice")
+expect(wakeAudioRequest.httpMethod == "GET" && wakeAudioRequest.httpBody == nil
+       && wakeAudioRequest.value(forHTTPHeaderField: "Authorization") == nil,
+       "wake prefetch has no transcript, request body or token")
+
 
 for (payloadRoleVoice, expectedVoice) in [
     ("macos", VoiceTurnPlaybackVoice.local),
@@ -640,8 +721,8 @@ expect(snapshotReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice", 
 expect(snapshotReq.httpMethod == "GET", "uses GET for voice snapshot request")
 expect(snapshotReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header on voice snapshot request")
 expect(snapshotReq.value(forHTTPHeaderField: "Authorization") == nil, "omits Authorization on GET voice snapshot request")
-expect(VoiceEndpointTimings.wakeCommandGraceMilliseconds == 280 && VoiceEndpointTimings.wakeRetryListeningSeconds == 6.5,
-       "provides a short wake-word grace period and one bounded retry window")
+expect(VoiceEndpointTimings.wakeCommandGraceMilliseconds == 280 && VoiceEndpointTimings.noSpeechTimeoutSeconds == 8,
+       "provides a short wake-word grace period and one bounded listening window")
 
 let reminderList = try JSONDecoder().decode(VoiceReminderListResponse.self, from: Data("""
     {
@@ -744,6 +825,14 @@ expect(rejectedBadReminderToken, "rejects an invalid reminder bridge token")
 
 expect(VoiceEndpointTimings.silenceSubmitSeconds == 1.05 && VoiceEndpointTimings.shortFragmentSubmitSeconds == 1.65
        && VoiceEndpointTimings.maxListeningSeconds == 25, "uses separate endpoint deadlines for complete phrases and fragments")
+expect(VoiceEndpointTimings.submissionDelay(for: "客厅现在多少度") == 0.65, "ends a complete short question sooner")
+expect(VoiceEndpointTimings.submissionDelay(for: "把客厅的空调") == 1.05, "gives incomplete requests time to continue")
+expect(VoiceEndpointTimings.submissionDelay(for: "空调") == 1.65, "preserves the short fragment window")
+let splitReply = VoiceReplyParts.split("客厅空调已开启。现在可以查看设备的实时温度和设定温度。")
+expect(splitReply.first == "客厅空调已开启。" && splitReply.remainder == "现在可以查看设备的实时温度和设定温度。",
+       "splits a reply at the first complete sentence without losing any text")
+expect(VoiceReplyParts.split("当前温度 26.5 度。运行中。").remainder == nil,
+       "preserves decimals and does not split off a very short tail")
 expect(VoiceEndpointTimings.playbackPauseLimitSeconds == 60, "bounds unattended playback pause")
 let playbackCommands: [(String, VoicePlaybackCommand)] = [
     ("小桌闭嘴", .stop), ("小桌，立即闭嘴", .stop), ("小桌，停止说话！", .stop), ("小桌，请别说了", .stop),
@@ -774,29 +863,108 @@ for text in ["小桌子的价格", "小桌面怎么设置", "小桌游推荐", "
     expect(VoiceWakeMatcher.matchAddress(transcript: text, wakeWords: configuredWake) == nil,
            "does not treat the start of a noun as the short wake address")
 }
-var wakeOnly = VoiceWakeExchange(hasQuestion: false)
-expect(wakeOnly.listeningFeedback == .ready, "wake-only acknowledges during the listening session")
-expect(wakeOnly.replyAcknowledgement == .received, "gives an acknowledgement later if ready speech was interrupted before starting")
-wakeOnly.markAcknowledged()
-expect(wakeOnly.replyAcknowledgement == nil, "already acknowledged wake need not announce again after hearing the question")
-expect(wakeOnly.retryAfterMiss() && wakeOnly.listeningFeedback == .retry && !wakeOnly.retryAfterMiss(),
-       "opens only one new window without asking for another wake word")
-let oneShotWake = VoiceWakeExchange(hasQuestion: true)
-expect(oneShotWake.listeningFeedback == nil && oneShotWake.replyAcknowledgement == .received,
-       "acknowledges a one-shot question after receiving the entire question")
-expect(VoiceWakeFeedback.ready.commandText(from: "嗯，客厅几度") == "客厅几度", "keeps speech immediately after the ready prompt")
-expect(VoiceWakeFeedback.ready.commandText(from: "嗯") == "", "never submits a bare self acknowledgement")
-for echo in ["请重", "重说", "请重新", "重新说", "请再说", "再说一遍", "说一遍",
-             "请重说一遍", "请重新说一遍", "重复说一遍", "嗯请重说", "好的请重说", "请重说，请重说"] {
-    expect(VoiceWakeFeedback.retry.commandText(from: echo).isEmpty, "rejects a partial or variant retry echo")
+var wakeOnly = VoiceWakeExchange()
+func reviseWake(_ transcript: String, exchange: inout VoiceWakeExchange) {
+    let match = VoiceWakeMatcher.matchAddress(transcript: transcript, wakeWords: configuredWake, allowNonLeading: false)
+    exchange.revise(transcript: transcript, wakeMatch: match)
 }
-expect(VoiceWakeFeedback.retry.commandText(from: "请重说，客厅几度") == "客厅几度",
-       "keeps a new question immediately after the retry prompt")
-expect(VoiceWakeFeedback.retry.commandText(from: "重新说，客厅几度") == "客厅几度",
-       "keeps a user question even when the retry prompt is transcribed differently")
-expect(VoiceWakeFeedback.retry.commandText(from: "嗯，请重说一遍，客厅几度") == "客厅几度",
-       "keeps the question after a longer variant of the retry echo")
-expect(VoiceWakeFeedback.retry.commandText(from: "客厅几度") == "客厅几度", "preserves speech without prompt echo")
+
+reviseWake("小桌小桌", exchange: &wakeOnly)
+expect(wakeOnly.takeAcknowledgement(), "acknowledges a pure wake as the listening session begins")
+for transcript in ["小猪小", "小酌", "小猪你好", "你好小", "小桌小卓小", "小猪小猪你好", "小猪小，嗯",
+                   "我在，请说", "我在请说，我在请说", "", "嗯"] {
+    // A superseded partial might have looked like a real question before the final result.
+    reviseWake("小桌小桌，客厅几度", exchange: &wakeOnly)
+    expect(wakeOnly.command == "客厅几度", "keeps a legitimate intermediate candidate")
+    reviseWake(transcript, exchange: &wakeOnly)
+    expect(wakeOnly.command == nil, "latest wake-only or echo revision clears the earlier candidate: \(transcript)")
+    expect(!wakeOnly.takeAcknowledgement(), "does not replay acknowledgement after a wake revision")
+}
+for transcript in ["小酌", "小猪小", "小猪你好"] {
+    expect(VoiceWakeMatcher.matchAddress(transcript: transcript, wakeWords: configuredWake)?.remainder == "",
+           "accepts a standalone recognizer variant as an address: \(transcript)")
+}
+expect(VoiceWakeMatcher.matchAddress(transcript: "你好小", wakeWords: configuredWake) == nil,
+       "a truncated greeting alone does not start wake capture")
+expect(VoiceWakeMatcher.matchAddress(transcript: "小酌", wakeWords: ["早上好"]) == nil,
+       "disabled homophone aliases do not wake a customized configuration")
+for transcript in ["小猪小，客厅几度", "你好小，客厅几度", "小猪你好，客厅几度"] {
+    wakeOnly.revise(transcript: transcript, wakeMatch: nil, includesAcceptedWake: true)
+    expect(wakeOnly.command == "客厅几度", "strips a revised wake prefix from the current rolling buffer: \(transcript)")
+}
+wakeOnly.revise(transcript: "小猪，能吃什么", wakeMatch: nil)
+expect(wakeOnly.command == "小猪，能吃什么", "keeps an ordinary noun when a new recognition session starts")
+for transcript in ["客厅几度", "我在，请说，客厅几度", "你好小猪，客厅几度", "小桌小桌客厅几度"] {
+    reviseWake(transcript, exchange: &wakeOnly)
+    expect(wakeOnly.command == "客厅几度", "keeps a question from a separate phrase or continued recognition: \(transcript)")
+}
+var oneShotWake = VoiceWakeExchange()
+reviseWake("你好小桌，查一下状态", exchange: &oneShotWake)
+expect(oneShotWake.command == "查一下状态" && !oneShotWake.takeAcknowledgement(),
+       "a complete request can proceed without a separate acknowledgement")
+reviseWake("查状态", exchange: &oneShotWake)
+expect(oneShotWake.command == "查状态", "a revision can omit the accepted address")
+reviseWake("小猪小", exchange: &oneShotWake)
+expect(oneShotWake.command == nil && oneShotWake.takeAcknowledgement(),
+       "a first revision back to wake-only retracts the request and still permits one acknowledgement")
+
+let wakeStartedAt = ContinuousClock.now
+var interruptedWake = VoiceWakeExchange(startedAt: wakeStartedAt)
+let nearWakeDeadline = wakeStartedAt.advanced(by: .milliseconds(7_999))
+let wakeDeadline = wakeStartedAt.advanced(by: .seconds(8))
+expect(interruptedWake.quietDeadline == wakeDeadline, "anchors the wake timeout to first acceptance")
+expect(!interruptedWake.canFallbackToLocal(now: wakeStartedAt), "fallback requires an acknowledgement already started")
+expect(interruptedWake.takeAcknowledgement(now: wakeStartedAt), "starts the wake acknowledgement once")
+expect(interruptedWake.canFallbackToLocal(now: nearWakeDeadline), "permits local fallback during the active wake window")
+expect(!interruptedWake.canFallbackToLocal(now: wakeDeadline), "does not start local fallback at the wake deadline")
+
+reviseWake("你好小桌，客厅几度", exchange: &interruptedWake)
+interruptedWake.revise(transcript: nil, wakeMatch: nil)
+expect(interruptedWake.command == "客厅几度", "an ASR error without a result preserves the last real revision")
+expect(!interruptedWake.canFallbackToLocal(now: wakeStartedAt), "a valid request supersedes wake acknowledgement playback")
+expect(VoiceListeningInterruption.resolve(command: interruptedWake.command, wakeDeadline: interruptedWake.quietDeadline,
+                                           now: nearWakeDeadline) == .submit,
+       "an interruption submits the valid candidate even if ASR supplied no final result")
+expect(VoiceListeningInterruption.resolve(command: interruptedWake.command, wakeDeadline: interruptedWake.quietDeadline,
+                                           now: wakeDeadline) == .submit,
+       "the no-speech deadline never discards a captured request")
+reviseWake("书房几度", exchange: &interruptedWake)
+expect(interruptedWake.command == "书房几度", "an ASR error carrying a real command still supplies a revision")
+
+for revision in ["", "小猪小", "我在，请说"] {
+    reviseWake("客厅几度", exchange: &interruptedWake)
+    reviseWake(revision, exchange: &interruptedWake)
+    expect(interruptedWake.command == nil, "a real empty, wake-only or echo revision retracts the old command: \(revision)")
+    expect(VoiceListeningInterruption.resolve(command: interruptedWake.command, wakeDeadline: interruptedWake.quietDeadline,
+                                               now: nearWakeDeadline) == .resumeWakeCapture,
+           "a terminal callback without a command recovers capture only during the original wake window")
+    expect(!interruptedWake.takeAcknowledgement(now: nearWakeDeadline), "recovering capture never replays the wake acknowledgement")
+    expect(interruptedWake.quietDeadline == wakeDeadline, "repeated recovery uses one fixed deadline")
+}
+expect(VoiceListeningInterruption.resolve(command: nil, wakeDeadline: interruptedWake.quietDeadline,
+                                           now: wakeDeadline) == .finishWithoutCommand,
+       "capture recovery stops at the original wake deadline")
+var expiredWake = VoiceWakeExchange(startedAt: wakeStartedAt)
+expect(!expiredWake.takeAcknowledgement(now: wakeDeadline), "does not start a pending acknowledgement after the window expires")
+expect(VoiceListeningInterruption.resolve(command: "客厅几度", wakeDeadline: nil, now: wakeStartedAt) == .submit,
+       "interrupted hotkey or follow-up capture still submits its command")
+expect(VoiceListeningInterruption.resolve(command: "嗯", wakeDeadline: nil, now: wakeStartedAt) == .finishWithoutCommand,
+       "an interruption with no usable hotkey or follow-up input ends without a turn")
+
+for (transcript, expected) in [
+    ("你好小桌，小猪怎么养", "小猪怎么养"),
+    ("小酌一杯怎么样", "小酌一杯怎么样"),
+    ("唤醒词你好小桌是什么意思", "唤醒词你好小桌是什么意思"),
+    ("小桌子的价格", "小桌子的价格"),
+] {
+    reviseWake(transcript, exchange: &wakeOnly)
+    expect(wakeOnly.command == expected, "preserves a homophone or an embedded address in the question: \(transcript)")
+}
+expect(VoiceWakeFeedback.ready.rawValue == "我在，请说", "matches the fixed cached audio phrase")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说，客厅几度") == "客厅几度", "keeps speech immediately after the ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说").isEmpty, "never submits its own ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在家里，客厅几度") == "我在家里，客厅几度",
+       "keeps a real command that begins like the ready prompt")
 let sampleReply = "小桌停止说话。" + String(repeating: "这是一句普通播报。", count: 18) + "小桌暂停回复说话。"
 let headEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 1, duration: 30)
 let tailEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 29, duration: 30)

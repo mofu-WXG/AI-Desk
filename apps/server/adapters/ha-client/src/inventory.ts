@@ -13,6 +13,7 @@ type Activity = HomeInventoryDevice["activity"];
 
 interface Observation {
   entity: HomeInventoryEntity;
+  aliases: string[];
   activity: Activity;
   outlet: boolean;
 }
@@ -49,11 +50,12 @@ const domainLabels: Record<Domain, string> = {
 
 export function isPrivateHomeInventoryEntity(...identifiers: unknown[]): boolean {
   const ascii = /(?:^|[^a-z0-9])(?:password|passphrase|passcode|pin(?:[ _-]?(?:code|number))?|token|api[ _-]?key|access[ _-]?key|secret|credentials?|verification[ _-]?code)(?:$|[^a-z0-9])/i;
+  const embedded = /password|passphrase|passcode|(?:api|access)[ _-]?key|secret(?!ary)|(?:token|pin(?:code|number)?)[ _-]*[0-9]/i;
   const cjk = /密码|口令|令牌|密钥|验证码|凭据/u;
   return identifiers.some((value) => {
     if (typeof value !== "string") return false;
     const normalized = normalizeHomeDeviceText(value);
-    return ascii.test(normalized) || cjk.test(normalized.replace(/[\s\p{P}]+/gu, ""));
+    return ascii.test(normalized) || embedded.test(normalized) || cjk.test(normalized.replace(/[\s\p{P}]+/gu, ""));
   });
 }
 
@@ -172,13 +174,20 @@ export function observeHomeInventory(
     const state = raw.state === "unavailable" ? "unavailable" : reading ? "measured"
       : statesByDomain[domain].find((allowed) => allowed === raw.state) ?? "unknown";
     const available = state !== "unknown" && state !== "unavailable";
+    const aliases = Array.isArray(attributes.ai_desk_aliases) ? attributes.ai_desk_aliases.slice(0, 8).flatMap((value) => {
+      if (isPrivateHomeInventoryEntity(value) || isForbiddenHomeDevice(value)) return [];
+      return cleanInventoryLabel(value, 48, accessToken) ?? [];
+    }) : [];
     observations.set(id, {
       entity: {
         entityId: id, domain, state, available,
         alias: cleanInventoryLabel(attributes.friendly_name, 48, accessToken) ?? domainLabels[domain],
         area: areas?.byEntity.get(id) ?? null,
         measurements: reading ? [reading] : available ? deviceMeasurements(domain, state, attributes, temperatureUnit) : [],
+        ...(domain === "binary_sensor" && attributes.device_class === "connectivity"
+          && (state === "on" || state === "off") && { connected: state === "on" }),
       },
+      aliases,
       activity: available ? observeActivity(domain, state, attributes.hvac_action) : null,
       outlet: domain === "switch" && attributes.device_class === "outlet",
     });
@@ -190,7 +199,11 @@ export function projectHomeInventory(
   { areas, registry, excluded, observations }: HomeInventorySample, isRestricted: (id: string) => boolean, offline = false,
 ): Inventory {
   const visible = new Map([...observations].filter(([id]) => !isRestricted(id) && !excluded?.has(id)));
-  const entities = [...visible.values()].map(({ entity }) => offline ? { ...entity, available: false } : entity);
+  const entities = [...visible.values()].map(({ entity }) => {
+    if (!offline) return entity;
+    const { connected: _connected, ...lastKnown } = entity;
+    return { ...lastKnown, available: false };
+  });
   if (!registry) return { areas: areas?.names ?? [], entities };
 
   const devices: HomeInventoryDevice[] = [];
@@ -203,17 +216,23 @@ export function projectHomeInventory(
     const candidates = members.filter(({ entity }) => !device.hidden.has(entity.entityId));
     const hasAppliance = device.entityIds.some((id) => applianceDomains.has(id.split(".", 1)[0]!));
     const primary = candidates.filter(({ entity, outlet }) => hasAppliance ? applianceDomains.has(entity.domain) : outlet);
-    // Sensors and settings alone do not establish that an appliance's primary function is online.
+    // Assess the primary function separately from any ancillary readings.
     const availabilityEvidence = hasAppliance || primary.length ? primary : candidates;
     const activities = primary.map(({ activity }) => activity);
     const available = !offline && availabilityEvidence.some(({ entity }) => entity.available);
     const activity = !available ? null : activities.includes("fault") ? "fault"
       : activities.includes("working") ? "working"
       : activities.length && activities.every((value) => value === "idle") ? "idle" : null;
+    const alias = device.alias ?? (members.length === 1 ? members[0]!.entity.alias : "家居设备");
+    const aliases = [...new Set([...(device.aliases ?? []), ...candidates.flatMap((member) => member.aliases)])]
+      .filter((name) => name !== alias).slice(0, 8);
+    const availabilityUnknown = !availabilityEvidence.length
+      || availabilityEvidence.some(({ entity }) => entity.state === "unknown");
     devices.push({
-      id: device.id, alias: device.alias ?? (members.length === 1 ? members[0]!.entity.alias : "家居设备"),
+      id: device.id, alias, ...(aliases.length && { aliases }),
       area: device.area && areas?.names.includes(device.area) ? device.area : null,
       entityIds: members.map(({ entity }) => entity.entityId), available, activity,
+      ...(!offline && !available && { availabilityUnknown }),
     });
   }
   for (const [entityId, id] of registry.standalone) {
@@ -221,6 +240,8 @@ export function projectHomeInventory(
     if (!observed || !(applianceDomains.has(observed.entity.domain) || observed.outlet)) continue;
     const { alias, area, available } = observed.entity;
     devices.push({ id, alias, area, entityIds: [entityId], available: !offline && available,
+      ...(!offline && !available && { availabilityUnknown: observed.entity.state === "unknown" }),
+      ...(observed.aliases.length && { aliases: observed.aliases }),
       activity: offline ? null : observed.activity });
   }
   return { areas: areas?.names ?? [], entities, devices };

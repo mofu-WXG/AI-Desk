@@ -7,6 +7,7 @@ import WebSocket from "ws";
 import { addRun, secretPath } from "../adapters/agent-watcher/test/fixture.mjs";
 import { entity, mockHa, state } from "../adapters/ha-client/test/mock-ha.mjs";
 import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
+import { clarifyMandarinPronunciation } from "../dist/voice-engine.js";
 import { matchHomeInventoryQuestion, queryHomeInventory, summarizeHomeInventory } from "../dist/voice-home.js";
 import {
   isLoopbackLlmUrl,
@@ -22,6 +23,26 @@ const fakeLlmBaseUrl = "https://api.deepseek.com/v1";
 const componentStatuses = new Set(["healthy", "stale", "offline", "degraded", "unknown"]);
 const safeReasonPattern = /^[a-z0-9_.-]{1,64}$/;
 const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+test("speech disambiguates known phrases without changing the displayed reply or playback meaning", () => {
+  equal(clarifyMandarinPronunciation("请重复说一遍。"), "请再说一遍。");
+  equal(clarifyMandarinPronunciation("请重说一遍！"), "请再说一遍！");
+  equal(clarifyMandarinPronunciation("嗯，请重复播放三次。"), "请崇复播放三次。");
+  equal(clarifyMandarinPronunciation("嗯。"), "好的。");
+  equal(clarifyMandarinPronunciation("嗯……"), "好的。");
+  equal(clarifyMandarinPronunciation("嗯；请重启电脑。"), "请崇启电脑。");
+  equal(clarifyMandarinPronunciation("重新连接后重试，如果有严重错误就检查重量。"),
+    "崇新连接后崇试，如果有严仲错误就检查仲亮。");
+  equal(clarifyMandarinPronunciation("这个步骤请重复。"), "这个步骤请崇复。");
+  equal(clarifyMandarinPronunciation("这里很重要。"), "这里很仲要。");
+  for (const text of [
+    "重庆", "重阳节", "这个物品很重。", "重听一下。", "请重说一下结果",
+    "尊重新用户的选择。", "侧重新闻价值。", "体重新高。", "加重新的负担。",
+    "尊重试探边界。", "注重新闻和看重新用户。", "尊重要点。",
+  ]) equal(clarifyMandarinPronunciation(text), text);
+  equal(clarifyMandarinPronunciation("严重复发。严重复查。严重启动失败。"),
+    "严仲复发。严仲复查。严仲启动失败。");
+});
 
 function watchStream(fixture, app) {
   const socket = new WebSocket(`ws://127.0.0.1:${app.server.address().port}/api/v1/stream?after=0`);
@@ -153,14 +174,17 @@ test("voice bridge token creates 0600 file, reuses across restarts, rejects syml
   equal(nativeTurn.statusCode, 200);
   equal(nativeTurn.json().ok, true);
 
-  for (const reason of ["voice_playback_paused", "voice_playback_stopped"]) {
+  for (const [state, reason] of [
+    ["speaking", "voice_playback_paused"], ["speaking", "voice_playback_stopped"],
+    ["listening", "voice_not_heard"], ["idle", "voice_reply_timeout"], ["idle", "voice_reply_failed"],
+  ]) {
     const publishState = (payload) => app.inject({
       method: "POST",
       url: "/api/v1/voice/state",
       headers: { authorization: `Bearer ${firstToken}` },
       payload,
     });
-    equal((await publishState({ state: "speaking", reason })).json().voice.reason, reason);
+    equal((await publishState({ state, reason })).json().voice.reason, reason);
     equal((await json(app, "/api/v1/voice")).reason, reason);
     equal((await publishState({ state: "idle" })).json().voice.reason, undefined);
   }
@@ -226,7 +250,7 @@ test("mock LLM multi-turn dialogue calls get_desk_status and switch_desk_panel, 
         content: `**当前有 1 个活动任务**，已切到\`模型用量\`面板。调试回显：${fakeLlmApiKey} ${fakeLlmBaseUrl} ${bridgeToken} ${secretPath}`,
       });
     }
-    return makeChatResponse({ content: "第二轮对话正常收到上下文。" });
+    return makeChatResponse({ content: "嗯，第二轮对话正常收到上下文。请重复播放三次。" });
   };
 
   const app = await fixture.start({
@@ -303,6 +327,8 @@ test("mock LLM multi-turn dialogue calls get_desk_status and switch_desk_panel, 
     payload: { text: "继续刚才的话题", source: "hotkey" },
   });
   equal(secondTurn.statusCode, 200);
+  equal(secondTurn.json().replyText, "嗯，第二轮对话正常收到上下文。请重复播放三次。");
+  equal(secondTurn.json().speechText, "第二轮对话正常收到上下文。请崇复播放三次。");
   const thirdReqMessages = llmRequests[2].body.messages;
   ok(thirdReqMessages.some((m) => m.role === "user" && m.content.includes("查一下研发状态")));
   ok(thirdReqMessages.some((m) => m.role === "assistant" && m.content.includes("当前有 1 个活动任务")));
@@ -458,7 +484,7 @@ test("voice answers area and sensor questions from the sanitized read-only inven
   const response = await query("客厅温度多少");
   equal(response.ok, true);
   match(response.replyText, /客厅温度计读数23\.25°C/);
-  match((await query("厨房有哪些设备")).replyText, /没有匹配/);
+  match((await query("厨房有哪些设备")).replyText, /没有读到.*整机目录/);
   match((await query("家里有哪些区域")).replyText, /2 个区域，客厅、厨房/);
 
   emit({ ...snapshot, status: "offline", reason: "ha_unreachable" });
@@ -503,7 +529,7 @@ test("local home shortcuts accept exact status questions and preserve other inte
   deepEqual(unassigned, { name: "客厅温度计", exactName: true });
   equal(queryHomeInventory(inventory, unassigned).results[0].area, null);
   deepEqual(matchHomeInventoryQuestion("客厅灯开了吗？", inventory), { area: "客厅", domain: "light" });
-  deepEqual(matchHomeInventoryQuestion("客厅有哪些设备在线？", inventory), { area: "客厅", availability: "available" });
+  equal(matchHomeInventoryQuestion("客厅有哪些设备在线？", inventory).connection, "online");
   const areaInventory = {
     areas: ["客厅", "另一处 客厅"],
     entities: [
@@ -511,14 +537,16 @@ test("local home shortcuts accept exact status questions and preserve other inte
       { ...inventory.entities[0], entityId: "light.living", alias: "客厅主灯", domain: "light", available: true, state: "off",
         measurements: [{ kind: "brightness", value: 0, unit: "%" }] },
       { ...inventory.entities[0], entityId: "media_player.living", alias: "客厅", domain: "media_player", available: true },
-      { ...inventory.entities[0], entityId: "binary_sensor.living_contact", alias: "窗户传感器", domain: "binary_sensor", available: true },
+      { ...inventory.entities[0], entityId: "binary_sensor.living_contact", alias: "窗户传感器", domain: "binary_sensor", available: true, state: "on", connected: true },
       { ...inventory.entities[0], entityId: "light.other_living", alias: "另一处主灯", domain: "light", area: "另一处 客厅", available: true },
     ],
   };
   const online = queryHomeInventory(areaInventory, matchHomeInventoryQuestion("客厅有哪些设备在线？", areaInventory));
-  equal(online.total, 3);
-  equal(online.results[0].alias, "客厅主灯");
-  ok(!summarizeHomeInventory(online).includes("亮度0%"));
+  equal(online.total, 1);
+  equal(online.counts.total, 4);
+  equal(online.results[0].alias, "窗户传感器");
+  const available = queryHomeInventory(areaInventory, matchHomeInventoryQuestion("客厅有哪些设备可用？", areaInventory));
+  ok(!summarizeHomeInventory(available).includes("亮度0%"));
   for (const question of ["客厅有哪些传感器", "客厅传感器有哪些", "客厅有哪些在线传感器"]) {
     const parameters = matchHomeInventoryQuestion(question, areaInventory);
     equal(parameters.area, "客厅");
@@ -539,11 +567,11 @@ test("local home shortcuts accept exact status questions and preserve other inte
   for (const question of ["客厅传感器有哪些在线", "传感器有哪些在线"]) {
     const filters = matchHomeInventoryQuestion(question, withFallbackNames);
     equal(filters.domain, "sensors");
-    equal(filters.availability, "available");
-    deepEqual(queryHomeInventory(withFallbackNames, filters).results.map(({ alias }) => alias), ["窗户传感器", "窗边温度计"]);
+    equal(filters.connection, "online");
+    deepEqual(queryHomeInventory(withFallbackNames, filters).results.map(({ alias }) => alias), ["窗户传感器"]);
   }
-  deepEqual(matchHomeInventoryQuestion("客厅传感器有哪些", withFallbackNames), { area: "客厅", domain: "sensors" });
-  for (const question of ["客厅灯光有哪些在线", "客厅主灯有哪些在线"]) {
+  equal(matchHomeInventoryQuestion("客厅传感器有哪些", withFallbackNames).domain, "sensors");
+  for (const question of ["客厅灯光有哪些可用", "客厅主灯有哪些可用"]) {
     const filters = matchHomeInventoryQuestion(question, withFallbackNames);
     equal(queryHomeInventory(withFallbackNames, filters).total, 1);
     equal(queryHomeInventory(withFallbackNames, filters).results[0].alias, "客厅主灯");
@@ -761,72 +789,98 @@ test("loopback Ollama endpoint works without API key and concurrent voice turns 
   equal(capturedHeaders.Authorization, undefined);
 });
 
-test("voice get_weather and get_current_time tools return sanitized live weather without leaking IP", async (t) => {
+test("weather uses the saved city, honors explicit cities, and handles empty city search results", async (t) => {
   const fixture = setup(t);
+  const adminToken = "synthetic-admin-weather";
   const bridgeTokenPath = join(fixture.directory, "voice-bridge.token");
   const bridgeToken = ensureVoiceBridgeToken(bridgeTokenPath);
-  const fakeIp = "203.0.113.42";
-  let llmRound = 0;
-
+  const requested = [];
+  let now = Date.now();
   const app = await fixture.start({
-    adminToken: "synthetic-admin-weather",
-    voiceBridgeTokenPath: bridgeTokenPath,
-    voiceLlmCredentialProvider: {
-      async read() {
-        return {
-          apiKey: "sk-synthetic-weather-test-key",
-          baseUrl: "https://api.deepseek.com/v1",
-          model: "deepseek-chat",
-        };
-      },
-    },
+    adminToken, voiceBridgeTokenPath: bridgeTokenPath,
+    now: () => now,
+    voiceLlmCredentialProvider: { async read() { throw new Error("simple weather should stay local"); } },
     voiceFetch: async (url) => {
-      const target = String(url);
-      if (target.includes("whois.pconline.com.cn")) {
-        return new Response(JSON.stringify({ ip: fakeIp, pro: "上海市", city: "上海市" }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (target.includes("wis.qq.com/weather/common")) {
-        return new Response(JSON.stringify({
-          status: 200,
-          data: {
-            observe: { degree: "16", weather: "多云", humidity: "70", wind_direction_name: "北风", wind_power: "2" },
-            air: { aqi: 42, aqi_name: "优" },
-            forecast_24h: {
-              "1": { time: "2026-12-03", day_weather: "多云", night_weather: "晴", min_degree: "12", max_degree: "19" },
-              "2": { time: "2026-12-04", day_weather: "晴", night_weather: "晴", min_degree: "14", max_degree: "21" },
-            },
-          },
-        }), { status: 200, headers: { "Content-Type": "application/json" } });
-      }
-      if (target.includes("/chat/completions")) {
-        llmRound++;
-        if (llmRound === 1) {
-          return makeChatResponse({
-            content: null,
-            tool_calls: [{ id: "call-w1", type: "function", function: { name: "get_weather", arguments: "{}" } }],
-          });
-        }
-        return makeChatResponse({ content: "上海现在多云 16 度，空气质量优，今天最高 19 度。" });
-      }
+      const target = new URL(url);
+      requested.push(target);
+      if (target.pathname === "/city/like") return Response.json({ status: 200, data: { "1": "山东, 济南" } });
+      if (target.pathname === "/weather/common") return Response.json({
+        status: 200, data: { observe: { degree: "16", weather: "多云" } },
+      });
       return new Response("not found", { status: 404 });
     },
   });
+  const url = "/api/v1/voice/weather-settings";
+  const headers = { authorization: `Bearer ${adminToken}`, origin: "http://localhost" };
+  const change = (city, customHeaders = headers) => app.inject({ method: "POST", url, headers: customHeaders, payload: { city } });
+  const ask = async (text) => {
+    now += 10_001;
+    const res = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers: { authorization: `Bearer ${bridgeToken}` },
+      payload: { text, source: "wake_word" },
+    });
+    equal(res.statusCode, 200, res.body);
+    const body = res.json();
+    equal(body.turn.mode, "local_fallback");
+    return body;
+  };
 
-  const res = await app.inject({
-    method: "POST",
-    url: "/api/v1/voice/turn",
-    headers: { authorization: `Bearer ${bridgeToken}` },
-    payload: { text: "今天天气怎么样", source: "wake_word" },
+  deepEqual((await app.inject(url)).json(), { city: "上海", province: "上海" });
+  match((await ask("帮我看看今天天气吧")).replyText, /上海当前多云/);
+  match((await ask("查看天气")).replyText, /上海当前多云/);
+  match((await ask("会不会下雨")).replyText, /上海当前多云/);
+  match((await ask("帮我看一下烟台的天气")).replyText, /烟台当前多云/);
+  match((await ask("查看一下烟台的天气")).replyText, /烟台当前多云/);
+  match((await ask("请问山东省烟台市明天的天气")).replyText, /烟台当前多云/);
+  equal((await change("烟台", { ...headers, authorization: `Bearer ${bridgeToken}` })).statusCode, 401);
+  equal((await change("烟台", { ...headers, origin: "http://example.test" })).statusCode, 403);
+  equal((await change("虚构城")).statusCode, 422);
+  deepEqual((await change("烟台市")).json(), { city: "烟台", province: "山东" });
+  match((await ask("天气怎么样")).replyText, /烟台当前多云/);
+  match((await ask("浙江杭州今天的天气")).replyText, /杭州当前多云/);
+  const missing = await ask("虚构城的天气");
+  equal(missing.turn.toolCalls[0].ok, false);
+  match(missing.replyText, /未找到「虚构城」/);
+  deepEqual(requested.filter((u) => u.pathname === "/weather/common").map((u) => [
+    u.searchParams.get("province"), u.searchParams.get("city"),
+  ]), [
+    ["上海", "上海"], ["上海", "上海"], ["上海", "上海"],
+    ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"],
+  ]);
+  equal(requested.filter((u) => u.pathname === "/city/like").length, 2);
+  ok(requested.every((u) => u.hostname === "wis.qq.com"));
+  const saved = fixture.reader().prepare("SELECT value FROM voice_settings WHERE key = 'default_weather_location'").get();
+  deepEqual(JSON.parse(saved.value), { city: "烟台", province: "山东" });
+});
+
+test("compound weather questions still reach the normal model turn", async (t) => {
+  const fixture = setup(t);
+  const adminToken = "synthetic-admin-weather";
+  const calls = [];
+  const app = await fixture.start({
+    adminToken,
+    voiceLlmCredentialProvider: {
+      async read() {
+        return { apiKey: "sk-synthetic-weather", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
+      },
+    },
+    voiceFetch: async (url) => {
+      calls.push(new URL(url).hostname);
+      return makeChatResponse({ content: "正在处理完整请求。" });
+    },
   });
-  equal(res.statusCode, 200);
-  const body = res.json();
-  equal(body.ok, true);
-  equal(body.turn.mode, "llm");
-  equal(body.turn.toolCalls[0].name, "get_weather");
-  equal(body.turn.toolCalls[0].ok, true);
-  match(body.turn.toolCalls[0].summary, /上海当前多云/);
-  ok(!JSON.stringify(body).includes(fakeIp), "must never leak public IP address");
+  const headers = { authorization: `Bearer ${adminToken}`, origin: "http://localhost" };
+  const cases = [
+    "关掉窗帘天气怎么样", "把空调调到26度天气怎么样", "锁定副屏看看上海天气",
+    "半小时后叫我天气怎么样", "上海有哪些区域今天下雨", "客厅的空气质量",
+  ];
+  for (const text of cases) {
+    const res = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers, payload: { text, source: "console" },
+    });
+    equal(res.statusCode, 200, res.body);
+    equal(res.json().turn.mode, "llm", text);
+    equal(res.json().turn.toolCalls.some((tool) => tool.name === "get_weather"), false, text);
+  }
+  deepEqual(calls, cases.map(() => "api.deepseek.com"));
 });

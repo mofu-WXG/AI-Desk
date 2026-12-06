@@ -34,6 +34,17 @@ pnpm --filter @ai-desk/server ha:keychain -- --delete
 
 目录仅展示清洗后的设备名、区域、枚举状态及允许的数值。HA 未提供单位的有限数值按无单位显示，提供单位时只展示白名单单位的读数。温控温度沿用 `/api/config` 报告的单位。设备名无法安全展示时采用设备类型名称。
 
+小桌可以用设备登记中的区域、原名、用户命名、品牌或型号查找整机。可在 HA 的「设置 → 设备与服务 → 设备」中把设备命名为容易说出的名称，并设置所在区域。需要多组简称时，可通过 [HA 实体自定义](https://www.home-assistant.io/docs/configuration/customizing-entities/#customizing-an-entity-in-yaml) 给同一设备的一个可见实体添加 `ai_desk_aliases`。已有 `homeassistant` 或 `customize` 段时合并到原段。该属性仅用作 AI Desk 搜索词。HA Assist 的「语音助手 → 别名」使用独立配置。
+
+```yaml
+homeassistant:
+  customize:
+    sensor.printer_black_level:
+      ai_desk_aliases:
+        - 办公打印机
+        - 惠普一号
+```
+
 ## 4. 配置本机设备白名单（`~/.ai-desk/home-entities.json`）
 
 新建非符号链接文件 `~/.ai-desk/home-entities.json`（权限建议 `0600`，上限 128 KiB），仅声明允许的 `light`（L1）、`climate`（L2）、`cover`（L2）实体：
