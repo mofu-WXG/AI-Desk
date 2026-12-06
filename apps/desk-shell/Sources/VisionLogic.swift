@@ -2032,7 +2032,7 @@ struct VisionEngine: Equatable, Sendable {
         if runtimeState == .paused, pauseUntil == raw, pauseDeadline == deadline {
             return VisionSpeech.confirmation(for: .pause(minutes: minutes), engine: self)
         }
-        let alreadyPausedWithQuietLatch = runtimeState == .paused && homeworkQuietFingerLatch() != nil
+        let alreadyPausedWithInflight = runtimeState == .paused && inflightReport != nil
         let quietLatch = preserveQuietFingerLatch ? homeworkQuietFingerLatch() : nil
         pauseDeadline = deadline
         pauseUntil = raw
@@ -2043,7 +2043,7 @@ struct VisionEngine: Equatable, Sendable {
         pendingCompletedSign = nil
         cancelSignRecording()
         runtimeState = .paused
-        if alreadyPausedWithQuietLatch && !preserveQuietFingerLatch {
+        if alreadyPausedWithInflight && !preserveQuietFingerLatch {
             // Convert the quiet-finger latch to a paused report with the EXACT SAME reportId
             // (and a bumped reportSeq in the same epoch). If the server already committed this
             // reportId (genuine pause echo with lost HTTP reply), resending hits duplicate_report
