@@ -2044,14 +2044,26 @@ struct VisionEngine: Equatable, Sendable {
         cancelSignRecording()
         runtimeState = .paused
         if alreadyPausedWithQuietLatch && !preserveQuietFingerLatch {
-            // Server pause echo confirms the quiet-finger report already committed on the server.
-            // Credit its deltas idempotently so a lost HTTP reply cannot resend them on the next paused report.
-            if let latched = inflightReport {
-                acknowledge(latched)
+            // Convert the quiet-finger latch to a paused report with the EXACT SAME reportId
+            // (and a bumped reportSeq in the same epoch). If the server already committed this
+            // reportId (genuine pause echo with lost HTTP reply), resending hits duplicate_report
+            // with zero double-count; if an unrelated manual pause beat the quiet-finger report
+            // to the server, resending commits the 3s presence delta once while staying paused;
+            // if the original HTTP 200 returns normally, acknowledge() clears this same reportId.
+            if var kept = inflightReport {
+                kept.runtimeState = .paused
+                kept.pauseUntil = raw
+                kept.gestureEvent = nil
+                kept.completedCustomSign = nil
+                kept.recordingId = nil
+                kept.signRecording = nil
+                kept.captureEpoch = captureEpoch
+                reportSeq = max(reportSeq, kept.reportSeq ?? 0) + 1
+                kept.reportSeq = reportSeq
+                inflightReport = kept
+                pendingReportId = kept.reportId
+                pendingReportFingerprint = reportFingerprint(kept)
             }
-            inflightReport = nil
-            pendingReportId = nil
-            pendingReportFingerprint = nil
         } else {
             bumpCaptureEpoch()
             if let quietLatch { installHomeworkQuietFingerLatch(quietLatch) }

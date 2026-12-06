@@ -1985,11 +1985,8 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(almost.signRecording.remainingSec, 0);
   equal(almost.reason, undefined);
   now = recordedAt + 10_000;
-  const timedOut = await json(app, "/api/v1/vision");
-  equal(timedOut.signRecording, null);
-  equal(timedOut.reason, "sign_recording_timeout");
-
-  // Late completion crossing timeout via /state must preserve sign_recording_timeout reason (not clear it) and NOT save!
+  // Cross timeout directly via POST /api/v1/vision/state carrying a non-empty reason:
+  // must preserve sign_recording_timeout (not overwrite it) and NOT save the late completion!
   const lateCompleted = await post(app, "/api/v1/vision/state", stateReport({
     mode: "computer",
     runtimeState: "active",
@@ -1997,9 +1994,11 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
     captureEpoch: 3,
     reportSeq: 1,
     recordingId: rec1Id,
+    reason: "正常采集",
     completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
   }), stateHeaders);
   equal(lateCompleted.statusCode, 200, lateCompleted.body);
+  equal(lateCompleted.json().snapshot.signRecording, null);
   equal(lateCompleted.json().snapshot.reason, "sign_recording_timeout");
   equal(signCount(), 1);
 

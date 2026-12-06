@@ -739,7 +739,9 @@ export class VisionEngine {
     if (!parsed) return this.#fail("invalid_vision_state");
     if (parsed.mode !== this.#mode) return this.#fail("mode_mismatch");
     const nowMs = Math.trunc(this.#now());
+    const hadActiveRecording = Boolean(this.#signRecording?.active);
     const advanced = this.#advance(nowMs);
+    const recordingTimedOutNow = hadActiveRecording && !this.#signRecording && this.#reason === "sign_recording_timeout";
     const stale = this.#isStaleReport(parsed);
     const latePause = this.#isLatePauseReport(parsed);
     if (stale || latePause) {
@@ -785,6 +787,8 @@ export class VisionEngine {
       this.#signRecording = null;
       this.#activeRecordingId = undefined;
       this.#reason = "vision_sign_limit";
+    } else if (recordingTimedOutNow) {
+      this.#reason = "sign_recording_timeout";
     }
     this.#touch();
     this.#publish();

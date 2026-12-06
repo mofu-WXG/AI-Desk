@@ -1771,10 +1771,15 @@ func runVisionLogicTests() {
         pauseMinutes: 5,
         issuedAt: VisionTime.string(from: echoStart.addingTimeInterval(0.9))
     ), at: echoStart.addingTimeInterval(0.9))
-    // Even if HTTP reply was lost (no acknowledge(echoReport) yet), next paused report must NOT resend deltas
-    let lostReplyNext = echoEngine.peekReport()
-    expect(lostReplyNext.runtimeState == .paused && (lostReplyNext.deltaPresentSec ?? 0) == 0, "lost HTTP reply after pause echo does not resend presence delta")
-    // And if HTTP 200 DOES arrive late, acknowledge(echoReport) is idempotent
+    // If HTTP reply was lost or a manual pause beat the quiet-finger POST, the next report keeps
+    // the exact same reportId in paused state (no gesture) so server deduplicates if already committed
+    // or credits the delta once if not yet committed.
+    let retryAfterPause = echoEngine.peekReport()
+    expect(retryAfterPause.runtimeState == .paused && retryAfterPause.gestureEvent == nil, "post-pause retry stays paused without gesture")
+    expect(retryAfterPause.reportId == echoReport.reportId && retryAfterPause.captureEpoch == echoEpoch, "post-pause retry reuses original reportId and epoch")
+    expect((retryAfterPause.reportSeq ?? 0) > (echoReport.reportSeq ?? 0), "post-pause retry advances reportSeq so server does not ignore it as stale")
+    expect(retryAfterPause.deltaPresentSec == echoReport.deltaPresentSec, "post-pause retry preserves delta under same reportId for server-side idempotency")
+    // When original HTTP 200 (or deduplicated retry 200) acknowledges echoReport, deltas credit once and latch clears
     echoEngine.acknowledge(echoReport)
     let afterEcho = echoEngine.peekReport()
     expect(afterEcho.runtimeState == .paused, "post-echo report stays paused and never resumes server")
