@@ -91,6 +91,7 @@ struct VisionGestureEventReport: Codable, Equatable, Sendable {
 }
 
 struct VisionSignRecordingProgress: Codable, Equatable, Sendable {
+    var recordingId: String? = nil
     var active: Bool
     var name: String
     var phrase: String
@@ -302,7 +303,8 @@ enum VisionCustomSignMatcher {
         let denominator = leftNorm.squareRoot() * rightNorm.squareRoot()
         guard denominator > 1e-8 else { return nil }
         let score = dot / denominator
-        return score.isFinite ? score : nil
+        guard score.isFinite else { return nil }
+        return min(1, max(-1, score))
     }
 
     static func match(
@@ -380,7 +382,7 @@ enum VisionGestureClassifier {
             kind: .customSign,
             label: matched.sign.name,
             action: matched.sign.action.gestureAction,
-            confidence: matched.similarity,
+            confidence: min(1, max(0, matched.similarity)),
             customSignId: matched.sign.id,
             phrase: matched.sign.phrase
         )
@@ -601,27 +603,49 @@ struct VisionGestureTracker: Equatable, Sendable {
 
 // MARK: - Two-second custom-sign recorder
 
+enum VisionSignHoldResult: Equatable, Sendable {
+    case accepted
+    case ignored
+    case broken
+}
+
 struct VisionSignRecordingSession: Equatable, Sendable {
     static let duration: TimeInterval = 2
     static let minimumFrames = 4
+    /// A missing or rejected hand longer than this breaks the 2-second hold.
+    static let maxHoldGap: TimeInterval = 0.4
+    /// Samples must stay near the running mean so a wave cannot average into a template.
+    static let minPoseCosine = 0.85
 
     var name: String
     var phrase: String
     var action: VisionCustomSignAction
+    var recordingId: String?
     var startedAt: Date
     private(set) var vectors: [[Double]] = []
     private var lastWrist: VisionWristSample?
+    private(set) var lastValidSampleAt: Date?
+    private var referenceSum: [Double] = []
+    private var referenceCount = 0
 
-    init(name: String, phrase: String, action: VisionCustomSignAction, startedAt: Date) {
+    init(
+        name: String,
+        phrase: String,
+        action: VisionCustomSignAction,
+        startedAt: Date,
+        recordingId: String? = nil
+    ) {
         self.name = name
         self.phrase = phrase
         self.action = action
         self.startedAt = startedAt
+        self.recordingId = recordingId
     }
 
-    mutating func addIfValid(_ hand: VisionHandSample, at now: Date) {
-        guard now.timeIntervalSince(startedAt) <= Self.duration + 0.001 else { return }
-        guard VisionGestureGuard.accepts(hand), let vector = encodeTemplateVector(hand) else { return }
+    mutating func addIfValid(_ hand: VisionHandSample, at now: Date) -> VisionSignHoldResult {
+        guard now.timeIntervalSince(startedAt) <= Self.duration + 0.001 else { return .ignored }
+        if holdBroken(at: now) { return .broken }
+        guard VisionGestureGuard.accepts(hand), let vector = encodeTemplateVector(hand) else { return .ignored }
         let wrist = VisionWristSample(x: hand.wristX, y: hand.wristY, at: now)
         if let lastWrist {
             let step = hand.landmark(.wrist).distance(
@@ -630,18 +654,28 @@ struct VisionSignRecordingSession: Equatable, Sendable {
             let dt = max(0.001, now.timeIntervalSince(lastWrist.at))
             self.lastWrist = wrist
             if step > VisionGestureGuard.maxWristStep || step / dt > VisionGestureGuard.maxWristSpeed {
-                return
+                return .ignored
             }
         } else {
             lastWrist = wrist
         }
-        vectors.append(vector)
+        guard poseMatchesReference(vector) else { return .ignored }
+        accept(vector, at: now)
+        return .accepted
+    }
+
+    func holdBroken(at now: Date) -> Bool {
+        if let lastValidSampleAt {
+            return now.timeIntervalSince(lastValidSampleAt) > Self.maxHoldGap
+        }
+        return now.timeIntervalSince(startedAt) > Self.maxHoldGap
     }
 
     func progress(at now: Date) -> VisionSignRecordingProgress {
         let remaining = max(0, Self.duration - now.timeIntervalSince(startedAt))
         let ceiled = remaining.isFinite ? ceil(remaining) : 0
         return VisionSignRecordingProgress(
+            recordingId: recordingId,
             active: true,
             name: name,
             phrase: phrase,
@@ -654,6 +688,7 @@ struct VisionSignRecordingSession: Equatable, Sendable {
 
     func outcome(at now: Date) -> VisionSignRecordingOutcome {
         guard now.timeIntervalSince(startedAt) + 0.001 >= Self.duration else { return .pending }
+        if holdBroken(at: now) { return .failed }
         guard let template = Self.averageTemplate(vectors) else { return .failed }
         return .completed(VisionCustomSignCreateRequest(
             name: name,
@@ -662,6 +697,24 @@ struct VisionSignRecordingSession: Equatable, Sendable {
             templateVector: template,
             enabled: true
         ))
+    }
+
+    private func poseMatchesReference(_ vector: [Double]) -> Bool {
+        guard referenceCount > 0, referenceSum.count == vector.count else { return true }
+        let mean = referenceSum.map { $0 / Double(referenceCount) }
+        guard let score = VisionCustomSignMatcher.cosine(vector, mean) else { return false }
+        return score >= Self.minPoseCosine
+    }
+
+    private mutating func accept(_ vector: [Double], at now: Date) {
+        if referenceSum.count == vector.count {
+            for index in vector.indices { referenceSum[index] += vector[index] }
+        } else {
+            referenceSum = vector
+        }
+        referenceCount += 1
+        lastValidSampleAt = now
+        vectors.append(vector)
     }
 
     static func averageTemplate(_ vectors: [[Double]]) -> [Double]? {

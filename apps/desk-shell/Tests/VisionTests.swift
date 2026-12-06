@@ -1213,6 +1213,17 @@ func runVisionLogicTests() {
     expect(encodeTemplateVector(VisionHandSample(points: brokenPoints)!) == nil, "a non-finite landmark does not encode")
     let negated = (near ?? []).map { -$0 }
     expect((VisionCustomSignMatcher.cosine(near ?? [], negated) ?? 1) < 0.92, "an inverted vector is below the custom-sign threshold")
+    var overflowSeed = 5.0
+    var overflowVector: [Double] = []
+    overflowVector.reserveCapacity(42)
+    for _ in 0..<42 {
+        overflowSeed = (overflowSeed * 1.7 + 0.13).truncatingRemainder(dividingBy: 3.5) - 1.2
+        overflowVector.append(overflowSeed)
+    }
+    expect(
+        VisionCustomSignMatcher.cosine(overflowVector, overflowVector) == 1,
+        "a self-match of 1.0000000000000002 clamps into [-1, 1]"
+    )
 
     let customPhrase = VisionCustomSignPhrase(
         id: "sign-water",
@@ -1231,6 +1242,12 @@ func runVisionLogicTests() {
     disabled.enabled = false
     expect(VisionCustomSignMatcher.match(vector: encodeTemplateVector(fistHand) ?? [], signs: [disabled]) == nil, "a disabled sign is ignored")
     expect(VisionGestureClassifier.classify(openHand, signs: [customPhrase])?.kind == .openPalm, "a built-in pose wins over a custom sign")
+    let matchedFist = VisionGestureClassifier.classify(fistHand, signs: [customPhrase])
+    expect(matchedFist?.kind == .customSign, "a fist matches its custom-sign template")
+    expect(
+        (matchedFist?.confidence ?? -1) >= 0 && (matchedFist?.confidence ?? 2) <= 1,
+        "custom-sign confidence stays inside [0, 1]"
+    )
 
     let handOff = VisionFramePlan.resolve(detailed: true, runHandPose: false, runBodyPose: true)
     expect(!handOff.hand && handOff.body, "hand pose stays off unless the frame plan asks for it")
@@ -1296,10 +1313,20 @@ func runVisionLogicTests() {
     expect(quietEarly.gesture == nil, "quiet finger held under 0.8s does not fire")
     let quietFire = quietEngine.ingest(visionFrame(at: quietStart.addingTimeInterval(0.8), hand: quietHand))
     expect(quietFire.gesture?.kind == .quietFinger, "homework quiet finger fires at 0.8s")
-    expect(quietFire.gestureSideEffect == .syncPause(minutes: 5), "homework quiet finger pauses for 5 minutes")
-    expect(quietFire.voicePrompt == "已暂停检测5分钟。", "homework quiet finger confirms the pause")
+    expect(quietFire.gestureSideEffect == nil, "homework quiet finger does not emit a separate pause POST")
+    expect(quietFire.voicePrompt == "已暂停检测5分钟。", "homework quiet finger confirms the local pause")
     expect(quietEngine.isPaused && quietEngine.pauseUntil != nil, "the pause is stored locally")
-    expect(quietEngine.peekReport().gestureEvent?.kind == .quietFinger, "the pause report still carries the gesture")
+    let quietReport = quietEngine.peekReport()
+    expect(quietReport.mode == .homework, "homework quiet finger reports homework mode")
+    expect(quietReport.runtimeState == .active, "homework quiet finger is reported while runtime is still active")
+    expect(quietReport.presence == .present, "homework quiet finger is reported while the student is present")
+    expect(quietReport.pauseUntil == nil, "homework quiet finger does not mark the report paused")
+    expect(quietReport.gestureEvent?.kind == .quietFinger, "the active report still carries quiet finger")
+    let quietRetry = quietEngine.peekReport()
+    expect(
+        quietRetry.runtimeState == .active && quietRetry.pauseUntil == nil && quietRetry.gestureEvent?.kind == .quietFinger,
+        "retrying the quiet-finger report stays active and unpaused"
+    )
 
     var (progressEngine, progressAt) = presentGestureEngine(.homework, at: t0, gestures: true)
     let progressStart = progressAt.addingTimeInterval(0.2)
@@ -1367,12 +1394,13 @@ func runVisionLogicTests() {
     )
     _ = recordEngine.apply(recordCommand, at: recordAt)
     expect(recordEngine.signRecording?.active == true && recordEngine.signRecording?.totalSec == 2, "record_sign opens a 2 second session")
+    expect(recordEngine.signRecording?.recordingId == "rec-1", "record_sign binds the session to command.id")
     expect(recordEngine.samplingInterval == 0.125, "recording raises the frame rate even when gestures are off")
-    for offset in [0.2, 0.6, 1.0, 1.5] {
-        _ = recordEngine.ingest(visionFrame(at: recordAt.addingTimeInterval(offset), hand: fistHand))
+    for step in stride(from: 0, through: 2_000, by: 200) {
+        _ = recordEngine.ingest(visionFrame(at: recordAt.addingTimeInterval(Double(step) / 1_000), hand: fistHand))
     }
     let recorded = recordEngine.tick(at: recordAt.addingTimeInterval(2))
-    expect(recorded.voicePrompt == nil && recordEngine.signRecording == nil, "four steady frames complete the recording")
+    expect(recorded.voicePrompt == nil && recordEngine.signRecording == nil, "a continuous 2 second hold completes the recording")
     expect(recordEngine.reason == nil, "a completed recording is not a camera fault")
     let recordedReport = recordEngine.peekReport()
     expect(recordedReport.completedCustomSign?.name == "喝水", "the completed sign keeps its name")
@@ -1381,6 +1409,10 @@ func runVisionLogicTests() {
     let recordedAgain = recordEngine.peekReport()
     expect(recordedAgain.reportId == recordedReport.reportId, "retrying the completed sign keeps the report id")
     expect(recordedAgain.completedCustomSign == recordedReport.completedCustomSign, "retrying the completed sign keeps the template")
+    expect(recordedReport.recordingId == "rec-1", "the completed sign keeps its recording id")
+    recordEngine.acknowledge(recordedReport)
+    let ackedSign = recordEngine.peekReport()
+    expect(ackedSign.completedCustomSign == nil && ackedSign.recordingId == nil, "acknowledgement clears the completed sign and recordingId")
 
     var (failedRecord, failedAt) = presentGestureEngine(.computer, at: t0, gestures: false)
     _ = failedRecord.apply(VisionCommandEvent(
@@ -1484,6 +1516,240 @@ func runVisionLogicTests() {
     let turnedOff = openEngine.setGesturesEnabled(false)
     expect(turnedOff.speech == "已关闭手势控制。" && turnedOff.changed, "turning gestures off is announced")
     expect(VisionSpeech.confirmation(for: .setGestures(true), engine: openEngine) == "已打开手势控制。", "the offline confirmation opens gestures")
+
+    expect(!VoiceGestureSilence.postsSeparateReminderAck, "open palm does not POST /api/v1/voice/reminders/ack-all")
+    expect(VisionStateDelivery.classify(statusCode: 400, reason: "invalid_vision_state") == .permanentRejection, "HTTP 400 drops the rejected vision payload")
+    expect(VisionStateDelivery.classify(statusCode: 409, reason: "mode_mismatch") == .permanentRejection, "HTTP 409 drops the rejected vision payload")
+    expect(VisionStateDelivery.classify(statusCode: 422, reason: nil) == .permanentRejection, "HTTP 422 drops the rejected vision payload")
+    expect(VisionStateDelivery.classify(statusCode: 401, reason: nil) == .retryable, "HTTP 401 keeps the payload for retry")
+    expect(VisionStateDelivery.classify(statusCode: 403, reason: "origin_rejected") == .retryable, "HTTP 403 keeps the payload for retry")
+    expect(VisionStateDelivery.classify(statusCode: 429, reason: nil) == .retryable, "HTTP 429 keeps the payload for retry")
+    expect(VisionStateDelivery.classify(statusCode: 503, reason: nil) == .retryable, "HTTP 5xx keeps the payload for retry")
+    expect(VisionStateDelivery.classify(statusCode: nil, reason: nil) == .retryable, "a network failure keeps the payload for retry")
+    expect(VisionStateDelivery.classify(statusCode: 200, reason: "stale_report") == .retryable, "stale_report stays retryable")
+    expect(VisionStateDelivery.classify(statusCode: 200, reason: "stale_pause_report") == .retryable, "stale_pause_report stays retryable")
+    expect(VisionStateDelivery.classify(statusCode: 200, reason: nil) == .accepted, "HTTP 200 accepts the vision payload")
+
+    var (rejectEngine, rejectAt) = presentGestureEngine(.computer, at: t0, gestures: true)
+    rejectAt = rejectAt.addingTimeInterval(2)
+    _ = rejectEngine.ingest(visionFrame(at: rejectAt))
+    let rejectStart = rejectAt.addingTimeInterval(0.2)
+    _ = hold(&rejectEngine, hand: openHand, from: rejectStart, until: 0.6)
+    _ = rejectEngine.ingest(visionFrame(at: rejectStart.addingTimeInterval(0.7), hand: openHand))
+    let rejectedReport = rejectEngine.peekReport()
+    expect(rejectedReport.gestureEvent?.kind == .openPalm && (rejectedReport.deltaPresentSec ?? 0) > 0, "the rejected report carries a gesture and presence time")
+    let rejectedPresent = rejectedReport.deltaPresentSec
+    rejectEngine.dropRejectedOneShot(rejectedReport)
+    let followed = rejectEngine.peekReport()
+    expect(followed.gestureEvent == nil, "a permanent rejection drops the one-shot gesture")
+    expect(followed.completedCustomSign == nil, "a permanent rejection drops a completed sign")
+    expect(followed.deltaPresentSec == rejectedPresent, "a permanent rejection keeps unsent presence time")
+    expect(followed.reportId != rejectedReport.reportId, "the follow-up report is not the rejected payload")
+
+    var (carryEngine, carryAt) = presentGestureEngine(.computer, at: t0, gestures: true)
+    let carryStart = carryAt.addingTimeInterval(0.2)
+    _ = hold(&carryEngine, hand: openHand, from: carryStart, until: 0.6)
+    _ = carryEngine.ingest(visionFrame(at: carryStart.addingTimeInterval(0.7), hand: openHand))
+    expect(carryEngine.peekReport().gestureEvent?.kind == .openPalm, "the open palm is waiting to be sent")
+    _ = carryEngine.setMode(.homework, at: carryStart.addingTimeInterval(1))
+    expect(carryEngine.stashedReport(for: .computer)?.gestureEvent == nil, "a mode change does not stash the gesture")
+    expect(carryEngine.stashedReport(for: .computer)?.completedCustomSign == nil, "a mode change does not stash a completed sign")
+    expect(carryEngine.peekReport().gestureEvent == nil, "the new mode does not replay the gesture")
+
+    var (pauseGesture, pauseGestureAt) = presentGestureEngine(.computer, at: t0, gestures: true)
+    let pauseGestureStart = pauseGestureAt.addingTimeInterval(0.2)
+    _ = hold(&pauseGesture, hand: openHand, from: pauseGestureStart, until: 0.6)
+    _ = pauseGesture.ingest(visionFrame(at: pauseGestureStart.addingTimeInterval(0.7), hand: openHand))
+    _ = pauseGesture.pause(minutes: 5, at: pauseGestureStart.addingTimeInterval(1))
+    expect(pauseGesture.peekReport().gestureEvent == nil, "pausing drops an unsent open palm")
+    expect(pauseGesture.isPaused, "the manual pause still takes effect")
+
+    var (epochGesture, epochAt) = presentGestureEngine(.computer, at: t0, gestures: true)
+    let epochStart = epochAt.addingTimeInterval(0.2)
+    _ = hold(&epochGesture, hand: openHand, from: epochStart, until: 0.6)
+    _ = epochGesture.ingest(visionFrame(at: epochStart.addingTimeInterval(0.7), hand: openHand))
+    _ = epochGesture.beginCalibration(target: .computer, at: epochStart.addingTimeInterval(1))
+    expect(epochGesture.peekReport().gestureEvent == nil, "a new capture epoch drops an unsent gesture")
+
+    var offRecord = VisionEngine()
+    _ = offRecord.apply(VisionCommandEvent(
+        id: "rec-off",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: t0)
+    ), at: t0)
+    expect(offRecord.signRecording == nil, "record_sign is ignored while vision is off")
+
+    var (pausedRecord, pausedRecordAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    _ = pausedRecord.pause(minutes: 5, at: pausedRecordAt)
+    _ = pausedRecord.apply(VisionCommandEvent(
+        id: "rec-paused",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: pausedRecordAt)
+    ), at: pausedRecordAt)
+    expect(pausedRecord.signRecording == nil, "record_sign is ignored while paused")
+
+    var (occludedRecord, occludedRecordAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    var occludedCursor = occludedRecordAt
+    for _ in 0..<3 {
+        occludedCursor = occludedCursor.addingTimeInterval(0.2)
+        _ = occludedRecord.ingest(visionFrame(at: occludedCursor, mean: 0, stdDev: 0, person: false, posture: nil))
+    }
+    expect(occludedRecord.runtimeState == .occluded, "the lens is covered before record_sign")
+    _ = occludedRecord.apply(VisionCommandEvent(
+        id: "rec-occluded",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: occludedCursor)
+    ), at: occludedCursor)
+    expect(occludedRecord.signRecording == nil, "record_sign is ignored while the lens is covered")
+
+    var (deniedRecord, deniedAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    deniedRecord.notePermission(.denied)
+    _ = deniedRecord.apply(VisionCommandEvent(
+        id: "rec-denied",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: deniedAt)
+    ), at: deniedAt)
+    expect(deniedRecord.signRecording == nil, "record_sign is ignored without camera permission")
+
+    var (missingRecord, missingAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    missingRecord.noteDeviceDisconnected(at: missingAt)
+    _ = missingRecord.apply(VisionCommandEvent(
+        id: "rec-missing",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: missingAt)
+    ), at: missingAt)
+    expect(missingRecord.signRecording == nil, "record_sign is ignored when the camera is missing")
+
+    var (errorRecord, errorAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    errorRecord.noteCaptureFailed("摄像头打开失败")
+    _ = errorRecord.apply(VisionCommandEvent(
+        id: "rec-error",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: errorAt)
+    ), at: errorAt)
+    expect(errorRecord.signRecording == nil, "record_sign is ignored when the camera errors")
+
+    var (cancelRecord, cancelAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    _ = cancelRecord.apply(VisionCommandEvent(
+        id: "rec-cancel",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: cancelAt)
+    ), at: cancelAt)
+    _ = cancelRecord.ingest(visionFrame(at: cancelAt.addingTimeInterval(0.1), hand: fistHand))
+    expect(cancelRecord.signRecording?.recordingId == "rec-cancel", "recording starts before the lens is covered")
+    var cancelCursor = cancelAt.addingTimeInterval(0.1)
+    for _ in 0..<3 {
+        cancelCursor = cancelCursor.addingTimeInterval(0.2)
+        _ = cancelRecord.ingest(visionFrame(at: cancelCursor, mean: 0, stdDev: 0, person: false, posture: nil))
+    }
+    expect(cancelRecord.runtimeState == .occluded && cancelRecord.signRecording == nil, "covering the lens cancels the recording")
+    let cancelTick = cancelRecord.tick(at: cancelCursor.addingTimeInterval(2))
+    expect(cancelTick.voicePrompt == nil && cancelRecord.peekReport().completedCustomSign == nil, "an occluded recording does not finish or save a template")
+    expect(cancelRecord.peekReport().recordingId == nil, "cancelling a recording clears its recording id")
+
+    var (earlyRecord, earlyAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    _ = earlyRecord.apply(VisionCommandEvent(
+        id: "rec-early",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: earlyAt)
+    ), at: earlyAt)
+    var earlyFailed = false
+    for offset in [0.2, 0.6, 1.0, 1.5] {
+        let effect = earlyRecord.ingest(visionFrame(at: earlyAt.addingTimeInterval(offset), hand: fistHand))
+        if effect.voicePrompt != nil { earlyFailed = true }
+    }
+    expect(earlyFailed && earlyRecord.signRecording == nil, "four early frames with a gap over 0.4s fail the hold")
+    expect(earlyRecord.peekReport().completedCustomSign == nil, "an interrupted hold does not save a template")
+
+    var (shiftRecord, shiftAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    _ = shiftRecord.apply(VisionCommandEvent(
+        id: "rec-shift",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: shiftAt)
+    ), at: shiftAt)
+    let invertedFist = pose(fistRelative.map { (-$0.0, -$0.1) })
+    let fistVector = encodeTemplateVector(fistHand)
+    let invertedVector = encodeTemplateVector(invertedFist)
+    expect((VisionCustomSignMatcher.cosine(fistVector ?? [], invertedVector ?? []) ?? 1) < VisionSignRecordingSession.minPoseCosine, "an inverted fist is a different pose from the recorded fist")
+    for step in [0, 200, 400] {
+        _ = shiftRecord.ingest(visionFrame(at: shiftAt.addingTimeInterval(Double(step) / 1_000), hand: fistHand))
+    }
+    var shifted = false
+    for step in [800, 1_000] {
+        let effect = shiftRecord.ingest(visionFrame(at: shiftAt.addingTimeInterval(Double(step) / 1_000), hand: invertedFist))
+        if effect.voicePrompt != nil { shifted = true }
+    }
+    expect(shifted && shiftRecord.peekReport().completedCustomSign == nil, "a changed pose cannot complete a custom-sign template")
+
+    var (replacedRecord, replacedAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    for step in stride(from: 0, through: 2_000, by: 200) {
+        if step == 0 {
+            _ = replacedRecord.apply(VisionCommandEvent(
+                id: "rec-old",
+                action: .recordSign,
+                signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+                issuedAt: VisionTime.string(from: replacedAt)
+            ), at: replacedAt)
+        }
+        _ = replacedRecord.ingest(visionFrame(at: replacedAt.addingTimeInterval(Double(step) / 1_000), hand: fistHand))
+    }
+    expect(replacedRecord.peekReport().completedCustomSign != nil && replacedRecord.peekReport().recordingId == "rec-old", "the first recording is waiting to be sent")
+    _ = replacedRecord.apply(VisionCommandEvent(
+        id: "rec-new",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "伸懒腰", phrase: "起来活动", action: .showDeskBanner),
+        issuedAt: VisionTime.string(from: replacedAt.addingTimeInterval(2.2))
+    ), at: replacedAt.addingTimeInterval(2.2))
+    expect(replacedRecord.signRecording?.recordingId == "rec-new", "a new recording replaces the bound id")
+    expect(replacedRecord.peekReport().completedCustomSign == nil, "a new recording drops the unsent template")
+    expect(replacedRecord.peekReport().recordingId == "rec-new", "later reports use the new recording id")
+
+    var (pauseMid, pauseMidAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    _ = pauseMid.apply(VisionCommandEvent(
+        id: "rec-mid",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: pauseMidAt)
+    ), at: pauseMidAt)
+    for step in [0, 200, 400] {
+        _ = pauseMid.ingest(visionFrame(at: pauseMidAt.addingTimeInterval(Double(step) / 1_000), hand: fistHand))
+    }
+    _ = pauseMid.pause(minutes: 5, at: pauseMidAt.addingTimeInterval(0.5))
+    let pauseMidTick = pauseMid.tick(at: pauseMidAt.addingTimeInterval(2))
+    expect(pauseMidTick.voicePrompt == nil && pauseMid.signRecording == nil, "a paused tick does not finish a custom-sign recording")
+    expect(pauseMid.peekReport().completedCustomSign == nil && pauseMid.peekReport().recordingId == nil, "pausing drops the unfinished recording")
+
+    var (restEngine, restAt) = presentGestureEngine(.computer, at: t0, gestures: true)
+    var shortRest = VisionSettings.defaults
+    shortRest.computer.sedentaryMinutes = 1
+    shortRest.computer.voiceEscalationSec = 12
+    shortRest.computer.cooldownSec = 180
+    shortRest.gesturesEnabled = true
+    restEngine.replaceSettings(shortRest)
+    let restVisualAt = restAt.addingTimeInterval(60)
+    _ = restEngine.ingest(visionFrame(at: restVisualAt))
+    expect(restEngine.activeAlert?.kind == "sedentary", "a minute of sitting shows the rest banner")
+    let restOkStart = restVisualAt.addingTimeInterval(0.2)
+    _ = hold(&restEngine, hand: okHand, from: restOkStart, until: 0.5)
+    let restOk = restEngine.ingest(visionFrame(at: restOkStart.addingTimeInterval(0.7), hand: okHand))
+    expect(restOk.gesture?.kind == .okSign && restEngine.activeAlert == nil, "OK dismisses the rest banner")
+    let restLater = restEngine.ingest(visionFrame(at: restVisualAt.addingTimeInterval(20)))
+    expect(restLater.voicePrompt == nil && restEngine.activeAlert == nil, "OK keeps the rest banner from escalating to voice")
+
+    var (muteEngine, muteAt) = presentGestureEngine(.computer, at: t0, gestures: true)
+    let muteStart = muteAt.addingTimeInterval(0.2)
+    _ = hold(&muteEngine, hand: quietHand, from: muteStart, until: 0.7)
+    let muteFire = muteEngine.ingest(visionFrame(at: muteStart.addingTimeInterval(0.8), hand: quietHand))
+    expect(muteFire.gestureSideEffect == .toggleVoiceMute && !muteEngine.isPaused, "computer quiet finger still toggles mute without pausing")
 
     print("VisionLogic: \(checks - start) checks passed (total \(checks))")
 }
