@@ -537,7 +537,80 @@ export type PostureIssueKind =
   | "too_close"
   | "shoulder_uneven";
 export type VisionAlertSeverity = "visual" | "voice";
-export type VisionGestureKind = "open_palm" | "ok_sign" | "quiet_finger" | "victory";
+export type VisionGestureKind = "open_palm" | "ok_sign" | "quiet_finger" | "victory" | "custom_sign";
+export type VisionGestureAction =
+  | "stop_alarm_or_speech"
+  | "ack_alert"
+  | "mute_or_pause"
+  | "switch_panel_or_progress"
+  | "speak_phrase"
+  | "show_desk_banner";
+
+export const VISION_CUSTOM_SIGN_LIMITS = {
+  maxSigns: 15,
+  vectorLength: 42,
+  minCosineSimilarity: 0.92,
+  holdSeconds: 0.8,
+  cooldownSeconds: 2.5,
+} as const;
+
+export interface VisionCustomSignPhrase {
+  id: string;
+  name: string;
+  phrase: string;
+  action: "speak_phrase" | "show_desk_banner";
+  templateVector: number[];
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VisionGestureEvent {
+  id: string;
+  kind: VisionGestureKind;
+  label: string;
+  action: VisionGestureAction;
+  customSignId?: string;
+  phrase?: string;
+  confidence: number;
+  triggeredAt: string;
+  expiresAt: string;
+}
+
+export interface VisionSignRecordingProgress {
+  active: boolean;
+  name: string;
+  phrase: string;
+  action: "speak_phrase" | "show_desk_banner";
+  remainingSec: number;
+  totalSec: number;
+  startedAt: string;
+}
+
+export interface VisionCustomSignCreateRequest {
+  name: string;
+  phrase: string;
+  action: "speak_phrase" | "show_desk_banner";
+  templateVector: number[];
+  enabled?: boolean;
+}
+
+export interface VisionCustomSignUpdateRequest {
+  name?: string;
+  phrase?: string;
+  action?: "speak_phrase" | "show_desk_banner";
+  enabled?: boolean;
+}
+
+export interface VisionCustomSignRecordRequest {
+  name: string;
+  phrase: string;
+  action: "speak_phrase" | "show_desk_banner";
+}
+
+export interface VisionCustomSignsResponse {
+  signs: VisionCustomSignPhrase[];
+}
 
 export interface VisionCalibrationBaseline {
   mode: VisionActiveMode;
@@ -640,8 +713,11 @@ export interface VisionSnapshot {
   postureState: VisionPostureState;
   activeIssue: PostureIssueKind | null;
   activeAlert: VisionAlertBanner | null;
+  lastGesture?: VisionGestureEvent | null;
   calibration: VisionCalibrationProgress | null;
   calibrations: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
+  customSigns?: VisionCustomSignPhrase[];
+  signRecording?: VisionSignRecordingProgress | null;
   pauseUntil: string | null;
   settings: VisionSettings;
   todayStats: Partial<Record<VisionActiveMode, VisionDailySummary>>;
@@ -651,12 +727,14 @@ export interface VisionSnapshot {
 
 export interface VisionCommandEvent {
   id: string;
-  action: "set_mode" | "calibrate" | "pause" | "resume" | "update_settings";
+  action: "set_mode" | "calibrate" | "pause" | "resume" | "update_settings" | "record_sign";
   mode?: VisionMode;
   targetMode?: VisionActiveMode;
   pauseMinutes?: number;
   settings?: VisionSettings;
   calibrations?: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
+  customSigns?: VisionCustomSignPhrase[];
+  signRecord?: VisionCustomSignRecordRequest;
   issuedAt: string;
 }
 
@@ -681,6 +759,18 @@ export interface VisionStateReportRequest {
     message: string;
     triggeredAt?: string;
   } | null;
+  gestureEvent?: {
+    id: string;
+    kind: VisionGestureKind;
+    label: string;
+    action: VisionGestureAction;
+    customSignId?: string;
+    phrase?: string;
+    confidence: number;
+    triggeredAt: string;
+  } | null;
+  signRecording?: VisionSignRecordingProgress | null;
+  completedCustomSign?: VisionCustomSignCreateRequest | null;
   pauseUntil?: string | null;
   deltaPresentSec?: number;
   deltaGoodPostureSec?: number;
