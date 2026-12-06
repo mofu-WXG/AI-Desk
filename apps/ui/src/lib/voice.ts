@@ -146,6 +146,14 @@ export function voiceToolLabel(name: string): string {
       return "取消提醒";
     case "ack_reminder":
       return "关闭响铃";
+    case "set_vision_mode":
+      return "切换视觉模式";
+    case "calibrate_posture":
+      return "校准坐姿";
+    case "pause_vision":
+      return "暂停视觉感知";
+    case "get_vision_status":
+      return "查询视觉状态";
     default:
       return name.trim() || "未知工具";
   }

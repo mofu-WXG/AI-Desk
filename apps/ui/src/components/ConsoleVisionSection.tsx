@@ -1,0 +1,384 @@
+import type {
+  VisionActiveMode,
+  VisionDailySummary,
+  VisionModeConfig,
+  VisionSettings,
+  VisionSnapshot,
+} from "@ai-desk/shared";
+import { Camera, ShieldCheck } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  pauseVision,
+  resumeVision,
+  setVisionMode,
+  startVisionCalibration,
+  updateVisionSettings,
+  type VisionWriteResult,
+} from "../lib/api";
+import {
+  formatDuration,
+  formatTimeWithSeconds,
+  postureIssueLabel,
+  visionCalibrationRemainingSec,
+  visionGoodPosturePercent,
+  visionModeLabel,
+  visionPostureStateLabel,
+  visionPresenceLabel,
+  visionRuntimeStateLabel,
+} from "../lib/format";
+
+const FIELD = "w-24 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
+const BUTTON =
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2.5 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#edf2e9] disabled:cursor-not-allowed disabled:opacity-45";
+const PRIMARY =
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#26382f] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#1e2d25] disabled:cursor-not-allowed disabled:opacity-45";
+
+const FALLBACK_SETTINGS: VisionSettings = {
+  computer: {
+    sedentaryMinutes: 50,
+    awayResetMinutes: 2,
+    alertDelaySec: 12,
+    voiceEscalationSec: 12,
+    cooldownSec: 180,
+  },
+  homework: {
+    sedentaryMinutes: 35,
+    awayResetMinutes: 2,
+    alertDelaySec: 10,
+    voiceEscalationSec: 10,
+    cooldownSec: 150,
+  },
+  muteWorkVoiceInHomework: true,
+  suppressFeishuWhenPresent: false,
+  homeworkFeishuReport: true,
+  autoNightLightOffMinutes: null,
+  gesturesEnabled: false,
+};
+
+function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function clampMode(config: VisionModeConfig, mode: VisionActiveMode): VisionModeConfig {
+  return {
+    sedentaryMinutes: clamp(config.sedentaryMinutes, mode === "computer" ? 20 : 15, mode === "computer" ? 120 : 60),
+    awayResetMinutes: clamp(config.awayResetMinutes, 1, 30),
+    alertDelaySec: clamp(config.alertDelaySec, 5, 60),
+    voiceEscalationSec: clamp(config.voiceEscalationSec, 5, 120),
+    cooldownSec: clamp(config.cooldownSec, 30, 600),
+  };
+}
+
+function NumberField({
+  label,
+  value,
+  min,
+  max,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  disabled: boolean;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <label className="flex min-w-0 flex-col gap-1 text-xs text-[#415246]">
+      <span className="truncate">{label}</span>
+      <input
+        type="number"
+        inputMode="numeric"
+        min={min}
+        max={max}
+        step={1}
+        disabled={disabled}
+        value={Number.isFinite(value) ? value : min}
+        onChange={(event) => onChange(Number(event.target.value))}
+        className={FIELD}
+      />
+    </label>
+  );
+}
+
+function ModeSettings({
+  title,
+  mode,
+  config,
+  disabled,
+  onChange,
+}: {
+  title: string;
+  mode: VisionActiveMode;
+  config: VisionModeConfig;
+  disabled: boolean;
+  onChange: (key: keyof VisionModeConfig, value: number) => void;
+}) {
+  const sedentary = mode === "computer" ? { min: 20, max: 120 } : { min: 15, max: 60 };
+  return (
+    <fieldset className="min-w-0 space-y-2 rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-3" disabled={disabled}>
+      <legend className="px-1 text-xs font-semibold text-[#25322c]">{title}</legend>
+      <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2 min-[1280px]:grid-cols-3">
+        <NumberField label="久坐分钟" value={config.sedentaryMinutes} min={sedentary.min} max={sedentary.max} disabled={disabled} onChange={(value) => onChange("sedentaryMinutes", value)} />
+        <NumberField label="离席清零分钟" value={config.awayResetMinutes} min={1} max={30} disabled={disabled} onChange={(value) => onChange("awayResetMinutes", value)} />
+        <NumberField label="提醒延迟秒" value={config.alertDelaySec} min={5} max={60} disabled={disabled} onChange={(value) => onChange("alertDelaySec", value)} />
+        <NumberField label="语音升级秒" value={config.voiceEscalationSec} min={5} max={120} disabled={disabled} onChange={(value) => onChange("voiceEscalationSec", value)} />
+        <NumberField label="冷却秒" value={config.cooldownSec} min={30} max={600} disabled={disabled} onChange={(value) => onChange("cooldownSec", value)} />
+      </div>
+    </fieldset>
+  );
+}
+
+function StatLine({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3 text-xs">
+      <span className="text-[#5b6864]">{label}</span>
+      <span className="font-mono-tabular text-[#202928]">{value}</span>
+    </div>
+  );
+}
+
+function TodayStats({ mode, stats }: { mode: VisionActiveMode; stats?: VisionDailySummary }) {
+  const percent = visionGoodPosturePercent(stats);
+  return (
+    <article className="min-w-0 space-y-1.5 rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-3">
+      <h3 className="text-xs font-semibold text-[#25322c]">{visionModeLabel(mode)} · 今日</h3>
+      <StatLine label="在席时长" value={stats ? formatDuration(stats.presentSeconds) : "—"} />
+      <StatLine label="端正占比" value={percent === null ? "—" : `${percent}%`} />
+      <StatLine label="坐姿提醒" value={stats ? String(stats.postureAlertCount) : "—"} />
+      <StatLine label="久坐提醒" value={stats ? String(stats.sedentaryAlertCount) : "—"} />
+      <StatLine label="有效休息" value={stats ? String(stats.breakCount) : "—"} />
+    </article>
+  );
+}
+
+export function ConsoleVisionSection({
+  vision,
+  adminToken,
+  nowMs,
+  connected,
+  onUpdated,
+}: {
+  vision?: VisionSnapshot;
+  adminToken: string;
+  nowMs: number;
+  connected: boolean;
+  onUpdated: () => Promise<unknown> | void;
+}) {
+  const token = adminToken.trim();
+  const lock = useRef(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [draft, setDraft] = useState<VisionSettings>(vision?.settings ?? FALLBACK_SETTINGS);
+  const [dirty, setDirty] = useState(false);
+  const settingsKey = JSON.stringify(vision?.settings ?? null);
+
+  useEffect(() => {
+    if (dirty || !vision?.settings) return;
+    setDraft(vision.settings);
+  }, [dirty, settingsKey, vision?.settings]);
+
+  async function run(key: string, action: () => Promise<VisionWriteResult>) {
+    if (lock.current || !token) return;
+    lock.current = true;
+    setBusy(key);
+    setFeedback(null);
+    try {
+      const result = await action();
+      setFeedback({
+        ok: result.ok,
+        text: result.ok ? (result.message ?? "视觉感知已更新") : result.message,
+      });
+      if (result.ok) {
+        setDirty(false);
+        await onUpdated();
+      }
+    } finally {
+      lock.current = false;
+      setBusy(null);
+    }
+  }
+
+  function patchMode(mode: VisionActiveMode, key: keyof VisionModeConfig, value: number) {
+    setDirty(true);
+    setDraft((current) => ({ ...current, [mode]: { ...current[mode], [key]: value } }));
+  }
+
+  const disabled = busy !== null || !token;
+  const hasSnapshot = Boolean(vision);
+  const calibration = vision?.calibration?.active ? vision.calibration : null;
+  const remaining = visionCalibrationRemainingSec(calibration, nowMs, connected);
+  const runtimeTone =
+    vision?.runtimeState === "permission_denied" ||
+    vision?.runtimeState === "device_missing" ||
+    vision?.runtimeState === "error" ||
+    vision?.runtimeState === "occluded"
+      ? "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"
+      : vision?.runtimeState === "active" || vision?.runtimeState === "calibrating"
+        ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]"
+        : "border-[#d6dbd3] bg-[#f3f4ef] text-[#556157]";
+
+  return (
+    <section aria-label="书桌视觉感知（双模式与坐姿护航）" className="space-y-4 rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Camera className="h-4 w-4 text-[#385243]" />
+          <h2 className="text-base font-bold">书桌视觉感知（双模式与坐姿护航）</h2>
+          <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${runtimeTone}`}>
+            {vision ? visionRuntimeStateLabel(vision.runtimeState) : "未连接"}
+          </span>
+        </div>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#d5dfd4] bg-[#f4f7f2] px-2.5 py-0.5 text-xs text-[#2d4536]">
+          <ShieldCheck className="h-3.5 w-3.5" />
+          纯本地内存推理 · 零录像零上传
+        </span>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 text-xs min-[880px]:grid-cols-3 min-[1200px]:grid-cols-6">
+        <StatusChip label="模式" value={vision ? visionModeLabel(vision.mode) : "—"} />
+        <StatusChip label="运行态" value={vision ? visionRuntimeStateLabel(vision.runtimeState) : "—"} />
+        <StatusChip label="镜头" value={vision?.deviceName?.trim() || "未识别设备"} />
+        <StatusChip label="在席" value={vision ? visionPresenceLabel(vision.presence) : "—"} />
+        <StatusChip label="连续在席" value={vision ? formatDuration(vision.seatedSeconds) : "—"} />
+        <StatusChip
+          label="坐姿"
+          value={
+            vision
+              ? vision.activeIssue
+                ? `${visionPostureStateLabel(vision.postureState)} · ${postureIssueLabel(vision.activeIssue)}`
+                : visionPostureStateLabel(vision.postureState)
+              : "—"
+          }
+        />
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("off", () => setVisionMode({ mode: "off", source: "console" }, token))}>
+          {busy === "off" ? "处理中..." : "关闭监控"}
+        </button>
+        <button type="button" className={vision?.mode === "computer" ? PRIMARY : BUTTON} disabled={disabled} onClick={() => void run("computer", () => setVisionMode({ mode: "computer", source: "console" }, token))}>
+          {busy === "computer" ? "处理中..." : "💻 电脑模式"}
+        </button>
+        <button type="button" className={vision?.mode === "homework" ? PRIMARY : BUTTON} disabled={disabled} onClick={() => void run("homework", () => setVisionMode({ mode: "homework", source: "console" }, token))}>
+          {busy === "homework" ? "处理中..." : "✏️ 写作业模式"}
+        </button>
+        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("pause", () => pauseVision({ minutes: 10, source: "console" }, token))}>
+          {busy === "pause" ? "处理中..." : "暂停 10 分钟"}
+        </button>
+        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("resume", () => resumeVision(token))}>
+          {busy === "resume" ? "处理中..." : "恢复检测"}
+        </button>
+      </div>
+      {!token && <p className="text-xs text-[#8a4d16]">这些操作需要当前标签页里的管理员会话令牌。</p>}
+
+      <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
+        {(["computer", "homework"] as const).map((mode) => {
+          const baseline = vision?.calibrations[mode];
+          const live = calibration?.mode === mode;
+          return (
+            <article key={mode} className="min-w-0 space-y-2 rounded-xl border border-[#e2e6de] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-[#25322c]">{visionModeLabel(mode)}校准</h3>
+                {live && remaining !== null && (
+                  <span className="rounded-full border border-[#c6d1c3] bg-[#eaf1e6] px-2 py-0.5 font-mono-tabular text-xs text-[#28482f]">
+                    剩余 {remaining} 秒
+                  </span>
+                )}
+              </div>
+              <p className="text-xs leading-relaxed text-[#5b6864]">
+                {baseline
+                  ? `上次校准 ${formatTimeWithSeconds(baseline.calibratedAt)} · ${baseline.deviceName?.trim() || "未记录设备"}`
+                  : "尚未为这个模式保存个人坐姿基准"}
+              </p>
+              {live && (
+                <p className="text-sm font-medium text-[#28482f]">请端正坐好 · 3 秒校准中</p>
+              )}
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={disabled}
+                onClick={() => void run(`calibrate-${mode}`, () => startVisionCalibration({ mode, source: "console" }, token))}
+              >
+                {busy === `calibrate-${mode}` ? "处理中..." : "开始 3 秒校准"}
+              </button>
+            </article>
+          );
+        })}
+      </div>
+
+      <form
+        className="space-y-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!hasSnapshot || disabled) return;
+          const payload = {
+            computer: clampMode(draft.computer, "computer"),
+            homework: clampMode(draft.homework, "homework"),
+            muteWorkVoiceInHomework: draft.muteWorkVoiceInHomework,
+            suppressFeishuWhenPresent: draft.suppressFeishuWhenPresent,
+            homeworkFeishuReport: draft.homeworkFeishuReport,
+          };
+          void run("settings", () => updateVisionSettings(payload, token));
+        }}
+      >
+        <ModeSettings title="💻 电脑模式" mode="computer" config={draft.computer} disabled={disabled || !hasSnapshot} onChange={(key, value) => patchMode("computer", key, value)} />
+        <ModeSettings title="✏️ 写作业模式" mode="homework" config={draft.homework} disabled={disabled || !hasSnapshot} onChange={(key, value) => patchMode("homework", key, value)} />
+        <div className="grid grid-cols-1 gap-2 min-[880px]:grid-cols-3">
+          <Toggle label="写作业自动静默研发播报" checked={draft.muteWorkVoiceInHomework} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, muteWorkVoiceInHomework: checked })); }} />
+          <Toggle label="电脑模式在席静默飞书推送" checked={draft.suppressFeishuWhenPresent} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, suppressFeishuWhenPresent: checked })); }} />
+          <Toggle label="写作业结束推送脱敏飞书日报" checked={draft.homeworkFeishuReport} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, homeworkFeishuReport: checked })); }} />
+        </div>
+        <button type="submit" className={PRIMARY} disabled={disabled || !hasSnapshot || !dirty}>
+          {busy === "settings" ? "保存中..." : "保存双模式设置"}
+        </button>
+      </form>
+
+      <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
+        <TodayStats mode="computer" stats={vision?.todayStats.computer} />
+        <TodayStats mode="homework" stats={vision?.todayStats.homework} />
+      </div>
+
+      {feedback && (
+        <p role="status" className={`rounded-lg border px-3 py-2 text-xs ${feedback.ok ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]" : "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"}`}>
+          {feedback.text}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function StatusChip({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0 rounded-lg border border-[#e2e6de] bg-[#fafbf7] px-2.5 py-1.5">
+      <div className="text-[11px] text-[#5b6864]">{label}</div>
+      <div className="truncate text-xs font-medium text-[#202928]">{value}</div>
+    </div>
+  );
+}
+
+function Toggle({
+  label,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex min-w-0 items-start gap-2 text-xs leading-snug text-[#27362d]">
+      <input
+        type="checkbox"
+        className="mt-0.5 shrink-0"
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span>{label}</span>
+    </label>
+  );
+}

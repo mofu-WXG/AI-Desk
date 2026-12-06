@@ -11,6 +11,7 @@ import type {
   HomeActionResponse,
   NotifyTestResponse,
   PermissionLevel,
+  PostureIssueKind,
   SmartHomeDevice,
   SmartHomeSnapshot,
   StreamServerMessage,
@@ -34,6 +35,25 @@ import type {
   VoiceTurnRecord,
   VoiceTurnRequest,
   VoiceTurnResponse,
+  VisionActiveMode,
+  VisionAlertBanner,
+  VisionAlertSeverity,
+  VisionCalibrationBaseline,
+  VisionCalibrationProgress,
+  VisionCalibrateRequest,
+  VisionCommandEvent,
+  VisionDailySummary,
+  VisionMode,
+  VisionModeConfig,
+  VisionModeRequest,
+  VisionPauseRequest,
+  VisionPermissionState,
+  VisionPostureState,
+  VisionPresenceState,
+  VisionRuntimeState,
+  VisionSettings,
+  VisionSettingsUpdateRequest,
+  VisionSnapshot,
   homeInventoryDomains,
   homeInventoryMeasurements,
   homeInventoryStates,
@@ -68,6 +88,11 @@ export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotRespo
     const voice = parseVoiceSnapshot(snapshot.voice);
     if (voice) snapshot.voice = voice;
     else delete snapshot.voice;
+  }
+  if (snapshot.vision !== undefined) {
+    const vision = parseVisionSnapshot(snapshot.vision);
+    if (vision) snapshot.vision = vision;
+    else delete snapshot.vision;
   }
   return snapshot;
 }
@@ -1328,6 +1353,336 @@ export async function updateVoiceSettings(
   };
 }
 
+const VISION_MODES = new Set<VisionMode>(["off", "computer", "homework"]);
+const VISION_ACTIVE_MODES = new Set<VisionActiveMode>(["computer", "homework"]);
+const VISION_RUNTIME_STATES = new Set<VisionRuntimeState>([
+  "off",
+  "starting",
+  "active",
+  "calibrating",
+  "paused",
+  "occluded",
+  "permission_denied",
+  "device_missing",
+  "error",
+]);
+const VISION_PERMISSIONS = new Set<VisionPermissionState>([
+  "granted",
+  "denied",
+  "not_determined",
+  "restricted",
+  "unavailable",
+]);
+const VISION_PRESENCE = new Set<VisionPresenceState>(["present", "away", "unknown"]);
+const VISION_POSTURE_STATES = new Set<VisionPostureState>(["good", "warning", "alert", "unknown"]);
+const POSTURE_ISSUES = new Set<PostureIssueKind>([
+  "slouch",
+  "head_low",
+  "head_tilt",
+  "too_close",
+  "shoulder_uneven",
+]);
+const VISION_ALERT_KINDS = new Set<VisionAlertBanner["kind"]>(["posture", "sedentary", "calibration"]);
+const VISION_ALERT_SEVERITIES = new Set<VisionAlertSeverity>(["visual", "voice"]);
+const VISION_COMMAND_ACTIONS = new Set<VisionCommandEvent["action"]>([
+  "set_mode",
+  "calibrate",
+  "pause",
+  "resume",
+  "update_settings",
+]);
+
+function isEnumMember<T extends string>(set: ReadonlySet<T>, value: unknown): value is T {
+  return typeof value === "string" && set.has(value as T);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isFiniteNonNegative(value: unknown): value is number {
+  return isFiniteNumber(value) && value >= 0;
+}
+
+function isParseableTimestamp(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && Number.isFinite(Date.parse(value));
+}
+
+function isIsoDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [yearText, monthText, dayText] = value.split("-");
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isVisionModeConfig(value: unknown): value is VisionModeConfig {
+  if (!isPlainObject(value)) return false;
+  return (
+    isFiniteNonNegative(value.sedentaryMinutes) &&
+    isFiniteNonNegative(value.awayResetMinutes) &&
+    isFiniteNonNegative(value.alertDelaySec) &&
+    isFiniteNonNegative(value.voiceEscalationSec) &&
+    isFiniteNonNegative(value.cooldownSec)
+  );
+}
+
+export function isVisionSettings(value: unknown): value is VisionSettings {
+  if (!isPlainObject(value)) return false;
+  return (
+    isVisionModeConfig(value.computer) &&
+    isVisionModeConfig(value.homework) &&
+    typeof value.muteWorkVoiceInHomework === "boolean" &&
+    typeof value.suppressFeishuWhenPresent === "boolean" &&
+    typeof value.homeworkFeishuReport === "boolean" &&
+    (value.autoNightLightOffMinutes === null || isFiniteNonNegative(value.autoNightLightOffMinutes)) &&
+    typeof value.gesturesEnabled === "boolean"
+  );
+}
+
+function isVisionAlertBanner(value: unknown): value is VisionAlertBanner {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    value.id.trim().length > 0 &&
+    isEnumMember(VISION_ALERT_KINDS, value.kind) &&
+    (value.issue === undefined || isEnumMember(POSTURE_ISSUES, value.issue)) &&
+    isEnumMember(VISION_ALERT_SEVERITIES, value.severity) &&
+    typeof value.message === "string" &&
+    isParseableTimestamp(value.triggeredAt) &&
+    isParseableTimestamp(value.expiresAt)
+  );
+}
+
+function isVisionCalibrationBaseline(value: unknown, mode?: VisionActiveMode): value is VisionCalibrationBaseline {
+  if (!isPlainObject(value)) return false;
+  if (!isEnumMember(VISION_ACTIVE_MODES, value.mode)) return false;
+  if (mode !== undefined && value.mode !== mode) return false;
+  return (
+    isFiniteNumber(value.shoulderAngleDeg) &&
+    isFiniteNumber(value.headTiltDeg) &&
+    isFiniteNumber(value.headToShoulderRatio) &&
+    isFiniteNumber(value.scaleMetric) &&
+    isFiniteNumber(value.forwardLeanOffset) &&
+    isParseableTimestamp(value.calibratedAt) &&
+    isStringOrNull(value.deviceName)
+  );
+}
+
+function isVisionDailySummary(value: unknown, mode?: VisionActiveMode): value is VisionDailySummary {
+  if (!isPlainObject(value)) return false;
+  if (!isIsoDate(value.date)) return false;
+  if (!isEnumMember(VISION_ACTIVE_MODES, value.mode)) return false;
+  if (mode !== undefined && value.mode !== mode) return false;
+  return (
+    isFiniteNonNegative(value.presentSeconds) &&
+    isFiniteNonNegative(value.goodPostureSeconds) &&
+    isFiniteNonNegative(value.postureAlertCount) &&
+    isFiniteNonNegative(value.sedentaryAlertCount) &&
+    isFiniteNonNegative(value.breakCount) &&
+    isFiniteNonNegative(value.gestureTriggerCount) &&
+    isParseableTimestamp(value.updatedAt)
+  );
+}
+
+function isModeKeyedRecord<T>(
+  value: unknown,
+  validate: (item: unknown, mode: VisionActiveMode) => item is T,
+): value is Partial<Record<VisionActiveMode, T>> {
+  if (!isPlainObject(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (!isEnumMember(VISION_ACTIVE_MODES, key)) return false;
+    if (!validate(value[key], key)) return false;
+  }
+  return true;
+}
+
+function isVisionCalibrationProgress(value: unknown): value is VisionCalibrationProgress {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.active === "boolean" &&
+    isEnumMember(VISION_ACTIVE_MODES, value.mode) &&
+    isFiniteNonNegative(value.remainingSec) &&
+    isFiniteNonNegative(value.totalSec) &&
+    isParseableTimestamp(value.startedAt)
+  );
+}
+
+export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
+  if (!isPlainObject(value)) return false;
+  return (
+    isEnumMember(VISION_MODES, value.mode) &&
+    isEnumMember(VISION_RUNTIME_STATES, value.runtimeState) &&
+    isEnumMember(VISION_PERMISSIONS, value.permission) &&
+    isStringOrNull(value.deviceName) &&
+    isEnumMember(VISION_PRESENCE, value.presence) &&
+    isFiniteNonNegative(value.seatedSeconds) &&
+    isFiniteNonNegative(value.awaySeconds) &&
+    isEnumMember(VISION_POSTURE_STATES, value.postureState) &&
+    (value.activeIssue === null || isEnumMember(POSTURE_ISSUES, value.activeIssue)) &&
+    (value.activeAlert === null || isVisionAlertBanner(value.activeAlert)) &&
+    (value.calibration === null || isVisionCalibrationProgress(value.calibration)) &&
+    isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline) &&
+    isStringOrNull(value.pauseUntil) &&
+    (value.pauseUntil === null || isParseableTimestamp(value.pauseUntil)) &&
+    isVisionSettings(value.settings) &&
+    isModeKeyedRecord(value.todayStats, isVisionDailySummary) &&
+    isStringOrNull(value.lastUpdatedAt) &&
+    (value.lastUpdatedAt === null || isParseableTimestamp(value.lastUpdatedAt)) &&
+    (value.reason === undefined || typeof value.reason === "string")
+  );
+}
+
+export function parseVisionSnapshot(value: unknown): VisionSnapshot | undefined {
+  return isVisionSnapshot(value) ? value : undefined;
+}
+
+export function isVisionCommandEvent(value: unknown): value is VisionCommandEvent {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.id !== "string" || value.id.trim().length === 0) return false;
+  if (!isEnumMember(VISION_COMMAND_ACTIONS, value.action)) return false;
+  if (!isParseableTimestamp(value.issuedAt)) return false;
+  if (value.mode !== undefined && !isEnumMember(VISION_MODES, value.mode)) return false;
+  if (value.targetMode !== undefined && !isEnumMember(VISION_ACTIVE_MODES, value.targetMode)) return false;
+  if (value.pauseMinutes !== undefined && !isIntegerInRange(value.pauseMinutes, 1, 60)) return false;
+  if (value.settings !== undefined && !isVisionSettings(value.settings)) return false;
+  if (value.calibrations !== undefined && !isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline)) {
+    return false;
+  }
+  return true;
+}
+
+function parseVisionCommand(value: unknown): VisionCommandEvent | undefined {
+  return isVisionCommandEvent(value) ? value : undefined;
+}
+
+export type VisionWriteResult =
+  | {
+      ok: true;
+      snapshot: VisionSnapshot;
+      command?: VisionCommandEvent;
+      message?: string;
+    }
+  | {
+      ok: false;
+      status: number;
+      retryAfterSec?: number;
+      message: string;
+      reason: string;
+    };
+
+function fallbackVisionWriteMessage(status: number, retryAfterSec?: number): string {
+  if (status === 401) return "需要输入正确的本地管理员令牌";
+  if (status === 403) return "请求来源未通过同源校验";
+  if (status === 400) return "视觉感知参数校验失败";
+  if (status === 404) return "当前服务版本未提供视觉感知接口";
+  if (status === 429) {
+    return retryAfterSec !== undefined
+      ? `操作过于频繁，请 ${retryAfterSec} 秒后再试`
+      : "操作过于频繁，请稍后再试";
+  }
+  if (status === 0) return "无法连接本机 AI Desk 服务，请检查服务状态";
+  return "视觉感知请求失败，请稍后重试";
+}
+
+export async function fetchVision(signal?: AbortSignal): Promise<VisionSnapshot> {
+  const response = await fetch("/api/v1/vision", { cache: "no-store", signal });
+  if (!response.ok) throw new Error(`vision_http_${response.status}`);
+  const vision = parseVisionSnapshot(await response.json());
+  if (!vision) throw new Error("vision_invalid_response");
+  return vision;
+}
+
+async function postVision(path: string, payload: unknown, adminToken: string): Promise<VisionWriteResult> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      message: fallbackVisionWriteMessage(0),
+      reason: "network_error",
+    };
+  }
+
+  const retryAfterSec = parseRetryAfterSeconds(response);
+  let body: Record<string, unknown> = {};
+  try {
+    const json: unknown = await response.json();
+    if (isPlainObject(json)) body = json;
+  } catch {
+    // Status-based message below.
+  }
+
+  const safeReason = extractSafeReason(body);
+  const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+  const snapshot = parseVisionSnapshot(body.snapshot);
+  const command = body.command === undefined ? undefined : parseVisionCommand(body.command);
+  const commandOk = body.command === undefined || command !== undefined;
+
+  if (response.ok && body.ok === true && snapshot && commandOk) {
+    return {
+      ok: true,
+      snapshot,
+      ...(command ? { command } : {}),
+      ...(rawMessage ? { message: rawMessage } : {}),
+    };
+  }
+
+  return {
+    ok: false,
+    status: response.status,
+    ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+    message:
+      rawMessage ??
+      (response.ok
+        ? "服务端返回异常响应，未确认视觉感知状态"
+        : fallbackVisionWriteMessage(response.status, retryAfterSec)),
+    reason: safeReason ?? (response.ok ? "invalid_response" : `http_${response.status}`),
+  };
+}
+
+export function setVisionMode(payload: VisionModeRequest, adminToken: string): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/mode", payload, adminToken);
+}
+
+export function startVisionCalibration(
+  payload: VisionCalibrateRequest,
+  adminToken: string,
+): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/calibrate", payload, adminToken);
+}
+
+export function pauseVision(payload: VisionPauseRequest, adminToken: string): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/pause", payload, adminToken);
+}
+
+export function resumeVision(adminToken: string): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/resume", {}, adminToken);
+}
+
+export function updateVisionSettings(
+  payload: VisionSettingsUpdateRequest,
+  adminToken: string,
+): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/settings", payload, adminToken);
+}
+
 export function parseStreamMessage(raw: string): StreamServerMessage | null {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -1340,6 +1695,8 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "home" ||
       kind === "voice" ||
       kind === "panel_command" ||
+      kind === "vision" ||
+      kind === "vision_command" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
@@ -1366,6 +1723,14 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
           !isDeskPanelCommandEvent((parsed as { command: unknown }).command))
       ) {
         return null;
+      }
+      if (kind === "vision") {
+        const vision = parseVisionSnapshot("vision" in parsed ? parsed.vision : undefined);
+        return vision ? { kind, vision } : null;
+      }
+      if (kind === "vision_command") {
+        const command = parseVisionCommand("command" in parsed ? parsed.command : undefined);
+        return command ? { kind, command } : null;
       }
       return parsed as StreamServerMessage;
     }

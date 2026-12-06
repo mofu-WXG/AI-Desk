@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { ConsoleSmartHomeSection } from "../components/ConsoleSmartHomeSection";
+import { ConsoleVisionSection } from "../components/ConsoleVisionSection";
 import { ConsoleVoiceSection } from "../components/ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../components/ModelBrandIcon";
 import { acknowledgeRun, sendTestNotification } from "../lib/api";
@@ -697,6 +698,14 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           onActionComplete={refreshSnapshot}
         />
 
+        <ConsoleVisionSection
+          vision={snapshot?.vision}
+          adminToken={adminToken}
+          nowMs={nowMs}
+          connected={state.connectionStatus === "live"}
+          onUpdated={refreshSnapshot}
+        />
+
         {/* Event Timeline */}
         <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -747,7 +756,9 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
                       ? "rounded border border-[#c6d6c3] bg-[#eef5ec] px-1.5 py-0.5 text-[#2c4f34]"
                       : event.type === "voice.turn"
                         ? "rounded border border-[#b9d9d1] bg-[#ebf7f4] px-1.5 py-0.5 text-[#1d5449]"
-                        : "text-[#536b5b]"
+                        : event.type === "vision.event"
+                          ? "rounded border border-[#e4d2ae] bg-[#fff8ea] px-1.5 py-0.5 text-[#7a5316]"
+                          : "text-[#536b5b]"
                   }`}
                 >
                   {eventTypeLabel(event.type)}

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
+import { DeskVisionOverlay, DeskVisionPill } from "../components/DeskVisionOverlay";
 import { PixelAvatar } from "../components/PixelAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
 import { computeDeskPresentation, computeDisplayElapsedSec } from "../lib/client-state";
@@ -226,8 +227,8 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
         className="desk-screen overflow-hidden flex flex-col justify-between px-[3cqw] pt-[2.2cqw] pb-[1.8cqw] gap-[1.5cqw]"
       >
         {/* Top Bar */}
-        <header className="flex items-center justify-between border-b border-[#415046] pb-[1.3cqw] gap-[1.2cqw] shrink-0">
-          <div className="flex items-center gap-[1.05cqw] min-w-0">
+        <header className="desk-topbar flex items-center justify-between border-b border-[#415046] pb-[1.3cqw] gap-[1.2cqw] shrink-0">
+          <div className="desk-topbar-status flex min-w-0 flex-1 items-center gap-[1.05cqw]">
             <span className="font-bold tracking-[-0.05em] text-[#f3f6ed] text-[3.4cqw] leading-none shrink-0">
               AI Desk
             </span>
@@ -288,21 +289,25 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             )}
           </div>
 
-          <div className="flex items-center gap-[1.5cqw] shrink-0">
+          <DeskVisionPill vision={snapshot?.vision} />
+          <div className="desk-topbar-tools flex items-center gap-[1.5cqw] shrink-0">
             <button
               type="button"
               onClick={() => onNavigate("/console")}
               title="打开桌面控制台"
+              aria-label="打开桌面控制台"
               className="inline-flex items-center gap-[0.55cqw] rounded-[0.75cqw] border border-[#3f4e44] bg-[#1e2823] px-[1.05cqw] py-[0.45cqw] text-[1.6cqw] text-[#b9c8bc] hover:bg-[#26332c] hover:text-[#edf4eb] transition-colors cursor-pointer"
             >
               <SlidersHorizontal className="w-[1.7cqw] h-[1.7cqw]" />
-              <span>控制台</span>
+              <span className="desk-console-label">控制台</span>
             </button>
             <time className="font-mono-tabular font-semibold text-[3.6cqw] leading-none tracking-[-0.05em] text-[#f1f5ed]">
               {formatClock(nowMs)}
             </time>
           </div>
         </header>
+
+        <DeskVisionOverlay vision={snapshot?.vision} nowMs={nowMs} connected={connected} />
 
         {ringingReminder && (
           <div

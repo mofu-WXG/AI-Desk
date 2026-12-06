@@ -132,8 +132,50 @@ canvas.desk-role-avatar {
   animation: reminder-glow 2s ease-in-out infinite;
 }
 
+.desk-vision-pill {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
+.desk-vision-figure {
+  width: 7.4cqw;
+  height: 7.4cqw;
+  flex: 0 0 auto;
+  animation: desk-vision-breathe 2.8s ease-in-out infinite;
+}
+
+@keyframes desk-vision-breathe {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-0.16cqw);
+  }
+}
+
+@container (max-width: 860px) {
+  .desk-topbar {
+    flex-wrap: wrap;
+  }
+
+  .desk-console-label {
+    display: none;
+  }
+
+  .desk-topbar-status {
+    gap: 0.65cqw;
+  }
+
+  .desk-vision-pill {
+    order: 1;
+    flex: 1 0 100%;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .reminder-ringing {
+  .reminder-ringing,
+  .desk-vision-figure {
     animation: none;
   }
 

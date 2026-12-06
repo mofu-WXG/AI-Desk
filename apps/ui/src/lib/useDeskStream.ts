@@ -7,7 +7,9 @@ import {
   applyStreamMessage,
   createInitialDeskClientState,
   expireDeskBubble,
+  expireVisionAlerts,
   nextReconnectDelayMs,
+  visionAlertDeadline,
   type DeskClientState,
 } from "./client-state";
 import { deskBubbleDeadline, deskPreferencesFor } from "./desk-voice-presentation";
@@ -41,6 +43,15 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     }, Math.max(0, Math.ceil(bubbleDeadline - Date.now())));
     return () => window.clearTimeout(timer);
   }, [bubbleDeadline]);
+
+  const alertDeadline = visionAlertDeadline(state.snapshot?.vision?.activeAlert);
+  useEffect(() => {
+    if (alertDeadline === null) return;
+    const timer = window.setTimeout(() => {
+      setState((current) => expireVisionAlerts(current, Date.now()));
+    }, Math.max(0, Math.ceil(alertDeadline - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [alertDeadline]);
 
   const scheduleReconnect = useCallback(
     (generation: number, allowSeqReset: boolean) => {

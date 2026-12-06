@@ -6,8 +6,15 @@ import type {
   EventType,
   ModelQuotaWindow,
   ModelUsageSnapshot,
+  PostureIssueKind,
   RunIdentity,
   RunState,
+  VisionCalibrationProgress,
+  VisionDailySummary,
+  VisionMode,
+  VisionPostureState,
+  VisionPresenceState,
+  VisionRuntimeState,
 } from "@ai-desk/shared";
 
 export type SourceAppState = "running" | "stopped" | "unknown";
@@ -300,4 +307,117 @@ export function resolveSourceAppPresentation(
     consoleLabel: "未知",
     lastRunningAt,
   };
+}
+
+export function visionModeLabel(mode: VisionMode): string {
+  switch (mode) {
+    case "off":
+      return "感知关闭";
+    case "computer":
+      return "电脑护姿";
+    case "homework":
+      return "写作业护姿";
+  }
+}
+
+export function visionRuntimeStateLabel(state: VisionRuntimeState): string {
+  switch (state) {
+    case "off":
+      return "已关闭";
+    case "starting":
+      return "启动中";
+    case "active":
+      return "检测中";
+    case "calibrating":
+      return "校准中";
+    case "paused":
+      return "已暂停";
+    case "occluded":
+      return "镜头已遮挡";
+    case "permission_denied":
+      return "未授权";
+    case "device_missing":
+      return "未接镜头";
+    case "error":
+      return "异常";
+  }
+}
+
+export function visionPresenceLabel(presence: VisionPresenceState): string {
+  switch (presence) {
+    case "present":
+      return "在席";
+    case "away":
+      return "离席";
+    case "unknown":
+      return "未知";
+  }
+}
+
+export function visionPostureStateLabel(state: VisionPostureState): string {
+  switch (state) {
+    case "good":
+      return "端正";
+    case "warning":
+      return "注意";
+    case "alert":
+      return "需调整";
+    case "unknown":
+      return "未知";
+  }
+}
+
+export function postureIssueLabel(issue: PostureIssueKind): string {
+  switch (issue) {
+    case "slouch":
+      return "含胸驼背";
+    case "head_low":
+      return "低头/趴桌";
+    case "head_tilt":
+      return "歪头";
+    case "too_close":
+      return "离得太近";
+    case "shoulder_uneven":
+      return "高低肩";
+  }
+}
+
+/**
+ * Good-posture share of seated time, as a whole percent.
+ * Zero present seconds is 0%, so an empty day never divides by zero.
+ */
+export function visionGoodPosturePercent(
+  stats: Pick<VisionDailySummary, "presentSeconds" | "goodPostureSeconds"> | null | undefined,
+): number | null {
+  if (!stats) return null;
+  const { presentSeconds, goodPostureSeconds } = stats;
+  if (
+    !Number.isFinite(presentSeconds) ||
+    !Number.isFinite(goodPostureSeconds) ||
+    presentSeconds < 0 ||
+    goodPostureSeconds < 0
+  ) {
+    return null;
+  }
+  if (presentSeconds === 0) return 0;
+  const ratio = (goodPostureSeconds / presentSeconds) * 100;
+  return Math.max(0, Math.min(100, Math.round(ratio)));
+}
+
+/**
+ * While the stream is disconnected, keep the last reported remaining seconds.
+ * A live clock counts down from the calibration start.
+ */
+export function visionCalibrationRemainingSec(
+  calibration: VisionCalibrationProgress | null | undefined,
+  nowMs: number,
+  connected: boolean,
+): number | null {
+  if (!calibration?.active) return null;
+  const reported = Math.max(0, Math.ceil(calibration.remainingSec));
+  if (!connected) return reported;
+  const startedMs = Date.parse(calibration.startedAt);
+  if (!Number.isFinite(startedMs)) return reported;
+  const left = calibration.totalSec - (nowMs - startedMs) / 1000;
+  return Math.max(0, Math.ceil(left));
 }

@@ -7,6 +7,9 @@ import type {
   RunState,
   StoredEvent,
   StreamServerMessage,
+  VisionAlertBanner,
+  VisionCommandEvent,
+  VisionSnapshot,
   VoiceSnapshot,
 } from "@ai-desk/shared";
 import { formatRunKey } from "./format.js";
@@ -38,6 +41,9 @@ export interface DeskClientState {
   lastClientSyncAt: number | null;
   needsResync: boolean;
   latestPanelCommand: DeskPanelCommandEvent | null;
+  latestVisionCommand: VisionCommandEvent | null;
+  /** Alert ids already cleared because their expiry passed. They must not reappear. */
+  expiredVisionAlertIds: readonly string[];
   deskVoice: DeskVoicePresentation;
 }
 
@@ -59,7 +65,63 @@ export function createInitialDeskClientState(): DeskClientState {
     lastClientSyncAt: null,
     needsResync: false,
     latestPanelCommand: null,
+    latestVisionCommand: null,
+    expiredVisionAlertIds: [],
     deskVoice: INITIAL_DESK_VOICE_PRESENTATION,
+  };
+}
+
+const MAX_EXPIRED_VISION_ALERTS = 32;
+
+function isOlderVisionSnapshot(current?: VisionSnapshot, incoming?: VisionSnapshot): boolean {
+  if (!current?.lastUpdatedAt || !incoming?.lastUpdatedAt) return false;
+  const currentMs = Date.parse(current.lastUpdatedAt);
+  const incomingMs = Date.parse(incoming.lastUpdatedAt);
+  if (!Number.isFinite(currentMs) || !Number.isFinite(incomingMs)) return false;
+  return incomingMs < currentMs;
+}
+
+function visionAlertTimedOut(alert: VisionAlertBanner, nowMs: number): boolean {
+  const expiresMs = Date.parse(alert.expiresAt);
+  return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
+}
+
+function rememberExpiredVisionAlert(ids: readonly string[], id: string): readonly string[] {
+  if (ids.includes(id)) return ids;
+  const next = [...ids, id];
+  return next.length > MAX_EXPIRED_VISION_ALERTS ? next.slice(next.length - MAX_EXPIRED_VISION_ALERTS) : next;
+}
+
+export function settleVisionSnapshot(
+  vision: VisionSnapshot,
+  nowMs: number,
+  expiredIds: readonly string[],
+): { vision: VisionSnapshot; expiredIds: readonly string[] } {
+  const alert = vision.activeAlert;
+  if (!alert) return { vision, expiredIds };
+  const timedOut = visionAlertTimedOut(alert, nowMs);
+  const blocked = expiredIds.includes(alert.id);
+  const postureRecovered = alert.kind === "posture" && vision.postureState === "good";
+  if (!timedOut && !blocked && !postureRecovered) return { vision, expiredIds };
+  const nextIds = timedOut || blocked ? rememberExpiredVisionAlert(expiredIds, alert.id) : expiredIds;
+  return { vision: { ...vision, activeAlert: null }, expiredIds: nextIds };
+}
+
+export function visionAlertDeadline(alert: VisionAlertBanner | null | undefined): number | null {
+  if (!alert) return null;
+  const expiresMs = Date.parse(alert.expiresAt);
+  return Number.isFinite(expiresMs) ? expiresMs : null;
+}
+
+export function expireVisionAlerts(state: DeskClientState, nowMs: number): DeskClientState {
+  const vision = state.snapshot?.vision;
+  if (!vision) return state;
+  const settled = settleVisionSnapshot(vision, nowMs, state.expiredVisionAlertIds);
+  if (settled.vision === vision && settled.expiredIds === state.expiredVisionAlertIds) return state;
+  return {
+    ...state,
+    expiredVisionAlertIds: settled.expiredIds,
+    snapshot: state.snapshot ? { ...state.snapshot, vision: settled.vision } : state.snapshot,
   };
 }
 
@@ -175,6 +237,10 @@ export function applyDeskSnapshot(
 
   // When storage read degrades temporarily, server returns runs: [] with storage: degraded.
   // Keep the last known runs/focus so the desk never flashes empty/idle during a storage hiccup.
+  const preservedVision =
+    snapshot.vision === undefined || isOlderVisionSnapshot(state.snapshot?.vision, snapshot.vision)
+      ? state.snapshot?.vision
+      : undefined;
   let effectiveSnapshot: DeskSnapshotResponse = {
     ...snapshot,
     ...(snapshot.modelUsage === undefined && state.snapshot?.modelUsage !== undefined
@@ -186,6 +252,7 @@ export function applyDeskSnapshot(
     ...((snapshot.voice === undefined || isOlderVoiceSnapshot(state.snapshot?.voice, snapshot.voice)) && state.snapshot?.voice !== undefined
       ? { voice: state.snapshot.voice }
       : {}),
+    ...(preservedVision !== undefined ? { vision: preservedVision } : {}),
   };
   if (
     state.snapshot &&
@@ -212,9 +279,16 @@ export function applyDeskSnapshot(
     state.connectionStatus,
     nowMs,
   );
+  const settledVision = effectiveSnapshot.vision
+    ? settleVisionSnapshot(effectiveSnapshot.vision, nowMs, state.expiredVisionAlertIds)
+    : null;
+  if (settledVision && settledVision.vision !== effectiveSnapshot.vision) {
+    effectiveSnapshot = { ...effectiveSnapshot, vision: settledVision.vision };
+  }
 
   return {
     ...state,
+    expiredVisionAlertIds: settledVision?.expiredIds ?? state.expiredVisionAlertIds,
     snapshot: effectiveSnapshot,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
@@ -324,6 +398,9 @@ export function applyStreamMessage(
     if (message.kind === "panel_command") {
       return { ...state, latestPanelCommand: message.command };
     }
+    if (message.kind === "vision_command") {
+      return { ...state, latestVisionCommand: message.command };
+    }
     return state;
   }
 
@@ -389,6 +466,26 @@ export function applyStreamMessage(
     return {
       ...state,
       latestPanelCommand: message.command,
+    };
+  }
+
+  if (message.kind === "vision") {
+    if (isOlderVisionSnapshot(state.snapshot.vision, message.vision)) return state;
+    const settled = settleVisionSnapshot(message.vision, nowMs, state.expiredVisionAlertIds);
+    return {
+      ...state,
+      expiredVisionAlertIds: settled.expiredIds,
+      snapshot: {
+        ...state.snapshot,
+        vision: settled.vision,
+      },
+    };
+  }
+
+  if (message.kind === "vision_command") {
+    return {
+      ...state,
+      latestVisionCommand: message.command,
     };
   }
 
