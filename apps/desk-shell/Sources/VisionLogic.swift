@@ -1738,14 +1738,18 @@ struct VisionEngine: Equatable, Sendable {
     mutating func peekReport() -> VisionStateReportRequest {
         if runtimeState == .occluded {
             var occludedReport = makeReport(presentDelta: 0, goodDelta: 0, calibration: nil, alert: nil)
-            assignReportIdentity(&occludedReport)
+            reportSeq += 1
+            occludedReport.reportId = UUID().uuidString
+            occludedReport.reportSeq = reportSeq
+            occludedReport.captureEpoch = captureEpoch
+            occludedReport.calibrationId = boundCalibrationId
             return occludedReport
         }
         if var latched = inflightReport,
            latched.mode == mode,
            latched.captureEpoch == captureEpoch
         {
-            if let latchedSeq = latched.reportSeq, reportSeq > latchedSeq {
+            if let latchedSeq = latched.reportSeq, reportSeq >= latchedSeq {
                 reportSeq += 1
                 latched.reportSeq = reportSeq
             }

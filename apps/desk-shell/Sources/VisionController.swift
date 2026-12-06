@@ -299,11 +299,6 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             removeHardware()
             return
         }
-        lock.lock()
-        currentID = uniqueID
-        currentPreset = preset
-        acceptingFrames = true
-        lock.unlock()
         if !session.isRunning {
             guard VisionCaptureRace.shouldRunStart(token: token, generation: currentGeneration()) else {
                 removeHardware()
@@ -311,7 +306,15 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             }
             session.startRunning()
         }
-        guard isCurrent(token), session.isRunning else {
+        lock.lock()
+        let stillCurrent = VisionCaptureRace.shouldRunStart(token: token, generation: generation) && session.isRunning
+        if stillCurrent {
+            currentID = uniqueID
+            currentPreset = preset
+            acceptingFrames = true
+        }
+        lock.unlock()
+        guard stillCurrent else {
             removeHardware()
             return
         }
@@ -1034,7 +1037,7 @@ final class VisionController {
     private func sendReport() async {
         guard gate.canReport(engineMode: engine.mode) else { return }
         let payload = engine.peekReport()
-        let ok = await send { token in
+        let ok = await send(rejectStaleReason: true) { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
         }
         if ok { engine.acknowledge(payload) }
@@ -1042,7 +1045,7 @@ final class VisionController {
 
     private func flushStashedReport(for mode: VisionMode) async {
         guard gate.serverMode == mode, let payload = engine.stashedReport(for: mode), payload.hasUnsentContent else { return }
-        let ok = await send { token in
+        let ok = await send(rejectStaleReason: true) { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
         }
         if ok { engine.acknowledge(payload) }
@@ -1057,7 +1060,7 @@ final class VisionController {
         }
     }
 
-    private func send(_ make: (String) throws -> URLRequest) async -> Bool {
+    private func send(rejectStaleReason: Bool = false, _ make: (String) throws -> URLRequest) async -> Bool {
         guard !isShutDown else { return false }
         guard let token = VoiceBridgeToken.load(from: tokenURL) else { return false }
         guard let request = try? make(token) else { return false }
@@ -1065,9 +1068,13 @@ final class VisionController {
             let (data, response) = try await session.data(for: request)
             guard !isShutDown else { return false }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return false }
-            if let action = try? JSONDecoder().decode(VisionActionResponse.self, from: data),
-               let command = action.command {
-                gate.noteEchoedCommand(id: command.id)
+            if let action = try? JSONDecoder().decode(VisionActionResponse.self, from: data) {
+                if let command = action.command {
+                    gate.noteEchoedCommand(id: command.id)
+                }
+                if rejectStaleReason, action.reason == "stale_report" || action.reason == "stale_pause_report" {
+                    return false
+                }
             }
             return true
         } catch {
