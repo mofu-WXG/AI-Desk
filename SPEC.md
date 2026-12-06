@@ -235,3 +235,28 @@
 - `GET /api/v1/voice/wake-words` 返回 `{words:string[]}`。`POST` 同一路径接受 `{words:string[]}`，以 SQLite 持久化并返回保存后的同一结构。写入口须使用控制台同源与管理员令牌。侧边应用在空闲时同步生效。最多 16 条，单条 2～32 个字母、数字、组合符或空格，去重。空列表恢复 App 自带及启动配置的词表。自定义词追加到该词表，播报控制口令使用 §9.1 的固定前缀。
 - `GET /api/v1/home/allowlist` 返回 `{entries: HomeAllowlistEntry[]}`。`POST` 同一路径接受 `{operation:"add", entityId, alias, room, readback}` 或 `{operation:"remove", entityId}`，成功返回 `{entries}`。两个入口使用控制台同源鉴权和管理员令牌（GET 可过同源校验的浏览器请求）。`HomeAllowlistEntry = {entityId:string, alias:string, room:string, category:HomeDeviceCategory, readback:HomeReadbackMode, blocked?:true}`。界面从已发现目录选择实体，以名称、区域和回读方式确认。旧授权被实时安全策略封禁时，管理员可通过占位条目撤销授权。
 - 使用现有本机授权 JSON，保留旧条目。添加仅接受当前 HA 目录中可用且经过安全检查的 `light`、`climate`、`cover`，类别由服务端确定。L4 拒绝添加。撤销在写成功后即生效，配置修改与控制动作不得交叠。原文件失效时报告错误，保存使用同目录原子替换。授权操作本身只更新配置，一切设备动作走 §8.2。
+
+---
+
+## 10. V1.2（规划基线 · 书桌双模式视觉感知与罗技 Brio 500/505 契约）
+
+> 状态：**规划基线（待 `V1.2-00` 罗技 Brio 500/505 侧前机位实机勘验后锁定进入编码）**。完整架构、算法与多模型研发计划见 [docs/ai-desk-v1.2/desk-vision-design.md](docs/ai-desk-v1.2/desk-vision-design.md)。
+
+### 10.1 硬件、机位与音频边界
+- 目标硬件为 **罗技 Brio 500 / Brio 505**（USB-C 直插 Mac mini M4，UVC 免驱，90° 广角，内置旋转物理隐私盖），固定安装于书桌侧前方 `30°～45°`、桌面高 `35～45 cm`、俯角 `10°～15°`，免动镜头同时覆盖抬头看屏与低头伏案区域，禁用云台/自动构图跟踪。
+- `AI Desk.app` 视觉模块仅打开视频轨（`.video`），**严禁打开摄像头音频输入**；主力语音输入保持为 `UGREEN USB MIC-CM769`。
+
+### 10.2 双模式状态机、端侧推理与隐私红线（`apps/desk-shell`）
+- `VisionMode = "off" | "computer" | "homework"`；运行态为 `"off" | "starting" | "active" | "calibrating" | "paused" | "occluded" | "permission_denied" | "device_missing" | "error"`。
+- **纯本地零落盘红线**：全部 `AVFoundation` 帧仅在 `AI Desk.app` 内存中经 Apple `Vision`（`VNDetectHumanRectanglesRequest` / `VNDetectHumanBodyPoseRequest` / `VNDetectFaceRectanglesRequest` / `VNDetectHumanHandPoseRequest`）推理后立即丢弃，**零录像、零原图存盘、零图像上传云端或飞书**。
+- **真断流与遮挡诚实态**：切换至 `off` 时须在 `500 ms` 内 `stopRunning()` 释放硬件相机（工作指示灯熄灭）；物理旋转隐私盖合上须识别为 `occluded`（「镜头已遮挡」），严禁伪判为离席或异常坐姿。
+- **动态抽帧预算**：`off`/`paused` `0 fps`；`away` 无人态 `0.5 fps`；在席仅坐姿/久坐 `2 fps`；在席含本地手势 `6～10 fps`。
+- **双模式独立 3 秒校准与防误报**：`computer` 与 `homework` 各自保存个人基准（肩线角、头倾角、鼻肩垂直比、尺度比、侧前耳肩偏移比）；`homework` 允许自然微低头写字，不良坐姿须连续持续 `8～15s` 才触发分级提醒（先 `/desk` 无声护姿动画，再轻柔短语音，配 `150～180s` 冷却）；久坐须离席 `≥ 2 min` 才清零计时。
+- **本地手势与有限手语**：基于 21 点手部骨骼，静态保持 `0.7s` + `2.0s` 冷却防误触，首期内置 `open_palm`（停闹钟/暂停播报）、`ok_sign`（确认提醒）、`quiet_finger`（静音/暂停检测）、`victory`（切面板/报学习进度），并预留 8～15 条用户自定义静态手势短语扩展槽。
+
+### 10.3 全语音控制、服务端存储与接口扩展（`apps/server` + `apps/ui`）
+- **语音控制闭环**：开启/关闭监控、热切换 `computer`/`homework`、3 秒校准、临时暂停与查询统计均支持**离线确定性口令直达**与 DeepSeek 语音工具调用（白名单新增 `set_vision_mode`、`calibrate_posture`、`pause_vision`、`get_vision_status`）。视觉感知严格归属 `L0`，严禁自动触发 `L3`/`L4`。
+- **写作业专注协同**：进入 `homework` 模式默认自动静默研发任务语音播报（仍更新副屏与飞书），学习结束可选推送脱敏文字日报（仅时长、端正占比与提醒次数，严禁含图像）；`computer` 模式可选开启“在席静默重复飞书任务推送”与夜间离席触发白名单 `L1` 关灯。
+- **SQLite 持久化**：在 `desk.sqlite` 增设 `vision_settings`、`vision_calibrations` 与 `vision_daily_stats`（保留 90 天），不存任何二进制图像。
+- **回环接口与 WS**：新增 `GET /api/v1/vision`、`POST /api/v1/vision/state`（`voice-bridge.token`）、`POST /api/v1/vision/{mode,calibrate,pause,settings}`（同源 + `adminToken` + 限流）；`GET /api/v1/desk` 新增可选 `vision?: VisionSnapshot`；`WS /api/v1/stream` 新增 `{ kind: "vision", vision }` 与 `{ kind: "vision_command", command }`。
+- **UI 边界**：`/desk` 顶栏展示当前视觉模式胶囊、无声护姿动画条与手势轻反馈；`/console` 提供双模式切换、3 秒校准倒计时、阈值与手势配置及每日统计面板。

@@ -1,7 +1,7 @@
 # AI Desk · 第一阶段任务与验收跟踪（TASKS.md）
 
-> 当前阶段：**V1.1 语音闹钟/时间提醒与持久化代码签名（已验收上线 ✅）**
-> 阶段状态：**全仓 560/560 绿（Node 173 + Swift 原生壳 358 + launchd 部署 29）；闹钟 10 次间隔循环播报/免唤醒应答与持久化代码签名实机验证通过**
+> 当前阶段：**V1.1 语音中枢 + 全屋 HA 只读/控制台授权（已上线 ✅）→ 下一阶段：V1.2 书桌双模式视觉感知（已规划，待 `V1.2-00` 硬件勘验后启动开发）**
+> 阶段状态：**V1.1 主干验收完成（Node 202 + Swift 428 + launchd 29 绿）；V1.2 详细设计与多模型排期已并入 [docs/ai-desk-v1.2/desk-vision-design.md](docs/ai-desk-v1.2/desk-vision-design.md) 与 [SPEC.md §10](SPEC.md#10-v12规划基线--书桌双模式视觉感知与罗技-brio-500505-契约)**
 > 协作规范见 [AGENTS.md](AGENTS.md)，工程契约见 [SPEC.md](SPEC.md)，V0.5 实机验收报告见 [v0.5-live-acceptance.md](docs/evidence/v0.5-live-acceptance.md)。
 
 ---
@@ -145,7 +145,25 @@
   2. **`/console` `uncertain` 人工核对归档按钮**：提供界面化一键“已核对”出口；
   3. **独立专项 · 飞书自建应用长连接（WebSocket）双向对话**：
      - 支持在飞书群/私聊直接回复任务通知续推对应 T3 Code 线程或下发查询指令（无需公网 IP，强制发送者 `open_id` 白名单与高风险二次确认）。
-  4. **V1.2 · 个人备忘（Obsidian 指定目录写入与语音口述归档）**。
+  4. **V1.3 · 个人备忘（Obsidian 指定目录写入与语音口述归档）**（原 V1.2 顺延至书桌视觉感知之后）。
+
+### V1.2 书桌双模式视觉感知（已并入 AI Desk 下一阶段规划 · 2026-12-06）
+
+> **目标硬件**：罗技 Brio 500 / Brio 505（USB-C 直插 Mac mini M4、90° 广角、旋转物理隐私盖）+ 侧前方 30°～45° 桌面支架；主力音频继续锁定 `UGREEN USB MIC-CM769`。  
+> **详细设计与余量核查见**：[docs/ai-desk-v1.2/desk-vision-design.md](docs/ai-desk-v1.2/desk-vision-design.md)，契约规划基线见 [SPEC.md §10](SPEC.md#10-v12规划基线--书桌双模式视觉感知与罗技-brio-500505-契约)。  
+> **整体迭代顺位**：`V0.5 研发感知副屏 ✅` → `V0.6 用量与多面板 ✅` → `V1.0 Phase A 家居中枢 ✅` → `V1.1 语音/闹钟/全屋只读/授权 ✅` → **`V1.2 书桌双模式视觉感知（下一阶段优先 · 待硬件勘验后开发）`** → `V1.3 个人备忘（Obsidian） / 家用 RTSP 摄像头 / Windows L3 电源 / 飞书长连接双向对话`。
+
+> **排班策略（2026-12-06 负责人指令）**：将 **Grok（`grok-4.7` / `grok-4.7-build-fast`，7 天余量 68%）** 重新排入并**加大开发占比**（凡其胜任的契约/Swift/服务端/前端/单测优先全量派给 Grok），由 **Codex 6.2 Sol** 与 **Antigravity（Neon / Opus 5.5）** 跨厂家独立只读审查与视觉验收；**Grok 额度用尽后自动无缝回切至原定 Codex + Antigravity + DeepSeek 排班**。
+
+| 编号 | 任务 | 推荐主责模型（Grok 优先 / 耗尽回切） | 独立审查 / 验收模型 | 交付物与完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| `V1.2-00` | 硬件与机位实机勘验（0 元试机或 Brio 500/505 到货：侧前 30°～45° 双区视野、台灯暗光、UVC 60fps、确认 `UGREEN CM769` 不被抢麦） | 项目负责人 + 主控（Gemini 4 Neon） | — | 实机勘验记录落盘至 `docs/evidence/` 并锁定 `SPEC.md §10` | 待开始（硬件勘验前置） |
+| `V1.2-01` | 锁定 `SPEC.md §10` 与 `packages/shared` 视觉感知契约（双模式/校准/手势/统计/API/WS） | Antigravity（定边界）+ **Grok 4.7**（写类型与单测）<br>*回切：Antigravity（Neon）* | Codex 6.2 Sol（只读） | 共享契约类型检查通过并合入主干 | 待 `V1.2-00` 锁定 |
+| `V1.2-02` | `apps/desk-shell` Swift 原生视觉引擎（`VisionController` + `VisionLogic` + `NSCameraUsageDescription` + 动态抽帧 + 物理遮挡 `occluded` + 离线语音直达口令） | **Grok 4.7**（worktree · `apps/desk-shell/**`）<br>*回切：Codex 6.2 Sol* | **Codex 6.2 Sol**（`high`；回切时换 Antigravity 审） | `off` 500ms 内断流灭灯、零原图落盘、仅视频轨不碰麦、Swift 单测全绿 | 待 `V1.2-01` |
+| `V1.2-03` | `apps/server` 视觉状态机（双模式 3 秒校准、久坐 ≥ 2min 离席清零、4 项语音工具、写作业静默研发播报、电脑在席飞书分流与脱敏日报）+ 纯逻辑单测 | **Grok 4.7** + **`grok-4.7-build-fast`**（worktree · `apps/server/**`）<br>*回切：Codex 6.2 Sol + DeepSeek Flash* | **Codex 6.2 Sol**（`high`；回切时换 Antigravity 审） | SQLite 3 表事务落地、L0 红线校验、飞书载荷零图像/路径、服务端测试全绿 | 待 `V1.2-01`（可与 `V1.2-02` 并行） |
+| `V1.2-04` | `apps/ui` `/desk` 顶栏模式胶囊与无声护姿动画 + `/console` 双模式切换、3 秒校准向导、阈值与统计面板 | **Grok 4.7**（worktree · `apps/ui/**`）<br>*回切：Antigravity · Gemini 4 Neon* | **Antigravity（Neon）**（代码审查 + 三视口视觉验收；回切时换 Codex 审代码） | `800×480` / `1280×720` / `1440×900` 验收通过、前端单测与构建全绿 | 待 `V1.2-01` |
+| `V1.2-05` | 本地手势控制（✋停闹钟/播报、👌确认、☝️静音/暂停、✌️切面板/进度）与自定义有限手语短语词表 + `self-check.sh` 扩展 | **Grok 4.7** + **`grok-4.7-build-fast`**<br>*回切：Codex 6.2 Sol + DeepSeek Flash* | **Codex 6.2 Sol** + **Antigravity（Neon）** | 0.7s 驻留 + 2s 冷却防误触、日常写字/打字零误报回归通过 | 待 `V1.2-02`～`04` |
+| `V1.2-06` | 全栈集成、持久化签名回归与真机验收（`V01`～`V06`） | 主控（Neon）+ 项目负责人（真机） | 跨厂家最终复检 | 全仓测试全绿、`self-check.sh` 扩展通过、真机签收 `V01`～`V06` 写入 `docs/evidence/v1.2-desk-vision-acceptance.md` | 待 `V1.2-05` |
 
 ### 模型升级日志（按 `AGENTS.md` 4.2 登记）
 | 日期 | 任务编号 | 原模型 → 目标模型 | 失败次数 | 根因与结果 |
