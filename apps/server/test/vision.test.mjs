@@ -1377,6 +1377,103 @@ test("re-review regressions: calibration timeout immutability, pause clears cali
     }
     equal(engine.snapshot().activeAlert?.severity, "voice");
     equal(engine.snapshot().todayStats.computer?.sedentaryAlertCount, 1);
+
+    // 5. Posture alert replacing sedentary visual alert before voiceEscalationSec must NOT double-count sedentary
+    engine.setMode({ mode: "computer" });
+    const events = [];
+    const offCmd = engine.onCommand((c) => events.push(c));
+    engine.setMode({ mode: "off" });
+    events.length = 0;
+    const calFromOff = engine.calibrate({ mode: "computer" });
+    equal(calFromOff.ok, true);
+    equal(events.length, 1);
+    equal(events[0].action, "calibrate");
+    ok(Date.parse(engine.snapshot().lastUpdatedAt) >= Date.parse(events[0].issuedAt));
+    offCmd();
+
+    // 6. Pause issued before any observed epoch cannot be cleared by an in-flight active report
+    const freshEngine = new VisionEngine(store, { now: () => nowMs, reportStaleAfterMs: 15_000 });
+    freshEngine.updateSettings({ suppressFeishuWhenPresent: true });
+    freshEngine.setMode({ mode: "computer" });
+    freshEngine.pause({ minutes: 5 });
+    freshEngine.ingestState({
+      reportId: "r-before-first-epoch",
+      captureEpoch: 10,
+      reportSeq: 1,
+      mode: "computer",
+      runtimeState: "active",
+      permission: "granted",
+      presence: "present",
+      postureState: "good",
+      pauseUntil: null,
+    });
+    equal(freshEngine.snapshot().runtimeState, "paused");
+    equal(freshEngine.shouldSuppressWorkFeishuNotification(), false);
+
+    // 7. Posture alert interrupting sedentary visual banner still escalates once without double-counting
+    engine.setMode({ mode: "computer" });
+    for (let i = 0; i < 121; i += 1) {
+      nowMs += 10_000;
+      engine.ingestState({
+        reportId: `r-seat2-${i}`,
+        captureEpoch: 20,
+        reportSeq: 1 + i,
+        mode: "computer",
+        runtimeState: "active",
+        permission: "granted",
+        presence: "present",
+        postureState: "good",
+      });
+    }
+    const baseSedCount = engine.snapshot().todayStats.computer?.sedentaryAlertCount ?? 0;
+    equal(engine.snapshot().activeAlert?.kind, "sedentary");
+    equal(engine.snapshot().activeAlert?.severity, "visual");
+    nowMs += 10_000;
+    engine.ingestState({
+      reportId: "r-posture-interrupt",
+      captureEpoch: 20,
+      reportSeq: 200,
+      mode: "computer",
+      runtimeState: "active",
+      permission: "granted",
+      presence: "present",
+      postureState: "alert",
+      activeIssue: "head_low",
+      alertEvent: { kind: "posture", issue: "head_low", severity: "visual", message: "抬抬头", triggeredAt: new Date(nowMs).toISOString() },
+    });
+    equal(engine.snapshot().activeAlert?.kind, "posture");
+    // Advance 30s (> cooldownSec 30s, < voiceEscalationSec 60s): still no second sedentary count
+    for (let i = 0; i < 3; i += 1) {
+      nowMs += 10_000;
+      engine.ingestState({
+        reportId: `r-mid-${i}`,
+        captureEpoch: 20,
+        reportSeq: 210 + i,
+        mode: "computer",
+        runtimeState: "active",
+        permission: "granted",
+        presence: "present",
+        postureState: "good",
+      });
+    }
+    equal(engine.snapshot().todayStats.computer?.sedentaryAlertCount, baseSedCount);
+    // Advance 20s more (total 60s since sedentary visual): escalates once to voice without incrementing count
+    for (let i = 0; i < 2; i += 1) {
+      nowMs += 10_000;
+      engine.ingestState({
+        reportId: `r-fin-${i}`,
+        captureEpoch: 20,
+        reportSeq: 220 + i,
+        mode: "computer",
+        runtimeState: "active",
+        permission: "granted",
+        presence: "present",
+        postureState: "good",
+      });
+    }
+    equal(engine.snapshot().activeAlert?.kind, "sedentary");
+    equal(engine.snapshot().activeAlert?.severity, "voice");
+    equal(engine.snapshot().todayStats.computer?.sedentaryAlertCount, baseSedCount);
   } finally {
     store.close();
   }

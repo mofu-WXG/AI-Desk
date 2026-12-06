@@ -1316,10 +1316,11 @@ struct VisionEngine: Equatable, Sendable {
     private var pendingAlert: VisionAlertEmission?
     private var pendingAlertTriggeredAt: String?
     private var pendingCompleted: VisionCalibrationBaseline?
-    private var captureEpoch = 0
+    private var captureEpoch = max(1, Int(Date().timeIntervalSince1970))
     private var reportSeq = 0
     private var pendingReportId: String?
     private var pendingReportFingerprint: String?
+    private var inflightReport: VisionStateReportRequest?
     private var boundCalibrationId: String?
     private var sedentaryStage = SedentaryStage.idle
     private var sedentaryVisualAt: Date?
@@ -1736,6 +1737,26 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     mutating func peekReport() -> VisionStateReportRequest {
+        if runtimeState == .occluded {
+            var occludedReport = makeReport(presentDelta: 0, goodDelta: 0, calibration: nil, alert: nil)
+            assignReportIdentity(&occludedReport)
+            return occludedReport
+        }
+        if var latched = inflightReport,
+           latched.mode == mode,
+           latched.captureEpoch == captureEpoch
+        {
+            latched.runtimeState = runtimeState
+            latched.permission = permission
+            latched.deviceName = deviceName
+            latched.presence = presence
+            latched.postureState = postureState
+            latched.activeIssue = activeIssue
+            latched.calibration = calibration
+            latched.pauseUntil = pauseUntil
+            latched.reason = reason
+            return latched
+        }
         let livePresent = max(0, floored(cumulativePresentSeconds) - reportedPresent)
         let liveGood = max(0, floored(cumulativeGoodPostureSeconds) - reportedGood)
         let stash = stashedReports[mode]
@@ -1750,6 +1771,9 @@ struct VisionEngine: Equatable, Sendable {
             alert: pendingAlertPayload() ?? stash?.alertEvent
         )
         assignReportIdentity(&report)
+        if report.hasUnsentContent {
+            inflightReport = report
+        }
         return report
     }
 
@@ -1764,6 +1788,9 @@ struct VisionEngine: Equatable, Sendable {
             acknowledgeCurrent(report, sentPresent: sentPresent, sentGood: sentGood)
         } else if stashedReports[report.mode] != nil {
             reduceStash(mode: report.mode, report: report, sentPresent: sentPresent, sentGood: sentGood)
+        }
+        if let reportId = report.reportId, reportId == inflightReport?.reportId {
+            inflightReport = nil
         }
         if let reportId = report.reportId, reportId == pendingReportId {
             pendingReportId = nil
@@ -2050,6 +2077,7 @@ struct VisionEngine: Equatable, Sendable {
         reportSeq = 0
         pendingReportId = nil
         pendingReportFingerprint = nil
+        inflightReport = nil
     }
 
     private func floored(_ seconds: TimeInterval) -> Int {
@@ -2057,7 +2085,7 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     private mutating func assignReportIdentity(_ report: inout VisionStateReportRequest) {
-        report.calibrationId = boundCalibrationId ?? report.calibration?.startedAt
+        report.calibrationId = boundCalibrationId
         let fingerprint = reportFingerprint(report)
         if pendingReportId == nil || pendingReportFingerprint != fingerprint {
             reportSeq += 1
@@ -2578,6 +2606,9 @@ final class VisionControlGate {
     @discardableResult
     func apply(command: VisionCommandEvent, to engine: inout VisionEngine, at now: Date) -> Bool {
         guard deduper.accept(command.id) else { return false }
+        if isStaleAgainstSnapshot(command) {
+            return false
+        }
         if localOffGuard {
             if command.action == .calibrate {
                 return false
@@ -2587,9 +2618,6 @@ final class VisionControlGate {
             let strictlyNewer = issued != nil && localOffRequestedAt != nil && issued! > localOffRequestedAt!
             guard activates, strictlyNewer else { return false }
             localOffGuard = false
-        }
-        if isStaleAgainstSnapshot(command) {
-            return false
         }
         epoch += 1
         inflightEpochs.removeAll()
@@ -2607,9 +2635,9 @@ final class VisionControlGate {
 
     private func isStaleAgainstSnapshot(_ command: VisionCommandEvent) -> Bool {
         switch command.action {
-        case .pause, .resume, .calibrate:
+        case .setMode, .pause, .resume, .calibrate:
             break
-        case .setMode, .updateSettings:
+        case .updateSettings:
             return false
         }
         guard let applied = lastAppliedSnapshotAt, let issued = VisionTime.date(from: command.issuedAt) else {

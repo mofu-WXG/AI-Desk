@@ -669,11 +669,11 @@ func runVisionLogicTests() {
     staleGate.complete(epoch: retryOff, kind: .setMode(.off), succeeded: true)
     expect(staleGate.localOffGuard && staleGate.serverMode == .off, "a successful off POST keeps the guard")
     expect(!staleGate.admitsSnapshot(requestedAt: staleGate.epoch), "success does not let an older view reopen the camera")
-    expect(staleGate.apply(command: visionCommand(id: "cmd-computer", mode: .computer), to: &guarded, at: t0), "a newer set_mode command clears local off")
+    expect(staleGate.apply(command: visionCommand(id: "cmd-computer", mode: .computer, issuedAt: "2026-12-06T00:00:02.000Z"), to: &guarded, at: t0), "a newer set_mode command clears local off")
     expect(!staleGate.localOffGuard && guarded.mode == .computer, "the command reopens computer mode")
     let superseded = staleGate.begin(.setMode(.off), at: t0.addingTimeInterval(1))
     _ = guarded.setMode(.off, at: t0.addingTimeInterval(1))
-    expect(staleGate.apply(command: visionCommand(id: "cmd-computer-2", mode: .computer), to: &guarded, at: t0.addingTimeInterval(1)), "a later command supersedes local off")
+    expect(staleGate.apply(command: visionCommand(id: "cmd-computer-2", mode: .computer, issuedAt: "2026-12-06T00:00:03.000Z"), to: &guarded, at: t0.addingTimeInterval(1)), "a later command supersedes local off")
     staleGate.complete(epoch: superseded, kind: .setMode(.off), succeeded: false)
     expect(!staleGate.localOffGuard && guarded.mode == .computer, "a late failed off POST does not restore the guard")
     expect(!staleGate.apply(command: visionCommand(id: "cmd-computer-2", mode: .homework), to: &guarded, at: t0), "a repeated command id is ignored")
@@ -878,7 +878,13 @@ func runVisionLogicTests() {
         _ = occludedAlert.ingest(visionFrame(at: occludedAt, mean: 0, stdDev: 0, person: false, posture: nil))
     }
     expect(occludedAlert.runtimeState == .occluded, "covering the lens occludes after an alert")
-    expect(occludedAlert.peekReport().alertEvent == queuedAlert, "occlusion keeps an unacknowledged alert queued")
+    let occludedPayload = occludedAlert.peekReport()
+    expect(occludedPayload.alertEvent == nil && occludedPayload.deltaPresentSec == nil, "occluded report withholds pending alert and deltas so server ack cannot drop them")
+    occludedAlert.acknowledge(occludedPayload)
+    occludedAt = occludedAt.addingTimeInterval(0.5)
+    _ = occludedAlert.ingest(visionFrame(at: occludedAt))
+    expect(occludedAlert.runtimeState == .active, "uncovering the lens resumes active state")
+    expect(occludedAlert.peekReport().alertEvent == queuedAlert, "occlusion keeps an unacknowledged alert queued until an active report succeeds")
 
     var darkEngine = activeEngine(.computer, at: t0)
     var darkAt = t0
@@ -926,7 +932,8 @@ func runVisionLogicTests() {
     expect(awayReset.presence == .away, "the sitter is away before the reset window")
     let cumulativeBeforeAway = awayReset.cumulativePresentSeconds
     let cumulativeGoodBeforeAway = awayReset.cumulativeGoodPostureSeconds
-    let unsentBeforeAway = awayReset.peekReport().deltaPresentSec
+    let firstUnacked = awayReset.peekReport()
+    let unsentBeforeAway = firstUnacked.deltaPresentSec
     for _ in 0..<6 {
         awayAt = awayAt.addingTimeInterval(20)
         _ = awayReset.ingest(visionFrame(at: awayAt, person: false, posture: nil))
@@ -941,7 +948,11 @@ func runVisionLogicTests() {
     }
     awayAt = awayAt.addingTimeInterval(10)
     _ = awayReset.ingest(visionFrame(at: awayAt))
-    expect((awayReset.peekReport().deltaPresentSec ?? 0) > (unsentBeforeAway ?? 0), "seconds after an away reset still produce deltas")
+    let retriedBatch = awayReset.peekReport()
+    expect(retriedBatch.reportId == firstUnacked.reportId && retriedBatch.deltaPresentSec == unsentBeforeAway, "unacknowledged retry keeps stable reportId and frozen delta so lost responses never double-count")
+    awayReset.acknowledge(retriedBatch)
+    let postAwayBatch = awayReset.peekReport()
+    expect(postAwayBatch.reportId != firstUnacked.reportId && (postAwayBatch.deltaPresentSec ?? 0) >= 10, "seconds after an away reset still produce deltas on the next batch")
     removed.noteCaptureStopped(at: removedAt.addingTimeInterval(42))
     expect(removed.reason == "未找到摄像头", "a later stop does not hide the disconnect")
 

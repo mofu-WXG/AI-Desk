@@ -91,6 +91,11 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     var onDisconnected: (@Sendable (UInt64) -> Void)?
     var onDeviceConnected: (@Sendable () -> Void)?
 
+    override init() {
+        super.init()
+        installObserversIfNeeded()
+    }
+
     func setInterval(_ interval: TimeInterval?) {
         lock.lock()
         if let interval {
@@ -168,7 +173,13 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private func stopAndRemoveInputs(completion: (@Sendable () -> Void)?) -> UInt64 {
         setInterval(nil)
         lock.lock()
-        let hadLogicalSession = acceptingFrames || currentID != nil
+        let hadLogicalSession = acceptingFrames || currentID != nil || currentPreset != nil
+        let current = generation
+        if !hadLogicalSession && !session.isRunning && session.inputs.isEmpty {
+            lock.unlock()
+            completion?()
+            return current
+        }
         acceptingFrames = false
         currentID = nil
         currentPreset = nil
@@ -177,8 +188,10 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         sessionQueue.async {
             let sessionRunning = self.session.isRunning
             let hadInputs = !self.session.inputs.isEmpty
-            self.removeHardware()
             let wasRunning = sessionRunning || hadInputs || hadLogicalSession
+            if sessionRunning || hadInputs {
+                self.removeHardware()
+            }
             guard VisionCaptureTeardown.shouldEmitStopped(wasRunning: wasRunning), self.isCurrent(token) else {
                 completion?()
                 return
@@ -357,9 +370,10 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         guard let device = notification.object as? AVCaptureDevice else { return }
         lock.lock()
         let current = currentID
+        let token = generation
         lock.unlock()
         guard let current, device.uniqueID == current else { return }
-        onDisconnected?(currentGeneration())
+        onDisconnected?(token)
     }
 
     @objc private func deviceConnected() {

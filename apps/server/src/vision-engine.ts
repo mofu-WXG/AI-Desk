@@ -309,6 +309,7 @@ export class VisionEngine {
   #homeworkReportedFor: string | undefined;
   #lastSedentaryAt = 0;
   #sedentaryCycleId: string | undefined;
+  #sedentaryVisualStartedAtMs = 0;
 
   constructor(store: DeskStore, options: VisionEngineOptions = {}) {
     this.#store = store;
@@ -423,6 +424,8 @@ export class VisionEngine {
     this.#seatedMs = 0;
     this.#awayMs = 0;
     this.#breakCounted = false;
+    this.#sedentaryVisualStartedAtMs = 0;
+    this.#sedentaryCycleId = undefined;
     this.#lastValidReportAtMs = 0;
     this.#lastActiveReportAtMs = 0;
     this.#modeStartedAtMs = mode === "off" ? 0 : nowMs;
@@ -465,11 +468,28 @@ export class VisionEngine {
     if (calibrationId === null) return this.#fail("invalid_vision_calibration");
     const target = requested ?? (activeModes.has(this.#mode as VisionActiveMode) ? this.#mode as VisionActiveMode : undefined);
     if (!target) return this.#fail("vision_off", "请先打开电脑或写作业模式");
-    if (this.#mode !== target) {
-      const switched = this.setMode({ mode: target, sendReportOnEnd: true, ...(source !== undefined ? { source } : {}) });
-      if (!switched.ok) return switched;
-    }
     const startedAtMs = Math.trunc(this.#now());
+    if (this.#mode !== target) {
+      const previous = this.#mode;
+      if (previous === "homework") this.#maybeDispatchHomeworkReport();
+      this.#advance(startedAtMs);
+      this.#mode = target;
+      this.#alert = null;
+      this.#issue = null;
+      this.#seatedMs = 0;
+      this.#awayMs = 0;
+      this.#breakCounted = false;
+      this.#sedentaryVisualStartedAtMs = 0;
+      this.#sedentaryCycleId = undefined;
+      this.#lastValidReportAtMs = 0;
+      this.#lastActiveReportAtMs = 0;
+      this.#modeStartedAtMs = startedAtMs;
+      this.#presence = "unknown";
+      this.#posture = "unknown";
+      this.#reason = undefined;
+      if (target === "homework") this.#resetHomeworkSession();
+      this.#record(`视觉模式切换为${modeLabels[target]}`);
+    }
     const startedAt = new Date(startedAtMs).toISOString();
     this.#runtime = "calibrating";
     this.#activeCalibrationId = calibrationId ?? randomUUID();
@@ -477,7 +497,13 @@ export class VisionEngine {
     this.#calibration = { active: true, mode: target, remainingSec: calibrationSeconds, totalSec: calibrationSeconds, startedAt };
     this.#pauseUntil = null;
     this.#pauseEpoch = undefined;
-    const command = this.#emit({ action: "calibrate", mode: this.#mode, targetMode: target });
+    const command = this.#emit({
+      action: "calibrate",
+      mode: this.#mode,
+      targetMode: target,
+      calibrations: this.snapshot().calibrations,
+      settings: copySettings(this.#settings),
+    });
     this.#touch();
     this.#publish();
     return this.#ok(command, "请按标准姿势坐好，保持 3 秒");
@@ -496,6 +522,8 @@ export class VisionEngine {
     this.#activeCalibrationId = undefined;
     this.#calibrationStartedAtMs = 0;
     this.#lastActiveReportAtMs = 0;
+    this.#sedentaryVisualStartedAtMs = 0;
+    this.#sedentaryCycleId = undefined;
     this.#alert = null;
     const command = this.#emit({ action: "pause", mode: this.#mode, pauseMinutes: row.minutes });
     this.#touch();
@@ -630,6 +658,8 @@ export class VisionEngine {
       const thresholdMs = (this.#activeConfig()?.awayResetMinutes ?? 2) * 60_000;
       if (this.#awayMs >= thresholdMs && !this.#breakCounted) {
         this.#seatedMs = 0;
+        this.#sedentaryVisualStartedAtMs = 0;
+        this.#sedentaryCycleId = undefined;
         this.#breakCounted = true;
         if (this.#mode === "computer" || this.#mode === "homework") {
           this.#addStats(this.#mode, { breakCount: 1 });
@@ -704,25 +734,31 @@ export class VisionEngine {
     const config = this.#activeConfig();
     const seatedSeconds = Math.floor(this.#seatedMs / 1000);
     if (!config || seatedSeconds < config.sedentaryMinutes * 60) return;
-    if (this.#alert?.kind === "sedentary") {
-      const ageSec = (nowMs - Date.parse(this.#alert.triggeredAt)) / 1000;
-      if (this.#alert.severity === "visual" && ageSec >= config.voiceEscalationSec) {
+    if (this.#sedentaryVisualStartedAtMs > 0) {
+      const ageSec = (nowMs - this.#sedentaryVisualStartedAtMs) / 1000;
+      if (ageSec >= config.voiceEscalationSec) {
+        const triggeredAt = new Date(this.#sedentaryVisualStartedAtMs).toISOString();
         this.#alert = {
-          ...this.#alert,
-          id: this.#sedentaryCycleId ?? this.#alert.id,
+          id: this.#sedentaryCycleId ?? randomUUID(),
+          kind: "sedentary",
           severity: "voice",
           message: "你已经坐得比较久了，起来走走吧",
+          triggeredAt,
           expiresAt: new Date(nowMs + config.cooldownSec * 1000).toISOString(),
         };
+        this.#sedentaryVisualStartedAtMs = 0;
         this.#lastSedentaryAt = nowMs;
         this.#record("久坐提醒升级为语音");
+        this.#touch();
       }
       return;
     }
+    if (this.#alert?.kind === "sedentary") return;
     if (this.#lastSedentaryAt && nowMs - this.#lastSedentaryAt < config.cooldownSec * 1000) return;
     const triggeredAt = new Date(nowMs).toISOString();
     const id = randomUUID();
     this.#sedentaryCycleId = id;
+    this.#sedentaryVisualStartedAtMs = nowMs;
     const visualWindowSec = Math.max(config.cooldownSec, config.voiceEscalationSec + 15);
     this.#alert = {
       id,
@@ -799,8 +835,7 @@ export class VisionEngine {
   }
 
   #isPostPauseReport(parsed: ParsedState): boolean {
-    if (parsed.captureEpoch === undefined) return false;
-    if (this.#pauseEpoch === undefined) return true;
+    if (parsed.captureEpoch === undefined || this.#pauseEpoch === undefined) return false;
     return parsed.captureEpoch > this.#pauseEpoch;
   }
 
@@ -1018,7 +1053,8 @@ export class VisionEngine {
   }
 
   #touch(): void {
-    this.#lastUpdatedAt = new Date(Math.trunc(this.#now())).toISOString();
+    const stamp = Math.max(Math.trunc(this.#now()), this.#commandAt);
+    this.#lastUpdatedAt = new Date(stamp).toISOString();
   }
 
   #publish(): void {
