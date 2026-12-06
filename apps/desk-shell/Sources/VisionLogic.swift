@@ -1391,6 +1391,7 @@ struct VisionEngine: Equatable, Sendable {
     private var reportSeq = 0
     private var pendingReportId: String?
     private var pendingReportFingerprint: String?
+    private var acknowledgedReportIds: [String] = []
     private var inflightReport: VisionStateReportRequest?
     private var boundCalibrationId: String?
     private var boundRecordingId: String?
@@ -1950,6 +1951,13 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     mutating func acknowledge(_ report: VisionStateReportRequest) {
+        if let reportId = report.reportId {
+            if acknowledgedReportIds.contains(reportId) { return }
+            acknowledgedReportIds.append(reportId)
+            if acknowledgedReportIds.count > 32 {
+                acknowledgedReportIds.removeFirst(acknowledgedReportIds.count - 32)
+            }
+        }
         let sentPresent = max(0, report.deltaPresentSec ?? 0)
         let sentGood = min(max(0, report.deltaGoodPostureSec ?? 0), sentPresent)
         if report.mode == mode {
@@ -2036,8 +2044,11 @@ struct VisionEngine: Equatable, Sendable {
         cancelSignRecording()
         runtimeState = .paused
         if alreadyPausedWithQuietLatch && !preserveQuietFingerLatch {
-            // Server pause echo arrived before HTTP acknowledgement of the quiet-finger report.
-            // Drop the latch so no second report is minted with a higher epoch; HTTP ack still credits deltas.
+            // Server pause echo confirms the quiet-finger report already committed on the server.
+            // Credit its deltas idempotently so a lost HTTP reply cannot resend them on the next paused report.
+            if let latched = inflightReport {
+                acknowledge(latched)
+            }
             inflightReport = nil
             pendingReportId = nil
             pendingReportFingerprint = nil

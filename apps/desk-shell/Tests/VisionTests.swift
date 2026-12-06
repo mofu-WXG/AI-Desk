@@ -1771,7 +1771,10 @@ func runVisionLogicTests() {
         pauseMinutes: 5,
         issuedAt: VisionTime.string(from: echoStart.addingTimeInterval(0.9))
     ), at: echoStart.addingTimeInterval(0.9))
-    // HTTP 200 acknowledges original report
+    // Even if HTTP reply was lost (no acknowledge(echoReport) yet), next paused report must NOT resend deltas
+    let lostReplyNext = echoEngine.peekReport()
+    expect(lostReplyNext.runtimeState == .paused && (lostReplyNext.deltaPresentSec ?? 0) == 0, "lost HTTP reply after pause echo does not resend presence delta")
+    // And if HTTP 200 DOES arrive late, acknowledge(echoReport) is idempotent
     echoEngine.acknowledge(echoReport)
     let afterEcho = echoEngine.peekReport()
     expect(afterEcho.runtimeState == .paused, "post-echo report stays paused and never resumes server")
@@ -1807,6 +1810,22 @@ func runVisionLogicTests() {
     let brokenAtEnd = lateShift.ingest(visionFrame(at: lateShiftAt.addingTimeInterval(1.9), hand: invertedFist))
     expect(brokenAtEnd.voicePrompt != nil && lateShift.signRecording == nil, "pose change at 1.9s immediately fails recording")
     expect(lateShift.peekReport().completedCustomSign == nil, "pose change at 1.9s never saves a template")
+
+    // Regression: fast wrist move WITH a changed pose at 1.9s must also immediately break recording
+    var (fastShift, fastShiftAt) = presentGestureEngine(.computer, at: t0, gestures: false)
+    _ = fastShift.apply(VisionCommandEvent(
+        id: "rec-fast-shift",
+        action: .recordSign,
+        signRecord: VisionCustomSignRecordRequest(name: "喝水", phrase: "该喝水了", action: .speakPhrase),
+        issuedAt: VisionTime.string(from: fastShiftAt)
+    ), at: fastShiftAt)
+    for step in [0, 200, 400, 600, 800, 1_000, 1_200, 1_400, 1_600, 1_800] {
+        _ = fastShift.ingest(visionFrame(at: fastShiftAt.addingTimeInterval(Double(step) / 1_000), hand: fistHand))
+    }
+    let movedInvertedFist = pose(fistRelative.map { (-$0.0, -$0.1) }, x: 0.75, y: 0.55)
+    let fastBroken = fastShift.ingest(visionFrame(at: fastShiftAt.addingTimeInterval(1.9), hand: movedInvertedFist))
+    expect(fastBroken.voicePrompt != nil && fastShift.signRecording == nil, "fast wrist move with changed pose at 1.9s immediately fails recording")
+    expect(fastShift.peekReport().completedCustomSign == nil, "fast wrist move with changed pose never saves a template")
 
     // Regression: ok_sign firing on the exact sedentary voice-escalation frame suppresses the voice prompt
     var (sameFrame, sameFrameAt) = presentGestureEngine(.computer, at: t0, gestures: true)

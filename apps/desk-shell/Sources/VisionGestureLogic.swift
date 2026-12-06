@@ -647,6 +647,10 @@ struct VisionSignRecordingSession: Equatable, Sendable {
         guard now.timeIntervalSince(startedAt) <= Self.duration + 0.001 else { return .ignored }
         if holdBroken(at: now) { return .broken }
         guard VisionGestureGuard.accepts(hand), let vector = encodeTemplateVector(hand) else { return .ignored }
+        guard poseMatchesReference(vector) else {
+            poseBroken = true
+            return .broken
+        }
         let wrist = VisionWristSample(x: hand.wristX, y: hand.wristY, at: now)
         if let lastWrist {
             let step = hand.landmark(.wrist).distance(
@@ -659,10 +663,6 @@ struct VisionSignRecordingSession: Equatable, Sendable {
             }
         } else {
             lastWrist = wrist
-        }
-        guard poseMatchesReference(vector) else {
-            poseBroken = true
-            return .broken
         }
         accept(vector, at: now)
         return .accepted

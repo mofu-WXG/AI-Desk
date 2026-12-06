@@ -1989,7 +1989,7 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(timedOut.signRecording, null);
   equal(timedOut.reason, "sign_recording_timeout");
 
-  // Late completion after timeout must NOT save a custom sign!
+  // Late completion crossing timeout via /state must preserve sign_recording_timeout reason (not clear it) and NOT save!
   const lateCompleted = await post(app, "/api/v1/vision/state", stateReport({
     mode: "computer",
     runtimeState: "active",
@@ -2000,11 +2000,13 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
     completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
   }), stateHeaders);
   equal(lateCompleted.statusCode, 200, lateCompleted.body);
+  equal(lateCompleted.json().snapshot.reason, "sign_recording_timeout");
   equal(signCount(), 1);
 
-  // Start a fresh recording: wrong recordingId or occluded capture must NOT save!
+  // Start a fresh recording: wrong recordingId, conflicting nested recordingId, or occluded capture must NOT save!
   const rec2 = await post(app, "/api/v1/vision/signs/record", { name: recordName, phrase: recordPhrase, action: "speak_phrase" });
   equal(rec2.statusCode, 200, rec2.body);
+  equal(rec2.json().snapshot.reason, undefined);
   const rec2Id = rec2.json().command.id;
   const wrongIdComplete = await post(app, "/api/v1/vision/state", stateReport({
     mode: "computer",
@@ -2018,12 +2020,34 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
   equal(wrongIdComplete.statusCode, 200, wrongIdComplete.body);
   equal(signCount(), 1);
 
+  const conflictingComplete = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "computer",
+    runtimeState: "active",
+    reportId: "completed-conflict-id",
+    captureEpoch: 3,
+    reportSeq: 3,
+    recordingId: rec2Id,
+    signRecording: {
+      recordingId: rec1Id,
+      active: false,
+      name: recordName,
+      phrase: recordPhrase,
+      action: "speak_phrase",
+      remainingSec: 0,
+      totalSec: 2,
+      startedAt: new Date(now).toISOString(),
+    },
+    completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
+  }), stateHeaders);
+  equal(conflictingComplete.statusCode, 200, conflictingComplete.body);
+  equal(signCount(), 1);
+
   const occludedComplete = await post(app, "/api/v1/vision/state", stateReport({
     mode: "computer",
     runtimeState: "occluded",
     reportId: "completed-occluded",
     captureEpoch: 3,
-    reportSeq: 3,
+    reportSeq: 4,
     recordingId: rec2Id,
     completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
   }), stateHeaders);
@@ -2033,7 +2057,7 @@ test("custom signs persist, cap at 15, reject secrets, and time out a recording"
 
   // Recover from occlusion, start fresh recording, and complete with matching recordingId
   equal((await post(app, "/api/v1/vision/state", stateReport({
-    mode: "computer", runtimeState: "active", presence: "present", reportId: "recover-before-rec3", captureEpoch: 3, reportSeq: 4,
+    mode: "computer", runtimeState: "active", presence: "present", reportId: "recover-before-rec3", captureEpoch: 3, reportSeq: 5,
   }), stateHeaders)).statusCode, 200);
   const rec3 = await post(app, "/api/v1/vision/signs/record", { name: recordName, phrase: recordPhrase, action: "speak_phrase" });
   equal(rec3.statusCode, 200, rec3.body);

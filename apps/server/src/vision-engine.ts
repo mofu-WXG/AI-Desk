@@ -713,6 +713,9 @@ export class VisionEngine {
     if (this.#customSigns.length >= VISION_CUSTOM_SIGN_LIMITS.maxSigns) {
       return this.#fail("vision_sign_limit", "自定义手势已达 15 个上限");
     }
+    if (this.#reason === "sign_recording_timeout" || this.#reason === "vision_sign_limit") {
+      this.#reason = undefined;
+    }
     const command = this.#emit({ action: "record_sign", signRecord: request, customSigns: this.#signsCopy() });
     this.#activeRecordingId = command.id;
     this.#signRecording = {
@@ -1081,7 +1084,10 @@ export class VisionEngine {
     const gestureEvent = gestureEligible && parsed.gestureEvent && gestureFresh(parsed.gestureEvent)
       ? parsed.gestureEvent
       : undefined;
-    const recordingIdMatch = Boolean(this.#activeRecordingId)
+    const nestedRecId = parsed.signRecording?.recordingId;
+    const recordingIdConflict = Boolean(parsed.recordingId && nestedRecId && parsed.recordingId !== nestedRecId);
+    const recordingIdMatch = !recordingIdConflict
+      && Boolean(this.#activeRecordingId)
       && parsed.recordingId === this.#activeRecordingId;
     const recordingEligible = Boolean(activeMode)
       && parsed.runtimeState === "active"
@@ -1226,7 +1232,7 @@ export class VisionEngine {
     if (parsed.reason !== undefined) this.#reason = parsed.reason;
     else if (
       this.#reason === "report_stale"
-      || this.#reason === "sign_recording_timeout"
+      || (commit.completedCustomSign && (this.#reason === "sign_recording_timeout" || this.#reason === "vision_sign_limit"))
       || (commit.calibration && this.#reason === "calibration_timeout")
     ) {
       this.#reason = undefined;
