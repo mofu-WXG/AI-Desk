@@ -798,7 +798,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             return
         }
 
-        if let action = parseOfflineVisionCommand(capturedText) {
+        if let action = parseOfflineVisionCommand(capturedText), action != .queryStatus {
             let reply = VoiceTextCleaner.clean(offlineVisionReply?(action) ?? "", maxLength: 200)
             turnTask?.cancel()
             if reply.isEmpty {
