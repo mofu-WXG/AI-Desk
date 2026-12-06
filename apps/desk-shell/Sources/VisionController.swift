@@ -78,6 +78,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private var detailedAnalysis = false
     private var lastEmit = Date.distantPast
     private var acceptingFrames = false
+    private var startPending = false
     private var currentID: String?
     private var currentPreset: VisionCapturePreset?
     private var outputInstalled = false
@@ -114,18 +115,25 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         lock.lock()
         let sameCamera = currentID == uniqueID && currentPreset == preset && acceptingFrames
         let current = generation
-        lock.unlock()
         if sameCamera, session.isRunning {
+            lock.unlock()
             return current
         }
-        let token = bumpGeneration()
+        startPending = true
+        generation += 1
+        let token = generation
+        lock.unlock()
         sessionQueue.async {
             self.installObserversIfNeeded()
-            guard self.isCurrent(token) else { return }
+            guard self.isCurrent(token) else {
+                self.clearStartPendingIfCurrent(token)
+                return
+            }
             self.lock.lock()
             let stillSame = self.currentID == uniqueID && self.currentPreset == preset && self.acceptingFrames
             self.lock.unlock()
             if stillSame, self.session.isRunning {
+                self.clearStartPendingIfCurrent(token)
                 return
             }
             self.configure(uniqueID: uniqueID, preset: preset, token: token)
@@ -173,7 +181,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private func stopAndRemoveInputs(completion: (@Sendable () -> Void)?) -> UInt64 {
         setInterval(nil)
         lock.lock()
-        let hadLogicalSession = acceptingFrames || currentID != nil || currentPreset != nil
+        let hadLogicalSession = acceptingFrames || startPending || currentID != nil || currentPreset != nil
         let current = generation
         if !hadLogicalSession && !session.isRunning && session.inputs.isEmpty {
             lock.unlock()
@@ -181,10 +189,12 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             return current
         }
         acceptingFrames = false
+        startPending = false
         currentID = nil
         currentPreset = nil
+        generation += 1
+        let token = generation
         lock.unlock()
-        let token = bumpGeneration()
         sessionQueue.async {
             let sessionRunning = self.session.isRunning
             let hadInputs = !self.session.inputs.isEmpty
@@ -200,6 +210,14 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             completion?()
         }
         return token
+    }
+
+    private func clearStartPendingIfCurrent(_ token: UInt64) {
+        lock.lock()
+        if generation == token {
+            startPending = false
+        }
+        lock.unlock()
     }
 
     private func bumpGeneration() -> UInt64 {
@@ -218,6 +236,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     }
 
     private func configure(uniqueID: String, preset: VisionCapturePreset, token: UInt64) {
+        defer { clearStartPendingIfCurrent(token) }
         guard isCurrent(token) else { return }
         lock.lock()
         acceptingFrames = false

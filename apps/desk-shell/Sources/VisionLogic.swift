@@ -1316,7 +1316,7 @@ struct VisionEngine: Equatable, Sendable {
     private var pendingAlert: VisionAlertEmission?
     private var pendingAlertTriggeredAt: String?
     private var pendingCompleted: VisionCalibrationBaseline?
-    private var captureEpoch = max(1, Int(Date().timeIntervalSince1970))
+    private var captureEpoch = max(1, Int(Date().timeIntervalSince1970 * 1_000_000))
     private var reportSeq = 0
     private var pendingReportId: String?
     private var pendingReportFingerprint: String?
@@ -1426,7 +1426,6 @@ struct VisionEngine: Equatable, Sendable {
             runtimeState = .calibrating
             timingFrozen = false
             lastClock = now
-            boundCalibrationId = VisionTime.string(from: existing.startedAt)
             return VisionSpeech.confirmation(for: .calibrate(resolved), engine: self)
         }
         if mode == .off || activeMode != resolved {
@@ -1447,7 +1446,7 @@ struct VisionEngine: Equatable, Sendable {
         )
         calibrationSession = session
         calibration = session.progress(at: now)
-        boundCalibrationId = VisionTime.string(from: session.startedAt)
+        boundCalibrationId = nil
         runtimeState = .calibrating
         reason = nil
         lastClock = now
@@ -1746,6 +1745,10 @@ struct VisionEngine: Equatable, Sendable {
            latched.mode == mode,
            latched.captureEpoch == captureEpoch
         {
+            if let latchedSeq = latched.reportSeq, reportSeq > latchedSeq {
+                reportSeq += 1
+                latched.reportSeq = reportSeq
+            }
             latched.runtimeState = runtimeState
             latched.permission = permission
             latched.deviceName = deviceName
@@ -1755,6 +1758,7 @@ struct VisionEngine: Equatable, Sendable {
             latched.calibration = calibration
             latched.pauseUntil = pauseUntil
             latched.reason = reason
+            inflightReport = latched
             return latched
         }
         let livePresent = max(0, floored(cumulativePresentSeconds) - reportedPresent)
@@ -2073,7 +2077,7 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     private mutating func bumpCaptureEpoch() {
-        captureEpoch += 1
+        captureEpoch = max(captureEpoch + 1, Int(Date().timeIntervalSince1970 * 1_000_000))
         reportSeq = 0
         pendingReportId = nil
         pendingReportFingerprint = nil

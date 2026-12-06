@@ -737,7 +737,7 @@ func runVisionLogicTests() {
         at: t0.addingTimeInterval(30)
     ), "a fresh calibrate command is applied")
     expect(anchored.calibration?.startedAt == calIssued, "calibration is anchored to the command issuedAt")
-    expect(anchored.peekReport().calibrationId == calIssued, "calibrationId matches the server calibration time")
+    expect(anchored.peekReport().calibrationId == nil, "calibrationId stays nil instead of sending a timestamp when no server UUID is bound")
     expect(anchorGate.apply(
         command: visionCommand(id: "cal-replay", action: .calibrate, targetMode: .computer, issuedAt: calIssued),
         to: &anchored,
@@ -805,11 +805,11 @@ func runVisionLogicTests() {
     expect(nextBatch.reportId != firstReport.reportId, "a 2xx ack starts a new reportId")
     let epochBeforePause = ordered.peekReport().captureEpoch
     _ = ordered.pause(minutes: 10, at: t0.addingTimeInterval(5))
-    expect(ordered.peekReport().captureEpoch == (epochBeforePause ?? 0) + 1, "pause starts a new capture epoch")
+    expect((ordered.peekReport().captureEpoch ?? 0) > (epochBeforePause ?? 0), "pause starts a new capture epoch")
     _ = ordered.resume(at: t0.addingTimeInterval(6))
     let calibrationAnchor = Date(timeIntervalSince1970: 1_700_000_100)
     _ = ordered.beginCalibration(target: .computer, at: calibrationAnchor)
-    expect(ordered.peekReport().calibrationId == VisionTime.string(from: calibrationAnchor), "calibrationId matches the calibration start")
+    expect(ordered.peekReport().calibrationId == nil, "calibration leaves calibrationId nil unless server UUID is bound")
 
     var retained = activeEngine(.homework, at: t0)
     _ = retained.beginCalibration(target: .homework, at: t0)
@@ -871,7 +871,8 @@ func runVisionLogicTests() {
     }
     occludedAt = occludedAt.addingTimeInterval(12)
     _ = occludedAlert.ingest(visionFrame(at: occludedAt, posture: postureSample(ratio: 0.40)))
-    let queuedAlert = occludedAlert.peekReport().alertEvent
+    let queuedReport = occludedAlert.peekReport()
+    let queuedAlert = queuedReport.alertEvent
     expect(queuedAlert?.issue == .headLow, "the posture alert is waiting for acknowledgement")
     for _ in 0..<3 {
         occludedAt = occludedAt.addingTimeInterval(0.2)
@@ -884,7 +885,10 @@ func runVisionLogicTests() {
     occludedAt = occludedAt.addingTimeInterval(0.5)
     _ = occludedAlert.ingest(visionFrame(at: occludedAt))
     expect(occludedAlert.runtimeState == .active, "uncovering the lens resumes active state")
-    expect(occludedAlert.peekReport().alertEvent == queuedAlert, "occlusion keeps an unacknowledged alert queued until an active report succeeds")
+    let resumedReport = occludedAlert.peekReport()
+    expect(resumedReport.alertEvent == queuedAlert, "occlusion keeps an unacknowledged alert queued until an active report succeeds")
+    expect(resumedReport.reportId == queuedReport.reportId, "resumed report preserves reportId for server deduplication")
+    expect((resumedReport.reportSeq ?? 0) > (occludedPayload.reportSeq ?? 0), "resumed report advances reportSeq past the occluded report so server never rejects it as stale")
 
     var darkEngine = activeEngine(.computer, at: t0)
     var darkAt = t0
