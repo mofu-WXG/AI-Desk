@@ -288,6 +288,10 @@ struct VisionAlertEventPayload: Codable, Equatable, Sendable {
 }
 
 struct VisionStateReportRequest: Equatable, Sendable {
+    var reportId: String? = nil
+    var reportSeq: Int? = nil
+    var captureEpoch: Int? = nil
+    var calibrationId: String? = nil
     var mode: VisionMode
     var runtimeState: VisionRuntimeState
     var permission: VisionPermissionState
@@ -306,6 +310,10 @@ struct VisionStateReportRequest: Equatable, Sendable {
 
 extension VisionStateReportRequest: Codable {
     private enum CodingKeys: String, CodingKey {
+        case reportId
+        case reportSeq
+        case captureEpoch
+        case calibrationId
         case mode
         case runtimeState
         case permission
@@ -324,6 +332,10 @@ extension VisionStateReportRequest: Codable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        reportId = try container.decodeIfPresent(String.self, forKey: .reportId)
+        reportSeq = try container.decodeIfPresent(Int.self, forKey: .reportSeq)
+        captureEpoch = try container.decodeIfPresent(Int.self, forKey: .captureEpoch)
+        calibrationId = try container.decodeIfPresent(String.self, forKey: .calibrationId)
         mode = try container.decode(VisionMode.self, forKey: .mode)
         runtimeState = try container.decode(VisionRuntimeState.self, forKey: .runtimeState)
         permission = try container.decode(VisionPermissionState.self, forKey: .permission)
@@ -342,6 +354,10 @@ extension VisionStateReportRequest: Codable {
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(reportId, forKey: .reportId)
+        try container.encodeIfPresent(reportSeq, forKey: .reportSeq)
+        try container.encodeIfPresent(captureEpoch, forKey: .captureEpoch)
+        try container.encodeIfPresent(calibrationId, forKey: .calibrationId)
         try container.encode(mode, forKey: .mode)
         try container.encode(runtimeState, forKey: .runtimeState)
         try container.encode(permission, forKey: .permission)
@@ -1071,9 +1087,25 @@ enum VisionOfflineParser {
     }
 
     static func normalize(_ raw: String) -> String {
-        var text = raw.precomposedStringWithCompatibilityMapping.lowercased().filter { character in
-            character.isLetter || character.isNumber || character == "." || character == "．"
-                || character == "-" || character == "−" || character == "－"
+        let mapped = raw.precomposedStringWithCompatibilityMapping.lowercased()
+        let chars = Array(mapped)
+        var text = ""
+        text.reserveCapacity(chars.count)
+        for index in chars.indices {
+            let character = chars[index]
+            if character.isLetter || character.isNumber {
+                text.append(character)
+                continue
+            }
+            let prevDigit = index > 0 && isDigit(chars[index - 1])
+            let nextDigit = index + 1 < chars.count && isDigit(chars[index + 1])
+            // Keep a decimal point or a leading sign only when it belongs to a number.
+            // Sentence punctuation (`关闭摄像头.` / `暂停检测10分钟.`) is stripped.
+            if isDecimalDot(character), prevDigit, nextDigit {
+                text.append(character)
+            } else if isSignDash(character), nextDigit, !prevDigit {
+                text.append(character)
+            }
         }
         let prefixes = ["请你帮我", "请帮我", "帮我", "请你", "请", "嗯", "啊"]
         let suffixes = ["一下", "谢谢", "吧", "呀", "啊", "哦"]
@@ -1113,6 +1145,20 @@ enum VisionOfflineParser {
             return value
         }
         return nil
+    }
+
+    private static func isDigit(_ character: Character) -> Bool {
+        character.unicodeScalars.allSatisfy { scalar in
+            (48...57).contains(scalar.value) || (0xFF10...0xFF19).contains(scalar.value)
+        }
+    }
+
+    private static func isDecimalDot(_ character: Character) -> Bool {
+        character == "." || character == "．"
+    }
+
+    private static func isSignDash(_ character: Character) -> Bool {
+        character == "-" || character == "−" || character == "－"
     }
 
     private static func parseNumber(_ token: String) -> Int? {
@@ -1261,10 +1307,20 @@ struct VisionEngine: Equatable, Sendable {
     private var presentAccumulated: TimeInterval = 0
     private var awayAccumulated: TimeInterval = 0
     private var goodAccumulated: TimeInterval = 0
+    /// Monotonic seated time. An away-reset clears `seatedSeconds` only.
+    private(set) var cumulativePresentSeconds: TimeInterval = 0
+    /// Monotonic good-posture time. An away-reset never clears this.
+    private(set) var cumulativeGoodPostureSeconds: TimeInterval = 0
     private var reportedPresent = 0
     private var reportedGood = 0
     private var pendingAlert: VisionAlertEmission?
+    private var pendingAlertTriggeredAt: String?
     private var pendingCompleted: VisionCalibrationBaseline?
+    private var captureEpoch = 0
+    private var reportSeq = 0
+    private var pendingReportId: String?
+    private var pendingReportFingerprint: String?
+    private var boundCalibrationId: String?
     private var sedentaryStage = SedentaryStage.idle
     private var sedentaryVisualAt: Date?
     private var sedentaryCooldownUntil: Date?
@@ -1308,8 +1364,10 @@ struct VisionEngine: Equatable, Sendable {
         stashLiveBatch()
         pendingAlert = nil
         pendingCompleted = nil
+        boundCalibrationId = nil
         mode = next
         clearTransientTracking(resetPresence: true)
+        bumpCaptureEpoch()
         lastClock = now
         lastValidFrameAt = nil
         timingFrozen = false
@@ -1339,6 +1397,7 @@ struct VisionEngine: Equatable, Sendable {
 
     mutating func resume(at now: Date) -> String {
         guard mode != .off else { return "视觉感知现在是关闭的。" }
+        let leavingPause = runtimeState == .paused || pauseDeadline != nil
         pauseDeadline = nil
         pauseUntil = nil
         lastClock = now
@@ -1351,6 +1410,7 @@ struct VisionEngine: Equatable, Sendable {
             reason = nil
             if lastValidFrameAt == nil { awaitingFrameSince = now }
         }
+        if leavingPause { bumpCaptureEpoch() }
         return VisionSpeech.confirmation(for: .resume, engine: self)
     }
 
@@ -1365,6 +1425,7 @@ struct VisionEngine: Equatable, Sendable {
             runtimeState = .calibrating
             timingFrozen = false
             lastClock = now
+            boundCalibrationId = VisionTime.string(from: existing.startedAt)
             return VisionSpeech.confirmation(for: .calibrate(resolved), engine: self)
         }
         if mode == .off || activeMode != resolved {
@@ -1385,11 +1446,13 @@ struct VisionEngine: Equatable, Sendable {
         )
         calibrationSession = session
         calibration = session.progress(at: now)
+        boundCalibrationId = VisionTime.string(from: session.startedAt)
         runtimeState = .calibrating
         reason = nil
         lastClock = now
         timingFrozen = false
         awaitingFrameSince = now
+        bumpCaptureEpoch()
         return VisionSpeech.confirmation(for: .calibrate(resolved), engine: self)
     }
 
@@ -1399,9 +1462,15 @@ struct VisionEngine: Equatable, Sendable {
             guard let requested = command.mode else { return "" }
             return setMode(requested, at: now)
         case .calibrate:
-            return beginCalibration(target: command.targetMode, at: now)
+            let started = VisionTime.date(from: command.issuedAt) ?? now
+            return beginCalibration(target: command.targetMode, at: started)
         case .pause:
-            return pause(minutes: command.pauseMinutes ?? 10, at: now)
+            let minutes = min(60, max(1, command.pauseMinutes ?? 10))
+            if let issued = VisionTime.date(from: command.issuedAt) {
+                let deadline = issued.addingTimeInterval(Double(minutes) * 60)
+                return pause(until: deadline, raw: VisionTime.string(from: deadline), at: now, minutes: minutes)
+            }
+            return pause(minutes: minutes, at: now)
         case .resume:
             return resume(at: now)
         case .updateSettings:
@@ -1600,7 +1669,6 @@ struct VisionEngine: Equatable, Sendable {
                 activeIssue = nil
                 postureState = .unknown
                 if activeAlert?.kind == "posture" { activeAlert = nil }
-                if pendingAlert?.kind == "posture" { pendingAlert = nil }
                 escalator.reset()
                 reason = "镜头已遮挡"
                 return VisionEngineEffect(voicePrompt: nil, changed: !wasOccluded)
@@ -1649,6 +1717,7 @@ struct VisionEngine: Equatable, Sendable {
             case .failed:
                 calibrationSession = nil
                 calibration = nil
+                if pendingCompleted == nil { boundCalibrationId = nil }
                 if runtimeState == .calibrating { runtimeState = .active }
                 reason = "没有看清坐姿"
                 prompt = "没有看清坐姿，请再校准一次。"
@@ -1667,19 +1736,21 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     mutating func peekReport() -> VisionStateReportRequest {
-        let livePresent = max(0, seatedSeconds - reportedPresent)
-        let liveGood = max(0, goodPostureSeconds - reportedGood)
+        let livePresent = max(0, floored(cumulativePresentSeconds) - reportedPresent)
+        let liveGood = max(0, floored(cumulativeGoodPostureSeconds) - reportedGood)
         let stash = stashedReports[mode]
         let clamped = VisionStatDelta.clamp(
             present: (stash?.deltaPresentSec ?? 0) + livePresent,
             good: (stash?.deltaGoodPostureSec ?? 0) + liveGood
         )
-        return makeReport(
+        var report = makeReport(
             presentDelta: clamped.present,
             goodDelta: clamped.good,
             calibration: pendingCompleted ?? stash?.completedCalibration,
             alert: pendingAlertPayload() ?? stash?.alertEvent
         )
+        assignReportIdentity(&report)
+        return report
     }
 
     func stashedReport(for mode: VisionMode) -> VisionStateReportRequest? {
@@ -1694,6 +1765,10 @@ struct VisionEngine: Equatable, Sendable {
         } else if stashedReports[report.mode] != nil {
             reduceStash(mode: report.mode, report: report, sentPresent: sentPresent, sentGood: sentGood)
         }
+        if let reportId = report.reportId, reportId == pendingReportId {
+            pendingReportId = nil
+            pendingReportFingerprint = nil
+        }
     }
 
     mutating func consumeReport() -> VisionStateReportRequest {
@@ -1705,6 +1780,8 @@ struct VisionEngine: Equatable, Sendable {
     mutating func seedStatAccumulators(present: TimeInterval, good: TimeInterval, ackedPresent: Int, ackedGood: Int) {
         presentAccumulated = present
         goodAccumulated = good
+        cumulativePresentSeconds = present
+        cumulativeGoodPostureSeconds = good
         reportedPresent = ackedPresent
         reportedGood = ackedGood
         publishDurations()
@@ -1716,9 +1793,11 @@ struct VisionEngine: Equatable, Sendable {
         }
         pauseDeadline = deadline
         pauseUntil = raw
+        if calibrationSession != nil, pendingCompleted == nil { boundCalibrationId = nil }
         calibrationSession = nil
         calibration = nil
         runtimeState = .paused
+        bumpCaptureEpoch()
         activeIssue = nil
         postureState = .unknown
         escalator.reset()
@@ -1809,7 +1888,7 @@ struct VisionEngine: Equatable, Sendable {
                 issue: $0.issue,
                 severity: $0.severity,
                 message: $0.message,
-                triggeredAt: activeAlert?.triggeredAt
+                triggeredAt: pendingAlertTriggeredAt
             )
         }
     }
@@ -1849,7 +1928,9 @@ struct VisionEngine: Equatable, Sendable {
         var stash = stashedReports[mode] ?? makeReport(presentDelta: 0, goodDelta: 0, calibration: nil, alert: nil)
         if stash.completedCalibration == nil { stash.completedCalibration = pendingCompleted }
         if stash.alertEvent == nil { stash.alertEvent = pendingAlertPayload() }
-        if stash.hasUnsentContent { stashedReports[mode] = stash }
+        guard stash.hasUnsentContent else { return }
+        assignReportIdentity(&stash)
+        stashedReports[mode] = stash
     }
 
     private mutating func acknowledgeCurrent(
@@ -1868,6 +1949,7 @@ struct VisionEngine: Equatable, Sendable {
         }
         if let sent = report.completedCalibration, pendingCompleted == sent {
             pendingCompleted = nil
+            if calibrationSession == nil { boundCalibrationId = nil }
         }
         if let sent = report.alertEvent, pendingAlertPayload() == sent {
             pendingAlert = nil
@@ -1953,12 +2035,58 @@ struct VisionEngine: Equatable, Sendable {
             presentAccumulated = 0
             awayAccumulated = 0
             goodAccumulated = 0
+            cumulativePresentSeconds = 0
+            cumulativeGoodPostureSeconds = 0
             seatedSeconds = 0
             awaySeconds = 0
             goodPostureSeconds = 0
             reportedPresent = 0
             reportedGood = 0
         }
+    }
+
+    private mutating func bumpCaptureEpoch() {
+        captureEpoch += 1
+        reportSeq = 0
+        pendingReportId = nil
+        pendingReportFingerprint = nil
+    }
+
+    private func floored(_ seconds: TimeInterval) -> Int {
+        Int(seconds.rounded(.down))
+    }
+
+    private mutating func assignReportIdentity(_ report: inout VisionStateReportRequest) {
+        report.calibrationId = boundCalibrationId ?? report.calibration?.startedAt
+        let fingerprint = reportFingerprint(report)
+        if pendingReportId == nil || pendingReportFingerprint != fingerprint {
+            reportSeq += 1
+            pendingReportId = UUID().uuidString
+            pendingReportFingerprint = fingerprint
+        }
+        report.reportId = pendingReportId
+        report.reportSeq = reportSeq
+        report.captureEpoch = captureEpoch
+    }
+
+    /// Identity follows the unsent batch. Live fields such as remaining seconds can
+    /// change between retries without minting a new id.
+    private func reportFingerprint(_ report: VisionStateReportRequest) -> String {
+        [
+            report.mode.rawValue,
+            String(report.deltaPresentSec ?? 0),
+            String(report.deltaGoodPostureSec ?? 0),
+            report.alertEvent?.kind ?? "",
+            report.alertEvent?.issue?.rawValue ?? "",
+            report.alertEvent?.severity.rawValue ?? "",
+            report.alertEvent?.message ?? "",
+            report.alertEvent?.triggeredAt ?? "",
+            report.completedCalibration?.mode.rawValue ?? "",
+            report.completedCalibration?.calibratedAt ?? "",
+            report.pauseUntil ?? "",
+            report.calibration?.startedAt ?? "",
+            report.calibrationId ?? "",
+        ].joined(separator: "\u{1f}")
     }
 
     private mutating func ingestCalibration(
@@ -1985,6 +2113,7 @@ struct VisionEngine: Equatable, Sendable {
         case .failed:
             calibrationSession = nil
             calibration = nil
+            if pendingCompleted == nil { boundCalibrationId = nil }
             runtimeState = .active
             reason = "没有看清坐姿"
             return VisionEngineEffect(voicePrompt: "没有看清坐姿，请再校准一次。", changed: true)
@@ -2082,6 +2211,7 @@ struct VisionEngine: Equatable, Sendable {
             expiresAt: VisionTime.string(from: now.addingTimeInterval(lifetime))
         )
         pendingAlert = emission
+        pendingAlertTriggeredAt = triggered
     }
 
     private mutating func advanceClock(to now: Date) -> VisionEngineEffect {
@@ -2114,7 +2244,11 @@ struct VisionEngine: Equatable, Sendable {
         if presence == .present {
             awayAccumulated = 0
             presentAccumulated += delta
-            if postureState == .good { goodAccumulated += delta }
+            cumulativePresentSeconds += delta
+            if postureState == .good {
+                goodAccumulated += delta
+                cumulativeGoodPostureSeconds += delta
+            }
         } else if presence == .away {
             awayAccumulated += delta
             if awayAccumulated >= resetAfter && presentAccumulated > 0 {
@@ -2232,6 +2366,74 @@ enum VisionControlKind: Equatable, Sendable {
     case calibrate(VisionActiveMode?)
 }
 
+enum VisionDeviceRecovery {
+    static let interval: TimeInterval = 10
+
+    static func shouldReconcile(
+        mode: VisionMode,
+        runtimeState: VisionRuntimeState,
+        secondsSinceLastAttempt: TimeInterval,
+        deviceConnected: Bool
+    ) -> Bool {
+        guard mode != .off, runtimeState == .deviceMissing else { return false }
+        if deviceConnected { return true }
+        return secondsSinceLastAttempt >= interval
+    }
+}
+
+enum VisionCaptureTeardown {
+    /// A stop that finds the session already idle must not emit `onRunning(false)`.
+    static func shouldEmitStopped(wasRunning: Bool) -> Bool {
+        wasRunning
+    }
+}
+
+/// Main-actor handoff stand-in. Callbacks carry the generation they were queued
+/// with and are dropped when `currentGeneration` has already moved on.
+final class VisionCaptureDelivery {
+    private(set) var currentGeneration: UInt64 = 0
+    private var queued: [(UInt64, String)] = []
+    private(set) var applied: [String] = []
+    private(set) var stoppedCallbacks = 0
+    private(set) var statePosts = 0
+    private var running = false
+
+    @discardableResult
+    func start() -> UInt64 {
+        currentGeneration += 1
+        running = true
+        return currentGeneration
+    }
+
+    /// Stop or mode switch. Queued callbacks from the previous generation are stale.
+    func stopOrSwitchMode() {
+        currentGeneration += 1
+        running = false
+    }
+
+    func enqueue(generation: UInt64, name: String) {
+        queued.append((generation, name))
+    }
+
+    func drainMain() {
+        let batch = queued
+        queued.removeAll()
+        for item in batch where VisionCaptureRace.shouldAcceptFrame(token: item.0, generation: currentGeneration) {
+            applied.append(item.1)
+        }
+    }
+
+    /// Reconcile while the session is off. Already-idle teardown is silent.
+    func reconcileWhileOff() {
+        let wasRunning = running
+        running = false
+        currentGeneration += 1
+        guard VisionCaptureTeardown.shouldEmitStopped(wasRunning: wasRunning) else { return }
+        stoppedCallbacks += 1
+        statePosts += 1
+    }
+}
+
 /// Serial session-queue stand-in. A start or frame runs only when its token
 /// still matches the generation at execution time, so a stop queued behind a
 /// blocking start discards that start and any frame it already captured.
@@ -2289,6 +2491,8 @@ final class VisionControlGate {
     private(set) var epoch: UInt64 = 0
     private var inflightEpochs: Set<UInt64> = []
     private(set) var localOffGuard = false
+    private(set) var localOffRequestedAt: Date?
+    private(set) var lastAppliedSnapshotAt: Date?
     private(set) var serverMode: VisionMode = .off
     private(set) var modeAckPending = false
     private var calibrateSyncsMode = false
@@ -2306,12 +2510,13 @@ final class VisionControlGate {
     }
 
     @discardableResult
-    func begin(_ kind: VisionControlKind) -> UInt64 {
+    func begin(_ kind: VisionControlKind, at now: Date = Date()) -> UInt64 {
         epoch += 1
         inflightEpochs.insert(epoch)
         switch kind {
         case .setMode(.off):
             localOffGuard = true
+            localOffRequestedAt = now
             modeAckPending = true
             calibrateSyncsMode = false
         case .setMode:
@@ -2373,8 +2578,18 @@ final class VisionControlGate {
     @discardableResult
     func apply(command: VisionCommandEvent, to engine: inout VisionEngine, at now: Date) -> Bool {
         guard deduper.accept(command.id) else { return false }
-        if command.action == .setMode, let mode = command.mode, mode != .off {
+        if localOffGuard {
+            if command.action == .calibrate {
+                return false
+            }
+            let activates = command.action == .setMode && command.mode != nil && command.mode != .off
+            let issued = VisionTime.date(from: command.issuedAt)
+            let strictlyNewer = issued != nil && localOffRequestedAt != nil && issued! > localOffRequestedAt!
+            guard activates, strictlyNewer else { return false }
             localOffGuard = false
+        }
+        if isStaleAgainstSnapshot(command) {
+            return false
         }
         epoch += 1
         inflightEpochs.removeAll()
@@ -2390,9 +2605,27 @@ final class VisionControlGate {
         return true
     }
 
+    private func isStaleAgainstSnapshot(_ command: VisionCommandEvent) -> Bool {
+        switch command.action {
+        case .pause, .resume, .calibrate:
+            break
+        case .setMode, .updateSettings:
+            return false
+        }
+        guard let applied = lastAppliedSnapshotAt, let issued = VisionTime.date(from: command.issuedAt) else {
+            return false
+        }
+        return issued <= applied
+    }
+
     @discardableResult
     func apply(snapshot: VisionSnapshot, requestedAt requested: UInt64, to engine: inout VisionEngine, at now: Date) -> Bool {
         guard admitsSnapshot(requestedAt: requested) else { return false }
+        if let raw = snapshot.lastUpdatedAt, let stamp = VisionTime.date(from: raw) {
+            if lastAppliedSnapshotAt.map({ stamp > $0 }) ?? true {
+                lastAppliedSnapshotAt = stamp
+            }
+        }
         var changed = false
         if snapshot.settings != engine.settings {
             engine.replaceSettings(snapshot.settings)

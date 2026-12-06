@@ -38,7 +38,8 @@ private func visionSnapshot(
     mode: VisionMode,
     runtimeState: VisionRuntimeState = .active,
     calibration: VisionCalibrationProgress? = nil,
-    pauseUntil: String? = nil
+    pauseUntil: String? = nil,
+    lastUpdatedAt: String? = "2026-12-06T00:00:00.000Z"
 ) -> VisionSnapshot {
     VisionSnapshot(
         mode: mode,
@@ -56,21 +57,28 @@ private func visionSnapshot(
         pauseUntil: pauseUntil,
         settings: .defaults,
         todayStats: VisionDailyStatStore(computer: nil, homework: nil),
-        lastUpdatedAt: "2026-12-06T00:00:00.000Z",
+        lastUpdatedAt: lastUpdatedAt,
         reason: nil
     )
 }
 
-private func visionCommand(id: String, mode: VisionMode) -> VisionCommandEvent {
+private func visionCommand(
+    id: String,
+    mode: VisionMode? = nil,
+    action: VisionCommandAction = .setMode,
+    targetMode: VisionActiveMode? = nil,
+    pauseMinutes: Int? = nil,
+    issuedAt: String = "2026-12-06T00:00:00.000Z"
+) -> VisionCommandEvent {
     VisionCommandEvent(
         id: id,
-        action: .setMode,
+        action: action,
         mode: mode,
-        targetMode: nil,
-        pauseMinutes: nil,
+        targetMode: targetMode,
+        pauseMinutes: pauseMinutes,
         settings: nil,
         calibrations: nil,
-        issuedAt: "2026-12-06T00:00:00.000Z"
+        issuedAt: issuedAt
     )
 }
 
@@ -469,6 +477,11 @@ func runVisionLogicTests() {
     expect(parseOfflineVisionCommand("暂停检测1．5分钟") == nil, "a full-width fractional pause is rejected")
     expect(parseOfflineVisionCommand("暂停检测－5分钟") == nil, "a full-width negative pause is rejected")
     expect(parseOfflineVisionCommand("暂停检测10分钟") == .pause(minutes: 10), "an integer pause still parses")
+    expect(parseOfflineVisionCommand("关闭摄像头.") == .setMode(.off), "a trailing period still closes the camera")
+    expect(parseOfflineVisionCommand("暂停检测10分钟.") == .pause(minutes: 10), "a trailing period still pauses for 10 minutes")
+    expect(parseOfflineVisionCommand("打开写作业模式。") == .setMode(.homework), "a full-width period still opens homework mode")
+    expect(parseOfflineVisionCommand("暂停检测1.5分钟。") == nil, "punctuation stripping keeps a fractional minute rejected")
+    expect(parseOfflineVisionCommand("暂停检测-5分钟。") == nil, "punctuation stripping keeps a negative minute rejected")
 
     var deduper = VisionCommandDeduper()
     expect(deduper.accept("cmd-1"), "first command id is new")
@@ -487,6 +500,10 @@ func runVisionLogicTests() {
 
     let token = String(repeating: "ab", count: 32)
     let statePayload = VisionStateReportRequest(
+        reportId: "rpt-1",
+        reportSeq: 4,
+        captureEpoch: 2,
+        calibrationId: "2026-12-06T00:00:00.000Z",
         mode: .computer,
         runtimeState: .occluded,
         permission: .granted,
@@ -509,6 +526,10 @@ func runVisionLogicTests() {
     let stateBody = String(data: stateRequest.httpBody ?? Data(), encoding: .utf8) ?? ""
     expect(stateBody.contains("\"runtimeState\":\"occluded\""), "occluded state is encoded")
     expect(stateBody.contains("\"activeIssue\":null"), "no posture issue is encoded while occluded")
+    expect(stateBody.contains("\"reportId\":\"rpt-1\""), "state reports encode reportId")
+    expect(stateBody.contains("\"reportSeq\":4"), "state reports encode reportSeq")
+    expect(stateBody.contains("\"captureEpoch\":2"), "state reports encode captureEpoch")
+    expect(stateBody.contains("\"calibrationId\":\"2026-12-06T00:00:00.000Z\""), "state reports encode calibrationId")
     expect(!stateBody.contains("\"image\"") && !stateBody.contains("pixel"), "state reports contain no image payload")
     expect(
         (try! VisionAPIRequestBuilder.snapshotRequest(origin: origin)).url?.path == "/api/v1/vision",
@@ -620,11 +641,25 @@ func runVisionLogicTests() {
     expect(staleGate.apply(snapshot: visionSnapshot(mode: .computer), requestedAt: staleGate.epoch, to: &guarded, at: t0), "a current snapshot opens computer mode")
     expect(staleGate.serverMode == .computer, "the admitted snapshot becomes the server mode")
     let staleEpoch = staleGate.epoch
-    let offEpoch = staleGate.begin(.setMode(.off))
+    let offEpoch = staleGate.begin(.setMode(.off), at: t0)
     _ = guarded.setMode(.off, at: t0)
+    expect(staleGate.localOffRequestedAt == t0, "local off records the request time")
     expect(!staleGate.admitsSnapshot(requestedAt: staleEpoch), "a GET tagged before local off is stale")
     expect(!staleGate.apply(snapshot: visionSnapshot(mode: .computer), requestedAt: staleEpoch, to: &guarded, at: t0), "a stale GET does not reopen the camera")
     expect(guarded.mode == .off, "local off survives the stale GET")
+    let olderOn = visionCommand(id: "cmd-old-on", mode: .computer, issuedAt: "2020-01-01T00:00:00.000Z")
+    expect(!staleGate.apply(command: olderOn, to: &guarded, at: t0), "an older set_mode does not apply after local off")
+    expect(staleGate.localOffGuard && guarded.mode == .off, "an older command keeps the camera off")
+    expect(staleGate.inflight == 1, "an older command does not clear the in-flight off epoch")
+    let guardedCalibrate = visionCommand(
+        id: "cmd-calibrate",
+        action: .calibrate,
+        targetMode: .computer,
+        issuedAt: "2026-12-06T00:00:00.000Z"
+    )
+    expect(!staleGate.apply(command: guardedCalibrate, to: &guarded, at: t0), "targeted calibrate does not start while local off is guarded")
+    expect(guarded.mode == .off && guarded.runtimeState != .calibrating, "guarded calibrate does not open the camera")
+    expect(staleGate.localOffGuard && staleGate.inflight == 1, "guarded calibrate leaves the off POST in flight")
     staleGate.complete(epoch: offEpoch, kind: .setMode(.off), succeeded: false)
     expect(staleGate.localOffGuard, "a failed off POST keeps the local-off guard")
     expect(!staleGate.admitsSnapshot(requestedAt: staleGate.epoch), "a failed off POST still blocks snapshots")
@@ -636,7 +671,7 @@ func runVisionLogicTests() {
     expect(!staleGate.admitsSnapshot(requestedAt: staleGate.epoch), "success does not let an older view reopen the camera")
     expect(staleGate.apply(command: visionCommand(id: "cmd-computer", mode: .computer), to: &guarded, at: t0), "a newer set_mode command clears local off")
     expect(!staleGate.localOffGuard && guarded.mode == .computer, "the command reopens computer mode")
-    let superseded = staleGate.begin(.setMode(.off))
+    let superseded = staleGate.begin(.setMode(.off), at: t0.addingTimeInterval(1))
     _ = guarded.setMode(.off, at: t0.addingTimeInterval(1))
     expect(staleGate.apply(command: visionCommand(id: "cmd-computer-2", mode: .computer), to: &guarded, at: t0.addingTimeInterval(1)), "a later command supersedes local off")
     staleGate.complete(epoch: superseded, kind: .setMode(.off), succeeded: false)
@@ -671,6 +706,44 @@ func runVisionLogicTests() {
         at: started
     ), "an exact pause deadline is adopted")
     expect(paused.pauseUntil == exactStamp && paused.isPaused, "pauseUntil is stored without rounding")
+    let stalePause = visionCommand(
+        id: "pause-stale",
+        action: .pause,
+        pauseMinutes: 15,
+        issuedAt: "2026-12-05T00:00:00.000Z"
+    )
+    expect(!pauseGate.apply(command: stalePause, to: &paused, at: t0), "a buffered pause older than the snapshot is ignored")
+    expect(paused.pauseUntil == exactStamp, "an older pause does not replace the snapshot pauseUntil")
+
+    var anchored = activeEngine(.computer, at: t0)
+    let anchorGate = VisionControlGate()
+    _ = anchorGate.apply(
+        snapshot: visionSnapshot(mode: .computer, lastUpdatedAt: "2026-12-06T00:00:00.000Z"),
+        requestedAt: anchorGate.epoch,
+        to: &anchored,
+        at: t0
+    )
+    let pauseIssued = "2026-12-06T02:00:00.000Z"
+    expect(anchorGate.apply(
+        command: visionCommand(id: "pause-anchored", action: .pause, pauseMinutes: 10, issuedAt: pauseIssued),
+        to: &anchored,
+        at: t0
+    ), "a fresh pause command is applied")
+    expect(anchored.pauseUntil == "2026-12-06T02:10:00.000Z", "pauseUntil is issuedAt plus the pause minutes")
+    let calIssued = "2026-12-06T03:00:00.000Z"
+    expect(anchorGate.apply(
+        command: visionCommand(id: "cal-anchored", action: .calibrate, targetMode: .computer, issuedAt: calIssued),
+        to: &anchored,
+        at: t0.addingTimeInterval(30)
+    ), "a fresh calibrate command is applied")
+    expect(anchored.calibration?.startedAt == calIssued, "calibration is anchored to the command issuedAt")
+    expect(anchored.peekReport().calibrationId == calIssued, "calibrationId matches the server calibration time")
+    expect(anchorGate.apply(
+        command: visionCommand(id: "cal-replay", action: .calibrate, targetMode: .computer, issuedAt: calIssued),
+        to: &anchored,
+        at: t0.addingTimeInterval(90)
+    ), "a reconnect can deliver the calibration again")
+    expect(anchored.calibration?.startedAt == calIssued, "a reconnect replay does not move the calibration deadline")
     let pauseDeadline = VisionTime.date(from: exactStamp)!
     _ = paused.tick(at: pauseDeadline.addingTimeInterval(-0.05))
     expect(paused.isPaused, "pause holds until the exact timestamp")
@@ -716,6 +789,27 @@ func runVisionLogicTests() {
     expect(stillPending.deltaPresentSec == 30 && stillPending.deltaGoodPostureSec == 29, "a failed report keeps the same deltas")
     ordered.acknowledge(stillPending)
     expect(ordered.peekReport().deltaPresentSec == nil && ordered.peekReport().deltaGoodPostureSec == nil, "deltas advance only after acknowledgement")
+    let firstReport = ordered.peekReport()
+    let retriedReport = ordered.peekReport()
+    expect(firstReport.reportId != nil && firstReport.reportId == retriedReport.reportId, "retries of one batch keep the same reportId")
+    expect(firstReport.reportSeq == retriedReport.reportSeq && firstReport.captureEpoch == retriedReport.captureEpoch, "retries keep reportSeq and captureEpoch")
+    let reportJSON = String(data: try! JSONEncoder().encode(firstReport), encoding: .utf8) ?? ""
+    expect(reportJSON.contains("\"reportId\":\"\(firstReport.reportId ?? "")\""), "engine reports encode reportId")
+    expect(reportJSON.contains("\"reportSeq\":\(firstReport.reportSeq ?? -1)"), "engine reports encode reportSeq")
+    expect(reportJSON.contains("\"captureEpoch\":\(firstReport.captureEpoch ?? -1)"), "engine reports encode captureEpoch")
+    let decodedReport = try! JSONDecoder().decode(VisionStateReportRequest.self, from: Data(reportJSON.utf8))
+    expect(decodedReport.reportId == firstReport.reportId && decodedReport.reportSeq == firstReport.reportSeq, "report identity round-trips")
+    expect(decodedReport.captureEpoch == firstReport.captureEpoch, "captureEpoch round-trips")
+    ordered.acknowledge(firstReport)
+    let nextBatch = ordered.peekReport()
+    expect(nextBatch.reportId != firstReport.reportId, "a 2xx ack starts a new reportId")
+    let epochBeforePause = ordered.peekReport().captureEpoch
+    _ = ordered.pause(minutes: 10, at: t0.addingTimeInterval(5))
+    expect(ordered.peekReport().captureEpoch == (epochBeforePause ?? 0) + 1, "pause starts a new capture epoch")
+    _ = ordered.resume(at: t0.addingTimeInterval(6))
+    let calibrationAnchor = Date(timeIntervalSince1970: 1_700_000_100)
+    _ = ordered.beginCalibration(target: .computer, at: calibrationAnchor)
+    expect(ordered.peekReport().calibrationId == VisionTime.string(from: calibrationAnchor), "calibrationId matches the calibration start")
 
     var retained = activeEngine(.homework, at: t0)
     _ = retained.beginCalibration(target: .homework, at: t0)
@@ -769,6 +863,23 @@ func runVisionLogicTests() {
     _ = presentEngine.ingest(VisionFrameAnalysis.failed(at: resumedIssue.addingTimeInterval(40)))
     expect(presentEngine.presence == .unknown, "repeated analysis failures stay unknown")
 
+    var occludedAlert = activeEngine(.computer, at: t0)
+    var occludedAt = t0
+    for _ in 0..<3 {
+        occludedAt = occludedAt.addingTimeInterval(0.5)
+        _ = occludedAlert.ingest(visionFrame(at: occludedAt, posture: postureSample(ratio: 0.40)))
+    }
+    occludedAt = occludedAt.addingTimeInterval(12)
+    _ = occludedAlert.ingest(visionFrame(at: occludedAt, posture: postureSample(ratio: 0.40)))
+    let queuedAlert = occludedAlert.peekReport().alertEvent
+    expect(queuedAlert?.issue == .headLow, "the posture alert is waiting for acknowledgement")
+    for _ in 0..<3 {
+        occludedAt = occludedAt.addingTimeInterval(0.2)
+        _ = occludedAlert.ingest(visionFrame(at: occludedAt, mean: 0, stdDev: 0, person: false, posture: nil))
+    }
+    expect(occludedAlert.runtimeState == .occluded, "covering the lens occludes after an alert")
+    expect(occludedAlert.peekReport().alertEvent == queuedAlert, "occlusion keeps an unacknowledged alert queued")
+
     var darkEngine = activeEngine(.computer, at: t0)
     var darkAt = t0
     for _ in 0..<3 {
@@ -799,6 +910,38 @@ func runVisionLogicTests() {
     expect(removed.seatedSeconds == seatedBeforeRemoval, "disconnect freezes seated time")
     _ = removed.ingest(visionFrame(at: removedAt.addingTimeInterval(41)))
     expect(removed.runtimeState == .deviceMissing && removed.reason == "未找到摄像头", "a late frame does not revive a disconnected camera")
+    var awayReset = activeEngine(.computer, at: t0)
+    var awayAt = t0
+    for _ in 0..<3 {
+        awayAt = awayAt.addingTimeInterval(0.5)
+        _ = awayReset.ingest(visionFrame(at: awayAt))
+    }
+    awayAt = awayAt.addingTimeInterval(30)
+    _ = awayReset.ingest(visionFrame(at: awayAt))
+    expect((awayReset.peekReport().deltaPresentSec ?? 0) > 0, "seated time is waiting to be reported")
+    awayAt = awayAt.addingTimeInterval(1)
+    _ = awayReset.ingest(visionFrame(at: awayAt, person: false, posture: nil))
+    awayAt = awayAt.addingTimeInterval(25)
+    _ = awayReset.ingest(visionFrame(at: awayAt, person: false, posture: nil))
+    expect(awayReset.presence == .away, "the sitter is away before the reset window")
+    let cumulativeBeforeAway = awayReset.cumulativePresentSeconds
+    let cumulativeGoodBeforeAway = awayReset.cumulativeGoodPostureSeconds
+    let unsentBeforeAway = awayReset.peekReport().deltaPresentSec
+    for _ in 0..<6 {
+        awayAt = awayAt.addingTimeInterval(20)
+        _ = awayReset.ingest(visionFrame(at: awayAt, person: false, posture: nil))
+    }
+    expect(awayReset.seatedSeconds == 0, "two minutes away resets the display timer")
+    expect(awayReset.cumulativePresentSeconds == cumulativeBeforeAway, "away reset does not wipe cumulative present seconds")
+    expect(awayReset.cumulativeGoodPostureSeconds == cumulativeGoodBeforeAway, "away reset does not wipe cumulative good-posture seconds")
+    expect(awayReset.peekReport().deltaPresentSec == unsentBeforeAway, "away reset does not drop unsent deltas")
+    for _ in 0..<3 {
+        awayAt = awayAt.addingTimeInterval(0.5)
+        _ = awayReset.ingest(visionFrame(at: awayAt))
+    }
+    awayAt = awayAt.addingTimeInterval(10)
+    _ = awayReset.ingest(visionFrame(at: awayAt))
+    expect((awayReset.peekReport().deltaPresentSec ?? 0) > (unsentBeforeAway ?? 0), "seconds after an away reset still produce deltas")
     removed.noteCaptureStopped(at: removedAt.addingTimeInterval(42))
     expect(removed.reason == "未找到摄像头", "a later stop does not hide the disconnect")
 
@@ -849,6 +992,43 @@ func runVisionLogicTests() {
         restarted.drain() == ["stop", "start", "frame", "drop-frame"],
         "only the generation that is current after stop can start and emit frames"
     )
+    let handoff = VisionCaptureDelivery()
+    let staleGeneration = handoff.start()
+    handoff.enqueue(generation: staleGeneration, name: "onRunning")
+    handoff.enqueue(generation: staleGeneration, name: "onFrame")
+    handoff.stopOrSwitchMode()
+    handoff.drainMain()
+    expect(handoff.applied.isEmpty, "a queued main-actor callback from an older generation is ignored after stop")
+    let idleCapture = VisionCaptureDelivery()
+    idleCapture.reconcileWhileOff()
+    idleCapture.reconcileWhileOff()
+    idleCapture.reconcileWhileOff()
+    expect(idleCapture.stoppedCallbacks == 0 && idleCapture.statePosts == 0, "repeated teardown while off emits no callbacks or state posts")
+    _ = idleCapture.start()
+    idleCapture.reconcileWhileOff()
+    expect(idleCapture.stoppedCallbacks == 1 && idleCapture.statePosts == 1, "the first teardown of a live capture emits one stop")
+    idleCapture.reconcileWhileOff()
+    idleCapture.reconcileWhileOff()
+    expect(idleCapture.stoppedCallbacks == 1 && idleCapture.statePosts == 1, "further reconciles while off add no callbacks or state posts")
+    expect(VisionDeviceRecovery.interval == 10, "a missing camera is rediscovered on a 10s bound")
+    expect(
+        VisionDeviceRecovery.shouldReconcile(mode: .computer, runtimeState: .deviceMissing, secondsSinceLastAttempt: 10, deviceConnected: false),
+        "device_missing retries after 10 seconds"
+    )
+    expect(
+        !VisionDeviceRecovery.shouldReconcile(mode: .computer, runtimeState: .deviceMissing, secondsSinceLastAttempt: 9, deviceConnected: false),
+        "device_missing does not rediscover early"
+    )
+    expect(
+        VisionDeviceRecovery.shouldReconcile(mode: .computer, runtimeState: .deviceMissing, secondsSinceLastAttempt: 0, deviceConnected: true),
+        "plugging a camera back in reconciles immediately"
+    )
+    expect(
+        !VisionDeviceRecovery.shouldReconcile(mode: .off, runtimeState: .deviceMissing, secondsSinceLastAttempt: 30, deviceConnected: true),
+        "off does not rediscover a camera"
+    )
+    expect(!VisionCaptureTeardown.shouldEmitStopped(wasRunning: false), "an idle teardown emits nothing")
+    expect(VisionCaptureTeardown.shouldEmitStopped(wasRunning: true), "a live teardown emits one stop")
 
     let homeYunxi = try! JSONDecoder().decode(
         VoiceTurnResponse.self,
