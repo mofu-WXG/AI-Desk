@@ -34,6 +34,46 @@ private func visionFrame(
     )
 }
 
+private func visionSnapshot(
+    mode: VisionMode,
+    runtimeState: VisionRuntimeState = .active,
+    calibration: VisionCalibrationProgress? = nil,
+    pauseUntil: String? = nil
+) -> VisionSnapshot {
+    VisionSnapshot(
+        mode: mode,
+        runtimeState: runtimeState,
+        permission: .granted,
+        deviceName: nil,
+        presence: .unknown,
+        seatedSeconds: 0,
+        awaySeconds: 0,
+        postureState: .unknown,
+        activeIssue: nil,
+        activeAlert: nil,
+        calibration: calibration,
+        calibrations: VisionCalibrationStore(computer: nil, homework: nil),
+        pauseUntil: pauseUntil,
+        settings: .defaults,
+        todayStats: VisionDailyStatStore(computer: nil, homework: nil),
+        lastUpdatedAt: "2026-12-06T00:00:00.000Z",
+        reason: nil
+    )
+}
+
+private func visionCommand(id: String, mode: VisionMode) -> VisionCommandEvent {
+    VisionCommandEvent(
+        id: id,
+        action: .setMode,
+        mode: mode,
+        targetMode: nil,
+        pauseMinutes: nil,
+        settings: nil,
+        calibrations: nil,
+        issuedAt: "2026-12-06T00:00:00.000Z"
+    )
+}
+
 private func activeEngine(_ mode: VisionMode, at date: Date) -> VisionEngine {
     var engine = VisionEngine()
     _ = engine.setMode(mode, at: date)
@@ -418,11 +458,17 @@ func runVisionLogicTests() {
     }
     expect(parseOfflineVisionCommand("结束写作业") != .setMode(.homework), "ending homework turns monitoring off")
 
-    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: false, roleVoice: "zh-CN-YunxiNeural", hasVisionCommand: false), "computer mode keeps work voice")
-    expect(VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, roleVoice: "zh-CN-YunxiNeural", hasVisionCommand: false), "homework mutes the work voice")
-    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, roleVoice: "zh-CN-YunxiNeural", hasVisionCommand: true), "vision replies still speak")
-    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, roleVoice: "zh-CN-XiaoxiaoNeural", hasVisionCommand: false), "home and other voices still speak")
-    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, roleVoice: nil, hasVisionCommand: false), "untagged replies still speak")
+    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: false, role: .work, hasVisionCommand: false), "computer mode keeps a work-role reply")
+    expect(VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, role: .work, hasVisionCommand: false), "homework mutes a work-role reply")
+    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, role: .work, hasVisionCommand: true), "vision replies still speak")
+    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, role: .home, hasVisionCommand: false), "a home-role reply speaks during homework")
+    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, role: .resources, hasVisionCommand: false), "a resources reply speaks during homework")
+    expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, role: nil, hasVisionCommand: false), "untagged replies still speak")
+    expect(parseOfflineVisionCommand("暂停检测1.5分钟") == nil, "a fractional pause is rejected")
+    expect(parseOfflineVisionCommand("暂停检测-5分钟") == nil, "a negative pause is rejected")
+    expect(parseOfflineVisionCommand("暂停检测1．5分钟") == nil, "a full-width fractional pause is rejected")
+    expect(parseOfflineVisionCommand("暂停检测－5分钟") == nil, "a full-width negative pause is rejected")
+    expect(parseOfflineVisionCommand("暂停检测10分钟") == .pause(minutes: 10), "an integer pause still parses")
 
     var deduper = VisionCommandDeduper()
     expect(deduper.accept("cmd-1"), "first command id is new")
@@ -495,6 +541,337 @@ func runVisionLogicTests() {
         rejected = true
     }
     expect(rejected, "vision requests reject a bridge token that is not 64 hex characters")
+
+    expect(VisionTime.string(from: Date(timeIntervalSince1970: 0)) == "1970-01-01T00:00:00.000Z", "epoch formats with millisecond precision")
+    expect(VisionTime.string(from: Date(timeIntervalSince1970: 1.5)) == "1970-01-01T00:00:01.500Z", "half seconds format as .500Z")
+    let exactStamp = "2026-12-06T00:01:30.500Z"
+    expect(VisionTime.string(from: VisionTime.date(from: exactStamp)!) == exactStamp, "fractional timestamps round-trip with 3 digits")
+    expect(VisionShutdown.stopWaitMilliseconds == 450, "terminate waits up to 450ms for capture teardown")
+
+    let bareBaseline = VisionCalibrationBaseline(
+        mode: .computer,
+        shoulderAngleDeg: 0,
+        headTiltDeg: 0,
+        headToShoulderRatio: 0.62,
+        scaleMetric: 1,
+        forwardLeanOffset: 0,
+        calibratedAt: "1970-01-01T00:00:00.000Z",
+        deviceName: nil
+    )
+    let baselineJSON = String(data: try! JSONEncoder().encode(bareBaseline), encoding: .utf8) ?? ""
+    expect(baselineJSON.contains("\"deviceName\":null"), "a missing camera encodes deviceName as null")
+    var namedBaseline = bareBaseline
+    namedBaseline.deviceName = "Logitech BRIO 505"
+    let namedJSON = String(data: try! JSONEncoder().encode(namedBaseline), encoding: .utf8) ?? ""
+    expect(namedJSON.contains("\"deviceName\":\"Logitech BRIO 505\""), "a known camera keeps its deviceName")
+
+    let fractionalProgress = try! JSONDecoder().decode(
+        VisionCalibrationProgress.self,
+        from: Data(#"{"active":true,"mode":"homework","remainingSec":2.2,"totalSec":3,"startedAt":"2026-12-06T00:00:00.000Z"}"#.utf8)
+    )
+    expect(fractionalProgress.remainingSec == 3, "fractional remaining seconds ceil to an integer")
+    var calibrating = activeEngine(.homework, at: t0)
+    _ = calibrating.beginCalibration(target: .homework, at: t0)
+    expect(calibrating.calibration?.remainingSec == 3, "calibration starts with 3 integer seconds")
+    _ = calibrating.tick(at: t0.addingTimeInterval(0.1))
+    expect(calibrating.calibration?.remainingSec == 3, "0.1s still has 3 seconds left")
+    _ = calibrating.tick(at: t0.addingTimeInterval(2.1))
+    expect(calibrating.calibration?.remainingSec == 1, "2.1s leaves 1 second")
+    let progressJSON = String(data: try! JSONEncoder().encode(calibrating.calibration!), encoding: .utf8) ?? ""
+    expect(progressJSON.contains("\"remainingSec\":1"), "remainingSec is encoded as an integer")
+    expect(!progressJSON.contains("remainingSec\":1."), "remainingSec is not a fractional JSON number")
+
+    let levelLeft = VisionJoint(x: 0.3, y: 0.48, confidence: 0.95)
+    let levelRight = VisionJoint(x: 0.7, y: 0.55, confidence: 0.95)
+    let shoulderForward = VisionAngle.undirectedLine(from: levelLeft, to: levelRight)
+    let shoulderReversed = VisionAngle.undirectedLine(from: levelRight, to: levelLeft)
+    expect(abs(shoulderForward - shoulderReversed) < 0.001, "swapping shoulder endpoints keeps the undirected angle")
+    expect(abs(VisionAngle.undirectedDelta(89, -89) - 2) < 0.001, "angles across the undirected boundary differ by 2 degrees")
+    expect(VisionAngle.undirectedDelta(89, -89) <= 90, "undirected delta stays within 90 degrees")
+    var wrapBaseline = VisionPostureDefaults.baseline(for: .computer)
+    wrapBaseline.headTiltDeg = 89
+    wrapBaseline.shoulderAngleDeg = 89
+    let wrapped = postureSample(shoulder: -89, tilt: -89, ratio: 1)
+    let wrapIssues = VisionPostureEvaluator.issues(sample: wrapped, baseline: wrapBaseline, mode: .computer)
+    expect(!wrapIssues.contains(.headTilt), "crossing the head-tilt boundary is not a tilt alert")
+    expect(!wrapIssues.contains(.shoulderUneven), "crossing the shoulder boundary is not a tilt alert")
+    let nose = VisionJoint(x: 0.5, y: 0.8, confidence: 0.9)
+    let forwardMetrics = VisionPoseMetrics.sample(from: VisionPoseMetricsInput(
+        nose: nose,
+        leftEye: VisionJoint(x: 0.46, y: 0.80, confidence: 0.9),
+        rightEye: VisionJoint(x: 0.56, y: 0.86, confidence: 0.9),
+        leftShoulder: levelLeft,
+        rightShoulder: levelRight
+    ))
+    let reversedMetrics = VisionPoseMetrics.sample(from: VisionPoseMetricsInput(
+        nose: nose,
+        leftEye: VisionJoint(x: 0.56, y: 0.86, confidence: 0.9),
+        rightEye: VisionJoint(x: 0.46, y: 0.80, confidence: 0.9),
+        leftShoulder: levelRight,
+        rightShoulder: levelLeft
+    ))
+    expect(forwardMetrics != nil && reversedMetrics != nil, "both shoulder orders produce a pose")
+    expect(abs((forwardMetrics?.shoulderAngleDeg ?? 9) - (reversedMetrics?.shoulderAngleDeg ?? 0)) < 0.001, "pose metrics ignore shoulder order")
+    expect(abs((forwardMetrics?.headTiltDeg ?? 9) - (reversedMetrics?.headTiltDeg ?? 0)) < 0.001, "pose metrics ignore eye order")
+
+    let staleGate = VisionControlGate()
+    var guarded = VisionEngine()
+    guarded.notePermission(.granted)
+    expect(staleGate.apply(snapshot: visionSnapshot(mode: .computer), requestedAt: staleGate.epoch, to: &guarded, at: t0), "a current snapshot opens computer mode")
+    expect(staleGate.serverMode == .computer, "the admitted snapshot becomes the server mode")
+    let staleEpoch = staleGate.epoch
+    let offEpoch = staleGate.begin(.setMode(.off))
+    _ = guarded.setMode(.off, at: t0)
+    expect(!staleGate.admitsSnapshot(requestedAt: staleEpoch), "a GET tagged before local off is stale")
+    expect(!staleGate.apply(snapshot: visionSnapshot(mode: .computer), requestedAt: staleEpoch, to: &guarded, at: t0), "a stale GET does not reopen the camera")
+    expect(guarded.mode == .off, "local off survives the stale GET")
+    staleGate.complete(epoch: offEpoch, kind: .setMode(.off), succeeded: false)
+    expect(staleGate.localOffGuard, "a failed off POST keeps the local-off guard")
+    expect(!staleGate.admitsSnapshot(requestedAt: staleGate.epoch), "a failed off POST still blocks snapshots")
+    expect(!staleGate.apply(snapshot: visionSnapshot(mode: .computer), requestedAt: staleGate.epoch, to: &guarded, at: t0), "a snapshot after a failed off POST stays closed")
+    expect(guarded.mode == .off, "the camera stays off when the off POST fails")
+    let retryOff = staleGate.beginRetryIfNeeded(mode: .off)!
+    staleGate.complete(epoch: retryOff, kind: .setMode(.off), succeeded: true)
+    expect(staleGate.localOffGuard && staleGate.serverMode == .off, "a successful off POST keeps the guard")
+    expect(!staleGate.admitsSnapshot(requestedAt: staleGate.epoch), "success does not let an older view reopen the camera")
+    expect(staleGate.apply(command: visionCommand(id: "cmd-computer", mode: .computer), to: &guarded, at: t0), "a newer set_mode command clears local off")
+    expect(!staleGate.localOffGuard && guarded.mode == .computer, "the command reopens computer mode")
+    let superseded = staleGate.begin(.setMode(.off))
+    _ = guarded.setMode(.off, at: t0.addingTimeInterval(1))
+    expect(staleGate.apply(command: visionCommand(id: "cmd-computer-2", mode: .computer), to: &guarded, at: t0.addingTimeInterval(1)), "a later command supersedes local off")
+    staleGate.complete(epoch: superseded, kind: .setMode(.off), succeeded: false)
+    expect(!staleGate.localOffGuard && guarded.mode == .computer, "a late failed off POST does not restore the guard")
+    expect(!staleGate.apply(command: visionCommand(id: "cmd-computer-2", mode: .homework), to: &guarded, at: t0), "a repeated command id is ignored")
+    expect(guarded.mode == .computer, "a duplicate command does not change mode")
+
+    let startedRaw = "2026-12-06T00:00:00.000Z"
+    let started = VisionTime.date(from: startedRaw)!
+    var console = VisionEngine()
+    console.notePermission(.granted)
+    let consoleGate = VisionControlGate()
+    let consoleProgress = VisionCalibrationProgress(
+        active: true, mode: .homework, remainingSec: 3, totalSec: 3, startedAt: startedRaw
+    )
+    let consoleSnapshot = visionSnapshot(mode: .homework, runtimeState: .calibrating, calibration: consoleProgress, pauseUntil: exactStamp)
+    expect(consoleGate.apply(snapshot: consoleSnapshot, requestedAt: consoleGate.epoch, to: &console, at: started), "console calibration is adopted")
+    expect(console.runtimeState == .calibrating && console.calibration?.startedAt == startedRaw, "calibration uses the server start time")
+    expect(!console.isPaused, "an active calibration is not turned into a pause")
+    _ = console.ingest(visionFrame(at: started.addingTimeInterval(0.2)))
+    expect(!consoleGate.apply(snapshot: consoleSnapshot, requestedAt: consoleGate.epoch, to: &console, at: started.addingTimeInterval(0.4)), "the same calibration is not restarted")
+    let consoleDone = console.ingest(visionFrame(at: started.addingTimeInterval(3), person: false, posture: nil))
+    expect(consoleDone.voicePrompt == "坐姿校准完成。", "a synced calibration still completes from its original samples")
+
+    var paused = activeEngine(.computer, at: started)
+    let pauseGate = VisionControlGate()
+    _ = pauseGate.apply(snapshot: visionSnapshot(mode: .computer), requestedAt: pauseGate.epoch, to: &paused, at: started)
+    expect(pauseGate.apply(
+        snapshot: visionSnapshot(mode: .computer, runtimeState: .paused, pauseUntil: exactStamp),
+        requestedAt: pauseGate.epoch,
+        to: &paused,
+        at: started
+    ), "an exact pause deadline is adopted")
+    expect(paused.pauseUntil == exactStamp && paused.isPaused, "pauseUntil is stored without rounding")
+    let pauseDeadline = VisionTime.date(from: exactStamp)!
+    _ = paused.tick(at: pauseDeadline.addingTimeInterval(-0.05))
+    expect(paused.isPaused, "pause holds until the exact timestamp")
+    _ = paused.tick(at: pauseDeadline)
+    expect(!paused.isPaused && paused.runtimeState == .active, "pause ends at the exact timestamp")
+
+    let streamCommand = VisionStreamDecoder.decode(Data(
+        #"{"kind":"vision_command","command":{"id":"ws1","action":"set_mode","mode":"homework","issuedAt":"2026-12-06T00:00:00.000Z"}}"#.utf8
+    ))
+    if case .command(let command) = streamCommand {
+        expect(command.id == "ws1" && command.mode == .homework, "the vision stream decodes set_mode")
+    } else {
+        expect(false, "the vision stream decodes a vision_command")
+    }
+    let wrappedSnapshot = Data("{\"kind\":\"vision\",\"vision\":".utf8)
+        + (try! JSONEncoder().encode(visionSnapshot(mode: .computer)))
+        + Data("}".utf8)
+    if case .snapshot(let streamed) = VisionStreamDecoder.decode(wrappedSnapshot) {
+        expect(streamed.mode == .computer, "the vision stream decodes a snapshot")
+    } else {
+        expect(false, "the vision stream decodes a vision snapshot")
+    }
+    expect(VisionStreamDecoder.decode(Data("{\"kind\":\"health\"}".utf8)) == .ignored, "unrelated stream events are ignored")
+    let streamURL = VisionAPIRequestBuilder.streamURL(origin: origin)
+    expect(streamURL?.scheme == "ws" && streamURL?.path == "/api/v1/stream", "the shell subscribes to the loopback vision stream")
+    expect(streamURL?.host == origin.host && streamURL?.port == origin.port && streamURL?.query == "after=0", "the stream URL stays on the desk origin")
+    expect(VisionStreamReconnect.delay(afterFailure: 0) == 1, "the first stream retry waits 1s")
+    expect(VisionStreamReconnect.delay(afterFailure: 1) == 2, "the second stream retry waits 2s")
+    expect(VisionStreamReconnect.delay(afterFailure: 4) == 16, "stream retry backs off to 16s")
+    expect(VisionStreamReconnect.delay(afterFailure: 9) == 16, "stream retry stays capped")
+
+    var stats = activeEngine(.computer, at: t0)
+    stats.seedStatAccumulators(present: 10.5, good: 10.1, ackedPresent: 10, ackedGood: 9)
+    let clamped = stats.peekReport()
+    expect((clamped.deltaGoodPostureSec ?? 0) <= (clamped.deltaPresentSec ?? 0), "good-posture delta never exceeds presence")
+    expect(clamped.deltaPresentSec == nil && clamped.deltaGoodPostureSec == nil, "rounding cannot invent a good-posture delta")
+    var ordered = activeEngine(.computer, at: t0)
+    ordered.seedStatAccumulators(present: 40.8, good: 39.2, ackedPresent: 10, ackedGood: 10)
+    let pendingDeltas = ordered.peekReport()
+    expect(pendingDeltas.deltaPresentSec == 30 && pendingDeltas.deltaGoodPostureSec == 29, "stat deltas use floored seconds")
+    expect((pendingDeltas.deltaGoodPostureSec ?? 0) <= (pendingDeltas.deltaPresentSec ?? 0), "ordered deltas stay nested")
+    let stillPending = ordered.peekReport()
+    expect(stillPending.deltaPresentSec == 30 && stillPending.deltaGoodPostureSec == 29, "a failed report keeps the same deltas")
+    ordered.acknowledge(stillPending)
+    expect(ordered.peekReport().deltaPresentSec == nil && ordered.peekReport().deltaGoodPostureSec == nil, "deltas advance only after acknowledgement")
+
+    var retained = activeEngine(.homework, at: t0)
+    _ = retained.beginCalibration(target: .homework, at: t0)
+    for index in 0..<5 {
+        _ = retained.ingest(visionFrame(at: t0.addingTimeInterval(Double(index) * 0.5)))
+    }
+    _ = retained.ingest(visionFrame(at: t0.addingTimeInterval(3)))
+    expect(retained.peekReport().completedCalibration?.mode == .homework, "the baseline is waiting to be reported")
+    expect(retained.peekReport().completedCalibration?.mode == .homework, "peeking does not drop the baseline")
+    _ = retained.setMode(.computer, at: t0.addingTimeInterval(4))
+    expect(retained.stashedReport(for: .homework)?.completedCalibration?.mode == .homework, "the baseline moves with the previous mode")
+    expect(retained.peekReport().completedCalibration == nil, "the new mode does not steal the previous baseline")
+    expect(retained.stashedReport(for: .homework)?.completedCalibration != nil, "the stash survives until a 2xx acknowledgement")
+    retained.acknowledge(retained.stashedReport(for: .homework)!)
+    expect(retained.stashedReport(for: .homework) == nil, "acknowledgement clears the stashed baseline")
+    let modeGate = VisionControlGate()
+    let computerEpoch = modeGate.begin(.setMode(.computer))
+    expect(!modeGate.canReport(engineMode: .computer), "state reports wait until the mode POST is acknowledged")
+    modeGate.complete(epoch: computerEpoch, kind: .setMode(.computer), succeeded: true)
+    expect(modeGate.canReport(engineMode: .computer), "a 2xx mode POST releases state reports")
+    expect(!modeGate.canReport(engineMode: .homework), "a report for a different mode is still withheld")
+
+    var presentEngine = activeEngine(.computer, at: t0)
+    var seatedAt = t0
+    for _ in 0..<3 {
+        seatedAt = seatedAt.addingTimeInterval(0.5)
+        _ = presentEngine.ingest(visionFrame(at: seatedAt, posture: postureSample(ratio: 0.40)))
+    }
+    expect(presentEngine.presence == .present && presentEngine.activeIssue == .headLow, "the sitter is present with a low head")
+    let missingSkeleton = VisionFrameObservation(
+        at: seatedAt.addingTimeInterval(0.5),
+        lumaMean: 0.45,
+        lumaStdDev: 0.12,
+        personDetected: true,
+        posture: nil
+    )
+    _ = presentEngine.ingest(missingSkeleton)
+    expect(presentEngine.presence == .present && presentEngine.activeIssue == nil && presentEngine.postureState == .unknown, "a missing skeleton clears the posture timer")
+    let resumedIssue = seatedAt.addingTimeInterval(12)
+    _ = presentEngine.ingest(visionFrame(at: resumedIssue, posture: postureSample(ratio: 0.40)))
+    expect(presentEngine.activeAlert == nil, "the posture timer starts over after a missing skeleton")
+    _ = presentEngine.ingest(visionFrame(at: resumedIssue.addingTimeInterval(12), posture: postureSample(ratio: 0.40)))
+    expect(presentEngine.activeAlert?.issue == .headLow, "the restarted posture timer can still alert")
+    expect(presentEngine.peekReport().alertEvent?.issue == .headLow, "the alert is included in the pending report")
+    expect(presentEngine.peekReport().alertEvent?.issue == .headLow, "a failed report keeps the alert")
+
+    let failedFrame = VisionFrameAnalysis.failed(at: resumedIssue.addingTimeInterval(13))
+    _ = presentEngine.ingest(failedFrame)
+    expect(presentEngine.presence == .unknown, "a failed analysis does not stay present")
+    expect(presentEngine.runtimeState != .occluded, "a failed analysis is not occlusion")
+    _ = presentEngine.ingest(VisionFrameAnalysis.failed(at: resumedIssue.addingTimeInterval(40)))
+    expect(presentEngine.presence == .unknown, "repeated analysis failures stay unknown")
+
+    var darkEngine = activeEngine(.computer, at: t0)
+    var darkAt = t0
+    for _ in 0..<3 {
+        darkAt = darkAt.addingTimeInterval(0.5)
+        _ = darkEngine.ingest(visionFrame(at: darkAt))
+    }
+    let staleAt = darkAt.addingTimeInterval(VisionSampling.staleAfter(0.5))
+    expect(darkEngine.tick(at: staleAt).changed, "a silent camera becomes stale")
+    expect(darkEngine.runtimeState == .deviceMissing && darkEngine.reason == "摄像头无画面", "stale frames are device_missing")
+    expect(darkEngine.presence == .unknown, "stale frames clear presence")
+    let frozenSeated = darkEngine.seatedSeconds
+    _ = darkEngine.tick(at: staleAt.addingTimeInterval(30))
+    expect(darkEngine.seatedSeconds == frozenSeated && darkEngine.presence == .unknown, "stale time does not extend seated or away timers")
+    _ = darkEngine.ingest(visionFrame(at: staleAt.addingTimeInterval(31)))
+    expect(darkEngine.runtimeState == .active && darkEngine.reason == nil, "a new frame leaves the stale state")
+
+    var removed = activeEngine(.computer, at: t0)
+    var removedAt = t0
+    for _ in 0..<3 {
+        removedAt = removedAt.addingTimeInterval(0.5)
+        _ = removed.ingest(visionFrame(at: removedAt))
+    }
+    let seatedBeforeRemoval = removed.seatedSeconds
+    removed.noteDeviceDisconnected(at: removedAt.addingTimeInterval(1))
+    expect(removed.runtimeState == .deviceMissing && removed.reason == "未找到摄像头", "unplugging the camera is device_missing")
+    expect(removed.presence == .unknown, "a disconnected camera has unknown presence")
+    _ = removed.tick(at: removedAt.addingTimeInterval(40))
+    expect(removed.seatedSeconds == seatedBeforeRemoval, "disconnect freezes seated time")
+    _ = removed.ingest(visionFrame(at: removedAt.addingTimeInterval(41)))
+    expect(removed.runtimeState == .deviceMissing && removed.reason == "未找到摄像头", "a late frame does not revive a disconnected camera")
+    removed.noteCaptureStopped(at: removedAt.addingTimeInterval(42))
+    expect(removed.reason == "未找到摄像头", "a later stop does not hide the disconnect")
+
+    var denied = VisionEngine()
+    denied.notePermission(.denied)
+    _ = denied.setMode(.computer, at: t0)
+    expect(denied.runtimeState == .permissionDenied, "denied permission does not remain starting")
+    _ = denied.resume(at: t0.addingTimeInterval(1))
+    expect(denied.runtimeState == .permissionDenied, "resume rechecks a denied camera")
+    denied.notePermission(.restricted)
+    expect(denied.runtimeState == .permissionDenied, "restricted permission stays denied")
+    denied.notePermission(.granted)
+    expect(denied.runtimeState == .starting, "granting permission returns to starting")
+
+    var interrupted = activeEngine(.computer, at: t0)
+    var interruptedAt = t0
+    for _ in 0..<3 {
+        interruptedAt = interruptedAt.addingTimeInterval(0.5)
+        _ = interrupted.ingest(visionFrame(at: interruptedAt))
+    }
+    interrupted.noteSessionInterrupted(at: interruptedAt.addingTimeInterval(1))
+    expect(interrupted.runtimeState == .error && interrupted.reason == "摄像头被中断", "session interruption is an error")
+    expect(interrupted.presence == .unknown, "interruption clears presence")
+    let interruptedSeated = interrupted.seatedSeconds
+    _ = interrupted.tick(at: interruptedAt.addingTimeInterval(20))
+    expect(interrupted.seatedSeconds == interruptedSeated, "interruption freezes seated time")
+    interrupted.noteSessionInterruptionEnded(at: interruptedAt.addingTimeInterval(21))
+    expect(interrupted.runtimeState == .starting, "the session restarts after interruption")
+    interrupted.noteCaptureStopped(at: interruptedAt.addingTimeInterval(22))
+    expect(interrupted.runtimeState == .error && interrupted.reason == "摄像头已停止", "a stopped capture is recorded")
+    expect(interrupted.presence == .unknown, "a stopped capture clears presence")
+
+    let blockedStart = VisionSessionDouble()
+    let blockedToken = blockedStart.enqueueStart()
+    blockedStart.enqueueFrame(capturedAt: blockedToken)
+    blockedStart.enqueueStop()
+    blockedStart.enqueueFrame(capturedAt: blockedToken)
+    expect(
+        blockedStart.drain() == ["drop-start", "drop-frame", "stop", "drop-frame"],
+        "a stop cancels a queued start and its frames"
+    )
+    let restarted = VisionSessionDouble()
+    restarted.enqueueStop()
+    let liveToken = restarted.enqueueStart()
+    restarted.enqueueFrame(capturedAt: liveToken)
+    restarted.enqueueFrame(capturedAt: liveToken &- 1)
+    expect(
+        restarted.drain() == ["stop", "start", "frame", "drop-frame"],
+        "only the generation that is current after stop can start and emit frames"
+    )
+
+    let homeYunxi = try! JSONDecoder().decode(
+        VoiceTurnResponse.self,
+        from: Data(#"{"ok":true,"replyText":"好","speechText":"到家了","roleVoice":"zh-CN-YunxiNeural","turn":{"presentation":{"role":"home"}}}"#.utf8)
+    )
+    expect(homeYunxi.roleVoice == "zh-CN-YunxiNeural" && homeYunxi.turn?.presentation?.role == .home, "home role decodes beside the Yunxi voice")
+    expect(
+        !VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, role: homeYunxi.turn?.presentation?.role, hasVisionCommand: false),
+        "homework does not mute Yunxi when the role is home"
+    )
+    let workXiaoxiao = try! JSONDecoder().decode(
+        VoiceTurnResponse.self,
+        from: Data(#"{"ok":true,"replyText":"好","speechText":"开始工作","roleVoice":"zh-CN-XiaoxiaoNeural","turn":{"presentation":{"role":"work"}}}"#.utf8)
+    )
+    expect(
+        VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, role: workXiaoxiao.turn?.presentation?.role, hasVisionCommand: false),
+        "homework mutes a work-role reply whatever the voice"
+    )
+    let brokenRole = try! JSONDecoder().decode(
+        VoiceTurnResponse.self,
+        from: Data(#"{"ok":true,"replyText":"好","speechText":"好","turn":{"presentation":{"role":"nope"}}}"#.utf8)
+    )
+    expect(brokenRole.ok && brokenRole.speechText == "好" && brokenRole.turn?.presentation == nil, "a bad role does not fail the voice turn")
 
     print("VisionLogic: \(checks - start) checks passed (total \(checks))")
 }

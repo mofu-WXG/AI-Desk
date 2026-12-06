@@ -68,10 +68,12 @@ private enum VisionDeviceCatalog {
 }
 
 private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.mofu-wxg.ai-desk.vision.capture")
+    private let sessionQueue = DispatchQueue(label: "com.mofu-wxg.ai-desk.vision.capture")
+    private let inferenceQueue = DispatchQueue(label: "com.mofu-wxg.ai-desk.vision.inference")
     private let session = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
     private let lock = NSLock()
+    private var generation: UInt64 = 0
     private var minimumInterval: TimeInterval = .greatestFiniteMagnitude
     private var detailedAnalysis = false
     private var lastEmit = Date.distantPast
@@ -79,10 +81,14 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private var currentID: String?
     private var currentPreset: VisionCapturePreset?
     private var outputInstalled = false
+    private var observersInstalled = false
 
     var onFrame: (@Sendable (VisionFrameObservation) -> Void)?
     var onRunning: (@Sendable (Bool) -> Void)?
     var onFailed: (@Sendable (String) -> Void)?
+    var onInterrupted: (@Sendable () -> Void)?
+    var onInterruptionEnded: (@Sendable () -> Void)?
+    var onDisconnected: (@Sendable () -> Void)?
 
     func setInterval(_ interval: TimeInterval?) {
         lock.lock()
@@ -98,30 +104,30 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
 
     func start(uniqueID: String, preset: VisionCapturePreset, interval: TimeInterval?) {
         setInterval(interval)
-        queue.async {
-            if self.currentID == uniqueID, self.currentPreset == preset, self.session.isRunning, self.acceptingFrames {
+        let token = bumpGeneration()
+        sessionQueue.async {
+            self.installObserversIfNeeded()
+            guard self.isCurrent(token) else { return }
+            self.lock.lock()
+            let sameCamera = self.currentID == uniqueID && self.currentPreset == preset && self.acceptingFrames
+            self.lock.unlock()
+            if sameCamera, self.session.isRunning {
                 return
             }
-            self.configure(uniqueID: uniqueID, preset: preset)
+            self.configure(uniqueID: uniqueID, preset: preset, token: token)
         }
     }
 
     func stopAndRemoveInputs() {
-        setInterval(nil)
-        queue.async {
-            self.acceptingFrames = false
-            self.currentID = nil
-            self.currentPreset = nil
-            if self.session.isRunning {
-                self.session.stopRunning()
-            }
-            self.session.beginConfiguration()
-            for input in self.session.inputs {
-                self.session.removeInput(input)
-            }
-            self.removeAudioConnections()
-            self.session.commitConfiguration()
+        stopAndRemoveInputs(completion: nil)
+    }
+
+    func stopAndRemoveInputsAndWait() {
+        let semaphore = DispatchSemaphore(value: 0)
+        stopAndRemoveInputs {
+            semaphore.signal()
         }
+        _ = semaphore.wait(timeout: .now() + VisionShutdown.stopWaitSeconds)
     }
 
     func captureOutput(
@@ -130,6 +136,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         from connection: AVCaptureConnection
     ) {
         lock.lock()
+        let token = generation
         let interval = minimumInterval
         let detailed = detailedAnalysis
         let accepting = acceptingFrames
@@ -137,14 +144,41 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         let due = accepting && elapsed >= interval
         if due { lastEmit = Date() }
         lock.unlock()
-        guard due, let observation = VisionFrameAnalyzer.observation(from: sampleBuffer, detailed: detailed) else {
-            return
-        }
+        guard due else { return }
+        guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
+        guard let observation = VisionFrameAnalyzer.observation(from: sampleBuffer, detailed: detailed) else { return }
+        guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
         onFrame?(observation)
     }
 
-    private func configure(uniqueID: String, preset: VisionCapturePreset) {
+    private func stopAndRemoveInputs(completion: (@Sendable () -> Void)?) {
+        setInterval(nil)
+        _ = bumpGeneration()
+        sessionQueue.async {
+            self.teardownSession()
+            completion?()
+        }
+    }
+
+    private func bumpGeneration() -> UInt64 {
+        lock.lock()
+        generation += 1
+        let token = generation
+        lock.unlock()
+        return token
+    }
+
+    private func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        let current = generation
+        lock.unlock()
+        return VisionCaptureRace.shouldRunStart(token: token, generation: current)
+    }
+
+    private func configure(uniqueID: String, preset: VisionCapturePreset, token: UInt64) {
+        lock.lock()
         acceptingFrames = false
+        lock.unlock()
         guard let device = AVCaptureDevice(uniqueID: uniqueID), device.hasMediaType(.video) else {
             onFailed?("device_missing")
             return
@@ -196,13 +230,52 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             return
         }
         session.commitConfiguration()
+        guard isCurrent(token) else {
+            teardownSession()
+            return
+        }
+        lock.lock()
         currentID = uniqueID
         currentPreset = preset
         acceptingFrames = true
+        lock.unlock()
         if !session.isRunning {
+            guard VisionCaptureRace.shouldRunStart(token: token, generation: currentGeneration()) else {
+                teardownSession()
+                return
+            }
             session.startRunning()
         }
-        onRunning?(session.isRunning)
+        guard isCurrent(token), session.isRunning else {
+            teardownSession()
+            return
+        }
+        onRunning?(true)
+    }
+
+    private func currentGeneration() -> UInt64 {
+        lock.lock()
+        let current = generation
+        lock.unlock()
+        return current
+    }
+
+    private func teardownSession() {
+        lock.lock()
+        acceptingFrames = false
+        currentID = nil
+        currentPreset = nil
+        lock.unlock()
+        if session.isRunning {
+            session.stopRunning()
+        }
+        session.beginConfiguration()
+        for input in session.inputs {
+            session.removeInput(input)
+        }
+        removeAudioConnections()
+        session.commitConfiguration()
+        onRunning?(false)
     }
 
     private func installVideoOutputIfNeeded() {
@@ -211,7 +284,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
         ]
-        videoOutput.setSampleBufferDelegate(self, queue: queue)
+        videoOutput.setSampleBufferDelegate(self, queue: inferenceQueue)
         if session.canAddOutput(videoOutput) {
             session.addOutput(videoOutput)
             outputInstalled = true
@@ -223,12 +296,52 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             session.removeConnection(connection)
         }
     }
+
+    private func installObserversIfNeeded() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(sessionWasInterrupted), name: .AVCaptureSessionWasInterrupted, object: session)
+        center.addObserver(self, selector: #selector(sessionInterruptionEnded), name: .AVCaptureSessionInterruptionEnded, object: session)
+        center.addObserver(self, selector: #selector(sessionRuntimeError), name: .AVCaptureSessionRuntimeError, object: session)
+        center.addObserver(self, selector: #selector(deviceDisconnected), name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
+    }
+
+    @objc private func sessionWasInterrupted() {
+        onInterrupted?()
+    }
+
+    @objc private func sessionInterruptionEnded() {
+        onInterruptionEnded?()
+    }
+
+    @objc private func sessionRuntimeError(_ notification: Notification) {
+        let message = (notification.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "摄像头打开失败"
+        onFailed?(message)
+    }
+
+    @objc private func deviceDisconnected(_ notification: Notification) {
+        guard let device = notification.object as? AVCaptureDevice else { return }
+        lock.lock()
+        let current = currentID
+        lock.unlock()
+        guard let current, device.uniqueID == current else { return }
+        onDisconnected?()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 }
 
 private enum VisionFrameAnalyzer {
     static func observation(from sampleBuffer: CMSampleBuffer, detailed: Bool) -> VisionFrameObservation? {
-        guard let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
-        let luma = lumaStatistics(pixel) ?? (mean: 0.5, stdDev: 0.2)
+        guard let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return VisionFrameAnalysis.failed(at: Date())
+        }
+        guard let luma = lumaStatistics(pixel) else {
+            return VisionFrameAnalysis.failed(at: Date())
+        }
         let at = Date()
         if VisionOcclusionTracker.isDark(mean: luma.mean, stdDev: luma.stdDev) {
             return VisionFrameObservation(
@@ -248,7 +361,11 @@ private enum VisionFrameAnalyzer {
             requests.append(faceRequest)
         }
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .up, options: [:])
-        try? handler.perform(requests)
+        do {
+            try handler.perform(requests)
+        } catch {
+            return VisionFrameAnalysis.failed(at: at)
+        }
         var personDetected = !(personRequest.results?.isEmpty ?? true)
         var posture: VisionPostureFrameSample?
         if detailed, let pose = poseRequest.results?.first {
@@ -285,7 +402,7 @@ private enum VisionFrameAnalyzer {
 
     private static func lumaStatistics(_ buffer: CVPixelBuffer) -> (mean: Double, stdDev: Double)? {
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let width = CVPixelBufferGetWidth(buffer)
@@ -324,9 +441,7 @@ final class VisionController {
     private let sessionDelegate = VisionNoRedirectDelegate()
     private let capture = VisionCaptureSession()
     private var engine = VisionEngine()
-    private var deduper = VisionCommandDeduper()
-    private var mutationEpoch: UInt64 = 0
-    private var publishedEpoch: UInt64 = 0
+    private let gate = VisionControlGate()
     private var sleepHeld = false
     private var isShutDown = false
     private var lastMute: Bool?
@@ -334,9 +449,13 @@ final class VisionController {
     private var pollTask: Task<Void, Never>?
     private var clockTask: Task<Void, Never>?
     private var permissionTask: Task<Void, Never>?
-    private var reportTask: Task<Void, Never>?
+    private var streamTask: Task<Void, Never>?
+    private var mutationChain: Task<Void, Never>?
     private var pendingReport = false
+    private var reportQueued = false
     private var lastReportAt = Date.distantPast
+    private var webSocket: URLSessionWebSocketTask?
+    private var streamGeneration: UInt64 = 0
 
     var onStateChanged: (() -> Void)?
     var onVoicePrompt: ((String) -> Void)?
@@ -369,19 +488,45 @@ final class VisionController {
         }
         capture.onRunning = { [weak self] running in
             Task { @MainActor [weak self] in
-                guard let self, running else { return }
-                self.engine.noteCaptureRunning()
+                guard let self, !self.isShutDown else { return }
+                if running {
+                    self.engine.noteCaptureRunning(true)
+                } else {
+                    self.engine.noteCaptureStopped(at: Date())
+                }
                 self.publish(forceReport: true)
             }
         }
         capture.onFailed = { [weak self] message in
             Task { @MainActor [weak self] in
-                guard let self, self.engine.mode != .off else { return }
+                guard let self, !self.isShutDown, self.engine.mode != .off else { return }
                 if message == "device_missing" {
-                    self.engine.noteDeviceMissing()
+                    self.engine.noteDeviceDisconnected(at: Date())
                 } else {
                     self.engine.noteCaptureFailed(message)
                 }
+                self.publish(forceReport: true)
+            }
+        }
+        capture.onInterrupted = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.engine.noteSessionInterrupted(at: Date())
+                self.publish(forceReport: true)
+            }
+        }
+        capture.onInterruptionEnded = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.refreshPermission()
+                self.engine.noteSessionInterruptionEnded(at: Date())
+                self.publish(forceReport: true)
+            }
+        }
+        capture.onDisconnected = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.engine.noteDeviceDisconnected(at: Date())
                 self.publish(forceReport: true)
             }
         }
@@ -389,17 +534,28 @@ final class VisionController {
         publish(forceReport: false)
         startClock()
         startPolling()
+        startStream()
     }
 
     func shutdown() {
+        shutdownAndWait()
+    }
+
+    /// Blocks the caller until capture inputs are removed, or until the 450ms stop budget expires.
+    func shutdownAndWait() {
         guard !isShutDown else { return }
         isShutDown = true
         pollTask?.cancel()
         clockTask?.cancel()
         permissionTask?.cancel()
-        reportTask?.cancel()
-        capture.stopAndRemoveInputs()
+        streamTask?.cancel()
+        mutationChain?.cancel()
+        streamGeneration += 1
+        webSocket?.cancel(with: .goingAway, reason: nil)
+        webSocket = nil
+        capture.stopAndRemoveInputsAndWait()
         if engine.mode != .off {
+            _ = gate.begin(.setMode(.off))
             _ = engine.setMode(.off, at: Date())
         }
         session.invalidateAndCancel()
@@ -421,69 +577,105 @@ final class VisionController {
 
     @discardableResult
     func setMode(_ mode: VisionMode, source: String = "shell") -> String {
+        refreshPermission()
+        let previous = engine.mode
+        let epoch = gate.begin(.setMode(mode))
         let speech = engine.setMode(mode, at: Date())
-        publish(forceReport: true)
-        postMode(mode, source: source)
+        enqueueMutation { [weak self] in
+            guard let self else { return }
+            if previous != mode {
+                await self.flushStashedReport(for: previous)
+            }
+            let ok = await self.send { token in
+                try VisionAPIRequestBuilder.modeRequest(
+                    origin: self.origin, token: token, mode: mode, source: source
+                )
+            }
+            self.gate.complete(epoch: epoch, kind: .setMode(mode), succeeded: ok)
+            if ok { await self.sendReport() }
+        }
+        publish(forceReport: false)
         return speech
     }
 
     @discardableResult
     func pause(minutes: Int, source: String = "shell") -> String {
+        let epoch = gate.begin(.pause(minutes: minutes))
         let speech = engine.pause(minutes: minutes, at: Date())
+        let posted = min(60, max(1, minutes))
+        enqueueMutation { [weak self] in
+            guard let self else { return }
+            let ok = await self.send { token in
+                try VisionAPIRequestBuilder.pauseRequest(
+                    origin: self.origin, token: token, minutes: posted, source: source
+                )
+            }
+            self.gate.complete(epoch: epoch, kind: .pause(minutes: posted), succeeded: ok)
+        }
         publish(forceReport: true)
-        postPause(minutes: min(60, max(1, minutes)), source: source)
         return speech
     }
 
     @discardableResult
     func resume(source: String = "shell") -> String {
+        refreshPermission()
+        let epoch = gate.begin(.resume)
         let speech = engine.resume(at: Date())
+        enqueueMutation { [weak self] in
+            guard let self else { return }
+            let ok = await self.send { token in
+                try VisionAPIRequestBuilder.resumeRequest(origin: self.origin, token: token, source: source)
+            }
+            self.gate.complete(epoch: epoch, kind: .resume, succeeded: ok)
+        }
         publish(forceReport: true)
-        postResume(source: source)
         return speech
     }
 
     @discardableResult
     func beginCalibration(target: VisionActiveMode?, source: String = "shell") -> String {
+        refreshPermission()
+        let epoch = gate.begin(.calibrate(target))
         let speech = engine.beginCalibration(target: target, at: Date())
-        publish(forceReport: true)
-        postCalibrate(target, source: source)
+        gate.expectModeAck(for: engine.mode)
+        enqueueMutation { [weak self] in
+            guard let self else { return }
+            let ok = await self.send { token in
+                try VisionAPIRequestBuilder.calibrateRequest(
+                    origin: self.origin, token: token, mode: target, source: source
+                )
+            }
+            self.gate.complete(
+                epoch: epoch,
+                kind: .calibrate(target),
+                succeeded: ok,
+                resolvedMode: self.engine.mode
+            )
+            if ok { await self.sendReport() }
+        }
+        publish(forceReport: false)
         return speech
     }
 
     func apply(_ command: VisionCommandEvent) {
-        guard deduper.accept(command.id) else { return }
-        mutationEpoch += 1
-        publishedEpoch = mutationEpoch
-        _ = engine.apply(command, at: Date())
-        publish(forceReport: true)
+        let changed = gate.apply(command: command, to: &engine, at: Date())
+        if changed { publish(forceReport: true) }
     }
 
     @discardableResult
     func applyOffline(_ action: VisionOfflineAction) -> String {
-        let now = Date()
-        let speech: String
         switch action {
         case .setMode(let mode):
-            speech = engine.setMode(mode, at: now)
-            publish(forceReport: true)
-            postMode(mode, source: "voice")
+            return setMode(mode, source: "voice")
         case .pause(let minutes):
-            speech = engine.pause(minutes: minutes, at: now)
-            publish(forceReport: true)
-            postPause(minutes: minutes, source: "voice")
+            return pause(minutes: minutes, source: "voice")
         case .resume:
-            speech = engine.resume(at: now)
-            publish(forceReport: true)
-            postResume(source: "voice")
+            return resume(source: "voice")
         case .calibrate(let target):
-            speech = engine.beginCalibration(target: target, at: now)
-            publish(forceReport: true)
-            postCalibrate(target, source: "voice")
+            return beginCalibration(target: target, source: "voice")
         case .queryStatus:
-            speech = engine.statusSpeech()
+            return engine.statusSpeech()
         }
-        return speech
     }
 
     private func ingest(_ frame: VisionFrameObservation) {
@@ -574,6 +766,19 @@ final class VisionController {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !self.isShutDown else { return }
                 let effect = self.engine.tick(at: Date())
+                if let epoch = self.gate.beginRetryIfNeeded(mode: self.engine.mode) {
+                    let mode = self.engine.mode
+                    self.enqueueMutation { [weak self] in
+                        guard let self else { return }
+                        let ok = await self.send { token in
+                            try VisionAPIRequestBuilder.modeRequest(
+                                origin: self.origin, token: token, mode: mode, source: "shell"
+                            )
+                        }
+                        self.gate.complete(epoch: epoch, kind: .setMode(mode), succeeded: ok)
+                        if ok { await self.sendReport() }
+                    }
+                }
                 if let prompt = effect.voicePrompt {
                     self.onVoicePrompt?(prompt)
                 }
@@ -598,138 +803,144 @@ final class VisionController {
     }
 
     private func pullSnapshot() async {
+        guard !isShutDown else { return }
+        let requestedAt = gate.epoch
         guard let request = try? VisionAPIRequestBuilder.snapshotRequest(origin: origin) else { return }
         do {
             let (data, response) = try await session.data(for: request)
+            guard !isShutDown else { return }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
             let snapshot = try JSONDecoder().decode(VisionSnapshot.self, from: data)
-            applyRemote(snapshot)
+            let changed = gate.apply(snapshot: snapshot, requestedAt: requestedAt, to: &engine, at: Date())
+            if changed { publish(forceReport: true) }
         } catch {
             return
         }
     }
 
-    private func applyRemote(_ snapshot: VisionSnapshot) {
-        guard mutationEpoch == publishedEpoch, !isShutDown else { return }
-        var changed = false
-        if snapshot.settings != engine.settings {
-            engine.replaceSettings(snapshot.settings)
-            changed = true
+    private func startStream() {
+        streamTask?.cancel()
+        streamGeneration += 1
+        let generation = streamGeneration
+        streamTask = Task { [weak self] in
+            await self?.runStream(generation: generation)
         }
-        engine.replaceCalibrations(snapshot.calibrations)
-        if snapshot.mode != engine.mode {
-            _ = engine.setMode(snapshot.mode, at: Date())
-            changed = true
+    }
+
+    private func runStream(generation: UInt64) async {
+        var attempt = 0
+        while !Task.isCancelled, !isShutDown, generation == streamGeneration {
+            guard let url = VisionAPIRequestBuilder.streamURL(origin: origin) else { return }
+            let socket = session.webSocketTask(with: url)
+            webSocket = socket
+            socket.resume()
+            let received = await receiveStream(socket, generation: generation)
+            socket.cancel(with: .goingAway, reason: nil)
+            if webSocket === socket { webSocket = nil }
+            guard !Task.isCancelled, !isShutDown, generation == streamGeneration else { return }
+            if received { attempt = 0 }
+            let delay = VisionStreamReconnect.delay(afterFailure: attempt)
+            attempt += 1
+            try? await Task.sleep(for: .seconds(delay))
         }
-        if let until = snapshot.pauseUntil, let date = VisionTime.date(from: until), date > Date() {
-            if !engine.isPaused {
-                let minutes = max(1, min(60, Int((date.timeIntervalSinceNow / 60).rounded(.up))))
-                _ = engine.pause(minutes: minutes, at: Date())
-                changed = true
+    }
+
+    private func receiveStream(_ socket: URLSessionWebSocketTask, generation: UInt64) async -> Bool {
+        var received = false
+        while !Task.isCancelled, !isShutDown, generation == streamGeneration {
+            do {
+                let message = try await socket.receive()
+                received = true
+                let data: Data
+                switch message {
+                case .data(let payload):
+                    data = payload
+                case .string(let text):
+                    data = Data(text.utf8)
+                @unknown default:
+                    continue
+                }
+                handleStream(data)
+            } catch {
+                break
             }
-        } else if snapshot.pauseUntil == nil, engine.isPaused, snapshot.mode == engine.mode {
-            _ = engine.resume(at: Date())
-            changed = true
         }
-        if changed {
-            publish(forceReport: true)
+        return received
+    }
+
+    private func handleStream(_ data: Data) {
+        guard !isShutDown else { return }
+        switch VisionStreamDecoder.decode(data) {
+        case .command(let command):
+            let changed = gate.apply(command: command, to: &engine, at: Date())
+            if changed { publish(forceReport: true) }
+        case .snapshot(let snapshot):
+            let changed = gate.apply(snapshot: snapshot, requestedAt: gate.epoch, to: &engine, at: Date())
+            if changed { publish(forceReport: true) }
+        case .ignored:
+            break
         }
     }
 
     private func scheduleReport(force: Bool) {
+        guard gate.canReport(engineMode: engine.mode) else { return }
         if !force, Date().timeIntervalSince(lastReportAt) < 5 { return }
         lastReportAt = Date()
         pendingReport = true
-        guard reportTask == nil else { return }
-        reportTask = Task { [weak self] in
+        guard !reportQueued else { return }
+        reportQueued = true
+        enqueueMutation { [weak self] in
             guard let self else { return }
+            self.reportQueued = false
             while self.pendingReport {
                 self.pendingReport = false
-                guard !self.isShutDown else { break }
+                guard !self.isShutDown, self.gate.canReport(engineMode: self.engine.mode) else { return }
                 await self.sendReport()
             }
-            self.reportTask = nil
         }
     }
 
     private func sendReport() async {
-        let payload = engine.consumeReport()
-        await send { token in
+        guard gate.canReport(engineMode: engine.mode) else { return }
+        let payload = engine.peekReport()
+        let ok = await send { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
         }
+        if ok { engine.acknowledge(payload) }
     }
 
-    private func postMode(_ mode: VisionMode, source: String) {
-        let epoch = beginMutation()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.send { token in
-                try VisionAPIRequestBuilder.modeRequest(
-                    origin: self.origin, token: token, mode: mode, source: source
-                )
-            }
-            self.finishMutation(epoch)
+    private func flushStashedReport(for mode: VisionMode) async {
+        guard gate.serverMode == mode, let payload = engine.stashedReport(for: mode), payload.hasUnsentContent else { return }
+        let ok = await send { token in
+            try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
+        }
+        if ok { engine.acknowledge(payload) }
+    }
+
+    private func enqueueMutation(_ work: @escaping @MainActor () async -> Void) {
+        let previous = mutationChain
+        mutationChain = Task { @MainActor [weak self] in
+            if let previous { _ = await previous.result }
+            guard let self, !self.isShutDown else { return }
+            await work()
         }
     }
 
-    private func postPause(minutes: Int, source: String) {
-        let epoch = beginMutation()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.send { token in
-                try VisionAPIRequestBuilder.pauseRequest(
-                    origin: self.origin, token: token, minutes: minutes, source: source
-                )
-            }
-            self.finishMutation(epoch)
-        }
-    }
-
-    private func postResume(source: String) {
-        let epoch = beginMutation()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.send { token in
-                try VisionAPIRequestBuilder.resumeRequest(origin: self.origin, token: token, source: source)
-            }
-            self.finishMutation(epoch)
-        }
-    }
-
-    private func postCalibrate(_ mode: VisionActiveMode?, source: String) {
-        let epoch = beginMutation()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.send { token in
-                try VisionAPIRequestBuilder.calibrateRequest(
-                    origin: self.origin, token: token, mode: mode, source: source
-                )
-            }
-            self.finishMutation(epoch)
-        }
-    }
-
-    private func beginMutation() -> UInt64 {
-        mutationEpoch += 1
-        return mutationEpoch
-    }
-
-    private func finishMutation(_ epoch: UInt64) {
-        if mutationEpoch == epoch { publishedEpoch = epoch }
-    }
-
-    private func send(_ make: (String) throws -> URLRequest) async {
-        guard let token = VoiceBridgeToken.load(from: tokenURL) else { return }
-        guard let request = try? make(token) else { return }
+    private func send(_ make: (String) throws -> URLRequest) async -> Bool {
+        guard !isShutDown else { return false }
+        guard let token = VoiceBridgeToken.load(from: tokenURL) else { return false }
+        guard let request = try? make(token) else { return false }
         do {
             let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
+            guard !isShutDown else { return false }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return false }
             if let action = try? JSONDecoder().decode(VisionActionResponse.self, from: data),
                let command = action.command {
-                _ = deduper.accept(command.id)
+                gate.noteEchoedCommand(id: command.id)
             }
+            return true
         } catch {
-            return
+            return false
         }
     }
 }

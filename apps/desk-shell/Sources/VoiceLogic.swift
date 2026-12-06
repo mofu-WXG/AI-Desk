@@ -586,6 +586,37 @@ struct VoiceStateUpdateRequest: Codable, Equatable, Sendable {
     }
 }
 
+enum DeskRole: String, Codable, Equatable, Sendable {
+    case resources
+    case work
+    case home
+    case other
+}
+
+struct VoiceTurnPresentation: Codable, Equatable, Sendable {
+    var role: DeskRole
+}
+
+struct VoiceTurnRecord: Equatable, Sendable {
+    var presentation: VoiceTurnPresentation?
+}
+
+extension VoiceTurnRecord: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case presentation
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        presentation = try? container.decodeIfPresent(VoiceTurnPresentation.self, forKey: .presentation)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(presentation, forKey: .presentation)
+    }
+}
+
 struct VoiceTurnRequest: Codable, Equatable, Sendable {
     let text: String
     let source: VoiceTriggerSource
@@ -629,6 +660,7 @@ struct VoiceTurnResponse: Codable, Equatable, Sendable {
     let visionCommand: VisionCommandEvent?
     let reason: String?
     let roleVoice: String?
+    let turn: VoiceTurnRecord?
 
     var playbackVoice: VoiceTurnPlaybackVoice {
         if roleVoice == "macos" { return .local }
