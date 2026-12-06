@@ -281,6 +281,7 @@ export class VisionEngine {
   #alert: VisionAlertBanner | null = null;
   #calibration: VisionCalibrationProgress | null = null;
   #activeCalibrationId: string | undefined;
+  #calibrationStartedAtMs = 0;
   #calibrations: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>> = {};
   #pauseUntil: string | null = null;
   #pauseEpoch: number | undefined;
@@ -290,7 +291,9 @@ export class VisionEngine {
   #todayDate = "";
   #lastUpdatedAt: string | null = null;
   #lastOkAt: string | null = null;
+  #modeStartedAtMs = 0;
   #lastValidReportAtMs = 0;
+  #lastActiveReportAtMs = 0;
   #lastCaptureEpoch: number | undefined;
   #lastReportSeq = 0;
   #reason: string | undefined;
@@ -381,7 +384,9 @@ export class VisionEngine {
   }
 
   shouldSuppressWorkFeishuNotification(): boolean {
-    return visionSuppressesWorkFeishu(this.snapshot(), this.#observationFresh(Math.trunc(this.#now())));
+    const nowMs = Math.trunc(this.#now());
+    const freshActive = this.#lastActiveReportAtMs > 0 && nowMs - this.#lastActiveReportAtMs <= this.#staleAfterMs;
+    return visionSuppressesWorkFeishu(this.snapshot(), freshActive);
   }
 
   shouldMuteWorkVoiceBroadcast(): boolean {
@@ -406,17 +411,21 @@ export class VisionEngine {
     const reported = previous === "homework" && mode !== "homework" && row.sendReportOnEnd !== false
       ? this.#maybeDispatchHomeworkReport()
       : false;
-    this.#advance(Math.trunc(this.#now()));
+    const nowMs = Math.trunc(this.#now());
+    this.#advance(nowMs);
     this.#mode = mode;
     this.#pauseUntil = null;
     this.#alert = null;
     this.#calibration = null;
     this.#activeCalibrationId = undefined;
+    this.#calibrationStartedAtMs = 0;
     this.#issue = null;
     this.#seatedMs = 0;
     this.#awayMs = 0;
     this.#breakCounted = false;
     this.#lastValidReportAtMs = 0;
+    this.#lastActiveReportAtMs = 0;
+    this.#modeStartedAtMs = mode === "off" ? 0 : nowMs;
     this.#reason = undefined;
     this.#pauseEpoch = undefined;
     if (mode === "off") {
@@ -460,9 +469,11 @@ export class VisionEngine {
       const switched = this.setMode({ mode: target, sendReportOnEnd: true, ...(source !== undefined ? { source } : {}) });
       if (!switched.ok) return switched;
     }
-    const startedAt = new Date(Math.trunc(this.#now())).toISOString();
+    const startedAtMs = Math.trunc(this.#now());
+    const startedAt = new Date(startedAtMs).toISOString();
     this.#runtime = "calibrating";
     this.#activeCalibrationId = calibrationId ?? randomUUID();
+    this.#calibrationStartedAtMs = startedAtMs;
     this.#calibration = { active: true, mode: target, remainingSec: calibrationSeconds, totalSec: calibrationSeconds, startedAt };
     this.#pauseUntil = null;
     this.#pauseEpoch = undefined;
@@ -481,6 +492,10 @@ export class VisionEngine {
     this.#pauseEpoch = this.#lastCaptureEpoch;
     this.#pauseSeq = this.#lastReportSeq;
     this.#runtime = "paused";
+    this.#calibration = null;
+    this.#activeCalibrationId = undefined;
+    this.#calibrationStartedAtMs = 0;
+    this.#lastActiveReportAtMs = 0;
     this.#alert = null;
     const command = this.#emit({ action: "pause", mode: this.#mode, pauseMinutes: row.minutes });
     this.#touch();
@@ -495,7 +510,10 @@ export class VisionEngine {
     }
     this.#pauseUntil = null;
     this.#pauseEpoch = undefined;
+    this.#lastActiveReportAtMs = 0;
+    this.#presence = "unknown";
     this.#runtime = "active";
+    this.#modeStartedAtMs = Math.trunc(this.#now());
     const command = this.#emit({ action: "resume", mode: this.#mode });
     this.#touch();
     this.#publish();
@@ -629,16 +647,28 @@ export class VisionEngine {
   }
 
   #maybeMarkStale(nowMs: number): void {
-    if (this.#mode === "off" || this.#runtime !== "active" || !this.#lastValidReportAtMs) return;
-    if (nowMs - this.#lastValidReportAtMs <= this.#staleAfterMs) return;
+    if (this.#mode === "off") return;
+    if (this.#runtime === "starting") {
+      if (this.#modeStartedAtMs > 0 && nowMs - this.#modeStartedAtMs > this.#staleAfterMs) {
+        this.#runtime = "error";
+        this.#presence = "unknown";
+        this.#lastActiveReportAtMs = 0;
+        this.#reason = "report_stale";
+      }
+      return;
+    }
+    if (this.#runtime !== "active") return;
+    const referenceMs = this.#lastActiveReportAtMs || this.#modeStartedAtMs || this.#lastValidReportAtMs;
+    if (!referenceMs || nowMs - referenceMs <= this.#staleAfterMs) return;
     this.#runtime = "error";
     this.#presence = "unknown";
+    this.#lastActiveReportAtMs = 0;
     this.#reason = "report_stale";
   }
 
   #advanceCalibration(nowMs: number): void {
     if (!this.#calibration?.active || this.#runtime !== "calibrating") return;
-    const started = Date.parse(this.#calibration.startedAt);
+    const started = this.#calibrationStartedAtMs || Date.parse(this.#calibration.startedAt);
     const elapsedSec = Math.max(0, Math.floor((nowMs - started) / 1000));
     this.#calibration = {
       ...this.#calibration,
@@ -649,6 +679,7 @@ export class VisionEngine {
     this.#runtime = this.#mode === "off" ? "off" : "active";
     this.#calibration = null;
     this.#activeCalibrationId = undefined;
+    this.#calibrationStartedAtMs = 0;
     this.#reason = "calibration_timeout";
   }
 
@@ -657,7 +688,12 @@ export class VisionEngine {
     if (nowMs < Date.parse(this.#pauseUntil)) return;
     this.#pauseUntil = null;
     this.#pauseEpoch = undefined;
-    if (this.#runtime === "paused") this.#runtime = "active";
+    this.#lastActiveReportAtMs = 0;
+    this.#presence = "unknown";
+    if (this.#runtime === "paused") {
+      this.#runtime = "active";
+      this.#modeStartedAtMs = nowMs;
+    }
     this.#emit({ action: "resume", mode: this.#mode });
     this.#touch();
   }
@@ -676,7 +712,9 @@ export class VisionEngine {
           id: this.#sedentaryCycleId ?? this.#alert.id,
           severity: "voice",
           message: "你已经坐得比较久了，起来走走吧",
+          expiresAt: new Date(nowMs + config.cooldownSec * 1000).toISOString(),
         };
+        this.#lastSedentaryAt = nowMs;
         this.#record("久坐提醒升级为语音");
       }
       return;
@@ -685,13 +723,14 @@ export class VisionEngine {
     const triggeredAt = new Date(nowMs).toISOString();
     const id = randomUUID();
     this.#sedentaryCycleId = id;
+    const visualWindowSec = Math.max(config.cooldownSec, config.voiceEscalationSec + 15);
     this.#alert = {
       id,
       kind: "sedentary",
       severity: "visual",
       message: "已连续久坐，起来活动一下",
       triggeredAt,
-      expiresAt: new Date(nowMs + config.cooldownSec * 1000).toISOString(),
+      expiresAt: new Date(nowMs + visualWindowSec * 1000).toISOString(),
     };
     this.#lastSedentaryAt = nowMs;
     this.#addStats(this.#mode, { sedentaryAlertCount: 1 });
@@ -762,10 +801,7 @@ export class VisionEngine {
   #isPostPauseReport(parsed: ParsedState): boolean {
     if (parsed.captureEpoch === undefined) return false;
     if (this.#pauseEpoch === undefined) return true;
-    if (parsed.captureEpoch > this.#pauseEpoch) return true;
-    return parsed.captureEpoch === this.#pauseEpoch
-      && parsed.reportSeq !== undefined
-      && parsed.reportSeq > this.#pauseSeq;
+    return parsed.captureEpoch > this.#pauseEpoch;
   }
 
   #isLatePauseReport(parsed: ParsedState): boolean {
@@ -791,7 +827,12 @@ export class VisionEngine {
   #matchingCompletion(parsed: ParsedState): VisionCalibrationBaseline | undefined {
     const done = parsed.completedCalibration;
     if (!done || !this.#calibration?.active || done.mode !== this.#calibration.mode) return;
-    if (parsed.calibrationId && parsed.calibrationId !== this.#activeCalibrationId) return;
+    if (parsed.calibrationId) {
+      if (parsed.calibrationId !== this.#activeCalibrationId) return;
+    } else if (this.#calibrationStartedAtMs > 0) {
+      const calibratedMs = Date.parse(done.calibratedAt);
+      if (!Number.isFinite(calibratedMs) || calibratedMs < this.#calibrationStartedAtMs) return;
+    }
     return done;
   }
 
@@ -844,10 +885,14 @@ export class VisionEngine {
     } else if (this.#calibration?.active && !hardStop) {
       this.#runtime = "calibrating";
     } else if (!keepPause) {
-      this.#runtime = this.#mode === "off" ? "off" : parsed.runtimeState;
+      const nextRuntime = parsed.runtimeState === "calibrating" && !this.#calibration?.active
+        ? "active"
+        : parsed.runtimeState;
+      this.#runtime = this.#mode === "off" ? "off" : nextRuntime;
       if (hardStop) {
         this.#calibration = null;
         this.#activeCalibrationId = undefined;
+        this.#calibrationStartedAtMs = 0;
       }
     }
     this.#permission = parsed.permission;
@@ -860,24 +905,34 @@ export class VisionEngine {
       this.#posture = parsed.postureState;
       this.#issue = parsed.postureState === "warning" || parsed.postureState === "alert" ? parsed.activeIssue ?? null : null;
     }
-    if (parsed.calibration && this.#calibration?.active && parsed.calibration.mode === this.#calibration.mode && !commit.calibration) {
+    if (
+      parsed.calibration
+      && this.#calibration?.active
+      && parsed.calibration.mode === this.#calibration.mode
+      && (!parsed.calibrationId || parsed.calibrationId === this.#activeCalibrationId)
+      && !commit.calibration
+    ) {
       this.#calibration = {
         ...this.#calibration,
         active: true,
-        remainingSec: parsed.calibration.remainingSec,
-        startedAt: parsed.calibration.startedAt,
+        remainingSec: Math.min(calibrationSeconds, Math.max(0, parsed.calibration.remainingSec)),
       };
     }
     if (commit.calibration) {
       this.#calibrations = { ...this.#calibrations, [commit.calibration.mode]: commit.calibration };
       this.#calibration = null;
       this.#activeCalibrationId = undefined;
+      this.#calibrationStartedAtMs = 0;
       this.#runtime = "active";
     }
     if (!keepPause && !commit.calibration && parsed.pauseUntil && parsed.runtimeState === "paused") {
       this.#pauseUntil = parsed.pauseUntil;
       this.#pauseEpoch = parsed.captureEpoch ?? this.#lastCaptureEpoch;
       this.#pauseSeq = parsed.reportSeq ?? this.#lastReportSeq;
+      this.#calibration = null;
+      this.#activeCalibrationId = undefined;
+      this.#calibrationStartedAtMs = 0;
+      this.#lastActiveReportAtMs = 0;
       this.#runtime = "paused";
     }
     if (clearPause) {
@@ -899,7 +954,13 @@ export class VisionEngine {
     }
     if (parsed.alertEvent?.kind === "posture" && !occluded) this.#applyPostureAlert(parsed.alertEvent);
     this.#noteCursor(parsed);
-    this.#lastValidReportAtMs = Math.trunc(this.#now());
+    const nowMs = Math.trunc(this.#now());
+    this.#lastValidReportAtMs = nowMs;
+    if (this.#runtime === "active" && !occluded && parsed.presence !== "unknown") {
+      this.#lastActiveReportAtMs = nowMs;
+    } else if (hardStop || this.#runtime === "paused") {
+      this.#lastActiveReportAtMs = 0;
+    }
     if (this.#runtime !== "error" && this.#runtime !== "device_missing" && this.#runtime !== "permission_denied") {
       this.#lastOkAt = new Date(this.#lastValidReportAtMs).toISOString();
     }

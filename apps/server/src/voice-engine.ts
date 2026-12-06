@@ -646,6 +646,7 @@ const invalidPauseSummary = "暂停时长必须是 1 到 60 之间的整数分�
 function normalizeVisionUtterance(text: string): string {
   return text.normalize("NFKC")
     .replace(/[\s，。！？、,!?]/gu, "")
+    .replace(/(?<!\d)\.(?!\d)/gu, "")
     .replace(/^(?:你好小桌|请帮我|帮我|请|小桌)+/u, "");
 }
 

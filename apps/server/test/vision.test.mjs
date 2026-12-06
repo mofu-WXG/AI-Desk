@@ -506,7 +506,8 @@ test("vision state accepts whole-second UTC timestamps and rejects non-canonical
   equal(progress.statusCode, 200, progress.body);
   equal(progress.json().snapshot.runtimeState, "calibrating");
   equal(progress.json().snapshot.calibration.active, true);
-  equal(progress.json().snapshot.calibration.startedAt, "2026-12-06T15:59:45.000Z");
+  equal(progress.json().snapshot.calibration.remainingSec, 2);
+  equal(progress.json().snapshot.calibration.startedAt, "2026-12-06T04:00:00.000Z");
   equal(progress.json().snapshot.activeAlert.triggeredAt, "2026-12-06T15:59:45.000Z");
 
   const completed = await post(app, "/api/v1/vision/state", stateReport({
@@ -1220,8 +1221,163 @@ test("invalid pause minutes and posture questions get deterministic spoken repli
   equal(studied.visionCommand, undefined);
   match(studied.replyText, /写作业/);
 
-  const paused = await speak("暂停检测15分钟");
+  const paused = await speak("暂停检测15分钟.");
   equal(paused.visionCommand.action, "pause");
   equal(paused.visionCommand.pauseMinutes, 15);
   equal(paused.turn.toolCalls[0].ok, true);
+});
+
+test("re-review regressions: calibration timeout immutability, pause clears calibration, starting staleness, resume freshness, and sedentary escalation when cooldown < voiceEscalation", async (t) => {
+  const fixture = setup(t);
+  let nowMs = Date.parse("2026-12-06T09:00:00.000Z");
+  const store = new DeskStore(join(fixture.directory, "desk.sqlite"), { now: () => nowMs });
+  const engine = new VisionEngine(store, { now: () => nowMs, reportStaleAfterMs: 15_000 });
+  try {
+    // 1. starting timeout without any first report marks stale (never stuck healthy)
+    engine.setMode({ mode: "computer" });
+    equal(engine.snapshot().runtimeState, "starting");
+    nowMs += 16_000;
+    engine.tick();
+    equal(engine.snapshot().runtimeState, "error");
+    equal(engine.snapshot().reason, "report_stale");
+    equal(engine.healthDetail().status, "stale");
+
+    // 2. calibration timeout cannot be extended by foreign progress or revived by delayed calibrating report
+    engine.setMode({ mode: "computer" });
+    const cal = engine.calibrate({ mode: "computer", calibrationId: "cal-1" });
+    equal(cal.ok, true);
+    nowMs += 5_000;
+    engine.ingestState({
+      reportId: "r-foreign",
+      captureEpoch: 1,
+      reportSeq: 1,
+      calibrationId: "cal-foreign",
+      mode: "computer",
+      runtimeState: "calibrating",
+      permission: "granted",
+      presence: "present",
+      postureState: "unknown",
+      calibration: { active: true, mode: "computer", remainingSec: 3, totalSec: 3, startedAt: new Date(nowMs).toISOString() },
+    });
+    // Still times out 12s from original start (7s more)
+    nowMs += 7_000;
+    engine.tick();
+    equal(engine.snapshot().calibration, null);
+    equal(engine.snapshot().runtimeState, "active");
+    equal(engine.snapshot().reason, "calibration_timeout");
+    // Delayed calibrating report must NOT restore runtimeState="calibrating" with calibration:null
+    engine.ingestState({
+      reportId: "r-late-cal",
+      captureEpoch: 1,
+      reportSeq: 2,
+      mode: "computer",
+      runtimeState: "calibrating",
+      permission: "granted",
+      presence: "present",
+      postureState: "good",
+    });
+    equal(engine.snapshot().runtimeState, "active");
+    equal(engine.snapshot().calibration, null);
+
+    // 3. pause during calibration clears calibration; same-epoch higher seq cannot clear pause; resume clears Feishu suppression until fresh active report
+    engine.updateSettings({ suppressFeishuWhenPresent: true });
+    engine.calibrate({ mode: "computer", calibrationId: "cal-2" });
+    equal(engine.snapshot().calibration?.active, true);
+    engine.pause({ minutes: 5 });
+    equal(engine.snapshot().runtimeState, "paused");
+    equal(engine.snapshot().calibration, null);
+    engine.ingestState({
+      reportId: "r-same-epoch-in-flight",
+      captureEpoch: 1,
+      reportSeq: 99,
+      mode: "computer",
+      runtimeState: "active",
+      permission: "granted",
+      presence: "present",
+      postureState: "good",
+      pauseUntil: null,
+    });
+    equal(engine.snapshot().runtimeState, "paused");
+    // Paused report followed by resume must NOT immediately authorize Feishu suppression
+    engine.ingestState({
+      reportId: "r-paused",
+      captureEpoch: 2,
+      reportSeq: 1,
+      mode: "computer",
+      runtimeState: "paused",
+      permission: "granted",
+      presence: "present",
+      postureState: "unknown",
+      pauseUntil: engine.snapshot().pauseUntil,
+    });
+    engine.resume();
+    equal(engine.shouldSuppressWorkFeishuNotification(), false);
+    // Fresh active report re-authorizes Feishu suppression
+    engine.ingestState({
+      reportId: "r-active-after-resume",
+      captureEpoch: 3,
+      reportSeq: 1,
+      mode: "computer",
+      runtimeState: "active",
+      permission: "granted",
+      presence: "present",
+      postureState: "good",
+    });
+    equal(engine.shouldSuppressWorkFeishuNotification(), true);
+
+    // 4. cooldownSec (30) < voiceEscalationSec (60) escalates cleanly once without re-counting visual alerts
+    engine.updateSettings({
+      computer: { sedentaryMinutes: 20, awayResetMinutes: 2, alertDelaySec: 10, voiceEscalationSec: 60, cooldownSec: 30 },
+    });
+    for (let i = 0; i < 120; i += 1) {
+      nowMs += 10_000;
+      engine.ingestState({
+        reportId: `r-seat-${i}`,
+        captureEpoch: 3,
+        reportSeq: 2 + i,
+        mode: "computer",
+        runtimeState: "active",
+        permission: "granted",
+        presence: "present",
+        postureState: "good",
+      });
+    }
+    equal(engine.snapshot().activeAlert?.kind, "sedentary");
+    equal(engine.snapshot().activeAlert?.severity, "visual");
+    equal(engine.snapshot().todayStats.computer?.sedentaryAlertCount, 1);
+    // Advance 35s (> cooldownSec 30s, < voiceEscalationSec 60s): visual stays alive, count stays 1
+    for (let i = 0; i < 4; i += 1) {
+      nowMs += 10_000;
+      engine.ingestState({
+        reportId: `r-hold-${i}`,
+        captureEpoch: 3,
+        reportSeq: 200 + i,
+        mode: "computer",
+        runtimeState: "active",
+        permission: "granted",
+        presence: "present",
+        postureState: "good",
+      });
+    }
+    equal(engine.snapshot().activeAlert?.severity, "visual");
+    equal(engine.snapshot().todayStats.computer?.sedentaryAlertCount, 1);
+    // Advance 20s more (total 60s): escalates to voice, count still 1
+    for (let i = 0; i < 2; i += 1) {
+      nowMs += 10_000;
+      engine.ingestState({
+        reportId: `r-esc-${i}`,
+        captureEpoch: 3,
+        reportSeq: 210 + i,
+        mode: "computer",
+        runtimeState: "active",
+        permission: "granted",
+        presence: "present",
+        postureState: "good",
+      });
+    }
+    equal(engine.snapshot().activeAlert?.severity, "voice");
+    equal(engine.snapshot().todayStats.computer?.sedentaryAlertCount, 1);
+  } finally {
+    store.close();
+  }
 });

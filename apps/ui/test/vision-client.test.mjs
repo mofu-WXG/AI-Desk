@@ -478,3 +478,14 @@ test("vision HTTP reads and console writes reject malformed success bodies", asy
     globalThis.fetch = originalFetch;
   }
 });
+
+test("ConsoleVisionSection bounds stay exactly aligned with @ai-desk/shared VISION_SETTINGS_BOUNDS", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { VISION_SETTINGS_BOUNDS } = await import("@ai-desk/shared");
+  const src = readFileSync(resolve(import.meta.dirname, "../src/components/ConsoleVisionSection.tsx"), "utf8");
+  const match = src.match(/const VISION_SETTINGS_BOUNDS = (\{[\s\S]*?\}) as const;/);
+  assert.ok(match, "Expected VISION_SETTINGS_BOUNDS literal in ConsoleVisionSection.tsx");
+  const uiBounds = Function(`"use strict"; return (${match[1]});`)();
+  assert.deepEqual(uiBounds, VISION_SETTINGS_BOUNDS);
+});
