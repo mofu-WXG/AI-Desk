@@ -1478,3 +1478,660 @@ test("re-review regressions: calibration timeout immutability, pause clears cali
     store.close();
   }
 });
+
+function handVector(fill = 0) {
+  return Array.from({ length: 42 }, (_, index) => (index % 2 === 0 ? fill : -fill));
+}
+
+function signBody(overrides = {}) {
+  return {
+    name: "需要帮助",
+    phrase: "我需要帮助",
+    action: "show_desk_banner",
+    templateVector: handVector(),
+    ...overrides,
+  };
+}
+
+function gestureEvent(kind, id, overrides = {}) {
+  const action = {
+    open_palm: "stop_alarm_or_speech",
+    ok_sign: "ack_alert",
+    quiet_finger: "mute_or_pause",
+    victory: "switch_panel_or_progress",
+    custom_sign: "show_desk_banner",
+  }[kind];
+  return {
+    id,
+    kind,
+    label: { open_palm: "张开手掌", ok_sign: "确认", quiet_finger: "安静", victory: "胜利", custom_sign: "需要帮助" }[kind],
+    action,
+    confidence: 0.95,
+    triggeredAt: "2026-12-06T03:00:00.000Z",
+    ...(kind === "custom_sign" ? { phrase: "我需要帮助" } : {}),
+    ...overrides,
+  };
+}
+
+test("gesture events increment once, expire after 4 seconds, and ignore a retried report", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-06T04:00:00.000Z");
+  const { app, stateHeaders } = await startApp(fixture, { now: () => now });
+  const reader = fixture.reader();
+  const triggerCount = () => reader.prepare(
+    "SELECT gesture_trigger_count AS count FROM vision_daily_stats WHERE date = ? AND mode = ?",
+  ).get("2026-12-06", "computer")?.count ?? 0;
+  const audits = () => reader.prepare(
+    "SELECT summary FROM events WHERE type = 'vision.event' AND summary LIKE '手势触发%'",
+  ).all();
+  const receipts = (id) => reader.prepare(
+    "SELECT COUNT(*) AS count FROM vision_report_receipts WHERE report_id = ?",
+  ).get(id).count;
+
+  const ignored = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: "off-gesture",
+    captureEpoch: 1,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("open_palm", "palm-off"),
+  }), stateHeaders);
+  equal(ignored.statusCode, 200, ignored.body);
+  equal(ignored.json().snapshot.lastGesture, null);
+  equal(ignored.json().snapshot.todayStats.computer, undefined);
+  equal(triggerCount(), 0);
+
+  const mismatched = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: "bad-gesture",
+    captureEpoch: 1,
+    reportSeq: 2,
+    gestureEvent: gestureEvent("open_palm", "palm-bad", { action: "ack_alert", frame: "data:image/jpeg;base64,AAAA" }),
+  }), stateHeaders);
+  equal(mismatched.statusCode, 400, mismatched.body);
+  equal(mismatched.json().reason, "invalid_vision_state");
+  equal(receipts("bad-gesture"), 0);
+
+  equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  const gesturedAt = now;
+  const accepted = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "gesture-once",
+    captureEpoch: 2,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("victory", "victory-1"),
+  }), stateHeaders);
+  equal(accepted.statusCode, 200, accepted.body);
+  equal(accepted.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
+  equal(accepted.json().snapshot.lastGesture.kind, "victory");
+  equal(accepted.json().snapshot.lastGesture.action, "switch_panel_or_progress");
+  equal(accepted.json().snapshot.lastGesture.triggeredAt, "2026-12-06T03:00:00.000Z");
+  equal(accepted.json().snapshot.lastGesture.expiresAt, new Date(gesturedAt + 4_000).toISOString());
+  equal(triggerCount(), 1);
+  equal(audits().length, 1);
+  match(audits()[0].summary, /^手势触发/);
+
+  now = gesturedAt + 3_999;
+  const stillVisible = await json(app, "/api/v1/vision");
+  equal(stillVisible.lastGesture?.id, "victory-1");
+  now = gesturedAt + 4_000;
+  const expired = await json(app, "/api/v1/vision");
+  equal(expired.lastGesture, null);
+
+  const retried = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "gesture-once",
+    captureEpoch: 3,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("victory", "victory-1"),
+  }), stateHeaders);
+  equal(retried.statusCode, 200, retried.body);
+  equal(retried.json().reason, "duplicate_report");
+  equal(retried.json().snapshot.lastGesture, null);
+  equal(retried.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
+  equal(triggerCount(), 1);
+  equal(audits().length, 1);
+  equal((await json(app, "/api/v1/health")).components.storage.status, "healthy");
+});
+
+test("gesture actions stay at L0: ack reminders, clear alerts, advance a panel, and pause homework", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-06T04:00:00.000Z");
+  let epoch = 3;
+  const { app, stateHeaders } = await startApp(fixture, { now: () => now, reminderTickMs: 20 });
+  const messages = watch(fixture, app);
+  await until(() => messages.some(({ kind }) => kind === "vision"));
+  const reminders = () => json(app, "/api/v1/voice/reminders");
+  const panelCommands = () => messages.filter(({ kind }) => kind === "panel_command");
+  const pauseCommands = () => messages.filter(({ kind, command }) => kind === "vision_command" && command.action === "pause");
+  const report = (gesture, overrides = {}) => stateReport({
+    reportId: overrides.reportId ?? `act-${epoch}`,
+    captureEpoch: overrides.captureEpoch ?? epoch,
+    reportSeq: overrides.reportSeq ?? 1,
+    gestureEvent: gesture,
+    ...overrides,
+  });
+
+  equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  const homeBefore = await json(app, "/api/v1/home");
+  const reminder = await post(app, "/api/v1/voice/reminders", { label: "喝水", delaySeconds: 3 });
+  equal(reminder.statusCode, 200, reminder.body);
+  now += 3_000;
+  await until(async () => (await reminders()).ringing.length === 1);
+
+  const opened = await post(app, "/api/v1/vision/state", report(gestureEvent("open_palm", "palm-1"), {
+    reportId: "palm-report",
+  }), stateHeaders);
+  equal(opened.statusCode, 200, opened.body);
+  equal(opened.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
+  await until(async () => (await reminders()).ringing.length === 0);
+  equal((await reminders()).reminders.find(({ label }) => label === "喝水").ackReason, "gesture_open_palm");
+
+  const again = await post(app, "/api/v1/voice/reminders", { label: "起身", delaySeconds: 3 });
+  equal(again.statusCode, 200, again.body);
+  now += 3_000;
+  await until(async () => (await reminders()).ringing.length === 1);
+  const palmRetry = await post(app, "/api/v1/vision/state", report(gestureEvent("open_palm", "palm-1"), {
+    reportId: "palm-report",
+    captureEpoch: epoch + 1,
+  }), stateHeaders);
+  equal(palmRetry.statusCode, 200, palmRetry.body);
+  equal(palmRetry.json().reason, "duplicate_report");
+  equal(palmRetry.json().snapshot.todayStats.computer.gestureTriggerCount, 1);
+  equal((await reminders()).ringing.length, 1);
+  equal((await reminders()).reminders.find(({ label }) => label === "起身").status, "ringing");
+
+  epoch += 1;
+  const alerted = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "posture-alert",
+    captureEpoch: epoch,
+    reportSeq: 1,
+    postureState: "alert",
+    activeIssue: "head_low",
+    alertEvent: {
+      kind: "posture",
+      issue: "head_low",
+      severity: "visual",
+      message: "抬抬头",
+      triggeredAt: new Date(now).toISOString(),
+    },
+  }), stateHeaders);
+  equal(alerted.statusCode, 200, alerted.body);
+  equal(alerted.json().snapshot.activeAlert.kind, "posture");
+  epoch += 1;
+  const cleared = await post(app, "/api/v1/vision/state", report(gestureEvent("ok_sign", "ok-1")), stateHeaders);
+  equal(cleared.statusCode, 200, cleared.body);
+  equal(cleared.json().snapshot.activeAlert, null);
+
+  epoch += 1;
+  const panelsBefore = panelCommands().length;
+  const victory = await post(app, "/api/v1/vision/state", report(gestureEvent("victory", "win-1")), stateHeaders);
+  equal(victory.statusCode, 200, victory.body);
+  equal(victory.json().snapshot.pauseUntil, null);
+  const panel = await until(() => panelCommands().find(({ command }) => command.mode === "next"));
+  equal(panel.command.mode, "next");
+  match(panel.command.id, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+  equal(panel.command.issuedAt, new Date(now).toISOString());
+  equal(panelCommands().length, panelsBefore + 1);
+
+  epoch += 1;
+  const quietComputer = await post(app, "/api/v1/vision/state", report(gestureEvent("quiet_finger", "quiet-computer")), stateHeaders);
+  equal(quietComputer.statusCode, 200, quietComputer.body);
+  equal(quietComputer.json().snapshot.mode, "computer");
+  equal(quietComputer.json().snapshot.pauseUntil, null);
+  equal(quietComputer.json().snapshot.runtimeState, "active");
+
+  equal((await post(app, "/api/v1/vision/mode", { mode: "homework" })).statusCode, 200);
+  epoch += 1;
+  const pausesBefore = pauseCommands().length;
+  const quietHomework = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "homework",
+    reportId: "quiet-homework",
+    captureEpoch: epoch,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("quiet_finger", "quiet-homework"),
+  }), stateHeaders);
+  equal(quietHomework.statusCode, 200, quietHomework.body);
+  equal(quietHomework.json().snapshot.runtimeState, "paused");
+  const pausedUntil = new Date(now + 5 * 60_000).toISOString();
+  equal(quietHomework.json().snapshot.pauseUntil, pausedUntil);
+  const pause = await until(() => pauseCommands().find(({ command }) => command.pauseMinutes === 5 && command.mode === "homework"));
+  equal(pause.command.action, "pause");
+  equal(pauseCommands().length, pausesBefore + 1);
+
+  now += 60_000;
+  epoch += 1;
+  const quietAgain = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "homework",
+    runtimeState: "paused",
+    reportId: "quiet-homework-2",
+    captureEpoch: epoch,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("quiet_finger", "quiet-homework-2"),
+  }), stateHeaders);
+  equal(quietAgain.statusCode, 200, quietAgain.body);
+  equal(quietAgain.json().snapshot.pauseUntil, pausedUntil);
+  equal(quietAgain.json().snapshot.runtimeState, "paused");
+
+  epoch += 1;
+  const custom = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "homework",
+    runtimeState: "paused",
+    reportId: "custom-banner",
+    captureEpoch: epoch,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("custom_sign", "custom-1"),
+  }), stateHeaders);
+  equal(custom.statusCode, 200, custom.body);
+  equal(custom.json().snapshot.lastGesture.kind, "custom_sign");
+  equal(custom.json().snapshot.lastGesture.action, "show_desk_banner");
+  equal(custom.json().snapshot.lastGesture.phrase, "我需要帮助");
+  equal(custom.json().snapshot.pauseUntil, pausedUntil);
+  deepEqual(await json(app, "/api/v1/home"), homeBefore);
+
+  epoch += 1;
+  const victoryHomework = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "homework",
+    runtimeState: "paused",
+    reportId: "victory-homework",
+    captureEpoch: epoch,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("victory", "win-homework"),
+  }), stateHeaders);
+  equal(victoryHomework.statusCode, 200, victoryHomework.body);
+  equal(panelCommands().length, panelsBefore + 1);
+  equal((await json(app, "/api/v1/health")).components.storage.status, "healthy");
+});
+
+test("custom signs persist, cap at 15, reject secrets, and time out a recording", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-06T04:00:00.000Z");
+  let { app, stateHeaders } = await startApp(fixture, { now: () => now });
+  const reader = fixture.reader();
+  const messages = watch(fixture, app);
+  await until(() => messages.some(({ kind }) => kind === "vision"));
+  const signCount = () => reader.prepare("SELECT COUNT(*) AS count FROM vision_custom_signs").get().count;
+  const receipts = (id) => reader.prepare(
+    "SELECT COUNT(*) AS count FROM vision_report_receipts WHERE report_id = ?",
+  ).get(id).count;
+  const savedAudits = () => reader.prepare(
+    "SELECT summary FROM events WHERE type = 'vision.event' AND summary LIKE '已保存自定义手势%'",
+  ).all();
+  const rejectSign = async (body) => {
+    const response = await post(app, "/api/v1/vision/signs", body);
+    equal(response.statusCode, 400, response.body);
+    equal(response.json().reason, "invalid_vision_sign");
+    return response;
+  };
+
+  equal((await json(app, "/api/v1/vision/signs")).signs.length, 0);
+  await rejectSign(signBody({ templateVector: handVector().slice(0, 41) }));
+  await rejectSign(signBody({ templateVector: [...handVector(), 0] }));
+  await rejectSign(signBody({ templateVector: handVector().map((value, index) => (index === 0 ? 21 : value)) }));
+  await rejectSign(signBody({ templateVector: handVector().map((value, index) => (index === 0 ? 20.1 : value)) }));
+  await rejectSign(signBody({ templateVector: handVector().map((value, index) => (index === 0 ? "0" : value)) }));
+  await rejectSign(signBody({ name: "/Users/wxg/secret" }));
+  await rejectSign(signBody({ phrase: "sk-secret-token" }));
+  await rejectSign(signBody({ phrase: "https://example.invalid/hook" }));
+  await rejectSign(signBody({ name: "甲".repeat(25) }));
+  equal(signCount(), 0);
+
+  const created = await post(app, "/api/v1/vision/signs", signBody({ templateVector: handVector(20) }));
+  equal(created.statusCode, 200, created.body);
+  equal(created.json().ok, true);
+  equal(created.json().sign.name, "需要帮助");
+  equal(created.json().sign.phrase, "我需要帮助");
+  equal(created.json().sign.action, "show_desk_banner");
+  equal(created.json().sign.enabled, true);
+  equal(created.json().sign.templateVector.length, 42);
+  equal(created.json().command.action, "update_settings");
+  equal(created.json().snapshot.customSigns.length, 1);
+  equal(savedAudits().length, 1);
+  const storedVector = reader.prepare("SELECT template_vector AS vector FROM vision_custom_signs").get().vector;
+  equal(JSON.parse(storedVector).length, 42);
+  ok(!storedVector.includes("/Users"));
+  ok(!storedVector.includes("sk-"));
+
+  const missing = await app.inject({
+    method: "PATCH",
+    url: "/api/v1/vision/signs/missing-sign",
+    headers: consoleHeaders,
+    payload: { enabled: false },
+  });
+  equal(missing.statusCode, 404, missing.body);
+  equal(missing.json().reason, "vision_sign_not_found");
+  const badId = await app.inject({
+    method: "PATCH",
+    url: "/api/v1/vision/signs/bad!",
+    headers: consoleHeaders,
+    payload: { enabled: false },
+  });
+  equal(badId.statusCode, 400, badId.body);
+  equal(badId.json().reason, "invalid_vision_sign");
+
+  now += 11_000;
+  const recordName = "举手";
+  const recordPhrase = "我需要帮助";
+  const recorded = await post(app, "/api/v1/vision/signs/record", {
+    name: recordName, phrase: recordPhrase, action: "speak_phrase",
+  });
+  equal(recorded.statusCode, 200, recorded.body);
+  equal(recorded.json().message, "请保持手势 2 秒");
+  equal(recorded.json().command.action, "record_sign");
+  deepEqual(recorded.json().command.signRecord, { name: recordName, phrase: recordPhrase, action: "speak_phrase" });
+  equal(recorded.json().snapshot.signRecording.active, true);
+  equal(recorded.json().snapshot.signRecording.totalSec, 2);
+  equal(recorded.json().snapshot.signRecording.remainingSec, 2);
+  equal(recorded.json().snapshot.signRecording.startedAt, new Date(now).toISOString());
+  await until(() => messages.some(({ kind, command }) => kind === "vision_command" && command.action === "record_sign"));
+
+  const poisoned = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: "recording-poison",
+    captureEpoch: 1,
+    reportSeq: 1,
+    signRecording: {
+      active: true,
+      name: recordName,
+      phrase: recordPhrase,
+      action: "speak_phrase",
+      remainingSec: 1,
+      totalSec: 2,
+      startedAt: new Date(now).toISOString(),
+      image: "data:image/jpeg;base64,AAAA",
+    },
+  }), stateHeaders);
+  equal(poisoned.statusCode, 400, poisoned.body);
+  equal((await json(app, "/api/v1/vision")).signRecording.active, true);
+
+  const mismatchedProgress = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: "recording-other",
+    captureEpoch: 2,
+    reportSeq: 1,
+    signRecording: {
+      active: false,
+      name: "另一个",
+      phrase: recordPhrase,
+      action: "speak_phrase",
+      remainingSec: 0,
+      totalSec: 2,
+      startedAt: new Date(now).toISOString(),
+    },
+  }), stateHeaders);
+  equal(mismatchedProgress.statusCode, 200, mismatchedProgress.body);
+  equal(mismatchedProgress.json().snapshot.signRecording.active, true);
+  equal(mismatchedProgress.json().snapshot.signRecording.name, recordName);
+
+  const recordedAt = now;
+  now = recordedAt + 9_999;
+  const almost = await json(app, "/api/v1/vision");
+  equal(almost.signRecording.active, true);
+  equal(almost.signRecording.remainingSec, 0);
+  equal(almost.reason, undefined);
+  now = recordedAt + 10_000;
+  const timedOut = await json(app, "/api/v1/vision");
+  equal(timedOut.signRecording, null);
+  equal(timedOut.reason, "sign_recording_timeout");
+
+  const completedId = "completed-sign-1";
+  const completed = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: completedId,
+    captureEpoch: 3,
+    reportSeq: 1,
+    completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
+  }), stateHeaders);
+  equal(completed.statusCode, 200, completed.body);
+  equal(completed.json().snapshot.signRecording, null);
+  equal(completed.json().snapshot.reason, undefined);
+  equal(completed.json().snapshot.customSigns.length, 2);
+  equal(signCount(), 2);
+  equal(receipts(completedId), 1);
+  equal(savedAudits().length, 2);
+  const completedRetry = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: completedId,
+    captureEpoch: 4,
+    reportSeq: 1,
+    completedCustomSign: signBody({ name: recordName, phrase: recordPhrase, action: "speak_phrase" }),
+  }), stateHeaders);
+  equal(completedRetry.statusCode, 200, completedRetry.body);
+  equal(completedRetry.json().reason, "duplicate_report");
+  equal(signCount(), 2);
+
+  const badCompleted = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: "completed-bad",
+    captureEpoch: 5,
+    reportSeq: 1,
+    completedCustomSign: { ...signBody(), path: "/Users/wxg/secret", frame: "data:image/jpeg;base64,AAAA" },
+  }), stateHeaders);
+  equal(badCompleted.statusCode, 400, badCompleted.body);
+  equal(badCompleted.json().reason, "invalid_vision_state");
+  equal(signCount(), 2);
+  equal(receipts("completed-bad"), 0);
+
+  now += 11_000;
+  for (let index = signCount(); index < 15; index += 1) {
+    const response = await post(app, "/api/v1/vision/signs", signBody({
+      name: `手势${index}`,
+      phrase: `短语${index}`,
+    }));
+    equal(response.statusCode, 200, response.body);
+  }
+  equal(signCount(), 15);
+  const limited = await post(app, "/api/v1/vision/signs", signBody({ name: "第十六", phrase: "已经满了" }));
+  equal(limited.statusCode, 409, limited.body);
+  equal(limited.json().reason, "vision_sign_limit");
+  equal(signCount(), 15);
+  const overflowId = "completed-overflow";
+  const overflow = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: overflowId,
+    captureEpoch: 6,
+    reportSeq: 1,
+    completedCustomSign: signBody({ name: "溢出", phrase: "不能保存" }),
+  }), stateHeaders);
+  equal(overflow.statusCode, 409, overflow.body);
+  equal(overflow.json().reason, "vision_sign_limit");
+  equal(signCount(), 15);
+  equal(receipts(overflowId), 0);
+  equal((await json(app, "/api/v1/health")).components.storage.status, "healthy");
+
+  now += 11_000;
+  const removedId = created.json().sign.id;
+  const removed = await app.inject({
+    method: "DELETE",
+    url: `/api/v1/vision/signs/${removedId}`,
+    headers: consoleHeaders,
+  });
+  equal(removed.statusCode, 200, removed.body);
+  equal(removed.json().snapshot.customSigns.some(({ id }) => id === removedId), false);
+  equal(signCount(), 14);
+  await until(() => messages.some(({ kind, command }) => (
+    kind === "vision_command" && command.action === "update_settings" && command.customSigns?.length === 14
+  )));
+  const removedAudit = reader.prepare(
+    "SELECT summary FROM events WHERE type = 'vision.event' AND summary = '已删除自定义手势'",
+  ).all();
+  equal(removedAudit.length, 1);
+
+  const recovered = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "off",
+    runtimeState: "off",
+    reportId: overflowId,
+    captureEpoch: 7,
+    reportSeq: 1,
+    completedCustomSign: signBody({ name: "溢出", phrase: "不能保存" }),
+  }), stateHeaders);
+  equal(recovered.statusCode, 200, recovered.body);
+  equal(signCount(), 15);
+  equal(receipts(overflowId), 1);
+
+  const renamedId = recovered.json().snapshot.customSigns.find(({ name }) => name === "溢出").id;
+  const patched = await app.inject({
+    method: "PATCH",
+    url: `/api/v1/vision/signs/${renamedId}`,
+    headers: consoleHeaders,
+    payload: { enabled: false, name: "已停用", phrase: "改好的短语", action: "speak_phrase" },
+  });
+  equal(patched.statusCode, 200, patched.body);
+  equal(patched.json().command.action, "update_settings");
+  const patchedSign = patched.json().snapshot.customSigns.find(({ id }) => id === renamedId);
+  equal(patchedSign.enabled, false);
+  equal(patchedSign.name, "已停用");
+  equal(patchedSign.phrase, "改好的短语");
+  equal(patchedSign.action, "speak_phrase");
+  await until(() => messages.some(({ kind, command }) => (
+    kind === "vision_command"
+    && command.action === "update_settings"
+    && command.customSigns?.some(({ id, name, enabled }) => id === renamedId && name === "已停用" && enabled === false)
+  )));
+
+  now += 11_000;
+  equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  const remembered = await post(app, "/api/v1/vision/state", stateReport({
+    reportId: "memory-gesture",
+    captureEpoch: 8,
+    reportSeq: 1,
+    gestureEvent: gestureEvent("ok_sign", "memory-ok"),
+  }), stateHeaders);
+  equal(remembered.statusCode, 200, remembered.body);
+  equal(remembered.json().snapshot.lastGesture.kind, "ok_sign");
+  const rerecorded = await post(app, "/api/v1/vision/signs/record", {
+    name: "需要帮助", phrase: "我需要帮助", action: "show_desk_banner",
+  });
+  equal(rerecorded.statusCode, 200, rerecorded.body);
+  equal(rerecorded.json().snapshot.signRecording.active, true);
+  const persisted = signCount();
+
+  await app.close();
+  ({ app } = await startApp(fixture, { now: () => now }));
+  const restored = await json(app, "/api/v1/vision");
+  equal(restored.customSigns.length, persisted);
+  equal(restored.customSigns.some(({ id, enabled }) => id === renamedId && enabled === false), true);
+  equal(restored.lastGesture, null);
+  equal(restored.signRecording, null);
+  equal((await json(app, "/api/v1/vision/signs")).signs.length, persisted);
+  const raw = reader.prepare("SELECT template_vector AS vector, name, phrase FROM vision_custom_signs").all();
+  for (const row of raw) {
+    for (const pattern of secretMarks) ok(!pattern.test(JSON.stringify(row)), JSON.stringify(row));
+  }
+});
+
+test("custom sign writes require a local admin or bridge token", async (t) => {
+  const fixture = setup(t);
+  const { app, bridge } = await startApp(fixture);
+  const body = signBody();
+  deepEqual((await json(app, "/api/v1/vision/signs")).signs, []);
+
+  const noAuth = await post(app, "/api/v1/vision/signs", body, { origin: "http://localhost" });
+  equal(noAuth.statusCode, 401);
+  equal(noAuth.json().reason, "session_required");
+  const foreign = await post(app, "/api/v1/vision/signs", body, {
+    origin: "http://evil.example", authorization: `Bearer ${adminToken}`,
+  });
+  equal(foreign.statusCode, 403);
+  equal(foreign.json().reason, "origin_rejected");
+  const originlessAdmin = await post(app, "/api/v1/vision/signs", body, { authorization: `Bearer ${adminToken}` });
+  equal(originlessAdmin.statusCode, 401);
+  equal(originlessAdmin.json().reason, "session_required");
+  const originlessRecord = await post(app, "/api/v1/vision/signs/record", {
+    name: body.name, phrase: body.phrase, action: body.action,
+  }, { authorization: `Bearer ${adminToken}` });
+  equal(originlessRecord.statusCode, 401);
+  equal(originlessRecord.json().reason, "session_required");
+  const originlessPatch = await app.inject({
+    method: "PATCH",
+    url: "/api/v1/vision/signs/missing-sign",
+    headers: { authorization: `Bearer ${adminToken}` },
+    payload: { enabled: false },
+  });
+  equal(originlessPatch.statusCode, 401);
+  const originlessDelete = await app.inject({
+    method: "DELETE",
+    url: "/api/v1/vision/signs/missing-sign",
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  equal(originlessDelete.statusCode, 401);
+
+  const admin = await post(app, "/api/v1/vision/signs", body);
+  equal(admin.statusCode, 200, admin.body);
+  const createdId = admin.json().sign.id;
+  const bridged = await post(app, "/api/v1/vision/signs", signBody({ name: "第二手势" }), {
+    authorization: `Bearer ${bridge}`,
+  });
+  equal(bridged.statusCode, 200, bridged.body);
+  const bridgedPatch = await app.inject({
+    method: "PATCH",
+    url: `/api/v1/vision/signs/${createdId}`,
+    headers: { authorization: `Bearer ${bridge}` },
+    payload: { enabled: false },
+  });
+  equal(bridgedPatch.statusCode, 200, bridgedPatch.body);
+  equal((await json(app, "/api/v1/vision/signs")).signs.length, 2);
+});
+
+test("offline Chinese commands toggle gesture control without calling the model", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-06T04:00:00.000Z");
+  const requests = [];
+  const app = await fixture.start({
+    adminToken,
+    now: () => now,
+    voiceLlmCredentialProvider: {
+      async read() {
+        return { apiKey: "sk-synthetic-vision", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
+      },
+    },
+    voiceFetch: async (_url, init) => {
+      requests.push(JSON.parse(init.body));
+      return Response.json({ choices: [{ message: { content: "不应调用模型" } }] });
+    },
+  });
+  const speak = async (text) => {
+    now += 11_000;
+    const reply = await post(app, "/api/v1/voice/turn", { text, source: "console" }, { authorization: `Bearer ${adminToken}` });
+    equal(reply.statusCode, 200, reply.body);
+    return reply.json();
+  };
+
+  const opened = await speak("打开手势控制");
+  equal(opened.turn.mode, "local_fallback");
+  equal(opened.turn.toolCalls[0].name, "set_vision_mode");
+  equal(opened.turn.toolCalls[0].summary, "已打开手势控制");
+  match(opened.replyText, /已打开手势控制/);
+  equal(opened.visionCommand.action, "update_settings");
+  equal(opened.visionCommand.settings.gesturesEnabled, true);
+  equal(requests.length, 0);
+
+  const enabled = await speak("开启手势控制");
+  equal(enabled.visionCommand.settings.gesturesEnabled, true);
+  match(enabled.replyText, /已打开手势控制/);
+
+  const closed = await speak("关闭手势控制");
+  equal(closed.turn.mode, "local_fallback");
+  equal(closed.visionCommand.action, "update_settings");
+  equal(closed.visionCommand.settings.gesturesEnabled, false);
+  equal(closed.turn.toolCalls[0].summary, "已关闭手势控制");
+  match(closed.replyText, /已关闭手势控制/);
+
+  const disabled = await speak("关掉手势控制");
+  equal(disabled.visionCommand.settings.gesturesEnabled, false);
+  match(disabled.replyText, /已关闭手势控制/);
+  equal(requests.length, 0);
+
+  const computer = await speak("打开电脑模式");
+  equal(computer.turn.mode, "local_fallback");
+  equal(computer.visionCommand.action, "set_mode");
+  equal(computer.visionCommand.mode, "computer");
+  equal((await json(app, "/api/v1/vision")).settings.gesturesEnabled, false);
+  equal((await json(app, "/api/v1/vision")).mode, "computer");
+  equal(requests.length, 0);
+});
