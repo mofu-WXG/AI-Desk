@@ -181,7 +181,8 @@ export function describeDeskStudyCard(
     study.phase !== "rest_ready" &&
     study.phase !== "resting" &&
     study.phase !== "rest_paused" &&
-    study.phase !== "complete"
+    study.phase !== "complete" &&
+    !(study.phase === "unknown" && study.remainingSeconds !== null)
   ) {
     return null;
   }
@@ -263,6 +264,7 @@ export function describeDeskStudyCard(
         authoritativeRemainingSec: authSec,
       };
     case "rest_paused":
+    case "unknown":
       return {
         state: "paused",
         tone: "warn",
@@ -287,12 +289,27 @@ export function visibleVisionAlert(
   vision: VisionSnapshot | undefined,
   nowMs: number,
 ): VisionAlertBanner | null {
-  const alert = vision?.activeAlert;
-  if (!vision || !alert || alert.kind === "calibration") return null;
-  if (alert.kind === "posture" && vision.postureState === "good") return null;
-  const expiresMs = Date.parse(alert.expiresAt);
-  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return null;
-  return alert;
+  if (!vision) return null;
+  const alert = vision.activeAlert;
+  if (alert && Date.parse(alert.expiresAt) > nowMs && alert.kind !== "calibration"
+    && (alert.kind !== "posture" || vision.postureState !== "good")
+    && (alert.kind !== "away" || isAwayFromSeat(vision))
+    && (alert.kind !== "study_break" || (vision.mode === "homework" && vision.study?.phase !== "unknown"))) {
+    return alert;
+  }
+  const updatedAt = vision.lastUpdatedAt;
+  const updatedMs = updatedAt ? Date.parse(updatedAt) : Number.NaN;
+  if (vision.runtimeState !== "active" || vision.presence !== "present" || !vision.activeIssue
+    || vision.liveMetrics?.stage !== "visual" || !updatedAt || !Number.isFinite(updatedMs) || nowMs - updatedMs > 3_000) return null;
+  return {
+    id: `posture-${vision.activeIssue}`,
+    kind: "posture",
+    issue: vision.activeIssue,
+    severity: "visual",
+    message: "",
+    triggeredAt: updatedAt,
+    expiresAt: new Date(updatedMs + 3_000).toISOString(),
+  };
 }
 
 export function visibleVisionGesture(
@@ -328,18 +345,22 @@ export function describeVisionAlertBanner(alert: VisionAlertBanner): DeskVisionA
       figure: "break",
     };
   }
-  if (alert.issue === "head_low" || alert.issue === "head_tilt" || alert.issue === "too_close") {
+  if (alert.issue === "too_close") {
+    return { title: "离得有点近", hint: alert.message.trim() || "往后坐一点", figure: "head" };
+  }
+  if (alert.issue === "head_tilt") {
+    return { title: "头偏向一侧", hint: alert.message.trim() || "把头轻轻摆正", figure: "head" };
+  }
+  if (alert.issue === "head_low") {
     return {
       title: "抬抬头",
-      hint:
-        alert.message.trim() ||
-        (alert.issue === "too_close" ? "离远一点，眼睛离开屏幕和书本" : "下巴轻轻抬起，眼睛离开桌面"),
+      hint: alert.message.trim() || "下巴轻轻抬起，眼睛离开桌面",
       figure: "head",
     };
   }
   return {
-    title: "挺直腰板",
-    hint: alert.message.trim() || "肩膀放松，把腰背轻轻挺直",
+    title: alert.issue === "slouch" ? "前倾有点久" : "放松一下肩膀",
+    hint: alert.message.trim() || "可以靠回椅背歇一下",
     figure: "sit",
   };
 }
@@ -369,7 +390,7 @@ export function resolveDeskVisionOverlay(
 
   const gesture = visibleVisionGesture(vision, nowMs);
   const rawStudyCard = describeDeskStudyCard(vision, connected);
-  const rawAlert = visibleVisionAlert(vision, nowMs);
+  const rawAlert = connected ? visibleVisionAlert(vision, nowMs) : null;
   // After a break completes, a subsequent away alert takes over once break protection expires.
   const awayAfterComplete = rawStudyCard?.state === "complete" && rawAlert?.kind === "away";
   const studyCard = awayAfterComplete ? null : rawStudyCard;

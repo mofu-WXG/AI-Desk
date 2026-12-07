@@ -538,6 +538,26 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private var pendingVisionPrompt: (text: String, expiresAt: Date)?
+    private var visionReminderCompletion: ((Bool) -> Void)?
+
+    func trySpeakVisionReminder(_ text: String, completion: @escaping (Bool) -> Void) -> Bool {
+        guard !isShutDown, !gestureAnnouncementsMuted, speakingReminderID == nil, !hasRingingReminder,
+              pendingWakeAckTask == nil, pendingReminderShortAckTask == nil,
+              pendingVisionPrompt.map({ $0.expiresAt <= Date() }) ?? true,
+              state == .idle || state == .muted || state == .unavailable else { return false }
+        let cleaned = VoiceTextCleaner.clean(text, maxLength: 160)
+        guard !cleaned.isEmpty else { return false }
+        shouldOpenFollowUpAfterSpeech = false
+        beginSpeaking(cleaned, voice: .local)
+        visionReminderCompletion = completion
+        return true
+    }
+
+    private func finishVisionReminder(played: Bool) {
+        let completion = visionReminderCompletion
+        visionReminderCompletion = nil
+        completion?(played)
+    }
 
     func speakVisionPrompt(_ text: String) {
         guard !gestureAnnouncementsMuted else { return }
@@ -1047,6 +1067,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         reminderID: String? = nil
     ) {
         guard !isShutDown else { return }
+        finishVisionReminder(played: false)
         stopWakeFeedback()
         // Replace general recognition with a local session restricted to playback controls.
         stopAudioCapture()
@@ -1114,6 +1135,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func interruptSpeechWithoutResume() {
+        finishVisionReminder(played: false)
         stopWakeFeedback()
         cancelSpeechPauseTimeout()
         cancelSpeechFetch()
@@ -1302,7 +1324,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         let utteranceID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.handleSynthesizerEnded(utteranceID: utteranceID)
+            self?.handleSynthesizerEnded(utteranceID: utteranceID, played: true)
         }
     }
 
@@ -1320,17 +1342,18 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         let utteranceID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.handleSynthesizerEnded(utteranceID: utteranceID)
+            self?.handleSynthesizerEnded(utteranceID: utteranceID, played: false)
         }
     }
 
-    private func handleSynthesizerEnded(utteranceID: ObjectIdentifier) {
+    private func handleSynthesizerEnded(utteranceID: ObjectIdentifier, played: Bool) {
         if wakeFeedbackUtteranceID == utteranceID {
             wakeFeedbackUtteranceID = nil
             return
         }
         guard activeUtteranceID == utteranceID else { return }
         activeUtteranceID = nil
+        finishVisionReminder(played: played)
         handlePlaybackEnded()
     }
 

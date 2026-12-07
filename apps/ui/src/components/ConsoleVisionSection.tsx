@@ -785,8 +785,6 @@ export function ConsoleVisionSection({
 
       {study && (
         <div
-          role="status"
-          aria-live="polite"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#d6e0d4] bg-[#f4f8f2] px-3.5 py-2.5 text-xs text-[#24392c]"
         >
           <div className="flex flex-wrap items-center gap-2">
@@ -882,7 +880,9 @@ export function ConsoleVisionSection({
                 前倾方向：{savedDirection ? visionForwardDirectionLabel(savedDirection) : "未设置（请在下方按旋转后画面选择左或右）"}
               </p>
               {live && (
-                <p className="text-sm font-medium text-[#28482f]">请端正坐好 · 3 秒校准中</p>
+                <p className="text-sm font-medium text-[#28482f]">
+                  {mode === "homework" ? "按平时写字的姿势坐好" : "按平时看屏幕的姿势坐好"} · 3 秒校准中
+                </p>
               )}
               <button
                 type="button"

@@ -50,6 +50,7 @@ import {
   describeDeskVisionPill,
   describeVisionAlertBanner,
   resolveDeskVisionOverlay,
+  visibleVisionAlert,
 } from "../dist-test/src/lib/vision-desk.js";
 import { voiceToolLabel } from "../dist-test/src/lib/voice.js";
 
@@ -115,6 +116,15 @@ function makeVision(overrides = {}) {
     ...overrides,
   };
 }
+
+test("a fresh posture warning can replace an expired banner while voice is busy", () => {
+  const vision = makeVision({
+    activeAlert: makeAlert({ expiresAt: T1 }),
+    liveMetrics: { stage: "visual" },
+  });
+  assert.equal(visibleVisionAlert(vision, Date.parse(T1))?.id, "posture-slouch");
+  assert.equal(visibleVisionAlert(vision, Date.parse(T2)), null);
+});
 
 function makeSnapshot(overrides = {}) {
   return {
@@ -1141,6 +1151,11 @@ test("Desk study display uses authoritative remainingSeconds without fake client
   const occludedRest = describeDeskStudyCard({ ...resting, runtimeState: "occluded" }, true);
   assert.equal(occludedRest?.state, "paused");
   assert.match(occludedRest?.hint ?? "", /遮挡/);
+  const staleNative = describeDeskStudyCard({
+    ...resting, runtimeState: "error", study: { ...resting.study, phase: "unknown" },
+  }, true);
+  assert.equal(staleNative?.state, "paused");
+  assert.equal(staleNative?.authoritativeRemainingSec, 16);
 
   // rest_paused & complete
   const paused = makeVision({

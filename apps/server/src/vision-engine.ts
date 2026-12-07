@@ -82,6 +82,8 @@ interface ParsedState {
   presence: VisionPresenceState;
   seatState?: VisionSeatState;
   study?: VisionStudyProgress | null;
+  seatedSeconds?: number;
+  awaySeconds?: number;
   nativeTiming: boolean;
   postureState: VisionPostureState;
   activeIssue?: PostureIssueKind | null;
@@ -370,6 +372,10 @@ function parseState(body: unknown): ParsedState | undefined {
   }
   const study = !hasStudy ? undefined : parseStudy(row.study);
   if (hasStudy && study === undefined) return;
+  const seatedSeconds = row.seatedSeconds;
+  const awaySeconds = row.awaySeconds;
+  if ((seatedSeconds !== undefined && !intIn(seatedSeconds, 0, maxTickSeconds))
+    || (awaySeconds !== undefined && !intIn(awaySeconds, 0, maxTickSeconds))) return;
   const activeIssue = row.activeIssue === undefined || row.activeIssue === null
     ? row.activeIssue as null | undefined
     : enumValue(row.activeIssue, issues);
@@ -434,6 +440,8 @@ function parseState(body: unknown): ParsedState | undefined {
     nativeTiming: hasSeatState || hasStudy,
     ...(seatState !== undefined ? { seatState } : {}),
     ...(study !== undefined ? { study } : {}),
+    ...(seatedSeconds !== undefined ? { seatedSeconds } : {}),
+    ...(awaySeconds !== undefined ? { awaySeconds } : {}),
     ...(reportId ? { reportId } : {}),
     ...(reportSeq !== undefined ? { reportSeq } : {}),
     ...(captureEpoch !== undefined ? { captureEpoch } : {}),
@@ -494,6 +502,7 @@ export class VisionEngine {
   #presence: VisionPresenceState = "unknown";
   #seatState: VisionSeatState | undefined;
   #study: VisionStudyProgress | null | undefined;
+  #studyBreakRecorded = false;
   #nativeTiming = false;
   #seatedMs = 0;
   #awayMs = 0;
@@ -671,6 +680,7 @@ export class VisionEngine {
     this.#breakCounted = false;
     this.#seatState = undefined;
     this.#study = undefined;
+    this.#studyBreakRecorded = false;
     this.#nativeTiming = false;
     this.#sedentaryVisualStartedAtMs = 0;
     this.#sedentaryCycleId = undefined;
@@ -729,6 +739,7 @@ export class VisionEngine {
       this.#breakCounted = false;
       this.#seatState = undefined;
       this.#study = undefined;
+      this.#studyBreakRecorded = false;
       this.#nativeTiming = false;
       this.#sedentaryVisualStartedAtMs = 0;
       this.#sedentaryCycleId = undefined;
@@ -1049,14 +1060,10 @@ export class VisionEngine {
     const parsed = parseState(body);
     if (!parsed) return this.#fail("invalid_vision_state");
     if (parsed.mode !== this.#mode) return this.#fail("mode_mismatch");
-    // Mark the timing source before advancing so the very first native-driven report cannot
-    // race one last server-scheduled sedentary tick.
-    if (parsed.nativeTiming && (this.#mode === "computer" || this.#mode === "homework")) {
-      this.#nativeTiming = true;
-    }
     const nowMs = Math.trunc(this.#now());
     const hadActiveRecording = Boolean(this.#signRecording?.active);
-    const advanced = this.#advance(nowMs);
+    // Do not persist a timing source until the report has passed the receipt and cursor checks.
+    const advanced = this.#advance(nowMs, parsed.nativeTiming);
     const recordingTimedOutNow = hadActiveRecording && !this.#signRecording && this.#reason === "sign_recording_timeout";
     const stale = this.#isStaleReport(parsed);
     const latePause = this.#isLatePauseReport(parsed);
@@ -1113,17 +1120,17 @@ export class VisionEngine {
       : this.#ok();
   }
 
-  #advance(nowMs: number): boolean {
+  #advance(nowMs: number, incomingNativeTiming = false): boolean {
     const before = this.#serial();
     const rotated = this.#rotateDate(nowMs);
     const elapsedMs = Math.max(0, Math.min(maxTickSeconds * 1000, nowMs - this.#lastAdvancedAt));
     const creditMs = this.#freshCreditMs(nowMs, elapsedMs);
     if (nowMs >= this.#lastAdvancedAt) this.#lastAdvancedAt = nowMs;
-    if (creditMs > 0) this.#applyElapsedMs(creditMs);
+    if (creditMs > 0 && !this.#nativeTiming && !incomingNativeTiming) this.#applyElapsedMs(creditMs);
     this.#expireAlert(nowMs);
     this.#maybeResume(nowMs);
     this.#maybeMarkStale(nowMs);
-    this.#maybeSedentary(nowMs);
+    if (!incomingNativeTiming) this.#maybeSedentary(nowMs);
     this.#advanceCalibration(nowMs);
     this.#advanceSignRecording(nowMs);
     this.#advancePreview(nowMs);
@@ -1202,6 +1209,7 @@ export class VisionEngine {
   #markTimingUnknown(): void {
     if (this.#nativeTiming || this.#seatState !== undefined) this.#seatState = "unknown";
     if (this.#study) this.#study = { ...this.#study, phase: "unknown" };
+    if (this.#alert?.kind === "away" || this.#alert?.kind === "study_break") this.#alert = null;
   }
 
   #advanceCalibration(nowMs: number): void {
@@ -1318,7 +1326,7 @@ export class VisionEngine {
     const triggeredAt = alert.triggeredAt ?? new Date(Math.trunc(this.#now())).toISOString();
     const current = this.#alert;
     const same = current?.kind === alert.kind && current.triggeredAt === triggeredAt;
-    const cooldown = (this.#activeConfig()?.cooldownSec ?? 180) * 1000;
+    const lifetimeMs = this.#nativeTiming ? 15_000 : (this.#activeConfig()?.cooldownSec ?? 180) * 1000;
     this.#alert = {
       id: same && current ? current.id : randomUUID(),
       kind: "posture",
@@ -1326,7 +1334,7 @@ export class VisionEngine {
       message: alert.message,
       ...(alert.issue ? { issue: alert.issue } : {}),
       triggeredAt,
-      expiresAt: new Date(Date.parse(triggeredAt) + cooldown).toISOString(),
+      expiresAt: new Date(Date.parse(triggeredAt) + lifetimeMs).toISOString(),
     };
     return !same;
   }
@@ -1335,14 +1343,13 @@ export class VisionEngine {
     const triggeredAt = alert.triggeredAt ?? new Date(Math.trunc(this.#now())).toISOString();
     const current = this.#alert;
     const same = current?.kind === alert.kind && current.triggeredAt === triggeredAt;
-    const cooldown = (this.#activeConfig()?.cooldownSec ?? 180) * 1000;
     this.#alert = {
       id: same && current ? current.id : randomUUID(),
       kind: alert.kind,
       severity: alert.severity,
       message: alert.message,
       triggeredAt,
-      expiresAt: new Date(Date.parse(triggeredAt) + cooldown).toISOString(),
+      expiresAt: new Date(Date.parse(triggeredAt) + 15_000).toISOString(),
     };
   }
 
@@ -1427,6 +1434,15 @@ export class VisionEngine {
     const postureAt = posture?.triggeredAt ?? updatedAt;
     const countPosture = Boolean(activeMode && posture)
       && !(this.#alert?.kind === "posture" && this.#alert.triggeredAt === postureAt);
+    const nativeSedentary = parsed.nativeTiming && parsed.runtimeState === "active"
+      && parsed.alertEvent?.kind === "sedentary" && this.#mode === "computer";
+    const countSedentary = nativeSedentary && !(this.#alert?.kind === "sedentary"
+      && this.#alert.triggeredAt === (parsed.alertEvent?.triggeredAt ?? updatedAt));
+    const countStudyBreak = parsed.nativeTiming && parsed.runtimeState === "active"
+      && this.#mode === "homework" && parsed.study?.phase === "complete" && !this.#studyBreakRecorded;
+    const countComputerBreak = parsed.nativeTiming && parsed.runtimeState === "active"
+      && this.#mode === "computer" && parsed.presence === "away" && parsed.seatedSeconds === 0
+      && this.#seatedMs > 0 && (parsed.awaySeconds ?? 0) >= (this.#activeConfig()?.awayResetMinutes ?? 2) * 60;
     const gestureFresh = (event: SanitizedVisionGestureEvent): boolean => {
       const trigMs = Date.parse(event.triggeredAt);
       return Number.isFinite(trigMs)
@@ -1466,10 +1482,13 @@ export class VisionEngine {
     const delta: NonNullable<VisionObservationCommit["stats"]>["delta"] = {
       ...(countPresence ? { presentSeconds: parsed.deltaPresentSec, goodPostureSeconds: parsed.deltaGoodPostureSec } : {}),
       ...(countPosture ? { postureAlertCount: 1 } : {}),
+      ...(countSedentary ? { sedentaryAlertCount: 1 } : {}),
+      ...(countStudyBreak || countComputerBreak ? { breakCount: 1 } : {}),
     };
     const audits = [
       ...(completion ? [`已保存${modeLabels[completion.mode]}模式坐姿校准`] : []),
       ...(countPosture ? ["坐姿提醒"] : []),
+      ...(countSedentary ? ["久坐提醒"] : []),
     ];
     const recordStats = Boolean(activeMode) && (Object.keys(delta).length > 0 || Boolean(gestureEvent));
     return {
@@ -1538,6 +1557,7 @@ export class VisionEngine {
     // duplicate sedentary cycle. Losing sight of the shell freezes the numbers and marks the
     // judgement fields unknown rather than inferring a state.
     if (parsed.nativeTiming && (this.#mode === "computer" || this.#mode === "homework")) {
+      if (!this.#nativeTiming && this.#alert?.kind === "sedentary") this.#alert = null;
       this.#nativeTiming = true;
     }
     if (hardStop) {
@@ -1552,7 +1572,13 @@ export class VisionEngine {
     } else {
       if (parsed.seatState !== undefined) this.#seatState = parsed.seatState;
       if (parsed.study !== undefined) this.#study = parsed.study ? copyStudy(parsed.study) : null;
+      if (parsed.nativeTiming) {
+        if (parsed.seatedSeconds !== undefined) this.#seatedMs = parsed.seatedSeconds * 1000;
+        if (parsed.awaySeconds !== undefined) this.#awayMs = parsed.awaySeconds * 1000;
+      }
     }
+    if (this.#alert?.kind === "away" && this.#presence !== "away") this.#alert = null;
+    if (this.#alert?.kind === "study_break" && this.#study?.phase === "complete") this.#alert = null;
     if (
       parsed.calibration
       && this.#calibration?.active
@@ -1631,10 +1657,15 @@ export class VisionEngine {
       this.#sessionPresentSec += commit.stats?.delta.presentSeconds ?? 0;
       this.#sessionGoodSec += commit.stats?.delta.goodPostureSeconds ?? 0;
       if ((commit.stats?.delta.postureAlertCount ?? 0) > 0) this.#sessionPostureAlerts += 1;
+      this.#sessionBreaks += commit.stats?.delta.breakCount ?? 0;
+      if ((commit.stats?.delta.breakCount ?? 0) > 0) this.#studyBreakRecorded = true;
+      else if (parsed.runtimeState === "active" && parsed.study?.phase === "working") this.#studyBreakRecorded = false;
     }
     if (parsed.alertEvent && !occluded) {
       if (parsed.alertEvent.kind === "posture") this.#applyPostureAlert(parsed.alertEvent);
-      else if (parsed.alertEvent.kind === "away" || parsed.alertEvent.kind === "study_break") {
+      else if ((parsed.alertEvent.kind === "away" && this.#presence === "away")
+        || (parsed.alertEvent.kind === "study_break" && this.#study?.phase !== "complete")
+        || (parsed.alertEvent.kind === "sedentary" && parsed.nativeTiming && this.#mode === "computer")) {
         this.#applyTimingAlert(parsed.alertEvent);
       }
     }

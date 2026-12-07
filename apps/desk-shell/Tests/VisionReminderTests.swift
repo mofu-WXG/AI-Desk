@@ -1,0 +1,260 @@
+import Foundation
+
+@MainActor
+func runVisionReminderTests() {
+    let start = checks
+    var clock = VisionStudyClock()
+    for second in 0...1_199 { clock.observe(.working, seated: true, at: Double(second)) }
+    expect(clock.reminder(at: 1_199) == nil, "no early rest reminder")
+    clock.observe(.working, seated: true, at: 1_200)
+    expect(clock.reminder(at: 1_200) != nil, "first reminder is due after twenty confirmed minutes")
+    for second in 1_201...1_230 { clock.observe(.working, seated: true, at: Double(second)) }
+    expect(clock.step == .first && clock.reminder(at: 1_230) != nil, "blocked speech does not advance the response window")
+    clock.didFinishSpeech(at: 1_230.5)
+    for second in 1_231...1_290 { clock.observe(.working, seated: true, at: Double(second)) }
+    expect(clock.step == .response, "first response window starts after the actual speech end")
+    clock.observe(.working, seated: true, at: 1_290.5)
+    expect(clock.step == .second, "the ten-minute wait starts after the response minute")
+    for second in 1_291...1_590 { clock.observe(.working, seated: true, at: Double(second)) }
+    clock.observableGap()
+    clock.observe(.working, seated: true, at: 2_190)
+    expect(clock.reminder(at: 2_190) == nil, "ten minutes of unobserved time do not complete the wait")
+    for second in 2_191...2_491 { clock.observe(.working, seated: true, at: Double(second)) }
+    expect(clock.reminder(at: 2_491) != nil, "second reminder needs another ten minutes of observed desk work")
+    clock.didFinishSpeech(at: 2_491)
+    for second in 2_492...2_790 { clock.observe(.working, seated: true, at: Double(second)) }
+    expect(clock.reminder(at: 2_790) == nil, "third reminder does not fire before five minutes")
+    clock.observe(.working, seated: true, at: 2_791)
+    expect(clock.reminder(at: 2_791) != nil, "third reminder fires at five minutes")
+    clock.didFinishSpeech(at: 2_791)
+    expect(clock.snapshot(at: 2_792).remainingSeconds == 60 && clock.reminder(at: 2_850) == nil,
+           "third speech opens a fresh one-minute rest, which doesn't count still writing")
+    for second in 2_792...2_851 { clock.observe(.working, seated: true, at: Double(second)) }
+    expect(clock.reminder(at: 2_851) != nil, "ongoing desk work can be reminded after sixty seconds")
+    for second in 2_852...2_877 { clock.observe(.resting, seated: true, at: Double(second)) }
+    expect(clock.snapshot(at: 2_877).remainingSeconds == 35 && clock.reminder(at: 2_877) == nil,
+           "the countdown starts with an observed break and protects the break from repeated speech")
+    clock.observe(.unknown, seated: true, at: 2_878)
+    expect(clock.snapshot(at: 2_878).remainingSeconds == 35 && clock.snapshot(at: 2_878).phase == .restPaused,
+           "an uncertain frame pauses the countdown without consuming a rest second")
+    for second in 2_879...2_883 { clock.observe(.working, seated: true, at: Double(second)) }
+    expect(clock.snapshot(at: 2_883).remainingSeconds == 60, "four seconds of confirmed desk work restart the one-minute rest")
+    for second in 2_884...2_944 { clock.observe(.resting, seated: false, at: Double(second)) }
+    expect(clock.snapshot(at: 2_944).phase == .complete && clock.focused == 0,
+           "taking the whole break out of the camera seat resets the round")
+
+    var crossWindow = VisionStudyClock()
+    for second in 0...1_200 { crossWindow.observe(.working, seated: true, at: Double(second)) }
+    crossWindow.didFinishSpeech(at: 1_200)
+    for second in 1_201...1_249 { crossWindow.observe(.working, seated: true, at: Double(second)) }
+    for second in 1_250...1_270 { crossWindow.observe(.resting, seated: true, at: Double(second)) }
+    expect(crossWindow.snapshot(at: 1_270).phase == .complete && crossWindow.step == .first,
+           "a twenty-second break started before the first response window closes may finish afterwards")
+
+    var quickGlance = VisionStudyClock()
+    for second in 0...2 { quickGlance.observe(.resting, seated: true, at: Double(second)) }
+    expect(quickGlance.protectsAbsence, "a steady seated break can continue away from the desk")
+    for second in 3...8 { quickGlance.observe(.working, seated: true, at: Double(second)) }
+    expect(!quickGlance.protectsAbsence, "returning to work before finishing a break clears its leave-seat protection")
+
+    var rapidGlances = VisionStudyClock()
+    rapidGlances.startBreak()
+    for second in 0...10 { rapidGlances.observe(.resting, seated: true, at: Double(second)) }
+    for beat in 1...28 {
+        rapidGlances.observe(beat.isMultiple(of: 2) ? .resting : .working,
+                            seated: true, at: 10 + Double(beat) * 0.5)
+    }
+    expect(rapidGlances.snapshot(at: 24).remainingSeconds ?? 20 >= 19,
+           "alternating single frames still spend the shared six-second interruption budget")
+
+    var exactResumption = VisionStudyClock()
+    exactResumption.startBreak()
+    exactResumption.observe(.resting, seated: true, at: 0)
+    exactResumption.observe(.resting, seated: true, at: 1)
+    for second in 2...6 { exactResumption.observe(.working, seated: true, at: Double(second)) }
+    expect(exactResumption.snapshot(at: 6).phase == .working,
+           "explicitly requested rest ends after exactly four seconds of confirmed writing")
+
+    var interruptedCamera = VisionStudyClock()
+    interruptedCamera.startBreak()
+    for second in 0...10 { interruptedCamera.observe(.resting, seated: true, at: Double(second)) }
+    interruptedCamera.observableGap()
+    expect(interruptedCamera.snapshot(at: 11).phase == .restPaused
+           && interruptedCamera.snapshot(at: 11).remainingSeconds == 10,
+           "a camera gap keeps the paused rest visible and freezes its last second count")
+    interruptedCamera.observe(.resting, seated: true, at: 120)
+    expect(interruptedCamera.snapshot(at: 120).remainingSeconds == 20,
+           "rest after a real capture gap requires renewed evidence and receives no gap credit")
+
+    let origin = Date(timeIntervalSince1970: 1_700_000_000)
+    let seatAnchor = VisionSeatAnchor(centerX: 0.5, centerY: 0.5, shoulderWidth: 0.2)
+    let neutral = VisionPostureFrameSample(confidence: 1, shoulderAngleDeg: 0, headTiltDeg: 0,
+                                           headToShoulderRatio: 0.55, scaleMetric: 0.2, forwardLeanOffset: 0,
+                                           seat: seatAnchor)
+    let baseline = VisionCalibrationBaseline(mode: .homework, shoulderAngleDeg: 0, headTiltDeg: 0,
+                                             headToShoulderRatio: 0.55, scaleMetric: 0.2, forwardLeanOffset: 0,
+                                             calibratedAt: VisionTime.string(from: origin), deviceName: "Test Camera", seat: seatAnchor)
+    var reminder = VisionReminderCoordinator()
+    func observe(_ second: Int, posture: VisionPostureFrameSample?, level: VisionReminderLevel = .relaxed,
+                 person: Bool? = nil, regions: [VisionPersonRegion] = []) {
+        let at = Double(second)
+        reminder.observe(frame: VisionFrameObservation(at: origin.addingTimeInterval(at), lumaMean: 0.5,
+                         lumaStdDev: 0.2, personDetected: person ?? (posture != nil), posture: posture, regions: regions),
+                         mode: .homework, baseline: baseline, level: level, direction: .right, at: at)
+    }
+    func due(_ second: Int, _ level: VisionReminderLevel = .hell) -> VisionReminderIntent? {
+        reminder.next(mode: .homework, level: level, seatedSeconds: 0, sedentaryMinutes: 35, at: Double(second))
+    }
+    for second in 0...4 { observe(second, posture: neutral) }
+    var lowHead = neutral
+    lowHead.headToShoulderRatio = 0.20
+    observe(5, posture: lowHead, level: .hell)
+    expect(reminder.issues.isEmpty, "dropping the head while writing does not trigger a posture issue even in the strongest tier")
+    var backwards = neutral
+    backwards.forwardLeanOffset = -0.5
+    observe(6, posture: backwards, level: .hell)
+    expect(reminder.issues.isEmpty, "leaning away from the desk does not trigger the signed forward-lean threshold")
+    var standing = neutral
+    standing.seat?.centerY = 0.7
+    let standingInFrame = VisionFrameObservation(at: origin, lumaMean: 0.5, lumaStdDev: 0.2, personDetected: true,
+        posture: standing, regions: [VisionPersonRegion(minX: 0.3, maxX: 0.7, minY: 0.1, maxY: 0.9)])
+    expect(VisionSeatTracker.evidence(frame: standingInFrame, seat: seatAnchor) == .leftSeat,
+           "standing up from the calibrated seat counts as leaving even in a visible body rectangle")
+    var occupiedByAnotherDetectedBody = standingInFrame
+    occupiedByAnotherDetectedBody.otherPostures = [neutral]
+    expect(VisionSeatTracker.evidence(frame: occupiedByAnotherDetectedBody, seat: seatAnchor) == .seated,
+           "a standing passerby does not override the seated pose detected in the calibrated seat")
+    for second in 7...30 { observe(second, posture: nil) }
+    expect(due(30) == nil, "a suspected departure is not announced early")
+    for second in 31...32 { observe(second, posture: nil) }
+    let first = due(32)
+    expect(first?.kind == .away, "a normal unplanned departure gets a voice response after twenty-five seconds")
+    if let first {
+        let unplayed = reminder.reserve(first)
+        reminder.didFinish(unplayed, played: false, at: 32)
+        expect(due(32) == first, "an interrupted cue consumes no cooldown or absence count")
+        let played = reminder.reserve(first)
+        reminder.didFinish(played, played: true, at: 32)
+    }
+    for second in 33...121 { observe(second, posture: nil) }
+    expect(due(121) == nil, "the strongest tier still enforces the ninety-second away interval")
+    observe(122, posture: nil)
+    expect(due(122)?.kind == .away, "away repeat becomes available at the configured interval")
+    let oldAway = due(122).map { reminder.reserve($0) }
+    for second in 123...126 { observe(second, posture: neutral) }
+    for second in 127...152 { observe(second, posture: nil) }
+    if let oldAway { reminder.didFinish(oldAway, played: true, at: 152) }
+    for second in 153...182 { observe(second, posture: nil) }
+    expect(due(182)?.kind == .away, "old speech completion cannot consume the first cue of a later absence")
+    reminder.freeze()
+    expect(due(183) == nil && reminder.seat.state == .unknown, "disconnect cannot produce an away voice")
+    for second in 184...187 { observe(second, posture: neutral) }
+    expect(due(187) == nil && reminder.seat.state == .present, "stable return clears the old absence")
+
+    var closer = neutral
+    closer.seat?.shoulderWidth = 0.27
+    for second in 188...205 { observe(second, posture: closer) }
+    var missingFace = closer
+    missingFace.hasReliableHead = false
+    observe(206, posture: missingFace)
+    expect(reminder.durations[.tooClose] == 17 && reminder.issues.isEmpty,
+           "missing a face anchor pauses only the corresponding detected issue")
+    for second in 207...210 { observe(second, posture: closer) }
+    expect(due(210, .relaxed)?.kind == .posture(.tooClose), "resumed evidence continues the saved posture duration")
+
+    var upright = neutral
+    upright.headToShoulderRatio += 0.22
+    for second in 211...219 { observe(second, posture: upright) }
+    let beforeGap = reminder.study.snapshot(at: 219).remainingSeconds
+    reminder.observeUnknown(at: 219.5)
+    expect(reminder.study.snapshot(at: 219.5).phase == .restPaused,
+           "one obscured frame pauses rather than removing a running break")
+    observe(220, posture: upright)
+    expect(reminder.seat.state == .present && reminder.study.snapshot(at: 220).remainingSeconds == beforeGap,
+           "one obscured frame neither requires seat reacquisition nor erases already observed rest")
+
+    for second in 221...240 { observe(second, posture: closer) }
+    reminder.observeUnknown(at: 240.5)
+    expect(reminder.seat.state == .present && reminder.durations[.tooClose] == 19,
+           "a single uncertain frame retains confirmed seating and pauses accumulated posture")
+    observe(245, posture: closer)
+    expect(reminder.seat.state == .unknown && reminder.durations.isEmpty,
+           "a short uncertain frame cannot hide a subsequent capture gap")
+    for second in 246...267 { observe(second, posture: closer) }
+    for second in 268...271 { observe(second, posture: nil, person: true, regions: standingInFrame.regions) }
+    expect(reminder.seat.state == .unknown && reminder.durations.isEmpty,
+           "continuous missing pose data expires seat confirmation and its associated posture evidence")
+
+    reminder = VisionReminderCoordinator()
+    for second in 0...2_163 {
+        observe(second, posture: neutral)
+        if [1_203, 1_863, 2_163].contains(second), let intent = due(second) {
+            let token = reminder.reserve(intent)
+            reminder.didFinish(token, played: true, at: Double(second))
+        }
+    }
+    for second in 2_164...2_189 { observe(second, posture: nil) }
+    expect(reminder.seat.state == .outOfFrame && reminder.study.snapshot(at: 2_189).remainingSeconds == 35,
+           "confirmed departure can contribute to a minute-long rest")
+    reminder.observeUnknown(at: 2_192.5)
+    observe(2_194, posture: nil)
+    expect(reminder.study.snapshot(at: 2_194).remainingSeconds == 35,
+           "a slow away sample followed by brief uncertainty pauses rest without a false capture gap")
+
+    var outdatedStudy = VisionReminderCoordinator()
+    let oldRound = outdatedStudy.reserve(VisionReminderIntent(kind: .study(.first), message: "旧提醒"))
+    for second in 0...26 {
+        let at = Double(second)
+        let frame = VisionFrameObservation(at: origin.addingTimeInterval(at), lumaMean: 0.5, lumaStdDev: 0.2,
+                                           personDetected: second > 21, posture: second > 21 ? neutral : nil)
+        outdatedStudy.observe(frame: frame, mode: .homework, baseline: baseline, level: .relaxed, direction: .right, at: at)
+    }
+    outdatedStudy.didFinish(oldRound, played: true, at: 27)
+    expect(outdatedStudy.study.round == 1 && outdatedStudy.study.step == .first,
+           "a completed rest prevents prior speech from advancing the new study round")
+
+    var engine = VisionEngine(settings: .current)
+    engine.notePermission(.granted)
+    _ = engine.setMode(.homework, at: origin)
+    engine.replaceCalibrations(VisionCalibrationStore(homework: baseline))
+    for second in 0...4 {
+        _ = engine.ingest(VisionFrameObservation(at: origin.addingTimeInterval(Double(second)), lumaMean: 0.5,
+                          lumaStdDev: 0.2, personDetected: true, posture: neutral), monotonicAt: Double(second))
+    }
+    let report = engine.peekReport()
+    let encoded = try? JSONEncoder().encode(report)
+    let json = encoded.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    expect(json?["seatState"] as? String == "present" && json?["study"] is [String: Any],
+           "the native state report advertises its timing authority and current study state")
+    _ = engine.startStudyBreak()
+    expect(engine.peekReport().study?.phase == .restReady, "the console or offline voice can request a supervised rest")
+    for second in 5...15 {
+        _ = engine.ingest(VisionFrameObservation(at: origin.addingTimeInterval(Double(second)), lumaMean: 0.5,
+                          lumaStdDev: 0.2, personDetected: true, posture: upright), monotonicAt: Double(second))
+    }
+    let pause = engine.ingest(VisionFrameAnalysis.failed(at: origin.addingTimeInterval(15.5)), monotonicAt: 15.5)
+    let uncertain = engine.peekReport()
+    expect(pause.changed && uncertain.presence == .present && uncertain.seatState == .present
+           && uncertain.study?.phase == .restPaused && uncertain.study?.remainingSeconds == 10,
+           "an isolated analysis failure publishes a paused countdown and a consistent confirmed seat")
+    let wake = origin.addingTimeInterval(1_215.5)
+    engine.forgetClockGap(at: wake)
+    _ = engine.ingest(VisionFrameObservation(at: wake.addingTimeInterval(0.5), lumaMean: 0.5,
+                      lumaStdDev: 0.2, personDetected: true, posture: upright), monotonicAt: 16)
+    let afterWake = engine.peekReport()
+    expect(afterWake.presence == .unknown && afterWake.seatState == .unknown
+           && afterWake.study?.phase == .restPaused && afterWake.study?.remainingSeconds == 10,
+           "sleep invalidates seat and pauses rest even if uptime advanced by less than a second")
+    for second in 17...19 {
+        _ = engine.ingest(VisionFrameObservation(at: wake.addingTimeInterval(Double(second) - 15.5), lumaMean: 0.5,
+                          lumaStdDev: 0.2, personDetected: true, posture: upright), monotonicAt: Double(second))
+    }
+    let reacquired = engine.peekReport()
+    expect(reacquired.presence == .present && reacquired.study?.remainingSeconds == 20,
+           "post-wake seat reacquisition starts a fresh observed rest")
+    var rotated = engine.settings
+    rotated.cameraRotate180 = true
+    engine.replaceSettings(rotated)
+    expect(engine.calibrations.homework == nil, "flipping the camera discards the old seat calibration")
+    print("VisionReminders: \(checks - start) checks passed (total \(checks))")
+}

@@ -845,6 +845,8 @@ export interface VisionStateReportRequest {
   presence: VisionPresenceState;
   seatState?: VisionSeatState;
   study?: VisionStudyProgress | null;
+  seatedSeconds?: number;
+  awaySeconds?: number;
   postureState: VisionPostureState;
   activeIssue?: PostureIssueKind | null;
   liveMetrics?: VisionLiveMetrics | null;

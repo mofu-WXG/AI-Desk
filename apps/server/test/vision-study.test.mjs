@@ -254,6 +254,8 @@ test("a native shell that reports seat/study owns the timer and suppresses the s
     reportId: "native-drive-1",
     seatState: "present",
     study: study({ focusedSeconds: 60 }),
+    seatedSeconds: 1_260,
+    awaySeconds: 0,
     deltaPresentSec: 60,
     deltaGoodPostureSec: 60,
   }), stateHeaders);
@@ -265,7 +267,24 @@ test("a native shell that reports seat/study owns the timer and suppresses the s
   equal(after.activeAlert, null);
   equal(after.todayStats.computer?.sedentaryAlertCount ?? 0, 0);
   equal(after.study.focusedSeconds, 60);
-  ok(after.seatedSeconds >= 20 * 60);
+  equal(after.seatedSeconds, 1_260);
+  equal(after.awaySeconds, 0);
+
+  const nativeAlert = await post(app, "/api/v1/vision/state", report({
+    mode: "computer",
+    reportId: "native-sedentary-1",
+    seatState: "present",
+    seatedSeconds: 1_261,
+    alertEvent: {
+      kind: "sedentary",
+      severity: "voice",
+      message: "起身活动一下",
+      triggeredAt: new Date(now).toISOString(),
+    },
+  }), stateHeaders);
+  equal(nativeAlert.statusCode, 200, nativeAlert.body);
+  equal(nativeAlert.json().snapshot.activeAlert.kind, "sedentary");
+  equal(nativeAlert.json().snapshot.todayStats.computer.sedentaryAlertCount, 1);
 });
 
 test("POST /api/v1/vision/break enforces the local vision write guard and emits start_break", async (t) => {
