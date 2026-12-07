@@ -9,6 +9,7 @@ import type {
 } from "@ai-desk/shared";
 import { Camera, ShieldCheck } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { ConsoleCameraTester } from "./ConsoleCameraTester";
 import {
   deleteVisionSign,
   pauseVision,
@@ -367,12 +368,14 @@ function GestureSignManager({
 
 export function ConsoleVisionSection({
   vision,
+  voiceInputDeviceName,
   adminToken,
   nowMs,
   connected,
   onUpdated,
 }: {
   vision?: VisionSnapshot;
+  voiceInputDeviceName?: string | null;
   adminToken: string;
   nowMs: number;
   connected: boolean;
@@ -490,6 +493,8 @@ export function ConsoleVisionSection({
         </button>
       </div>
       {!token && <p className="text-xs text-[#8a4d16]">这些操作需要当前标签页里的管理员会话令牌。</p>}
+
+      <ConsoleCameraTester vision={vision} voiceInputDeviceName={voiceInputDeviceName} />
 
       <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
         {(["computer", "homework"] as const).map((mode) => {

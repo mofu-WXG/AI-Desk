@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Bell,
+  Camera,
   CheckCircle2,
   Cpu,
   Database,
@@ -196,6 +197,16 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
               <Radio className="h-3.5 w-3.5" />
               {connectionBadge.label}
             </span>
+            <button
+              type="button"
+              onClick={() => {
+                document.getElementById("vision-camera-test")?.scrollIntoView({ behavior: "smooth" });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-1.5 text-xs font-medium hover:bg-[#eef0e8] transition-colors cursor-pointer"
+            >
+              <Camera className="h-3.5 w-3.5" />
+              摄像头自检
+            </button>
             <button
               type="button"
               onClick={() => void refreshSnapshot()}
@@ -712,6 +723,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 
         <ConsoleVisionSection
           vision={snapshot?.vision}
+          voiceInputDeviceName={snapshot?.voice?.inputDeviceName}
           adminToken={adminToken}
           nowMs={nowMs}
           connected={state.connectionStatus === "live"}
