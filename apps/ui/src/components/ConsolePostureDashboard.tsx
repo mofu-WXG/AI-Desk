@@ -144,6 +144,12 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
         </p>
       )}
 
+      {activeMode === "homework" && (
+        <p className="rounded-lg border border-[#d6e0d4] bg-[#f4f8f2] px-3 py-1.5 text-xs text-[#2d4536]">
+          写作业模式允许正常低头俯身写字，不单独触发低头告警；上下低头/抬头仅用于判断护眼休息进度，具体触发阈值与语音间隔以当前提醒档位为准。
+        </p>
+      )}
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[290px_1fr]">
         {/* Left: Dual-Layer SVG Standard vs Live Silhouette */}
         <div className="flex flex-col items-center justify-between gap-2 rounded-xl border border-[#dce3d9] bg-[#fffefa] p-3">

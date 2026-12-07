@@ -289,7 +289,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
             )}
           </div>
 
-          <DeskVisionPill vision={snapshot?.vision} />
+          <DeskVisionPill vision={snapshot?.vision} connected={connected} />
           <div className="desk-topbar-tools flex items-center gap-[1.5cqw] shrink-0">
             <button
               type="button"

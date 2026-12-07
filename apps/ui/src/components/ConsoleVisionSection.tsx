@@ -3,11 +3,14 @@ import type {
   VisionCustomSignPhrase,
   VisionCustomSignRecordRequest,
   VisionDailySummary,
+  VisionForwardDirection,
   VisionModeConfig,
+  VisionReminderLevel,
   VisionSettings,
+  VisionSettingsUpdateRequest,
   VisionSnapshot,
 } from "@ai-desk/shared";
-import { Camera, ShieldCheck, Volume2 } from "lucide-react";
+import { Camera, Coffee, ShieldCheck, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ConsoleCameraTester } from "./ConsoleCameraTester";
 import { ConsolePostureDashboard } from "./ConsolePostureDashboard";
@@ -16,6 +19,7 @@ import {
   pauseVision,
   resumeVision,
   setVisionMode,
+  startVisionBreak,
   startVisionCalibration,
   startVisionSignRecording,
   testVisionVoice,
@@ -24,17 +28,25 @@ import {
   type VisionWriteResult,
 } from "../lib/api";
 import {
+  VISION_REMINDER_INTERVALS,
   formatDuration,
   formatTimeWithSeconds,
   postureIssueLabel,
   visionCalibrationRemainingSec,
+  visionForwardDirectionLabel,
   visionGestureActionLabel,
   visionGoodPosturePercent,
   visionModeLabel,
   visionPostureStateLabel,
   visionPresenceLabel,
+  visionReminderIntervalLabel,
+  visionReminderLevelLabel,
   visionRuntimeStateLabel,
+  visionSeatStateLabel,
   visionSignRecordingRemainingSec,
+  visionStudyFocusedMinutes,
+  visionStudyPhaseLabel,
+  visionStudyRemainingSeconds,
 } from "../lib/format";
 
 const FIELD = "w-24 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2 py-1.5 text-xs text-[#27362d]";
@@ -44,6 +56,13 @@ const SIGN_SELECT_FIELD = "w-32 max-w-full rounded-lg border border-[#cdd2c9] bg
 const CUSTOM_SIGN_LIMIT = 15;
 const SIGN_NAME_MAX = 24;
 const SIGN_PHRASE_MAX = 80;
+const REMINDER_LEVELS: readonly VisionReminderLevel[] = ["free", "relaxed", "strict", "hell"];
+const HOMEWORK_TIER_RULES: Record<VisionReminderLevel, string> = {
+  free: "靠书本太近 +35%（持续 40 秒），不检前倾 / 肩线 / 头部侧倾；同类语音间隔 10 分钟（600 秒）。",
+  relaxed: "默认档：靠书本太近 +28%（20 秒）、向书桌明显前倾 0.30 倍肩宽（45 秒）；同类语音间隔 5 分钟（300 秒）。",
+  strict: "靠书本太近 +22%（20 秒）、前倾 0.24（45 秒）、肩线侧斜 14°（25 秒）；同类语音间隔 3 分钟（180 秒）。",
+  hell: "靠书本太近 +16%（20 秒）、前倾 0.18（45 秒）、肩线侧斜 10°（25 秒）、头部侧倾 15°（25 秒）；同类语音间隔 90 秒。",
+};
 const BUILTIN_GESTURES = [
   { gesture: "✋ 摊掌", computer: "停止闹钟 / 暂停播报", homework: "停止闹钟 / 静音坐姿语音" },
   { gesture: "👌 OK", computer: "确认提醒已读", homework: "确认坐姿或休息提醒" },
@@ -51,9 +70,11 @@ const BUILTIN_GESTURES = [
   { gesture: "✌️ 比耶", computer: "切换副屏右侧面板", homework: "播报已学时长和休息倒计时" },
 ] as const;
 const BUTTON =
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2.5 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#edf2e9] disabled:cursor-not-allowed disabled:opacity-45";
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fffefa] px-2.5 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#edf2e9] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer";
 const PRIMARY =
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#26382f] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#1e2d25] disabled:cursor-not-allowed disabled:opacity-45";
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#26382f] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#1e2d25] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer";
+const BREAK_BUTTON =
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#2f6d52] bg-[#1f543e] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#194533] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer";
 
 // Mirrors VISION_SETTINGS_BOUNDS / DEFAULT_VISION_SETTINGS in @ai-desk/shared (browser bundle stays type-only).
 const VISION_SETTINGS_BOUNDS = {
@@ -86,7 +107,24 @@ const FALLBACK_SETTINGS: VisionSettings = {
   autoNightLightOffMinutes: null,
   gesturesEnabled: false,
   cameraRotate180: false,
+  reminderLevels: { computer: "relaxed", homework: "relaxed" },
+  forwardDirections: {},
 };
+
+function normalizeDraftSettings(settings?: VisionSettings): VisionSettings {
+  const source = settings ?? FALLBACK_SETTINGS;
+  return {
+    ...source,
+    reminderLevels: {
+      computer: source.reminderLevels?.computer ?? "relaxed",
+      homework: source.reminderLevels?.homework ?? "relaxed",
+    },
+    forwardDirections: {
+      ...(source.forwardDirections?.computer ? { computer: source.forwardDirections.computer } : {}),
+      ...(source.forwardDirections?.homework ? { homework: source.forwardDirections.homework } : {}),
+    },
+  };
+}
 
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -153,30 +191,198 @@ function NumberField({
   );
 }
 
+function ReminderTierPicker({
+  mode,
+  level,
+  disabled,
+  onChange,
+}: {
+  mode: VisionActiveMode;
+  level: VisionReminderLevel;
+  disabled: boolean;
+  onChange: (next: VisionReminderLevel) => void;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+        <span className="font-medium text-[#25322c]">提醒档位（同类语音重复间隔）</span>
+        <span className="font-mono-tabular text-[11px] text-[#4b5b52]">
+          当前：{visionReminderLevelLabel(level)} · {visionReminderIntervalLabel(level)}（{VISION_REMINDER_INTERVALS[level]} 秒）
+        </span>
+      </div>
+      <div
+        role="radiogroup"
+        aria-label={`${visionModeLabel(mode)}提醒档位`}
+        className="grid grid-cols-2 gap-2 min-[640px]:grid-cols-4"
+      >
+        {REMINDER_LEVELS.map((tier) => {
+          const selected = level === tier;
+          const sec = VISION_REMINDER_INTERVALS[tier];
+          return (
+            <button
+              key={tier}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={disabled}
+              onClick={() => onChange(tier)}
+              className={`flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer ${
+                selected
+                  ? "border-[#26382f] bg-[#26382f] text-white"
+                  : "border-[#cfd7cc] bg-[#fffefa] text-[#27362d] hover:bg-[#edf2e9]"
+              }`}
+            >
+              <span className="text-xs font-semibold">
+                {visionReminderLevelLabel(tier)}
+                {tier === "relaxed" ? "（默认）" : ""}
+              </span>
+              <span
+                className={`mt-0.5 font-mono-tabular text-[11px] ${
+                  selected ? "text-[#d5e8d9]" : "text-[#5b6864]"
+                }`}
+              >
+                {visionReminderIntervalLabel(tier)} · {sec}s
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <p className="text-[11px] leading-relaxed text-[#5b6864]">
+        {mode === "homework"
+          ? HOMEWORK_TIER_RULES[level]
+          : `电脑模式沿用既有坐姿检测维度，同一坐姿问题与离席语音至少间隔 ${visionReminderIntervalLabel(level)}（${VISION_REMINDER_INTERVALS[level]} 秒）；旧版姿势延迟/升级/冷却秒数已由档位统一接管。`}
+      </p>
+    </div>
+  );
+}
+
+function ForwardDirectionPicker({
+  mode,
+  direction,
+  cameraRotate180,
+  disabled,
+  onChange,
+}: {
+  mode: VisionActiveMode;
+  direction?: VisionForwardDirection;
+  cameraRotate180: boolean;
+  disabled: boolean;
+  onChange: (next: VisionForwardDirection) => void;
+}) {
+  const targetLabel = mode === "homework" ? "书桌" : "屏幕/书桌";
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+        <span className="font-medium text-[#25322c]">前倾方向（按旋转校正后的画面设置）</span>
+        <span className="text-[11px] text-[#4b5b52]">
+          {direction ? `已选：${visionForwardDirectionLabel(direction)}` : "未设置（请选择左或右）"}
+        </span>
+      </div>
+      <div
+        role="radiogroup"
+        aria-label={`${visionModeLabel(mode)}前倾方向`}
+        className="flex flex-wrap gap-2"
+      >
+        {(["left", "right"] as const).map((dir) => {
+          const selected = direction === dir;
+          return (
+            <button
+              key={dir}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={disabled}
+              onClick={() => onChange(dir)}
+              className={selected ? PRIMARY : BUTTON}
+            >
+              {dir === "left" ? `← 向画面左侧靠近${targetLabel}` : `向画面右侧靠近${targetLabel} →`}
+            </button>
+          );
+        })}
+      </div>
+      <p className="text-[11px] leading-relaxed text-[#5b6864]">
+        请按<strong>旋转校正后的画面</strong>判断身体前倾靠近{targetLabel}的方向（在上方预览核对时建议先关闭「镜像」）。
+        {cameraRotate180
+          ? "当前已开启 180° 倒装旋转，请以旋转后的正立画面左右为准，旋转变更后需重新做 3 秒校准。"
+          : "若后续切换 180° 倒装旋转，原座位区与坐姿基准会失效，需重新核对方向并做 3 秒校准。"}
+      </p>
+    </div>
+  );
+}
+
 function ModeSettings({
   title,
   mode,
   config,
+  level,
+  forwardDirection,
+  cameraRotate180,
   disabled,
-  onChange,
+  onConfigChange,
+  onLevelChange,
+  onDirectionChange,
 }: {
   title: string;
   mode: VisionActiveMode;
   config: VisionModeConfig;
+  level: VisionReminderLevel;
+  forwardDirection?: VisionForwardDirection;
+  cameraRotate180: boolean;
   disabled: boolean;
-  onChange: (key: keyof VisionModeConfig, value: number) => void;
+  onConfigChange: (key: keyof VisionModeConfig, value: number) => void;
+  onLevelChange: (next: VisionReminderLevel) => void;
+  onDirectionChange: (next: VisionForwardDirection) => void;
 }) {
   const sedentary = VISION_SETTINGS_BOUNDS[mode].sedentaryMinutes;
   return (
-    <fieldset className="min-w-0 space-y-2 rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-3" disabled={disabled}>
+    <fieldset className="min-w-0 space-y-3 rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-3.5" disabled={disabled}>
       <legend className="px-1 text-xs font-semibold text-[#25322c]">{title}</legend>
-      <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2 min-[1280px]:grid-cols-3">
-        <NumberField label="久坐分钟" value={config.sedentaryMinutes} min={sedentary.min} max={sedentary.max} disabled={disabled} onChange={(value) => onChange("sedentaryMinutes", value)} />
-        <NumberField label="离席清零分钟" value={config.awayResetMinutes} min={VISION_SETTINGS_BOUNDS.awayResetMinutes.min} max={VISION_SETTINGS_BOUNDS.awayResetMinutes.max} disabled={disabled} onChange={(value) => onChange("awayResetMinutes", value)} />
-        <NumberField label="提醒延迟秒" value={config.alertDelaySec} min={VISION_SETTINGS_BOUNDS.alertDelaySec.min} max={VISION_SETTINGS_BOUNDS.alertDelaySec.max} disabled={disabled} onChange={(value) => onChange("alertDelaySec", value)} />
-        <NumberField label="语音升级秒" value={config.voiceEscalationSec} min={VISION_SETTINGS_BOUNDS.voiceEscalationSec.min} max={VISION_SETTINGS_BOUNDS.voiceEscalationSec.max} disabled={disabled} onChange={(value) => onChange("voiceEscalationSec", value)} />
-        <NumberField label="冷却秒" value={config.cooldownSec} min={VISION_SETTINGS_BOUNDS.cooldownSec.min} max={VISION_SETTINGS_BOUNDS.cooldownSec.max} disabled={disabled} onChange={(value) => onChange("cooldownSec", value)} />
-      </div>
+
+      <ReminderTierPicker mode={mode} level={level} disabled={disabled} onChange={onLevelChange} />
+
+      <ForwardDirectionPicker
+        mode={mode}
+        direction={forwardDirection}
+        cameraRotate180={cameraRotate180}
+        disabled={disabled}
+        onChange={onDirectionChange}
+      />
+
+      {mode === "computer" ? (
+        <div className="space-y-1.5 border-t border-[#e5eae1] pt-2.5">
+          <div className="text-xs font-medium text-[#25322c]">电脑久坐配置</div>
+          <div className="grid grid-cols-1 gap-3 min-[640px]:grid-cols-2">
+            <NumberField
+              label="久坐提醒分钟（20–120）"
+              value={config.sedentaryMinutes}
+              min={sedentary.min}
+              max={sedentary.max}
+              disabled={disabled}
+              onChange={(value) => onConfigChange("sedentaryMinutes", value)}
+            />
+            <NumberField
+              label="有效离席清零分钟（1–15）"
+              value={config.awayResetMinutes}
+              min={VISION_SETTINGS_BOUNDS.awayResetMinutes.min}
+              max={VISION_SETTINGS_BOUNDS.awayResetMinutes.max}
+              disabled={disabled}
+              onChange={(value) => onConfigChange("awayResetMinutes", value)}
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-1 rounded-lg border border-[#d6e0d4] bg-[#f4f8f2] px-3 py-2 text-xs leading-relaxed text-[#2d4536]">
+          <div className="font-semibold text-[#203028]">写作业专注与分段护眼休息规则</div>
+          <p>
+            本轮伏案固定按 <strong>20 分钟</strong>（提示歇 20 秒）→ <strong>1 分钟</strong>响应窗 → 仍未休息再等{" "}
+            <strong>10 分钟</strong> → 再等 <strong>5 分钟</strong> → 升级为 <strong>一分钟休息</strong>
+            （之后最短每 60 秒提醒，完成 20 秒或 60 秒有效休息后自动开启新一轮 20 分钟；不再使用旧版久坐与姿势秒数配置）。
+          </p>
+          <p>
+            <strong>正常俯身 / 低头写字、短抬头读题与翻页均允许</strong>，不触发低头单项告警；上下低头与抬头仅用于判断休息进度。
+          </p>
+        </div>
+      )}
     </fieldset>
   );
 }
@@ -388,13 +594,13 @@ export function ConsoleVisionSection({
   const lock = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [draft, setDraft] = useState<VisionSettings>(vision?.settings ?? FALLBACK_SETTINGS);
+  const [draft, setDraft] = useState<VisionSettings>(() => normalizeDraftSettings(vision?.settings));
   const [dirty, setDirty] = useState(false);
   const settingsKey = JSON.stringify(vision?.settings ?? null);
 
   useEffect(() => {
     if (dirty || !vision?.settings) return;
-    setDraft(vision.settings);
+    setDraft(normalizeDraftSettings(vision.settings));
   }, [dirty, settingsKey, vision?.settings]);
 
   useEffect(() => {
@@ -430,10 +636,39 @@ export function ConsoleVisionSection({
     setDraft((current) => ({ ...current, [mode]: { ...current[mode], [key]: value } }));
   }
 
+  function patchReminderLevel(mode: VisionActiveMode, level: VisionReminderLevel) {
+    setDirty(true);
+    setDraft((current) => ({
+      ...current,
+      reminderLevels: {
+        computer: current.reminderLevels?.computer ?? "relaxed",
+        homework: current.reminderLevels?.homework ?? "relaxed",
+        [mode]: level,
+      },
+    }));
+  }
+
+  function patchForwardDirection(mode: VisionActiveMode, direction: VisionForwardDirection) {
+    setDirty(true);
+    setDraft((current) => ({
+      ...current,
+      forwardDirections: {
+        ...current.forwardDirections,
+        [mode]: direction,
+      },
+    }));
+  }
+
   const disabled = busy !== null || !token;
   const hasSnapshot = Boolean(vision);
   const calibration = vision?.calibration?.active ? vision.calibration : null;
   const remaining = visionCalibrationRemainingSec(calibration, nowMs, connected);
+  const study = vision?.mode === "homework" ? (vision.study ?? null) : null;
+  const studyRemaining = visionStudyRemainingSeconds(study?.remainingSeconds);
+  const activeModeForTier: VisionActiveMode | null =
+    vision?.mode === "computer" || vision?.mode === "homework" ? vision.mode : null;
+  const activeTier: VisionReminderLevel =
+    (activeModeForTier ? vision?.settings.reminderLevels?.[activeModeForTier] : undefined) ?? "relaxed";
   const runtimeTone =
     vision?.runtimeState === "permission_denied" ||
     vision?.runtimeState === "device_missing" ||
@@ -461,7 +696,16 @@ export function ConsoleVisionSection({
       </div>
 
       <div className="grid grid-cols-2 gap-2 text-xs min-[880px]:grid-cols-3 min-[1200px]:grid-cols-6">
-        <StatusChip label="模式" value={vision ? visionModeLabel(vision.mode) : "—"} />
+        <StatusChip
+          label="模式 / 档位"
+          value={
+            vision
+              ? activeModeForTier
+                ? `${visionModeLabel(vision.mode)} · ${visionReminderLevelLabel(activeTier)}`
+                : visionModeLabel(vision.mode)
+              : "—"
+          }
+        />
         <StatusChip label="运行态" value={vision ? visionRuntimeStateLabel(vision.runtimeState) : "—"} />
         <StatusChip
           label="镜头"
@@ -473,8 +717,26 @@ export function ConsoleVisionSection({
                 : "未识别设备"
           }
         />
-        <StatusChip label="在席" value={vision ? visionPresenceLabel(vision.presence) : "—"} />
-        <StatusChip label="连续在席" value={vision ? formatDuration(vision.seatedSeconds) : "—"} />
+        <StatusChip
+          label="在席 / 座位"
+          value={
+            vision
+              ? vision.seatState
+                ? visionSeatStateLabel(vision.seatState)
+                : visionPresenceLabel(vision.presence)
+              : "—"
+          }
+        />
+        <StatusChip
+          label={study ? "本轮伏案" : "连续在席"}
+          value={
+            study
+              ? `${visionStudyFocusedMinutes(study.focusedSeconds)} 分钟`
+              : vision
+                ? formatDuration(vision.seatedSeconds)
+                : "—"
+          }
+        />
         <StatusChip
           label="坐姿"
           value={
@@ -497,6 +759,17 @@ export function ConsoleVisionSection({
         <button type="button" className={vision?.mode === "homework" ? PRIMARY : BUTTON} disabled={disabled} onClick={() => void run("homework", () => setVisionMode({ mode: "homework", source: "console" }, token))}>
           {busy === "homework" ? "处理中..." : "✏️ 写作业模式"}
         </button>
+        {vision?.mode === "homework" && (
+          <button
+            type="button"
+            className={BREAK_BUTTON}
+            disabled={disabled}
+            onClick={() => void run("start-break", () => startVisionBreak(token))}
+          >
+            <Coffee className="h-3.5 w-3.5" />
+            {busy === "start-break" ? "处理中..." : "开始休息"}
+          </button>
+        )}
         <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("pause", () => pauseVision({ minutes: 10, source: "console" }, token))}>
           {busy === "pause" ? "处理中..." : "暂停 10 分钟"}
         </button>
@@ -509,6 +782,57 @@ export function ConsoleVisionSection({
         </button>
       </div>
       {!token && <p className="text-xs text-[#8a4d16]">这些操作需要当前标签页里的管理员会话令牌。</p>}
+
+      {study && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#d6e0d4] bg-[#f4f8f2] px-3.5 py-2.5 text-xs text-[#24392c]"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold">
+              护眼休息进度：
+              {!connected
+                ? "识别暂停（实时流断开）"
+                : vision?.runtimeState === "occluded"
+                  ? "镜头已遮挡（计时暂停）"
+                  : vision?.runtimeState === "paused"
+                    ? "感知已暂停"
+                    : study.phase === "resting" &&
+                        (vision?.seatState === "left_seat" ||
+                          vision?.seatState === "out_of_frame" ||
+                          (vision?.seatState === undefined && vision?.presence === "away"))
+                      ? "已离席，休息中"
+                      : visionStudyPhaseLabel(study.phase)}
+            </span>
+            <span className="font-mono-tabular text-[#415246]">
+              本轮已伏案 {visionStudyFocusedMinutes(study.focusedSeconds)} 分钟
+            </span>
+            {study.phase === "rest_ready" &&
+              connected &&
+              (vision?.runtimeState === "active" || vision?.runtimeState === "starting") && (
+                <span className="text-[#285642]">· 抬头或离座后开始计时</span>
+              )}
+            {(study.phase === "resting" || study.phase === "rest_paused") && studyRemaining !== null && (
+              <span className="rounded-full border border-[#b8d2bc] bg-[#fffefa] px-2 py-0.5 font-mono-tabular font-medium text-[#1f4d2b]">
+                {!connected ||
+                study.phase === "rest_paused" ||
+                (vision?.runtimeState !== "active" && vision?.runtimeState !== "starting")
+                  ? `暂停于 ${studyRemaining} 秒`
+                  : `剩余 ${studyRemaining} 秒`}
+              </span>
+            )}
+            {study.phase === "complete" && (
+              <span className="text-[#226434]">· 回到书桌后自动开始新一轮 20 分钟</span>
+            )}
+          </div>
+          {study.restTargetSeconds !== null && (
+            <span className="font-mono-tabular text-[11px] text-[#55645b]">
+              本轮休息目标：{study.restTargetSeconds} 秒{study.plannedBreak ? "（计划休息）" : ""}
+            </span>
+          )}
+        </div>
+      )}
 
       <ConsolePostureDashboard vision={vision} />
 
@@ -525,8 +849,8 @@ export function ConsoleVisionSection({
               return {
                 ...result,
                 message: next
-                  ? "已开启摄像头 180° 倒装识别（姿态、手势与预览画面同步旋转，反装固定后建议重新做一次 3 秒校准）"
-                  : "已关闭摄像头 180° 旋转，恢复正常方向识别",
+                  ? "已开启摄像头 180° 倒装识别（姿态、手势与预览画面同步旋转；原座位区与坐姿基准已失效，请按旋转后画面核对前倾方向并重做 3 秒校准）"
+                  : "已关闭摄像头 180° 旋转，恢复正常方向识别（请核对前倾方向并重做 3 秒校准）",
               };
             }
             return result;
@@ -538,6 +862,7 @@ export function ConsoleVisionSection({
         {(["computer", "homework"] as const).map((mode) => {
           const baseline = vision?.calibrations[mode];
           const live = calibration?.mode === mode;
+          const savedDirection = vision?.settings.forwardDirections?.[mode];
           return (
             <article key={mode} className="min-w-0 space-y-2 rounded-xl border border-[#e2e6de] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -550,8 +875,11 @@ export function ConsoleVisionSection({
               </div>
               <p className="text-xs leading-relaxed text-[#5b6864]">
                 {baseline
-                  ? `上次校准 ${formatTimeWithSeconds(baseline.calibratedAt)} · ${baseline.deviceName?.trim() || "未记录设备"}`
+                  ? `上次校准 ${formatTimeWithSeconds(baseline.calibratedAt)} · ${baseline.deviceName?.trim() || "未记录设备"}${baseline.seat ? " · 已保存座位区" : ""}`
                   : "尚未为这个模式保存个人坐姿基准"}
+              </p>
+              <p className="text-[11px] text-[#5b6864]">
+                前倾方向：{savedDirection ? visionForwardDirectionLabel(savedDirection) : "未设置（请在下方按旋转后画面选择左或右）"}
               </p>
               {live && (
                 <p className="text-sm font-medium text-[#28482f]">请端正坐好 · 3 秒校准中</p>
@@ -574,7 +902,14 @@ export function ConsoleVisionSection({
         onSubmit={(event) => {
           event.preventDefault();
           if (!hasSnapshot || disabled) return;
-          const payload = {
+          const forwardDirections: Partial<Record<VisionActiveMode, VisionForwardDirection>> = {};
+          if (draft.forwardDirections?.computer === "left" || draft.forwardDirections?.computer === "right") {
+            forwardDirections.computer = draft.forwardDirections.computer;
+          }
+          if (draft.forwardDirections?.homework === "left" || draft.forwardDirections?.homework === "right") {
+            forwardDirections.homework = draft.forwardDirections.homework;
+          }
+          const payload: VisionSettingsUpdateRequest = {
             computer: clampMode(draft.computer, "computer"),
             homework: clampMode(draft.homework, "homework"),
             muteWorkVoiceInHomework: draft.muteWorkVoiceInHomework,
@@ -582,12 +917,39 @@ export function ConsoleVisionSection({
             homeworkFeishuReport: draft.homeworkFeishuReport,
             gesturesEnabled: draft.gesturesEnabled,
             cameraRotate180: draft.cameraRotate180,
+            reminderLevels: {
+              computer: draft.reminderLevels?.computer ?? "relaxed",
+              homework: draft.reminderLevels?.homework ?? "relaxed",
+            },
+            ...(Object.keys(forwardDirections).length > 0 ? { forwardDirections } : {}),
           };
           void run("settings", () => updateVisionSettings(payload, token));
         }}
       >
-        <ModeSettings title="💻 电脑模式" mode="computer" config={draft.computer} disabled={disabled || !hasSnapshot} onChange={(key, value) => patchMode("computer", key, value)} />
-        <ModeSettings title="✏️ 写作业模式" mode="homework" config={draft.homework} disabled={disabled || !hasSnapshot} onChange={(key, value) => patchMode("homework", key, value)} />
+        <ModeSettings
+          title="💻 电脑模式"
+          mode="computer"
+          config={draft.computer}
+          level={draft.reminderLevels?.computer ?? "relaxed"}
+          forwardDirection={draft.forwardDirections?.computer}
+          cameraRotate180={draft.cameraRotate180}
+          disabled={disabled || !hasSnapshot}
+          onConfigChange={(key, value) => patchMode("computer", key, value)}
+          onLevelChange={(next) => patchReminderLevel("computer", next)}
+          onDirectionChange={(next) => patchForwardDirection("computer", next)}
+        />
+        <ModeSettings
+          title="✏️ 写作业模式"
+          mode="homework"
+          config={draft.homework}
+          level={draft.reminderLevels?.homework ?? "relaxed"}
+          forwardDirection={draft.forwardDirections?.homework}
+          cameraRotate180={draft.cameraRotate180}
+          disabled={disabled || !hasSnapshot}
+          onConfigChange={(key, value) => patchMode("homework", key, value)}
+          onLevelChange={(next) => patchReminderLevel("homework", next)}
+          onDirectionChange={(next) => patchForwardDirection("homework", next)}
+        />
         <div className="grid grid-cols-1 gap-2 min-[880px]:grid-cols-3">
           <Toggle label="写作业自动静默研发播报" checked={draft.muteWorkVoiceInHomework} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, muteWorkVoiceInHomework: checked })); }} />
           <Toggle label="电脑模式在席静默飞书推送" checked={draft.suppressFeishuWhenPresent} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, suppressFeishuWhenPresent: checked })); }} />

@@ -17,6 +17,7 @@
     "src/lib/client-state.ts",
     "src/lib/desk-scroll.ts",
     "src/lib/model-brand.ts",
-    "src/lib/panel-deck.ts"
+    "src/lib/panel-deck.ts",
+    "src/lib/vision-desk.ts"
   ]
 }

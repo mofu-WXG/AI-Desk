@@ -1,53 +1,22 @@
 import type { VisionAlertBanner, VisionGestureEvent, VisionSignRecordingProgress, VisionSnapshot } from "@ai-desk/shared";
 import {
-  visionCalibrationRemainingSec,
   visionGestureActionLabel,
   visionGestureKindLabel,
   visionModeLabel,
-  visionSignRecordingRemainingSec,
 } from "../lib/format";
+import {
+  describeDeskVisionPill,
+  describeVisionAlertBanner,
+  resolveDeskVisionOverlay,
+  type DeskStudyCardModel,
+  type DeskStudyCardTone,
+  type DeskVisionFigureKind,
+  type DeskVisionPillTone,
+} from "../lib/vision-desk";
 
-type PillTone = "muted" | "active" | "paused" | "warn";
-type FigureKind = "sit" | "head" | "break";
+export { describeDeskVisionPill };
 
-interface PillModel {
-  text: string;
-  tone: PillTone;
-}
-
-function seatedChip(vision: VisionSnapshot): string {
-  if (vision.presence === "away") return "离席";
-  if (vision.presence !== "present") return "";
-  const minutes = Math.floor(Math.max(0, vision.seatedSeconds) / 60);
-  if (minutes < 100) return `${minutes}分`;
-  return `${Math.floor(minutes / 60)}时`;
-}
-
-export function describeDeskVisionPill(vision: VisionSnapshot | undefined): PillModel | null {
-  if (!vision) return null;
-  switch (vision.runtimeState) {
-    case "permission_denied":
-      return { text: "📷 未授权", tone: "warn" };
-    case "device_missing":
-      return { text: "📷 未接镜头", tone: "warn" };
-    case "error":
-      return { text: "📷 异常", tone: "warn" };
-    case "occluded":
-      return { text: "🙈 镜头已遮挡", tone: "warn" };
-    case "paused":
-      return { text: "⏸️ 感知暂停", tone: "paused" };
-    case "off":
-      return { text: "📷 感知关", tone: "muted" };
-    default:
-      break;
-  }
-  if (vision.mode === "off") return { text: "📷 感知关", tone: "muted" };
-  const modeText = vision.mode === "homework" ? "✏️ 写作业护姿" : "💻 电脑护姿";
-  const chip = seatedChip(vision);
-  return { text: chip ? `${modeText} ${chip}` : modeText, tone: "active" };
-}
-
-function pillClass(tone: PillTone): string {
+function pillClass(tone: DeskVisionPillTone): string {
   switch (tone) {
     case "active":
       return "border-[#54725a] bg-[#1c2b21] text-[#d6f2bd]";
@@ -61,21 +30,43 @@ function pillClass(tone: PillTone): string {
   }
 }
 
-function visibleAlert(vision: VisionSnapshot | undefined, nowMs: number): VisionAlertBanner | null {
-  const alert = vision?.activeAlert;
-  if (!vision || !alert || alert.kind === "calibration") return null;
-  if (alert.kind === "posture" && vision.postureState === "good") return null;
-  const expiresMs = Date.parse(alert.expiresAt);
-  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return null;
-  return alert;
-}
-
-function visibleGesture(vision: VisionSnapshot | undefined, nowMs: number): VisionGestureEvent | null {
-  const gesture = vision?.lastGesture;
-  if (!gesture) return null;
-  const expiresMs = Date.parse(gesture.expiresAt);
-  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return null;
-  return gesture;
+function studyCardClass(tone: DeskStudyCardTone): {
+  card: string;
+  badge: string;
+  title: string;
+  hint: string;
+} {
+  switch (tone) {
+    case "resting":
+      return {
+        card: "border-[#6eb498] bg-[#172b26]",
+        badge: "text-[#bff5df]",
+        title: "text-[#e4fbf2]",
+        hint: "text-[#b6d7cb]",
+      };
+    case "ready":
+      return {
+        card: "border-[#78a6bf] bg-[#1a2830]",
+        badge: "text-[#cde8f7]",
+        title: "text-[#e7f4fb]",
+        hint: "text-[#bdd3e0]",
+      };
+    case "done":
+      return {
+        card: "border-[#7ab87f] bg-[#1b2c20]",
+        badge: "text-[#ccf4b9]",
+        title: "text-[#e9f9df]",
+        hint: "text-[#bdd6b8]",
+      };
+    case "warn":
+    default:
+      return {
+        card: "border-[#c7955a] bg-[#2c2319]",
+        badge: "text-[#fbd6a4]",
+        title: "text-[#fde6c4]",
+        hint: "text-[#e6cfa9]",
+      };
+  }
 }
 
 function gestureTitle(gesture: VisionGestureEvent): string {
@@ -92,32 +83,20 @@ function gestureDetail(gesture: VisionGestureEvent): string {
   return phrase || visionGestureActionLabel(gesture.action);
 }
 
-function bannerCopy(alert: VisionAlertBanner): { title: string; hint: string; figure: FigureKind } {
-  if (alert.kind === "sedentary") {
-    return {
-      title: "起来喝水活动一下",
-      hint: alert.message.trim() || "坐了好一会儿，起来走走、喝口水",
-      figure: "break",
-    };
-  }
-  if (alert.issue === "head_low" || alert.issue === "head_tilt" || alert.issue === "too_close") {
-    return {
-      title: "抬抬头",
-      hint: alert.message.trim() || (alert.issue === "too_close" ? "离远一点，眼睛离开屏幕和书本" : "下巴轻轻抬起，眼睛离开桌面"),
-      figure: "head",
-    };
-  }
-  return {
-    title: "挺直腰板",
-    hint: alert.message.trim() || "肩膀放松，把腰背轻轻挺直",
-    figure: "sit",
-  };
-}
-
-function PostureFigure({ kind }: { kind: FigureKind }) {
+function PostureFigure({ kind }: { kind: DeskVisionFigureKind }) {
   const skin = "#f3d2b0";
   const ink = "#f6e7b2";
   const accent = "#8fd0a6";
+  if (kind === "away") {
+    return (
+      <svg viewBox="0 0 64 64" aria-hidden="true" className="h-full w-full">
+        <path d="M16 44h32" fill="none" stroke={ink} strokeWidth="3" strokeLinecap="round" />
+        <path d="M22 44v10M42 44v10" fill="none" stroke={ink} strokeWidth="3" strokeLinecap="round" />
+        <path d="M24 20h16v18H24z" fill="none" stroke={accent} strokeWidth="2.5" strokeDasharray="4 3" rx="3" />
+        <path d="M46 24l6 4-6 4" fill="none" stroke={accent} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
   if (kind === "break") {
     return (
       <svg viewBox="0 0 64 64" aria-hidden="true" className="h-full w-full">
@@ -154,8 +133,14 @@ function PostureFigure({ kind }: { kind: FigureKind }) {
   );
 }
 
-export function DeskVisionPill({ vision }: { vision?: VisionSnapshot }) {
-  const model = describeDeskVisionPill(vision);
+export function DeskVisionPill({
+  vision,
+  connected = true,
+}: {
+  vision?: VisionSnapshot;
+  connected?: boolean;
+}) {
+  const model = describeDeskVisionPill(vision, connected);
   if (!model) return null;
   return (
     <span
@@ -210,14 +195,39 @@ function GestureToast({ gesture }: { gesture: VisionGestureEvent }) {
   );
 }
 
-function AlertBanner({ alert }: { alert: VisionAlertBanner }) {
-  const copy = bannerCopy(alert);
+function StudyBreakCard({ card, className = "" }: { card: DeskStudyCardModel; className?: string }) {
+  const style = studyCardClass(card.tone);
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label={card.title}
+      data-study-state={card.state}
+      className={`flex min-w-0 max-w-full shrink-0 items-center gap-[1.15cqw] overflow-hidden rounded-[0.75cqw] border px-[1.35cqw] py-[0.62cqw] ${style.card} ${className}`}
+    >
+      <span
+        className={`font-mono-tabular shrink-0 text-[2.8cqw] font-semibold leading-none ${style.badge}`}
+      >
+        {card.badge}
+      </span>
+      <div className="min-w-0">
+        <p className={`truncate text-[2.05cqw] font-semibold leading-tight ${style.title}`}>
+          {card.title}
+        </p>
+        <p className={`truncate text-[1.55cqw] leading-tight ${style.hint}`}>{card.hint}</p>
+      </div>
+    </div>
+  );
+}
+
+function AlertBanner({ alert, className = "" }: { alert: VisionAlertBanner; className?: string }) {
+  const copy = describeVisionAlertBanner(alert);
   return (
     <div
       role="status"
       aria-live="polite"
       aria-label={copy.title}
-      className="flex min-w-0 max-w-full shrink-0 items-center gap-[1.15cqw] overflow-hidden rounded-[0.7cqw] border border-[#d7c48a] bg-[#2a2618] px-[1.2cqw] py-[0.65cqw]"
+      className={`flex min-w-0 max-w-full shrink-0 items-center gap-[1.15cqw] overflow-hidden rounded-[0.7cqw] border border-[#d7c48a] bg-[#2a2618] px-[1.2cqw] py-[0.65cqw] ${className}`}
     >
       <div className="desk-vision-figure">
         <PostureFigure kind={copy.figure} />
@@ -239,16 +249,15 @@ export function DeskVisionOverlay({
   nowMs: number;
   connected: boolean;
 }) {
-  const recording = vision?.signRecording?.active ? vision.signRecording : null;
-  const recordingLeft = visionSignRecordingRemainingSec(recording, nowMs, connected);
-  if (recording && recordingLeft !== null) {
-    return <SignRecordingCard recording={recording} remaining={recordingLeft} />;
+  const resolved = resolveDeskVisionOverlay(vision, nowMs, connected);
+  if (!resolved) return null;
+
+  if (resolved.kind === "sign_recording") {
+    return <SignRecordingCard recording={resolved.recording} remaining={resolved.remaining} />;
   }
 
-  const calibration = vision?.calibration?.active ? vision.calibration : null;
-  const remaining = visionCalibrationRemainingSec(calibration, nowMs, connected);
-  if (calibration && remaining !== null) {
-    const total = Math.max(1, Math.round(calibration.totalSec));
+  if (resolved.kind === "calibration") {
+    const total = Math.max(1, Math.round(resolved.calibration.totalSec));
     return (
       <div
         role="status"
@@ -256,28 +265,35 @@ export function DeskVisionOverlay({
         aria-label="坐姿校准"
         className="mx-auto flex w-fit max-w-full min-w-0 shrink-0 items-center gap-[1.2cqw] overflow-hidden rounded-[0.75cqw] border border-[#9ec7b0] bg-[#1c2c24] px-[1.5cqw] py-[0.7cqw]"
       >
-        <span className="font-mono-tabular shrink-0 text-[3.1cqw] font-semibold leading-none text-[#d6f5c8]">{remaining}</span>
+        <span className="font-mono-tabular shrink-0 text-[3.1cqw] font-semibold leading-none text-[#d6f5c8]">
+          {resolved.remaining}
+        </span>
         <div className="min-w-0">
           <p className="truncate text-[2cqw] font-semibold leading-tight text-[#e7f6df]">
             请端正坐好 · {total} 秒校准中
           </p>
-          <p className="truncate text-[1.55cqw] leading-tight text-[#b7d2bc]">{visionModeLabel(calibration.mode)}</p>
+          <p className="truncate text-[1.55cqw] leading-tight text-[#b7d2bc]">
+            {visionModeLabel(resolved.calibration.mode)}
+          </p>
         </div>
       </div>
     );
   }
 
-  const gesture = visibleGesture(vision, nowMs);
-  const alert = visibleAlert(vision, nowMs);
-  if (!gesture && !alert) return null;
-  if (gesture && alert) {
+  const { gesture, studyCard, alert } = resolved;
+  if (gesture && (studyCard || alert)) {
     return (
-      <div className="flex min-w-0 max-w-full shrink-0 flex-col items-start gap-[0.6cqw]">
+      <div className="flex min-w-0 max-w-full shrink-0 items-center gap-[0.8cqw] overflow-hidden">
         <GestureToast gesture={gesture} />
-        <AlertBanner alert={alert} />
+        {studyCard ? (
+          <StudyBreakCard card={studyCard} className="flex-1" />
+        ) : alert ? (
+          <AlertBanner alert={alert} className="flex-1" />
+        ) : null}
       </div>
     );
   }
   if (gesture) return <GestureToast gesture={gesture} />;
+  if (studyCard) return <StudyBreakCard card={studyCard} />;
   return alert ? <AlertBanner alert={alert} /> : null;
 }

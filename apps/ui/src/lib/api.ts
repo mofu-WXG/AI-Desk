@@ -52,6 +52,7 @@ import type {
   VisionCustomSignUpdateRequest,
   VisionDailySummary,
   VisionEscalationStage,
+  VisionForwardDirection,
   VisionGestureAction,
   VisionGestureEvent,
   VisionGestureKind,
@@ -64,11 +65,15 @@ import type {
   VisionPermissionState,
   VisionPostureState,
   VisionPresenceState,
+  VisionReminderLevel,
   VisionRuntimeState,
+  VisionSeatState,
   VisionSettings,
   VisionSettingsUpdateRequest,
   VisionSignRecordingProgress,
   VisionSnapshot,
+  VisionStudyPhase,
+  VisionStudyProgress,
   homeInventoryDomains,
   homeInventoryMeasurements,
   homeInventoryStates,
@@ -1460,6 +1465,24 @@ const VISION_PERMISSIONS = new Set<VisionPermissionState>([
   "unavailable",
 ]);
 const VISION_PRESENCE = new Set<VisionPresenceState>(["present", "away", "unknown"]);
+const VISION_SEAT_STATES = new Set<VisionSeatState>([
+  "present",
+  "candidate_away",
+  "left_seat",
+  "out_of_frame",
+  "unknown",
+]);
+const VISION_REMINDER_LEVELS = new Set<VisionReminderLevel>(["free", "relaxed", "strict", "hell"]);
+const VISION_FORWARD_DIRECTIONS = new Set<VisionForwardDirection>(["left", "right"]);
+const VISION_STUDY_PHASES = new Set<VisionStudyPhase>([
+  "working",
+  "waiting",
+  "rest_ready",
+  "resting",
+  "rest_paused",
+  "complete",
+  "unknown",
+]);
 const VISION_POSTURE_STATES = new Set<VisionPostureState>(["good", "warning", "alert", "unknown"]);
 const POSTURE_ISSUES = new Set<PostureIssueKind>([
   "slouch",
@@ -1468,7 +1491,13 @@ const POSTURE_ISSUES = new Set<PostureIssueKind>([
   "too_close",
   "shoulder_uneven",
 ]);
-const VISION_ALERT_KINDS = new Set<VisionAlertBanner["kind"]>(["posture", "sedentary", "calibration"]);
+const VISION_ALERT_KINDS = new Set<VisionAlertBanner["kind"]>([
+  "posture",
+  "sedentary",
+  "calibration",
+  "away",
+  "study_break",
+]);
 const VISION_ALERT_SEVERITIES = new Set<VisionAlertSeverity>(["visual", "voice"]);
 const VISION_COMMAND_ACTIONS = new Set<VisionCommandEvent["action"]>([
   "set_mode",
@@ -1479,6 +1508,7 @@ const VISION_COMMAND_ACTIONS = new Set<VisionCommandEvent["action"]>([
   "record_sign",
   "start_preview",
   "stop_preview",
+  "start_break",
   "test_voice",
 ]);
 const VISION_ESCALATION_STAGES = new Set<VisionEscalationStage>([
@@ -1571,6 +1601,14 @@ function isVisionModeConfig(value: unknown): value is VisionModeConfig {
   );
 }
 
+function isVisionReminderLevel(value: unknown): value is VisionReminderLevel {
+  return isEnumMember(VISION_REMINDER_LEVELS, value);
+}
+
+function isVisionForwardDirection(value: unknown): value is VisionForwardDirection {
+  return isEnumMember(VISION_FORWARD_DIRECTIONS, value);
+}
+
 export function isVisionSettings(value: unknown): value is VisionSettings {
   if (!isPlainObject(value)) return false;
   return (
@@ -1581,7 +1619,9 @@ export function isVisionSettings(value: unknown): value is VisionSettings {
     typeof value.homeworkFeishuReport === "boolean" &&
     (value.autoNightLightOffMinutes === null || isFiniteNonNegative(value.autoNightLightOffMinutes)) &&
     typeof value.gesturesEnabled === "boolean" &&
-    (value.cameraRotate180 === undefined || typeof value.cameraRotate180 === "boolean")
+    (value.cameraRotate180 === undefined || typeof value.cameraRotate180 === "boolean") &&
+    (value.reminderLevels === undefined || isModeKeyedRecord(value.reminderLevels, isVisionReminderLevel)) &&
+    (value.forwardDirections === undefined || isModeKeyedRecord(value.forwardDirections, isVisionForwardDirection))
   );
 }
 
@@ -1599,6 +1639,29 @@ function isVisionAlertBanner(value: unknown): value is VisionAlertBanner {
   );
 }
 
+function isVisionCalibrationSeat(
+  value: unknown,
+): value is NonNullable<VisionCalibrationBaseline["seat"]> {
+  if (!isPlainObject(value)) return false;
+  return (
+    isFiniteNumber(value.centerX) &&
+    isFiniteNumber(value.centerY) &&
+    isFiniteNumber(value.shoulderWidth) &&
+    value.shoulderWidth > 0
+  );
+}
+
+function isVisionStudyProgress(value: unknown): value is VisionStudyProgress {
+  if (!isPlainObject(value)) return false;
+  return (
+    isEnumMember(VISION_STUDY_PHASES, value.phase) &&
+    isFiniteNonNegative(value.focusedSeconds) &&
+    (value.remainingSeconds === null || isFiniteNonNegative(value.remainingSeconds)) &&
+    (value.restTargetSeconds === null || value.restTargetSeconds === 20 || value.restTargetSeconds === 60) &&
+    typeof value.plannedBreak === "boolean"
+  );
+}
+
 function isVisionCalibrationBaseline(value: unknown, mode?: VisionActiveMode): value is VisionCalibrationBaseline {
   if (!isPlainObject(value)) return false;
   if (!isEnumMember(VISION_ACTIVE_MODES, value.mode)) return false;
@@ -1610,7 +1673,8 @@ function isVisionCalibrationBaseline(value: unknown, mode?: VisionActiveMode): v
     isFiniteNumber(value.scaleMetric) &&
     isFiniteNumber(value.forwardLeanOffset) &&
     isParseableTimestamp(value.calibratedAt) &&
-    isStringOrNull(value.deviceName)
+    isStringOrNull(value.deviceName) &&
+    (value.seat === undefined || isVisionCalibrationSeat(value.seat))
   );
 }
 
@@ -1793,6 +1857,8 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     isEnumMember(VISION_PERMISSIONS, value.permission) &&
     isStringOrNull(value.deviceName) &&
     isEnumMember(VISION_PRESENCE, value.presence) &&
+    (value.seatState === undefined || isEnumMember(VISION_SEAT_STATES, value.seatState)) &&
+    (value.study === undefined || value.study === null || isVisionStudyProgress(value.study)) &&
     isFiniteNonNegative(value.seatedSeconds) &&
     isFiniteNonNegative(value.awaySeconds) &&
     isEnumMember(VISION_POSTURE_STATES, value.postureState) &&
@@ -1864,6 +1930,7 @@ function fallbackVisionWriteMessage(status: number, retryAfterSec?: number): str
   if (status === 403) return "请求来源未通过同源校验";
   if (status === 400) return "视觉感知参数校验失败";
   if (status === 404) return "当前服务版本未提供视觉感知接口";
+  if (status === 409) return "当前视觉感知状态无法执行该操作";
   if (status === 429) {
     return retryAfterSec !== undefined
       ? `操作过于频繁，请 ${retryAfterSec} 秒后再试`
@@ -1975,6 +2042,10 @@ export function startVisionPreview(seconds: number, adminToken: string): Promise
 
 export function stopVisionPreview(adminToken: string): Promise<VisionWriteResult> {
   return postVision("/api/v1/vision/preview/stop", {}, adminToken);
+}
+
+export function startVisionBreak(adminToken: string): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/break", {}, adminToken);
 }
 
 export function testVisionVoice(adminToken: string): Promise<VisionWriteResult> {

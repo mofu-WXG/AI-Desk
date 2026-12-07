@@ -12,6 +12,7 @@ import {
   pauseVision,
   resumeVision,
   setVisionMode,
+  startVisionBreak,
   startVisionCalibration,
   startVisionSignRecording,
   updateVisionSettings,
@@ -25,17 +26,31 @@ import {
   expireVisionAlerts,
 } from "../dist-test/src/lib/client-state.js";
 import {
+  VISION_REMINDER_INTERVALS as UI_REMINDER_INTERVALS,
   postureIssueLabel,
   visionCalibrationRemainingSec,
+  visionForwardDirectionLabel,
   visionGestureActionLabel,
   visionGestureKindLabel,
   visionGoodPosturePercent,
   visionModeLabel,
   visionPostureStateLabel,
   visionPresenceLabel,
+  visionReminderIntervalLabel,
+  visionReminderLevelLabel,
   visionRuntimeStateLabel,
+  visionSeatStateLabel,
   visionSignRecordingRemainingSec,
+  visionStudyFocusedMinutes,
+  visionStudyPhaseLabel,
+  visionStudyRemainingSeconds,
 } from "../dist-test/src/lib/format.js";
+import {
+  describeDeskStudyCard,
+  describeDeskVisionPill,
+  describeVisionAlertBanner,
+  resolveDeskVisionOverlay,
+} from "../dist-test/src/lib/vision-desk.js";
 import { voiceToolLabel } from "../dist-test/src/lib/voice.js";
 
 const T0 = "2026-12-01T10:00:00.000Z";
@@ -846,10 +861,365 @@ test("custom sign HTTP reads and writes reject malformed success bodies", async 
 test("ConsoleVisionSection bounds stay exactly aligned with @ai-desk/shared VISION_SETTINGS_BOUNDS", async () => {
   const { readFileSync } = await import("node:fs");
   const { resolve } = await import("node:path");
-  const { VISION_SETTINGS_BOUNDS } = await import("@ai-desk/shared");
+  const { VISION_REMINDER_INTERVALS, VISION_SETTINGS_BOUNDS } = await import("@ai-desk/shared");
   const src = readFileSync(resolve(import.meta.dirname, "../src/components/ConsoleVisionSection.tsx"), "utf8");
   const match = src.match(/const VISION_SETTINGS_BOUNDS = (\{[\s\S]*?\}) as const;/);
   assert.ok(match, "Expected VISION_SETTINGS_BOUNDS literal in ConsoleVisionSection.tsx");
   const uiBounds = Function(`"use strict"; return (${match[1]});`)();
   assert.deepEqual(uiBounds, VISION_SETTINGS_BOUNDS);
+  assert.deepEqual(UI_REMINDER_INTERVALS, VISION_REMINDER_INTERVALS);
+});
+
+test("vision validation accepts optional study, seatState, reminderLevels, forwardDirections, calibration.seat, away/study_break alerts, and start_break command", () => {
+  const fullVision = makeVision({
+    mode: "homework",
+    seatState: "present",
+    study: {
+      phase: "resting",
+      focusedSeconds: 1200,
+      remainingSeconds: 18,
+      restTargetSeconds: 20,
+      plannedBreak: true,
+    },
+    activeAlert: makeAlert({
+      id: "alert-study-1",
+      kind: "study_break",
+      issue: undefined,
+      severity: "voice",
+      message: "写了 20 分钟，抬头看看远处，歇 20 秒。",
+    }),
+    calibrations: {
+      homework: {
+        mode: "homework",
+        shoulderAngleDeg: 0.5,
+        headTiltDeg: 0.2,
+        headToShoulderRatio: 0.42,
+        scaleMetric: 0.96,
+        forwardLeanOffset: 0.08,
+        calibratedAt: T0,
+        deviceName: "Brio 505",
+        seat: { centerX: 0.48, centerY: 0.52, shoulderWidth: 0.26 },
+      },
+    },
+    settings: makeVisionSettings({
+      reminderLevels: { computer: "strict", homework: "hell" },
+      forwardDirections: { computer: "left", homework: "right" },
+    }),
+  });
+  delete fullVision.activeAlert.issue;
+  assert.equal(isVisionSnapshot(fullVision), true);
+  assert.equal(parseStreamMessage(JSON.stringify({ kind: "vision", vision: fullVision }))?.kind, "vision");
+
+  const awayVision = makeVision({
+    seatState: "left_seat",
+    study: null,
+    activeAlert: {
+      id: "alert-away-1",
+      kind: "away",
+      severity: "voice",
+      message: "座位空了，回来后继续",
+      triggeredAt: T1,
+      expiresAt: "2026-12-01T10:05:00.000Z",
+    },
+  });
+  assert.equal(isVisionSnapshot(awayVision), true);
+
+  const startBreakCmd = { id: "vision-cmd-break", action: "start_break", issuedAt: T1 };
+  assert.equal(isVisionCommandEvent(startBreakCmd), true);
+  assert.equal(parseStreamMessage(JSON.stringify({ kind: "vision_command", command: startBreakCmd }))?.command.action, "start_break");
+
+  // All valid study phases and rest targets
+  for (const phase of ["working", "waiting", "rest_ready", "resting", "rest_paused", "complete", "unknown"]) {
+    assert.equal(
+      isVisionSnapshot(
+        makeVision({
+          study: {
+            phase,
+            focusedSeconds: 600,
+            remainingSeconds: phase === "resting" ? 60 : null,
+            restTargetSeconds: phase === "resting" ? 60 : null,
+            plannedBreak: phase === "resting",
+          },
+        }),
+      ),
+      true,
+    );
+  }
+
+  // Malformed new fields must be rejected
+  const malformed = [
+    makeVision({ seatState: "standing" }),
+    makeVision({ study: { phase: "napping", focusedSeconds: 0, remainingSeconds: null, restTargetSeconds: null, plannedBreak: false } }),
+    makeVision({ study: { phase: "resting", focusedSeconds: -1, remainingSeconds: 10, restTargetSeconds: 20, plannedBreak: true } }),
+    makeVision({ study: { phase: "resting", focusedSeconds: 10, remainingSeconds: -2, restTargetSeconds: 20, plannedBreak: true } }),
+    makeVision({ study: { phase: "resting", focusedSeconds: 10, remainingSeconds: 10, restTargetSeconds: 30, plannedBreak: true } }),
+    makeVision({ study: { phase: "resting", focusedSeconds: 10, remainingSeconds: 10, restTargetSeconds: 20, plannedBreak: "yes" } }),
+    makeVision({ settings: makeVisionSettings({ reminderLevels: { computer: "extreme" } }) }),
+    makeVision({ settings: makeVisionSettings({ reminderLevels: { studio: "free" } }) }),
+    makeVision({ settings: makeVisionSettings({ forwardDirections: { homework: "up" } }) }),
+    makeVision({ settings: makeVisionSettings({ forwardDirections: { studio: "left" } }) }),
+    makeVision({
+      calibrations: {
+        homework: {
+          mode: "homework",
+          shoulderAngleDeg: 0,
+          headTiltDeg: 0,
+          headToShoulderRatio: 0.4,
+          scaleMetric: 1,
+          forwardLeanOffset: 0,
+          calibratedAt: T0,
+          deviceName: "Brio 505",
+          seat: { centerX: 0.5, centerY: 0.5, shoulderWidth: 0 },
+        },
+      },
+    }),
+    makeVision({
+      calibrations: {
+        homework: {
+          mode: "homework",
+          shoulderAngleDeg: 0,
+          headTiltDeg: 0,
+          headToShoulderRatio: 0.4,
+          scaleMetric: 1,
+          forwardLeanOffset: 0,
+          calibratedAt: T0,
+          deviceName: "Brio 505",
+          seat: { centerX: "left", centerY: 0.5, shoulderWidth: 0.2 },
+        },
+      },
+    }),
+  ];
+  for (const item of malformed) {
+    assert.equal(isVisionSnapshot(item), false);
+    assert.equal(parseStreamMessage(JSON.stringify({ kind: "vision", vision: item })), null);
+  }
+});
+
+test("startVisionBreak posts empty body to /api/v1/vision/break with admin auth and handles errors", async () => {
+  const originalFetch = globalThis.fetch;
+  const vision = makeVision({
+    mode: "homework",
+    study: {
+      phase: "rest_ready",
+      focusedSeconds: 900,
+      remainingSeconds: 20,
+      restTargetSeconds: 20,
+      plannedBreak: true,
+    },
+  });
+  try {
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push([url, init?.method, init?.headers?.Authorization, JSON.parse(String(init?.body ?? ""))]);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          snapshot: vision,
+          command: { id: "cmd-break-1", action: "start_break", issuedAt: T1 },
+          message: "已进入休息准备，抬头或离座后开始计时",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const ok = await startVisionBreak("admin-tok");
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.equal(ok.command?.action, "start_break");
+      assert.equal(ok.snapshot.study?.phase, "rest_ready");
+    }
+    assert.deepEqual(calls, [["/api/v1/vision/break", "POST", "Bearer admin-tok", {}]]);
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: false, reason: "not_in_homework", message: "仅写作业模式支持开始休息" }), {
+        status: 409,
+        headers: { "Content-Type": "application/json" },
+      });
+    const conflict = await startVisionBreak("admin-tok");
+    assert.equal(conflict.ok, false);
+    if (!conflict.ok) {
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.reason, "not_in_homework");
+      assert.equal(conflict.message, "仅写作业模式支持开始休息");
+    }
+
+    globalThis.fetch = async () => new Response("", { status: 401 });
+    const unauth = await startVisionBreak("");
+    assert.equal(unauth.ok, false);
+    if (!unauth.ok) {
+      assert.equal(unauth.status, 401);
+      assert.match(unauth.message, /令牌/);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Desk study display uses authoritative remainingSeconds without fake client countdown, pauses on disconnect, and keeps priority", () => {
+  // Formatters
+  assert.equal(visionReminderLevelLabel("free"), "自在");
+  assert.equal(visionReminderLevelLabel("relaxed"), "宽松");
+  assert.equal(visionReminderLevelLabel("strict"), "严格");
+  assert.equal(visionReminderLevelLabel("hell"), "地狱");
+  assert.equal(visionReminderIntervalLabel("free"), "10 分钟");
+  assert.equal(visionReminderIntervalLabel("relaxed"), "5 分钟");
+  assert.equal(visionReminderIntervalLabel("strict"), "3 分钟");
+  assert.equal(visionReminderIntervalLabel("hell"), "90 秒");
+  assert.equal(visionForwardDirectionLabel("left"), "向画面左侧");
+  assert.equal(visionForwardDirectionLabel("right"), "向画面右侧");
+  assert.equal(visionSeatStateLabel("candidate_away"), "疑似离座");
+  assert.equal(visionSeatStateLabel("left_seat"), "已离席");
+  assert.equal(visionSeatStateLabel("out_of_frame"), "离开画面");
+  assert.equal(visionStudyPhaseLabel("rest_ready"), "等待抬头或离座");
+  assert.equal(visionStudyFocusedMinutes(1259), 20);
+  assert.equal(visionStudyRemainingSeconds(17.2), 18);
+  assert.equal(visionStudyRemainingSeconds(0), 0);
+  assert.equal(visionStudyRemainingSeconds(null), null);
+
+  // Writing phase: minutes + light status only, NO seconds, NO overlay card squeezing layout
+  const working = makeVision({
+    mode: "homework",
+    seatState: "present",
+    study: { phase: "working", focusedSeconds: 895, remainingSeconds: null, restTargetSeconds: null, plannedBreak: false },
+  });
+  const workingPill = describeDeskVisionPill(working, true);
+  assert.equal(workingPill?.text, "✏️ 写作业 14分");
+  assert.doesNotMatch(workingPill?.text ?? "", /秒/);
+  assert.equal(describeDeskStudyCard(working, true), null);
+
+  // Waiting phase: minutes + light status, no seconds
+  const waiting = makeVision({
+    mode: "homework",
+    seatState: "present",
+    study: { phase: "waiting", focusedSeconds: 1265, remainingSeconds: null, restTargetSeconds: 20, plannedBreak: false },
+  });
+  const waitingPill = describeDeskVisionPill(waiting, true);
+  assert.equal(waitingPill?.text, "✏️ 写作业 21分 · 该歇会");
+  assert.doesNotMatch(waitingPill?.text ?? "", /秒/);
+  assert.equal(describeDeskStudyCard(waiting, true), null);
+
+  // rest_ready: explicitly waiting to look up or leave seat
+  const restReady = makeVision({
+    mode: "homework",
+    seatState: "present",
+    study: { phase: "rest_ready", focusedSeconds: 1200, remainingSeconds: 20, restTargetSeconds: 20, plannedBreak: true },
+  });
+  assert.equal(describeDeskVisionPill(restReady, true)?.text, "✏️ 待抬头/离座");
+  const readyCard = describeDeskStudyCard(restReady, true);
+  assert.equal(readyCard?.state, "rest_ready");
+  assert.equal(readyCard?.title, "等待抬头或离座");
+  assert.match(readyCard?.hint ?? "", /抬头或离座后开始计时/);
+
+  // resting: authoritative remainingSeconds does NOT tick when client clock advances
+  const resting = makeVision({
+    mode: "homework",
+    seatState: "present",
+    study: { phase: "resting", focusedSeconds: 1200, remainingSeconds: 16, restTargetSeconds: 20, plannedBreak: true },
+  });
+  const restingAtT1 = resolveDeskVisionOverlay(resting, Date.parse(T1), true);
+  const restingLater = resolveDeskVisionOverlay(resting, Date.parse(T1) + 12_000, true);
+  assert.equal(restingAtT1?.kind, "active");
+  assert.equal(restingLater?.kind, "active");
+  assert.equal(restingAtT1?.studyCard?.badge, "16s");
+  assert.equal(restingLater?.studyCard?.badge, "16s");
+  assert.equal(restingAtT1?.studyCard?.title, "休息进行中");
+  assert.equal(describeDeskVisionPill(resting, true)?.text, "✏️ 休息中 16秒");
+
+  // resting while away from seat shows "已离席，休息中"
+  const awayResting = { ...resting, seatState: "left_seat" };
+  assert.equal(describeDeskStudyCard(awayResting, true)?.title, "已离席，休息中");
+  assert.equal(describeDeskVisionPill(awayResting, true)?.text, "✏️ 离席休息 16秒");
+
+  // Disconnect immediately switches to paused and freezes authoritative seconds
+  const disconnectedRest = describeDeskStudyCard(resting, false);
+  assert.equal(disconnectedRest?.state, "paused");
+  assert.equal(disconnectedRest?.title, "识别暂停");
+  assert.equal(disconnectedRest?.badge, "16s");
+  assert.equal(describeDeskVisionPill(resting, false)?.text, "✏️ 识别暂停");
+
+  // Occluded camera during rest pauses rather than pretending to count
+  const occludedRest = describeDeskStudyCard({ ...resting, runtimeState: "occluded" }, true);
+  assert.equal(occludedRest?.state, "paused");
+  assert.match(occludedRest?.hint ?? "", /遮挡/);
+
+  // rest_paused & complete
+  const paused = makeVision({
+    mode: "homework",
+    study: { phase: "rest_paused", focusedSeconds: 1200, remainingSeconds: 11, restTargetSeconds: 20, plannedBreak: true },
+  });
+  assert.equal(describeDeskStudyCard(paused, true)?.state, "paused");
+  assert.equal(describeDeskStudyCard(paused, true)?.title, "识别暂停");
+  assert.equal(describeDeskStudyCard(paused, true)?.badge, "11s");
+
+  const complete = makeVision({
+    mode: "homework",
+    study: { phase: "complete", focusedSeconds: 0, remainingSeconds: 0, restTargetSeconds: 20, plannedBreak: true },
+  });
+  assert.equal(describeDeskStudyCard(complete, true)?.state, "complete");
+  assert.equal(describeDeskStudyCard(complete, true)?.title, "休息完成");
+  assert.equal(describeDeskVisionPill(complete, true)?.text, "✏️ 休息完成");
+
+  // Priority: calibration > gesture > studyCard / alert
+  const withCalAndRest = {
+    ...resting,
+    calibration: { active: true, mode: "homework", remainingSec: 3, totalSec: 3, startedAt: T1 },
+    lastGesture: makeGesture({ expiresAt: "2026-12-01T10:05:00.000Z" }),
+  };
+  assert.equal(resolveDeskVisionOverlay(withCalAndRest, Date.parse(T1), true)?.kind, "calibration");
+
+  const withGestureAndRest = {
+    ...resting,
+    lastGesture: makeGesture({ expiresAt: "2026-12-01T10:05:00.000Z" }),
+  };
+  const combo = resolveDeskVisionOverlay(withGestureAndRest, Date.parse(T1), true);
+  assert.equal(combo?.kind, "active");
+  assert.equal(combo?.gesture?.id, "gesture-1");
+  assert.equal(combo?.studyCard?.state, "resting");
+
+  // Alert banner copy for away and study_break
+  const awayCopy = describeVisionAlertBanner({
+    id: "a1",
+    kind: "away",
+    severity: "voice",
+    message: "座位空了，回来后继续",
+    triggeredAt: T1,
+    expiresAt: T2,
+  });
+  assert.equal(awayCopy.title, "已离席");
+  assert.equal(awayCopy.figure, "away");
+
+  const breakCopy = describeVisionAlertBanner({
+    id: "b1",
+    kind: "study_break",
+    severity: "voice",
+    message: "写了 20 分钟，抬头看看远处，歇 20 秒。",
+    triggeredAt: T1,
+    expiresAt: T2,
+  });
+  assert.equal(breakCopy.title, "护眼休息一下");
+  assert.equal(breakCopy.figure, "break");
+
+  // client-state preserves away/study_break alerts even when postureState is good
+  let state = runningState();
+  state = applyStreamMessage(
+    state,
+    {
+      kind: "vision",
+      vision: makeVision({
+        postureState: "good",
+        activeIssue: null,
+        activeAlert: {
+          id: "alert-study-keep",
+          kind: "study_break",
+          severity: "voice",
+          message: "先放下笔，休息一分钟。",
+          triggeredAt: T1,
+          expiresAt: "2026-12-01T10:05:00.000Z",
+        },
+        lastUpdatedAt: T1,
+      }),
+    },
+    Date.parse(T1),
+  );
+  assert.equal(state.snapshot.vision?.activeAlert?.kind, "study_break");
 });

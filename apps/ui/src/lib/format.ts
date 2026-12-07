@@ -11,13 +11,17 @@ import type {
   RunState,
   VisionCalibrationProgress,
   VisionDailySummary,
+  VisionForwardDirection,
   VisionGestureAction,
   VisionGestureKind,
   VisionMode,
   VisionPostureState,
   VisionPresenceState,
+  VisionReminderLevel,
   VisionRuntimeState,
+  VisionSeatState,
   VisionSignRecordingProgress,
+  VisionStudyPhase,
 } from "@ai-desk/shared";
 
 export type SourceAppState = "running" | "stopped" | "unknown";
@@ -355,6 +359,83 @@ export function visionPresenceLabel(presence: VisionPresenceState): string {
     case "unknown":
       return "未知";
   }
+}
+
+export function visionSeatStateLabel(seatState: VisionSeatState): string {
+  switch (seatState) {
+    case "present":
+      return "在席";
+    case "candidate_away":
+      return "疑似离座";
+    case "left_seat":
+      return "已离席";
+    case "out_of_frame":
+      return "离开画面";
+    case "unknown":
+      return "暂时无法判断";
+  }
+}
+
+/** Mirrors VISION_REMINDER_INTERVALS in @ai-desk/shared (browser bundle stays type-only). */
+export const VISION_REMINDER_INTERVALS = { free: 600, relaxed: 300, strict: 180, hell: 90 } as const;
+
+export function visionReminderLevelLabel(level: VisionReminderLevel): string {
+  switch (level) {
+    case "free":
+      return "自在";
+    case "relaxed":
+      return "宽松";
+    case "strict":
+      return "严格";
+    case "hell":
+      return "地狱";
+  }
+}
+
+export function visionReminderIntervalLabel(level: VisionReminderLevel): string {
+  const sec = VISION_REMINDER_INTERVALS[level];
+  if (sec % 60 === 0) return `${sec / 60} 分钟`;
+  return `${sec} 秒`;
+}
+
+export function visionForwardDirectionLabel(direction: VisionForwardDirection): string {
+  return direction === "left" ? "向画面左侧" : "向画面右侧";
+}
+
+export function visionStudyPhaseLabel(phase: VisionStudyPhase): string {
+  switch (phase) {
+    case "working":
+      return "伏案写字";
+    case "waiting":
+      return "待开始休息";
+    case "rest_ready":
+      return "等待抬头或离座";
+    case "resting":
+      return "休息进行中";
+    case "rest_paused":
+      return "识别暂停";
+    case "complete":
+      return "休息完成";
+    case "unknown":
+      return "暂时无法判断";
+  }
+}
+
+export function visionStudyFocusedMinutes(focusedSeconds: number): number {
+  if (!Number.isFinite(focusedSeconds) || focusedSeconds <= 0) return 0;
+  return Math.floor(focusedSeconds / 60);
+}
+
+/**
+ * Authoritative study break remaining seconds from the server/native snapshot.
+ * Never decrements on a client clock.
+ */
+export function visionStudyRemainingSeconds(
+  remainingSeconds: number | null | undefined,
+): number | null {
+  if (remainingSeconds === null || remainingSeconds === undefined) return null;
+  if (!Number.isFinite(remainingSeconds) || remainingSeconds < 0) return null;
+  return Math.ceil(remainingSeconds);
 }
 
 export function visionPostureStateLabel(state: VisionPostureState): string {
