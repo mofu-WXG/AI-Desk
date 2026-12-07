@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 var checks = 0
@@ -909,6 +910,102 @@ expect(oneShotWake.command == nil && oneShotWake.takeAcknowledgement(),
        "a first revision back to wake-only retracts the request and still permits one acknowledgement")
 
 let wakeStartedAt = ContinuousClock.now
+var skippedWake = VoiceWakeExchange(startedAt: wakeStartedAt)
+skippedWake.skipAcknowledgement()
+reviseWake("帮我查一下天气", exchange: &skippedWake)
+reviseWake("", exchange: &skippedWake)
+expect(!skippedWake.shouldAcknowledge && !skippedWake.takeAcknowledgement(now: wakeStartedAt)
+       && !skippedWake.acknowledged && !skippedWake.canFallbackToLocal(now: wakeStartedAt),
+       "a skipped prompt stays suppressed through empty transcript revisions and never counts as playback")
+reviseWake("我在，请说，查一下天气", exchange: &skippedWake)
+expect(skippedWake.command == "我在，请说，查一下天气", "does not strip a prompt the assistant never spoke")
+expect(VoiceWakeAudioHandoff.recognizedEnd(segments: [(0.25, 0.5), (0.1, 0.2), (0.75, 0)]) == 0.75,
+       "keeps the last valid timed speech when the final segment is untimed punctuation")
+expect(VoiceWakeAudioHandoff.recognizedEnd(segments: [(0, 0), (-1, 0.5), (.infinity, 1), (0, .nan)]) == nil,
+       "requires valid nonzero speech timing before replaying any audio")
+let bufferedWakeFrames: Range<Int64> = 96_000..<156_000
+expect(VoiceWakeAudioHandoff.replayFrame(after: 2.25, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == 108_000,
+       "replays only the mic audio after the final wake segment, including the start of the next phrase")
+expect(VoiceWakeAudioHandoff.replayFrame(after: 0.125, sampleRate: 48_000, requestStart: 108_000, available: bufferedWakeFrames) == 114_000,
+       "uses the replacement task's audio start for a subsequent handoff")
+expect(VoiceWakeAudioHandoff.replayFrame(after: 1.5, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == nil,
+       "skips replay if the start of the next phrase could already have fallen out of the buffer")
+expect(VoiceWakeAudioHandoff.replayFrame(after: 1.999, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == 96_000,
+       "keeps buffered audio if the wake boundary fell just before the oldest frame")
+expect(VoiceWakeAudioHandoff.replayFrame(after: 3.250_1, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == nil,
+       "does not replay earlier audio when the wake boundary is ahead of all captured frames")
+for invalidBoundary in [0.0, -0.1, .infinity, .nan, 4.0] {
+    expect(VoiceWakeAudioHandoff.replayFrame(after: invalidBoundary, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == nil,
+           "does not replay previous speech when the recognizer supplied an invalid boundary")
+}
+
+let wakeAudioFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+func wakeAudioBuffer(_ samples: [Float], format: AVAudioFormat = wakeAudioFormat) -> AVAudioPCMBuffer {
+    let length = AVAudioFrameCount(samples.count)
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: length)!
+    buffer.frameLength = length
+    for (index, sample) in samples.enumerated() {
+        buffer.floatChannelData![0][index] = sample
+    }
+    return buffer
+}
+
+let wakeAudioBridge = VoiceAudioTapBridge()
+wakeAudioBridge.setConsumer(nil, retainingWakeAudio: true)
+let wakeBuffer = wakeAudioBuffer([0.1, 0.2, 0.3, 0.4])
+wakeAudioBridge.append(wakeBuffer)
+wakeBuffer.floatChannelData![0][2] = 0.9
+wakeAudioBridge.append(wakeAudioBuffer([0.5, 0.6]))
+var forwardedAudio: [Float] = []
+expect(wakeAudioBridge.replay(from: 2, to: { buffer in
+    if forwardedAudio.isEmpty {
+        // The tap must be able to supply more input while Apple Speech is receiving a replay batch.
+        wakeAudioBridge.append(wakeAudioBuffer([0.7, 0.8]))
+    }
+    let samples = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+    forwardedAudio.append(contentsOf: samples)
+}), "replays a trimmed buffer and catches up to new tap input before going live")
+wakeAudioBridge.append(wakeAudioBuffer([0.9]))
+expect(forwardedAudio == [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+       "delivers the original PCM once, in order, across replay and direct delivery")
+expect(wakeAudioBridge.replayFrame(after: 2.0 / 48_000) == 4,
+       "a subsequent handoff uses the first replayed frame as the new request's time base")
+expect(wakeAudioBridge.heardAudio(within: .seconds(5)), "retains recent input activity during replay")
+wakeAudioBridge.setConsumer(nil)
+expect(wakeAudioBridge.replayFrame(after: 2.0 / 48_000) == nil && wakeAudioBridge.heardAudio(within: .seconds(5)),
+       "an untimed recognition restart drops replay PCM but preserves recent voice activity")
+wakeAudioBridge.resetCapture()
+expect(wakeAudioBridge.replayFrame(after: 2.0 / 48_000) == nil && !wakeAudioBridge.heardAudio(within: .seconds(5)),
+       "ending capture clears wake audio and activity")
+
+let delayedWakeBridge = VoiceAudioTapBridge()
+delayedWakeBridge.setConsumer(nil, retainingWakeAudio: true)
+let halfSecond = wakeAudioBuffer(Array(repeating: 0, count: 24_000))
+for _ in 0..<4 { delayedWakeBridge.append(halfSecond) }
+delayedWakeBridge.append(wakeAudioBuffer(Array(repeating: 0, count: 2_400)))
+expect(delayedWakeBridge.replayFrame(after: 0.7) == 33_600,
+       "retains the start of the command when the wake final arrives 1.35 seconds after the wake word")
+for _ in 0..<4 { delayedWakeBridge.append(halfSecond) }
+expect(delayedWakeBridge.replayFrame(after: 0.7) == nil, "expires buffered wake audio outside the three-second window")
+
+let changedFormatBridge = VoiceAudioTapBridge()
+changedFormatBridge.setConsumer(nil, retainingWakeAudio: true)
+changedFormatBridge.append(wakeAudioBuffer([0.1, 0.2, 0.3]))
+let otherMicFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+expect(!changedFormatBridge.replay(from: 1, to: { _ in
+    changedFormatBridge.append(wakeAudioBuffer([0.4, 0.5], format: otherMicFormat))
+}), "aborts an in-flight replay if the input format changes before live delivery")
+expect(changedFormatBridge.replayFrame(after: 1.0 / 48_000) == nil, "a format change invalidates the previous request's PCM timeline")
+
+let privateWakeBridge = VoiceAudioTapBridge()
+var deliveredPrivateFrames = 0
+privateWakeBridge.setConsumer({ deliveredPrivateFrames += Int($0.frameLength) }, retainingWakeAudio: true)
+privateWakeBridge.append(wakeAudioBuffer([0.1, 0.2]))
+privateWakeBridge.discardWakeAudio()
+privateWakeBridge.append(wakeAudioBuffer([0.3, 0.4]))
+expect(deliveredPrivateFrames == 4 && privateWakeBridge.replayFrame(after: 1.0 / 48_000) == nil,
+       "discarding wake history disables replay without interrupting current local recognition")
+
 var interruptedWake = VoiceWakeExchange(startedAt: wakeStartedAt)
 let nearWakeDeadline = wakeStartedAt.advanced(by: .milliseconds(7_999))
 let wakeDeadline = wakeStartedAt.advanced(by: .seconds(8))

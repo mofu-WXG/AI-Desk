@@ -50,6 +50,8 @@ enum VoiceEndpointTimings {
     static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
     static let wakeCommandGraceMilliseconds = 280
+    static let wakeFeedbackQuietPeriod: Duration = .milliseconds(220)
+    static let wakeFeedbackQuietWait: Duration = .milliseconds(600)
     static let postReminderEchoGuardMilliseconds: Int = 250
     static let postSpeechEchoGuardMilliseconds: Int = 350
     static let transcriptThrottleMilliseconds = 250
@@ -168,9 +170,11 @@ enum VoiceWakeFeedback: String, Equatable {
 }
 
 struct VoiceWakeExchange {
+    private enum FeedbackState { case pending, spoken, skipped }
+
     let quietDeadline: ContinuousClock.Instant
     private(set) var command: String?
-    private(set) var acknowledged = false
+    private var feedback = FeedbackState.pending
 
     init(startedAt: ContinuousClock.Instant = .now) {
         quietDeadline = startedAt.advanced(by: .seconds(VoiceEndpointTimings.noSpeechTimeoutSeconds))
@@ -188,11 +192,16 @@ struct VoiceWakeExchange {
             || VoiceWakeMatcher.isAddressOnlyRevision(candidate) ? nil : candidate
     }
 
-    var shouldAcknowledge: Bool { command == nil && !acknowledged }
+    var acknowledged: Bool { feedback == .spoken }
+    var shouldAcknowledge: Bool { command == nil && feedback == .pending }
+
+    mutating func skipAcknowledgement() {
+        if feedback == .pending { feedback = .skipped }
+    }
 
     mutating func takeAcknowledgement(now: ContinuousClock.Instant = .now) -> Bool {
         guard shouldAcknowledge, now < quietDeadline else { return false }
-        acknowledged = true
+        feedback = .spoken
         return true
     }
 
