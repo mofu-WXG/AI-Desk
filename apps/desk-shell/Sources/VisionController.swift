@@ -1,4 +1,6 @@
+import AppKit
 import AVFoundation
+import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -77,6 +79,9 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private var minimumInterval: TimeInterval = .greatestFiniteMagnitude
     private var detailedAnalysis = false
     private var runHandPose = false
+    private var previewEnabled = false
+    private var lastPreviewEmit = Date.distantPast
+    private let previewCIContext = CIContext(options: [.useSoftwareRenderer: false])
     private var lastBodyPoseAt = Date.distantPast
     private var lastEmit = Date.distantPast
     private var acceptingFrames = false
@@ -87,6 +92,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private var observersInstalled = false
 
     var onFrame: (@Sendable (UInt64, VisionFrameObservation) -> Void)?
+    var onPreviewFrame: (@Sendable (UInt64, Data) -> Void)?
     var onRunning: (@Sendable (UInt64, Bool) -> Void)?
     var onFailed: (@Sendable (UInt64, String) -> Void)?
     var onInterrupted: (@Sendable (UInt64) -> Void)?
@@ -99,7 +105,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         installObserversIfNeeded()
     }
 
-    func setInterval(_ interval: TimeInterval?, runHandPose: Bool = false) {
+    func setInterval(_ interval: TimeInterval?, runHandPose: Bool = false, previewEnabled: Bool = false) {
         lock.lock()
         let previous = minimumInterval
         if let interval {
@@ -114,12 +120,22 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             lastBodyPoseAt = .distantPast
         }
         self.runHandPose = interval != nil && runHandPose
+        self.previewEnabled = previewEnabled
+        if !previewEnabled {
+            lastPreviewEmit = .distantPast
+        }
         lock.unlock()
     }
 
     @discardableResult
-    func start(uniqueID: String, preset: VisionCapturePreset, interval: TimeInterval?, runHandPose: Bool = false) -> UInt64 {
-        setInterval(interval, runHandPose: runHandPose)
+    func start(
+        uniqueID: String,
+        preset: VisionCapturePreset,
+        interval: TimeInterval?,
+        runHandPose: Bool = false,
+        previewEnabled: Bool = false
+    ) -> UInt64 {
+        setInterval(interval, runHandPose: runHandPose, previewEnabled: previewEnabled)
         lock.lock()
         let sameCamera = currentID == uniqueID && currentPreset == preset && acceptingFrames
         let current = generation
@@ -174,18 +190,27 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         let interval = minimumInterval
         let detailed = detailedAnalysis
         let accepting = acceptingFrames
-        let elapsed = Date().timeIntervalSince(lastEmit)
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastEmit)
         let due = accepting && elapsed >= interval
-        if due { lastEmit = Date() }
+        if due { lastEmit = now }
+        let previewDue = accepting && previewEnabled && now.timeIntervalSince(lastPreviewEmit) >= 0.25
+        if previewDue { lastPreviewEmit = now }
         let handPose = runHandPose
         var bodyPose = true
         if due && handPose {
-            bodyPose = Date().timeIntervalSince(lastBodyPoseAt) >= 0.5
-            if bodyPose { lastBodyPoseAt = Date() }
+            bodyPose = now.timeIntervalSince(lastBodyPoseAt) >= 0.5
+            if bodyPose { lastBodyPoseAt = now }
         }
         lock.unlock()
-        guard due else { return }
+        guard due || previewDue else { return }
         guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
+        if previewDue, let jpeg = VisionFrameAnalyzer.previewJpeg(from: sampleBuffer, context: previewCIContext) {
+            if VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) {
+                onPreviewFrame?(token, jpeg)
+            }
+        }
+        guard due else { return }
         guard let observation = VisionFrameAnalyzer.observation(
             from: sampleBuffer,
             detailed: detailed,
@@ -473,6 +498,7 @@ private enum VisionFrameAnalyzer {
         }
         var personDetected = !(personRequest.results?.isEmpty ?? true)
         var posture: VisionPostureFrameSample?
+        var poseInput: VisionPoseMetricsInput?
         if let poseRequest, let pose = poseRequest.results?.first {
             let input = VisionPoseMetricsInput(
                 nose: joint(.nose, pose),
@@ -485,9 +511,13 @@ private enum VisionFrameAnalyzer {
                 rightShoulder: joint(.rightShoulder, pose),
                 faceWidth: faceRequest?.results?.first.map { Double($0.boundingBox.width) }
             )
+            poseInput = input
             posture = VisionPoseMetrics.sample(from: input)
             if posture != nil { personDetected = true }
         }
+        let missingKeypoints = posture == nil
+            ? VisionPoseMetrics.missingKeypoints(from: poseInput, personDetected: personDetected)
+            : []
         return VisionFrameObservation(
             at: at,
             lumaMean: luma.mean,
@@ -495,8 +525,30 @@ private enum VisionFrameAnalyzer {
             personDetected: personDetected,
             posture: posture,
             hand: VisionHandPoseReader.sample(from: handRequest?.results?.first),
-            bodyPoseEvaluated: plan.body || !runHandPose
+            bodyPoseEvaluated: plan.body || !runHandPose,
+            missingKeypoints: missingKeypoints
         )
+    }
+
+    /// Encodes a downscaled in-memory JPEG (max 640px wide, zero disk I/O) only while opt-in calibration preview is active.
+    static func previewJpeg(from sampleBuffer: CMSampleBuffer, context: CIContext) -> Data? {
+        guard let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixel)
+        let height = CVPixelBufferGetHeight(pixel)
+        guard width > 0, height > 0 else { return nil }
+        let source = CIImage(cvPixelBuffer: pixel)
+        let maxWidth: CGFloat = 640
+        let scale = min(1.0, maxWidth / CGFloat(width))
+        let scaled = scale < 1.0
+            ? source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            : source
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.60]),
+              data.count <= 163_840 else {
+            return nil
+        }
+        return data
     }
 
     private static func joint(
@@ -574,6 +626,7 @@ final class VisionController {
     private let capture = VisionCaptureSession()
     private var engine = VisionEngine()
     private let gate = VisionControlGate()
+    private var previewUploadInFlight = false
     private var sleepHeld = false
     private var isShutDown = false
     private var lastMute: Bool?
@@ -620,6 +673,11 @@ final class VisionController {
         capture.onFrame = { [weak self] generation, frame in
             self?.deliverCapture(generation: generation) { controller in
                 controller.ingest(frame)
+            }
+        }
+        capture.onPreviewFrame = { [weak self] generation, jpegData in
+            self?.deliverCapture(generation: generation) { controller in
+                controller.uploadPreviewFrame(jpegData)
             }
         }
         capture.onRunning = { [weak self] generation, running in
@@ -836,7 +894,12 @@ final class VisionController {
     func apply(_ command: VisionCommandEvent) {
         refreshPermission()
         let changed = gate.apply(command: command, to: &engine, at: Date())
-        if changed { publish(forceReport: true) }
+        if changed {
+            if command.action == .testVoice {
+                onVoicePrompt?("坐姿语音提醒测试正常，如果姿势偏移，我会这样提醒你。")
+            }
+            publish(forceReport: command.action != .testVoice)
+        }
     }
 
     @discardableResult
@@ -926,7 +989,7 @@ final class VisionController {
         }
         guard engine.permission == .granted else {
             currentCaptureGeneration = capture.stopAndRemoveInputs()
-            if engine.permission == .notDetermined, engine.mode != .off {
+            if engine.permission == .notDetermined, (engine.mode != .off || engine.isPreviewActive) {
                 requestPermission()
             }
             return
@@ -943,10 +1006,35 @@ final class VisionController {
         let interval = engine.samplingInterval
         currentCaptureGeneration = capture.start(
             uniqueID: camera.uniqueID,
-            preset: VisionCapturePreset.resolve(interval: interval),
+            preset: engine.isPreviewActive ? .desk : VisionCapturePreset.resolve(interval: interval),
             interval: interval,
-            runHandPose: engine.shouldRunHandPose
+            runHandPose: engine.shouldRunHandPose,
+            previewEnabled: engine.isPreviewActive
         )
+    }
+
+    private func uploadPreviewFrame(_ jpegData: Data) {
+        guard !isShutDown, engine.isPreviewActive, !previewUploadInFlight else { return }
+        previewUploadInFlight = true
+        Task { @MainActor [weak self] in
+            defer { self?.previewUploadInFlight = false }
+            guard let self, !self.isShutDown, self.engine.isPreviewActive else { return }
+            guard let token = VoiceBridgeToken.load(from: self.tokenURL) else { return }
+            guard let request = try? VisionAPIRequestBuilder.previewIngestRequest(
+                origin: self.origin,
+                token: token,
+                jpegData: jpegData
+            ) else { return }
+            do {
+                let (_, response) = try await self.session.data(for: request)
+                if let http = response as? HTTPURLResponse, http.statusCode == 409 {
+                    self.engine.stopPreview()
+                    self.syncCapture()
+                }
+            } catch {
+                // Drop transient preview upload failures; next frame will retry cleanly.
+            }
+        }
     }
 
     private func noteDeviceMissingNow() {
@@ -1127,7 +1215,8 @@ final class VisionController {
 
     private func scheduleReport(force: Bool) {
         guard gate.canReport(engineMode: engine.mode) else { return }
-        if !force, Date().timeIntervalSince(lastReportAt) < 5 { return }
+        let cadence: TimeInterval = (engine.runtimeState == .active && engine.presence == .present) ? 1.0 : 5.0
+        if !force, Date().timeIntervalSince(lastReportAt) < cadence { return }
         lastReportAt = Date()
         pendingReport = true
         guard !reportQueued else { return }

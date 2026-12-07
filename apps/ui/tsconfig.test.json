@@ -10,6 +10,7 @@
   "include": [
     "src/lib/api.ts",
     "src/lib/camera-test.ts",
+    "src/lib/posture-visual.ts",
     "src/lib/format.ts",
     "src/lib/smart-home.ts",
     "src/lib/voice.ts",

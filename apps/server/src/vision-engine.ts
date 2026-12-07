@@ -4,7 +4,8 @@ import { DEFAULT_VISION_SETTINGS, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOU
 import type {
   ComponentStatusDetail, PostureIssueKind, VisionActionResponse, VisionActiveMode, VisionAlertBanner,
   VisionAlertSeverity, VisionCalibrationBaseline, VisionCalibrationProgress, VisionCommandEvent,
-  VisionCustomSignPhrase, VisionCustomSignsResponse, VisionDailySummary, VisionGestureEvent, VisionMode,
+  VisionCustomSignPhrase, VisionCustomSignsResponse, VisionDailySummary, VisionEscalationStage,
+  VisionGestureEvent, VisionLiveMetrics, VisionMissingKeypoint, VisionMode,
   VisionModeConfig, VisionPermissionState, VisionPostureState, VisionPresenceState, VisionRuntimeState,
   VisionSettings, VisionSignRecordingProgress, VisionSnapshot,
 } from "@ai-desk/shared";
@@ -30,6 +31,8 @@ const presences = new Set<VisionPresenceState>(["present", "away", "unknown"]);
 const postures = new Set<VisionPostureState>(["good", "warning", "alert", "unknown"]);
 const issues = new Set<PostureIssueKind>(["slouch", "head_low", "head_tilt", "too_close", "shoulder_uneven"]);
 const severities = new Set<VisionAlertSeverity>(["visual", "voice"]);
+const escalationStages = new Set<VisionEscalationStage>(["good", "warning", "visual", "voice", "cooldown", "unknown"]);
+const missingKeypointKinds = new Set<VisionMissingKeypoint>(["person", "nose", "left_shoulder", "right_shoulder", "eyes", "ears"]);
 const modeLabels: Record<VisionMode, string> = { off: "关闭", computer: "电脑", homework: "写作业" };
 const maxTickSeconds = 86_400;
 const calibrationSeconds = 3;
@@ -38,6 +41,11 @@ const gestureBannerMs = 4_000;
 const signRecordSeconds = 2;
 const signRecordTimeoutMs = 10_000;
 const defaultReportStaleMs = 15_000;
+const defaultPreviewSeconds = 120;
+const minPreviewSeconds = 15;
+const maxPreviewSeconds = 300;
+const previewFrameStaleMs = 5_000;
+export const maxVisionPreviewFrameBytes = 163_840;
 
 export interface VisionEngineOptions {
   now?: () => number;
@@ -68,6 +76,7 @@ interface ParsedState {
   presence: VisionPresenceState;
   postureState: VisionPostureState;
   activeIssue?: PostureIssueKind | null;
+  liveMetrics?: VisionLiveMetrics | null;
   calibration?: VisionCalibrationProgress | null;
   completedCalibration?: VisionCalibrationBaseline | null;
   alertEvent?: {
@@ -194,6 +203,67 @@ function parseProgress(value: unknown): VisionCalibrationProgress | null | undef
   };
 }
 
+function parseLiveMetrics(value: unknown): VisionLiveMetrics | null | undefined {
+  if (value === null) return null;
+  const row = asRecord(value);
+  if (!row) return;
+  const stage = enumValue(row.stage, escalationStages);
+  if (
+    !stage
+    || !finiteIn(row.confidence, 0, 1)
+    || !finiteIn(row.shoulderAngleDeg, -180, 180)
+    || !finiteIn(row.headTiltDeg, -180, 180)
+    || !finiteIn(row.headToShoulderRatio, -2, 10)
+    || !finiteIn(row.scaleMetric, 0, 100)
+    || !finiteIn(row.forwardLeanOffset, -5, 5)
+    || typeof row.hasHeadTilt !== "boolean"
+    || typeof row.hasForwardLean !== "boolean"
+    || typeof row.hasShoulderAngle !== "boolean"
+    || !finiteIn(row.issueDurationSec, 0, 86_400)
+    || !finiteIn(row.visualThresholdSec, 1, 600)
+    || !finiteIn(row.voiceThresholdSec, 1, 1_200)
+    || !finiteIn(row.cooldownRemainingSec, 0, 3_600)
+    || !Array.isArray(row.activeIssues)
+    || row.activeIssues.length > 5
+  ) {
+    return;
+  }
+  const activeIssues: PostureIssueKind[] = [];
+  for (const item of row.activeIssues) {
+    const parsed = enumValue(item, issues);
+    if (!parsed) return;
+    if (!activeIssues.includes(parsed)) activeIssues.push(parsed);
+  }
+  let missingKeypoints: VisionMissingKeypoint[] | undefined;
+  if (row.missingKeypoints !== undefined) {
+    if (!Array.isArray(row.missingKeypoints) || row.missingKeypoints.length > 6) return;
+    missingKeypoints = [];
+    for (const item of row.missingKeypoints) {
+      const parsed = enumValue(item, missingKeypointKinds);
+      if (!parsed) return;
+      if (!missingKeypoints.includes(parsed)) missingKeypoints.push(parsed);
+    }
+  }
+  return {
+    confidence: Math.round(row.confidence * 1000) / 1000,
+    shoulderAngleDeg: Math.round(row.shoulderAngleDeg * 10) / 10,
+    headTiltDeg: Math.round(row.headTiltDeg * 10) / 10,
+    headToShoulderRatio: Math.round(row.headToShoulderRatio * 1000) / 1000,
+    scaleMetric: Math.round(row.scaleMetric * 1000) / 1000,
+    forwardLeanOffset: Math.round(row.forwardLeanOffset * 1000) / 1000,
+    hasHeadTilt: row.hasHeadTilt,
+    hasForwardLean: row.hasForwardLean,
+    hasShoulderAngle: row.hasShoulderAngle,
+    ...(missingKeypoints && missingKeypoints.length > 0 ? { missingKeypoints } : {}),
+    issueDurationSec: Math.round(row.issueDurationSec * 10) / 10,
+    visualThresholdSec: Math.round(row.visualThresholdSec),
+    voiceThresholdSec: Math.round(row.voiceThresholdSec),
+    cooldownRemainingSec: Math.round(row.cooldownRemainingSec * 10) / 10,
+    stage,
+    activeIssues,
+  };
+}
+
 function parseState(body: unknown): ParsedState | undefined {
   const row = asRecord(body);
   if (!row) return;
@@ -215,6 +285,8 @@ function parseState(body: unknown): ParsedState | undefined {
     ? row.activeIssue as null | undefined
     : enumValue(row.activeIssue, issues);
   if (row.activeIssue !== undefined && row.activeIssue !== null && !activeIssue) return;
+  const liveMetrics = row.liveMetrics === undefined ? undefined : parseLiveMetrics(row.liveMetrics);
+  if (row.liveMetrics !== undefined && liveMetrics === undefined) return;
   const calibration = row.calibration === undefined ? undefined : parseProgress(row.calibration);
   if (row.calibration !== undefined && calibration === undefined) return;
   const completedCalibration = row.completedCalibration === undefined || row.completedCalibration === null
@@ -268,6 +340,7 @@ function parseState(body: unknown): ParsedState | undefined {
     ...(recordingId ? { recordingId } : {}),
     ...(deviceName !== undefined ? { deviceName } : {}),
     ...(activeIssue !== undefined ? { activeIssue } : {}),
+    ...(liveMetrics !== undefined ? { liveMetrics } : {}),
     ...(calibration !== undefined ? { calibration } : {}),
     ...(completedCalibration !== undefined ? { completedCalibration } : {}),
     ...(alertEvent !== undefined ? { alertEvent } : {}),
@@ -322,6 +395,9 @@ export class VisionEngine {
   #awayMs = 0;
   #posture: VisionPostureState = "unknown";
   #issue: PostureIssueKind | null = null;
+  #liveMetrics: VisionLiveMetrics | null = null;
+  #previewActiveUntilMs = 0;
+  #previewFrame: { data: Buffer; capturedAtMs: number } | null = null;
   #alert: VisionAlertBanner | null = null;
   #lastGesture: VisionGestureEvent | null = null;
   #customSigns: VisionCustomSignPhrase[] = [];
@@ -400,6 +476,12 @@ export class VisionEngine {
       postureState: this.#posture,
       activeIssue: this.#issue,
       activeAlert: this.#alert ? { ...this.#alert } : null,
+      liveMetrics: this.#liveMetrics ? {
+        ...this.#liveMetrics,
+        activeIssues: [...this.#liveMetrics.activeIssues],
+        ...(this.#liveMetrics.missingKeypoints ? { missingKeypoints: [...this.#liveMetrics.missingKeypoints] } : {}),
+      } : null,
+      previewActiveUntil: this.#previewActiveUntilMs > 0 ? new Date(this.#previewActiveUntilMs).toISOString() : null,
       lastGesture: this.#lastGesture ? { ...this.#lastGesture } : null,
       calibration: this.#calibration ? { ...this.#calibration } : null,
       calibrations: {
@@ -477,6 +559,7 @@ export class VisionEngine {
     this.#signRecording = null;
     this.#activeRecordingId = undefined;
     this.#issue = null;
+    this.#liveMetrics = null;
     this.#seatedMs = 0;
     this.#awayMs = 0;
     this.#breakCounted = false;
@@ -734,6 +817,78 @@ export class VisionEngine {
     return this.#ok(command, "请保持手势 2 秒");
   }
 
+  startPreview(body: unknown): VisionActionResponse {
+    const row = body === undefined || body === null ? {} : asRecord(body);
+    if (!row) return this.#fail("invalid_vision_preview");
+    const requested = row.seconds === undefined ? defaultPreviewSeconds : row.seconds;
+    if (!intIn(requested, minPreviewSeconds, maxPreviewSeconds)) {
+      return this.#fail("invalid_vision_preview", `预览时长需在 ${minPreviewSeconds}～${maxPreviewSeconds} 秒之间`);
+    }
+    const nowMs = Math.trunc(this.#now());
+    this.#advance(nowMs);
+    this.#previewActiveUntilMs = nowMs + requested * 1_000;
+    const command = this.#emit({ action: "start_preview", previewSeconds: requested });
+    this.#touch();
+    this.#publish();
+    return this.#ok(command, `已开启 Mac mini 本机镜头校准预览（${requested} 秒后自动关闭）`);
+  }
+
+  stopPreview(): VisionActionResponse {
+    const nowMs = Math.trunc(this.#now());
+    this.#advance(nowMs);
+    this.#previewActiveUntilMs = 0;
+    this.#previewFrame = null;
+    const command = this.#emit({ action: "stop_preview" });
+    this.#touch();
+    this.#publish();
+    return this.#ok(command, "已停止 Mac mini 本机镜头校准预览并释放画面缓冲");
+  }
+
+  testVoice(): VisionActionResponse {
+    const nowMs = Math.trunc(this.#now());
+    this.#advance(nowMs);
+    const command = this.#emit({ action: "test_voice" });
+    this.#touch();
+    return this.#ok(command, "已发送坐姿语音测试指令到 Mac mini");
+  }
+
+  ingestPreviewFrame(buffer: Buffer): { ok: true } | { ok: false; reason: string; status: number } {
+    const nowMs = Math.trunc(this.#now());
+    const advanced = this.#advance(nowMs);
+    if (advanced) this.#publish();
+    if (this.#previewActiveUntilMs <= nowMs) {
+      this.#previewFrame = null;
+      return { ok: false, reason: "preview_inactive", status: 409 };
+    }
+    if (
+      !Buffer.isBuffer(buffer)
+      || buffer.length < 4
+      || buffer.length > maxVisionPreviewFrameBytes
+      || buffer[0] !== 0xff
+      || buffer[1] !== 0xd8
+      || buffer[2] !== 0xff
+    ) {
+      return { ok: false, reason: "invalid_preview_frame", status: 400 };
+    }
+    this.#previewFrame = { data: Buffer.from(buffer), capturedAtMs: nowMs };
+    return { ok: true };
+  }
+
+  readPreviewFrame(): { active: boolean; data: Buffer | null } {
+    const nowMs = Math.trunc(this.#now());
+    const advanced = this.#advance(nowMs);
+    if (advanced) this.#publish();
+    if (this.#previewActiveUntilMs <= nowMs) {
+      this.#previewFrame = null;
+      return { active: false, data: null };
+    }
+    if (!this.#previewFrame || nowMs - this.#previewFrame.capturedAtMs > previewFrameStaleMs) {
+      this.#previewFrame = null;
+      return { active: true, data: null };
+    }
+    return { active: true, data: this.#previewFrame.data };
+  }
+
   ingestState(body: unknown): VisionActionResponse {
     const parsed = parseState(body);
     if (!parsed) return this.#fail("invalid_vision_state");
@@ -810,7 +965,19 @@ export class VisionEngine {
     this.#maybeSedentary(nowMs);
     this.#advanceCalibration(nowMs);
     this.#advanceSignRecording(nowMs);
+    this.#advancePreview(nowMs);
     return rotated || this.#serial() !== before;
+  }
+
+  #advancePreview(nowMs: number): void {
+    if (this.#previewActiveUntilMs > 0 && nowMs >= this.#previewActiveUntilMs) {
+      this.#previewActiveUntilMs = 0;
+      this.#previewFrame = null;
+      return;
+    }
+    if (this.#previewFrame && nowMs - this.#previewFrame.capturedAtMs > previewFrameStaleMs) {
+      this.#previewFrame = null;
+    }
   }
 
   #freshCreditMs(nowMs: number, elapsedMs: number): number {
@@ -852,6 +1019,7 @@ export class VisionEngine {
       if (this.#modeStartedAtMs > 0 && nowMs - this.#modeStartedAtMs > this.#staleAfterMs) {
         this.#runtime = "error";
         this.#presence = "unknown";
+        this.#liveMetrics = null;
         this.#lastActiveReportAtMs = 0;
         this.#reason = "report_stale";
       }
@@ -862,6 +1030,7 @@ export class VisionEngine {
     if (!referenceMs || nowMs - referenceMs <= this.#staleAfterMs) return;
     this.#runtime = "error";
     this.#presence = "unknown";
+    this.#liveMetrics = null;
     this.#lastActiveReportAtMs = 0;
     this.#reason = "report_stale";
   }
@@ -1166,10 +1335,16 @@ export class VisionEngine {
     if (occluded) {
       this.#posture = "unknown";
       this.#issue = null;
+      this.#liveMetrics = null;
     } else {
       this.#presence = parsed.presence;
       this.#posture = parsed.postureState;
       this.#issue = parsed.postureState === "warning" || parsed.postureState === "alert" ? parsed.activeIssue ?? null : null;
+      if (parsed.liveMetrics !== undefined) {
+        this.#liveMetrics = parsed.liveMetrics;
+      } else if (this.#mode === "off" || hardStop || this.#runtime === "paused") {
+        this.#liveMetrics = null;
+      }
     }
     if (
       parsed.calibration
@@ -1201,6 +1376,7 @@ export class VisionEngine {
       this.#signRecording = null;
       this.#activeRecordingId = undefined;
       this.#lastActiveReportAtMs = 0;
+      this.#liveMetrics = null;
       this.#runtime = "paused";
     }
     if (clearPause) {
@@ -1298,6 +1474,7 @@ export class VisionEngine {
     this.#pauseEpoch = this.#lastCaptureEpoch;
     this.#pauseSeq = this.#lastReportSeq;
     this.#runtime = "paused";
+    this.#liveMetrics = null;
     this.#calibration = null;
     this.#activeCalibrationId = undefined;
     this.#calibrationStartedAtMs = 0;

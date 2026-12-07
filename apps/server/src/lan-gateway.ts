@@ -29,6 +29,7 @@ const maxWsBufferedBytes = 1_048_576;
 // Internal native Swift bridge endpoints are strictly loopback-only and never reachable via LAN.
 const loopbackOnlyPaths = [
   "/api/v1/vision/state",
+  "/api/v1/vision/preview-ingest",
   "/api/v1/voice/state",
   "/api/v1/memos/voice",
 ] as const;

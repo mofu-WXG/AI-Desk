@@ -51,9 +51,12 @@ import type {
   VisionCustomSignRecordRequest,
   VisionCustomSignUpdateRequest,
   VisionDailySummary,
+  VisionEscalationStage,
   VisionGestureAction,
   VisionGestureEvent,
   VisionGestureKind,
+  VisionLiveMetrics,
+  VisionMissingKeypoint,
   VisionMode,
   VisionModeConfig,
   VisionModeRequest,
@@ -1474,6 +1477,25 @@ const VISION_COMMAND_ACTIONS = new Set<VisionCommandEvent["action"]>([
   "resume",
   "update_settings",
   "record_sign",
+  "start_preview",
+  "stop_preview",
+  "test_voice",
+]);
+const VISION_ESCALATION_STAGES = new Set<VisionEscalationStage>([
+  "good",
+  "warning",
+  "visual",
+  "voice",
+  "cooldown",
+  "unknown",
+]);
+const VISION_MISSING_KEYPOINTS = new Set<VisionMissingKeypoint>([
+  "person",
+  "nose",
+  "left_shoulder",
+  "right_shoulder",
+  "eyes",
+  "ears",
 ]);
 const VISION_GESTURE_KINDS = new Set<VisionGestureKind>([
   "open_palm",
@@ -1728,6 +1750,40 @@ function isVisionSignRecordingProgress(value: unknown): value is VisionSignRecor
   return true;
 }
 
+function isVisionLiveMetrics(value: unknown): value is VisionLiveMetrics {
+  if (!isPlainObject(value)) return false;
+  if (
+    !isFiniteNumber(value.confidence) ||
+    value.confidence < 0 ||
+    value.confidence > 1 ||
+    !isFiniteNumber(value.shoulderAngleDeg) ||
+    !isFiniteNumber(value.headTiltDeg) ||
+    !isFiniteNumber(value.headToShoulderRatio) ||
+    !isFiniteNonNegative(value.scaleMetric) ||
+    !isFiniteNumber(value.forwardLeanOffset) ||
+    typeof value.hasHeadTilt !== "boolean" ||
+    typeof value.hasForwardLean !== "boolean" ||
+    typeof value.hasShoulderAngle !== "boolean" ||
+    !isFiniteNonNegative(value.issueDurationSec) ||
+    !isFiniteNonNegative(value.visualThresholdSec) ||
+    !isFiniteNonNegative(value.voiceThresholdSec) ||
+    !isFiniteNonNegative(value.cooldownRemainingSec) ||
+    !isEnumMember(VISION_ESCALATION_STAGES, value.stage) ||
+    !Array.isArray(value.activeIssues) ||
+    !value.activeIssues.every((item) => isEnumMember(POSTURE_ISSUES, item))
+  ) {
+    return false;
+  }
+  if (
+    value.missingKeypoints !== undefined &&
+    (!Array.isArray(value.missingKeypoints) ||
+      !value.missingKeypoints.every((item) => isEnumMember(VISION_MISSING_KEYPOINTS, item)))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
   if (!isPlainObject(value)) return false;
   return (
@@ -1741,6 +1797,10 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     isEnumMember(VISION_POSTURE_STATES, value.postureState) &&
     (value.activeIssue === null || isEnumMember(POSTURE_ISSUES, value.activeIssue)) &&
     (value.activeAlert === null || isVisionAlertBanner(value.activeAlert)) &&
+    (value.liveMetrics === undefined || value.liveMetrics === null || isVisionLiveMetrics(value.liveMetrics)) &&
+    (value.previewActiveUntil === undefined ||
+      value.previewActiveUntil === null ||
+      isParseableTimestamp(value.previewActiveUntil)) &&
     (value.lastGesture === undefined || value.lastGesture === null || isVisionGestureEvent(value.lastGesture)) &&
     (value.calibration === null || isVisionCalibrationProgress(value.calibration)) &&
     isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline) &&
@@ -1768,6 +1828,7 @@ export function isVisionCommandEvent(value: unknown): value is VisionCommandEven
   if (value.mode !== undefined && !isEnumMember(VISION_MODES, value.mode)) return false;
   if (value.targetMode !== undefined && !isEnumMember(VISION_ACTIVE_MODES, value.targetMode)) return false;
   if (value.pauseMinutes !== undefined && !isIntegerInRange(value.pauseMinutes, 1, 60)) return false;
+  if (value.previewSeconds !== undefined && !isIntegerInRange(value.previewSeconds, 15, 300)) return false;
   if (value.settings !== undefined && !isVisionSettings(value.settings)) return false;
   if (value.calibrations !== undefined && !isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline)) {
     return false;
@@ -1905,6 +1966,18 @@ export function updateVisionSettings(
   adminToken: string,
 ): Promise<VisionWriteResult> {
   return postVision("/api/v1/vision/settings", payload, adminToken);
+}
+
+export function startVisionPreview(seconds: number, adminToken: string): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/preview/start", { seconds }, adminToken);
+}
+
+export function stopVisionPreview(adminToken: string): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/preview/stop", {}, adminToken);
+}
+
+export function testVisionVoice(adminToken: string): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/test-voice", {}, adminToken);
 }
 
 function visionSignPath(id: string): string | null {

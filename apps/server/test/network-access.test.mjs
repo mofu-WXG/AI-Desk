@@ -377,6 +377,7 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
   for (const bridgePath of [
     "/api/v1/vision/state",
     "/api/v1/vision/state/",
+    "/api/v1/vision/preview-ingest",
     "/api/v1/voice/state",
     "/api/v1/voice/%73tate",
     "/api/v1/memos/voice",
@@ -398,6 +399,86 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
     });
     assert.equal(res.statusCode, 403, `expected 403 loopback_only_route on ${bridgePath}`);
   }
+
+  // 6b. Opt-in Mac mini Brio 505 calibration preview works end-to-end over authenticated LAN TLS and clears on stop.
+  const startPrev = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    method: "POST",
+    path: "/api/v1/vision/preview/start",
+    headers: { host: hostHeader, origin, cookie: cookieHeader, "content-type": "application/json" },
+    body: { seconds: 60 },
+  });
+  assert.equal(startPrev.statusCode, 200);
+  assert.ok(startPrev.json.snapshot.previewActiveUntil);
+
+  // Ingest one tiny synthetic JPEG frame on loopback via bridge token.
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const ingestRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/vision/preview-ingest",
+    headers: {
+      host: `127.0.0.1:${upstreamAddress.port}`,
+      authorization: `Bearer ${bridgeToken}`,
+      "content-type": "image/jpeg",
+    },
+    payload: jpegBytes,
+  });
+  assert.equal(ingestRes.statusCode, 204);
+
+  // Unauthenticated LAN cannot read preview frame (401); authenticated LAN receives exact JPEG (200).
+  const unauthFrame = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    path: "/api/v1/vision/preview-frame",
+    headers: { host: hostHeader },
+  });
+  assert.equal(unauthFrame.statusCode, 401);
+
+  const authFrame = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    path: "/api/v1/vision/preview-frame",
+    headers: { host: hostHeader, cookie: cookieHeader },
+  });
+  assert.equal(authFrame.statusCode, 200);
+  assert.equal(authFrame.headers["content-type"], "image/jpeg");
+
+  const stopPrev = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    method: "POST",
+    path: "/api/v1/vision/preview/stop",
+    headers: { host: hostHeader, origin, cookie: cookieHeader, "content-type": "application/json" },
+    body: {},
+  });
+  assert.equal(stopPrev.statusCode, 200);
+  assert.equal(stopPrev.json.snapshot.previewActiveUntil, null);
+
+  const frameAfterStop = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    path: "/api/v1/vision/preview-frame",
+    headers: { host: hostHeader, cookie: cookieHeader },
+  });
+  assert.equal(frameAfterStop.statusCode, 404);
+
+  const testVoiceRes = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    method: "POST",
+    path: "/api/v1/vision/test-voice",
+    headers: { host: hostHeader, origin, cookie: cookieHeader, "content-type": "application/json" },
+    body: {},
+  });
+  assert.equal(testVoiceRes.statusCode, 200);
+  assert.equal(testVoiceRes.json.command.action, "test_voice");
 
   // 7. Authenticated WSS requires exact Origin (missing Origin -> exact HTTP 403) and rejects fragments (400).
   await expectWsRejected(

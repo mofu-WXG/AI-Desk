@@ -573,6 +573,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
     }
 
+    private var pendingVisionPrompt: (text: String, expiresAt: Date)?
+
     func speakVisionPrompt(_ text: String) {
         guard !gestureAnnouncementsMuted else { return }
         let cleaned = VoiceTextCleaner.clean(text, maxLength: 160)
@@ -580,11 +582,24 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         guard speakingReminderID == nil, !hasRingingReminder else { return }
         switch state {
         case .idle, .muted, .unavailable:
+            pendingVisionPrompt = nil
             shouldOpenFollowUpAfterSpeech = false
-            beginSpeaking(cleaned, voice: .local)
+            beginSpeaking(cleaned, voice: .edge(nil))
         case .listening, .thinking, .speaking:
-            break
+            pendingVisionPrompt = (cleaned, Date().addingTimeInterval(15))
         }
+    }
+
+    private func drainPendingVisionPromptIfReady() {
+        guard !isShutDown, !gestureAnnouncementsMuted, speakingReminderID == nil, !hasRingingReminder else {
+            return
+        }
+        guard state == .idle || state == .muted || state == .unavailable else { return }
+        guard let queued = pendingVisionPrompt else { return }
+        pendingVisionPrompt = nil
+        guard queued.expiresAt > Date() else { return }
+        shouldOpenFollowUpAfterSpeech = false
+        beginSpeaking(queued.text, voice: .edge(nil))
     }
 
     func toggleWakeWordEnabled() {
@@ -774,6 +789,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             onStateChanged?()
             scheduleStateReport()
         }
+        drainPendingVisionPromptIfReady()
     }
 
     private func enterListening(

@@ -726,6 +726,41 @@ export interface VisionCalibrationProgress {
   startedAt: string;
 }
 
+export type VisionMissingKeypoint =
+  | "person"
+  | "nose"
+  | "left_shoulder"
+  | "right_shoulder"
+  | "eyes"
+  | "ears";
+
+export type VisionEscalationStage =
+  | "good"
+  | "warning"
+  | "visual"
+  | "voice"
+  | "cooldown"
+  | "unknown";
+
+export interface VisionLiveMetrics {
+  confidence: number;
+  shoulderAngleDeg: number;
+  headTiltDeg: number;
+  headToShoulderRatio: number;
+  scaleMetric: number;
+  forwardLeanOffset: number;
+  hasHeadTilt: boolean;
+  hasForwardLean: boolean;
+  hasShoulderAngle: boolean;
+  missingKeypoints?: VisionMissingKeypoint[];
+  issueDurationSec: number;
+  visualThresholdSec: number;
+  voiceThresholdSec: number;
+  cooldownRemainingSec: number;
+  stage: VisionEscalationStage;
+  activeIssues: PostureIssueKind[];
+}
+
 export interface VisionSnapshot {
   mode: VisionMode;
   runtimeState: VisionRuntimeState;
@@ -737,6 +772,8 @@ export interface VisionSnapshot {
   postureState: VisionPostureState;
   activeIssue: PostureIssueKind | null;
   activeAlert: VisionAlertBanner | null;
+  liveMetrics?: VisionLiveMetrics | null;
+  previewActiveUntil?: string | null;
   lastGesture?: VisionGestureEvent | null;
   calibration: VisionCalibrationProgress | null;
   calibrations: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
@@ -751,10 +788,20 @@ export interface VisionSnapshot {
 
 export interface VisionCommandEvent {
   id: string;
-  action: "set_mode" | "calibrate" | "pause" | "resume" | "update_settings" | "record_sign";
+  action:
+    | "set_mode"
+    | "calibrate"
+    | "pause"
+    | "resume"
+    | "update_settings"
+    | "record_sign"
+    | "start_preview"
+    | "stop_preview"
+    | "test_voice";
   mode?: VisionMode;
   targetMode?: VisionActiveMode;
   pauseMinutes?: number;
+  previewSeconds?: number;
   settings?: VisionSettings;
   calibrations?: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
   customSigns?: VisionCustomSignPhrase[];
@@ -775,6 +822,7 @@ export interface VisionStateReportRequest {
   presence: VisionPresenceState;
   postureState: VisionPostureState;
   activeIssue?: PostureIssueKind | null;
+  liveMetrics?: VisionLiveMetrics | null;
   calibration?: VisionCalibrationProgress | null;
   completedCalibration?: VisionCalibrationBaseline | null;
   alertEvent?: {

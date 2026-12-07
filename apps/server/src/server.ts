@@ -42,7 +42,7 @@ import { DeskStore } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
 import { avatarRequestLimit, parseVoiceAvatar } from "./voice-avatar.js";
 import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bridge.js";
-import { VisionEngine } from "./vision-engine.js";
+import { maxVisionPreviewFrameBytes, VisionEngine } from "./vision-engine.js";
 import { VoiceEngine } from "./voice-engine.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
@@ -817,6 +817,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     },
   });
   app.register(async (routes) => {
+    routes.addContentTypeParser("image/jpeg", { parseAs: "buffer" }, (_request, body, done) => {
+      done(null, body);
+    });
+
     routes.addHook("onRequest", async (request, reply) => {
       if (!localOrigin(request)) return reply.code(403).send({ error: "loopback_required" });
     });
@@ -998,6 +1002,50 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     routes.post<{ Body: unknown }>("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) => (
       runVisionAction(reply, () => visionEngine.updateSettings(request.body))
     ));
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/preview/start", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.startPreview(request.body))
+    ));
+
+    routes.post("/api/v1/vision/preview/stop", { onRequest: guardVisionWrite }, (_request, reply) => (
+      runVisionAction(reply, () => visionEngine.stopPreview())
+    ));
+
+    routes.post("/api/v1/vision/test-voice", { onRequest: guardVisionWrite }, (_request, reply) => (
+      runVisionAction(reply, () => visionEngine.testVoice())
+    ));
+
+    routes.post<{ Body: Buffer }>("/api/v1/vision/preview-ingest", {
+      bodyLimit: maxVisionPreviewFrameBytes,
+      onRequest: async (request, reply) => {
+        const denied = bridgeTokenAccess(request);
+        if (denied) {
+          return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+        }
+      },
+    }, (request, reply) => {
+      const result = visionEngine.ingestPreviewFrame(request.body);
+      if (!result.ok) {
+        return reply.code(result.status).send({ ok: false, reason: result.reason });
+      }
+      return reply.code(204).send();
+    });
+
+    routes.get("/api/v1/vision/preview-frame", (request, reply) => {
+      const denied = writeAccess(request, true);
+      reply.header("Cache-Control", "no-store");
+      if (denied) {
+        return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+      }
+      const { active, data } = visionEngine.readPreviewFrame();
+      if (!active) return reply.code(404).send({ ok: false, reason: "preview_inactive" });
+      if (!data) return reply.code(204).send();
+      return reply
+        .type("image/jpeg")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cross-Origin-Resource-Policy", "same-origin")
+        .send(data);
+    });
 
     routes.get("/api/v1/vision/signs", () => visionEngine.listCustomSigns());
 

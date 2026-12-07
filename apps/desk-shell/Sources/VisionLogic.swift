@@ -66,6 +66,37 @@ enum VisionCommandAction: String, Codable, Equatable, Sendable {
     case resume
     case updateSettings = "update_settings"
     case recordSign = "record_sign"
+    case startPreview = "start_preview"
+    case stopPreview = "stop_preview"
+    case testVoice = "test_voice"
+}
+
+enum VisionEscalationStage: String, Codable, Equatable, Sendable {
+    case good
+    case warning
+    case visual
+    case voice
+    case cooldown
+    case unknown
+}
+
+struct VisionLiveMetrics: Codable, Equatable, Sendable {
+    var confidence: Double
+    var shoulderAngleDeg: Double
+    var headTiltDeg: Double
+    var headToShoulderRatio: Double
+    var scaleMetric: Double
+    var forwardLeanOffset: Double
+    var hasHeadTilt: Bool
+    var hasForwardLean: Bool
+    var hasShoulderAngle: Bool
+    var missingKeypoints: [String]? = nil
+    var issueDurationSec: Double
+    var visualThresholdSec: Int
+    var voiceThresholdSec: Int
+    var cooldownRemainingSec: Double
+    var stage: VisionEscalationStage
+    var activeIssues: [PostureIssueKind]
 }
 
 struct VisionCalibrationBaseline: Equatable, Sendable {
@@ -260,6 +291,8 @@ struct VisionSnapshot: Codable, Equatable, Sendable {
     var postureState: VisionPostureState
     var activeIssue: PostureIssueKind?
     var activeAlert: VisionAlertBanner?
+    var liveMetrics: VisionLiveMetrics? = nil
+    var previewActiveUntil: String? = nil
     var lastGesture: VisionGestureEvent? = nil
     var calibration: VisionCalibrationProgress?
     var calibrations: VisionCalibrationStore
@@ -278,6 +311,7 @@ struct VisionCommandEvent: Codable, Equatable, Sendable {
     var mode: VisionMode?
     var targetMode: VisionActiveMode?
     var pauseMinutes: Int?
+    var previewSeconds: Int? = nil
     var settings: VisionSettings?
     var calibrations: VisionCalibrationStore?
     var customSigns: [VisionCustomSignPhrase]? = nil
@@ -306,6 +340,7 @@ struct VisionStateReportRequest: Equatable, Sendable {
     var presence: VisionPresenceState
     var postureState: VisionPostureState
     var activeIssue: PostureIssueKind?
+    var liveMetrics: VisionLiveMetrics? = nil
     var calibration: VisionCalibrationProgress?
     var completedCalibration: VisionCalibrationBaseline?
     var alertEvent: VisionAlertEventPayload?
@@ -332,6 +367,7 @@ extension VisionStateReportRequest: Codable {
         case presence
         case postureState
         case activeIssue
+        case liveMetrics
         case calibration
         case completedCalibration
         case alertEvent
@@ -358,6 +394,7 @@ extension VisionStateReportRequest: Codable {
         presence = try container.decode(VisionPresenceState.self, forKey: .presence)
         postureState = try container.decode(VisionPostureState.self, forKey: .postureState)
         activeIssue = try container.decodeIfPresent(PostureIssueKind.self, forKey: .activeIssue)
+        liveMetrics = try container.decodeIfPresent(VisionLiveMetrics.self, forKey: .liveMetrics)
         calibration = try container.decodeIfPresent(VisionCalibrationProgress.self, forKey: .calibration)
         completedCalibration = try container.decodeIfPresent(VisionCalibrationBaseline.self, forKey: .completedCalibration)
         alertEvent = try container.decodeIfPresent(VisionAlertEventPayload.self, forKey: .alertEvent)
@@ -384,6 +421,7 @@ extension VisionStateReportRequest: Codable {
         try container.encode(presence, forKey: .presence)
         try container.encode(postureState, forKey: .postureState)
         try container.encode(activeIssue, forKey: .activeIssue)
+        try container.encodeIfPresent(liveMetrics, forKey: .liveMetrics)
         try container.encode(calibration, forKey: .calibration)
         try container.encode(completedCalibration, forKey: .completedCalibration)
         try container.encode(alertEvent, forKey: .alertEvent)
@@ -472,9 +510,15 @@ struct VisionCapturePlan: Equatable, Sendable {
     var removeInputsOnStop: Bool
     var stopDeadlineMilliseconds: Int
 
-    static func resolve(mode: VisionMode, runtimeState: VisionRuntimeState) -> VisionCapturePlan {
+    static func resolve(
+        mode: VisionMode,
+        runtimeState: VisionRuntimeState,
+        previewActive: Bool = false
+    ) -> VisionCapturePlan {
+        let hardBlocked: Set<VisionRuntimeState> = [.permissionDenied, .deviceMissing, .error]
         let blocked: Set<VisionRuntimeState> = [.off, .permissionDenied, .deviceMissing, .error]
-        let running = mode != .off && !blocked.contains(runtimeState)
+        let running = (mode != .off && !blocked.contains(runtimeState))
+            || (previewActive && !hardBlocked.contains(runtimeState))
         return VisionCapturePlan(
             running: running,
             videoInputOnly: true,
@@ -620,15 +664,33 @@ struct VisionPostureFrameSample: Equatable, Sendable {
 }
 
 enum VisionPoseMetrics {
-    static let minimumConfidence = 0.5
+    static let minimumConfidence = 0.30
+
+    static func missingKeypoints(from input: VisionPoseMetricsInput?, personDetected: Bool) -> [String] {
+        guard let input else {
+            return personDetected ? ["left_shoulder", "right_shoulder", "nose"] : ["person"]
+        }
+        var missing: [String] = []
+        if (input.leftShoulder?.confidence ?? 0) < minimumConfidence {
+            missing.append("left_shoulder")
+        }
+        if (input.rightShoulder?.confidence ?? 0) < minimumConfidence {
+            missing.append("right_shoulder")
+        }
+        if headAnchor(from: input) == nil {
+            missing.append("nose")
+        }
+        return missing
+    }
 
     static func sample(from input: VisionPoseMetricsInput) -> VisionPostureFrameSample? {
-        guard let left = input.leftShoulder, let right = input.rightShoulder, let nose = input.nose else {
+        guard let left = input.leftShoulder, let right = input.rightShoulder,
+              let head = headAnchor(from: input) else {
             return nil
         }
         guard left.confidence >= minimumConfidence,
               right.confidence >= minimumConfidence,
-              nose.confidence >= minimumConfidence else {
+              head.confidence >= minimumConfidence else {
             return nil
         }
         let shoulderWidth = hypot(right.x - left.x, right.y - left.y)
@@ -636,7 +698,7 @@ enum VisionPoseMetrics {
         let shoulderMidX = (left.x + right.x) / 2
         let shoulderMidY = (left.y + right.y) / 2
         let shoulderAngle = VisionAngle.undirectedLine(from: left, to: right)
-        let ratio = (nose.y - shoulderMidY) / shoulderWidth
+        let ratio = (head.y - shoulderMidY) / shoulderWidth
 
         var headTilt = 0.0
         var hasHeadTilt = false
@@ -659,6 +721,11 @@ enum VisionPoseMetrics {
             lean = (((leftEar.x + rightEar.x) / 2) - shoulderMidX) / shoulderWidth
             hasLean = true
             leanConfidence = min(leftEar.confidence, rightEar.confidence)
+        } else if let leftEye = input.leftEye, let rightEye = input.rightEye,
+                  leftEye.confidence >= minimumConfidence, rightEye.confidence >= minimumConfidence {
+            lean = (((leftEye.x + rightEye.x) / 2) - shoulderMidX) / shoulderWidth
+            hasLean = true
+            leanConfidence = min(leftEye.confidence, rightEye.confidence)
         }
 
         let scale: Double
@@ -667,7 +734,7 @@ enum VisionPoseMetrics {
         } else {
             scale = shoulderWidth
         }
-        let confidence = min(left.confidence, right.confidence, nose.confidence, tiltConfidence, leanConfidence)
+        let confidence = min(left.confidence, right.confidence, head.confidence, tiltConfidence, leanConfidence)
         return VisionPostureFrameSample(
             confidence: confidence,
             shoulderAngleDeg: shoulderAngle,
@@ -679,6 +746,47 @@ enum VisionPoseMetrics {
             hasForwardLean: hasLean,
             hasShoulderAngle: true
         )
+    }
+
+    /// Uses nose when visible; falls back to eyes, ears, or neck when head is bowed during homework.
+    private static func headAnchor(from input: VisionPoseMetricsInput) -> VisionJoint? {
+        if let nose = input.nose, nose.confidence >= minimumConfidence {
+            return nose
+        }
+        if let mid = midpoint(input.leftEye, input.rightEye) {
+            return mid
+        }
+        if let eye = bestSingle(input.leftEye, input.rightEye) {
+            return eye
+        }
+        if let mid = midpoint(input.leftEar, input.rightEar) {
+            return mid
+        }
+        if let ear = bestSingle(input.leftEar, input.rightEar) {
+            return ear
+        }
+        if let neck = input.neck, neck.confidence >= minimumConfidence {
+            return neck
+        }
+        return nil
+    }
+
+    private static func midpoint(_ lhs: VisionJoint?, _ rhs: VisionJoint?) -> VisionJoint? {
+        guard let lhs, let rhs,
+              lhs.confidence >= minimumConfidence,
+              rhs.confidence >= minimumConfidence else {
+            return nil
+        }
+        return VisionJoint(
+            x: (lhs.x + rhs.x) / 2,
+            y: (lhs.y + rhs.y) / 2,
+            confidence: min(lhs.confidence, rhs.confidence)
+        )
+    }
+
+    private static func bestSingle(_ lhs: VisionJoint?, _ rhs: VisionJoint?) -> VisionJoint? {
+        let candidates = [lhs, rhs].compactMap { $0 }.filter { $0.confidence >= minimumConfidence }
+        return candidates.max { $0.confidence < $1.confidence }
     }
 
     private static func angle(_ left: VisionJoint?, _ right: VisionJoint?) -> (degrees: Double, confidence: Double)? {
@@ -926,15 +1034,19 @@ struct VisionAlertEmission: Equatable, Sendable {
 }
 
 struct VisionAlertEscalator: Equatable, Sendable {
+    static let unknownGraceSec: TimeInterval = 2.5
+
     private var issue: PostureIssueKind?
     private var since: Date?
     private var visualAt: Date?
+    private var unknownSince: Date?
     private var cooldownUntil: Date?
 
     mutating func reset() {
         issue = nil
         since = nil
         visualAt = nil
+        unknownSince = nil
         cooldownUntil = nil
     }
 
@@ -944,15 +1056,18 @@ struct VisionAlertEscalator: Equatable, Sendable {
         issue = nil
         since = nil
         visualAt = nil
+        unknownSince = nil
     }
 
     mutating func observe(
         issue next: PostureIssueKind?,
         at now: Date,
         config: VisionModeConfig,
-        mode: VisionActiveMode
+        mode: VisionActiveMode,
+        isUnknown: Bool = false
     ) -> VisionAlertEmission? {
         if let cooldownUntil, now < cooldownUntil {
+            unknownSince = nil
             if next == nil {
                 issue = nil
                 since = nil
@@ -963,17 +1078,39 @@ struct VisionAlertEscalator: Equatable, Sendable {
             return nil
         }
         guard let next else {
+            if isUnknown, since != nil {
+                if unknownSince == nil {
+                    unknownSince = now
+                    return nil
+                }
+                if let unknownSince, now.timeIntervalSince(unknownSince) <= Self.unknownGraceSec {
+                    return nil
+                }
+            }
             issue = nil
             since = nil
             visualAt = nil
+            unknownSince = nil
             return nil
         }
-        if issue != next || since == nil {
+        if let unknownSince {
+            self.unknownSince = nil
+            if now.timeIntervalSince(unknownSince) > Self.unknownGraceSec {
+                issue = next
+                since = now
+                visualAt = nil
+                return nil
+            }
+        }
+        // Keep the continuous bad-posture streak alive when switching between bad posture kinds
+        // (e.g. head_low -> slouch -> too_close) so voice escalation is not endlessly reset.
+        if since == nil {
             issue = next
             since = now
             visualAt = nil
             return nil
         }
+        issue = next
         guard let since else { return nil }
         if visualAt == nil {
             guard now.timeIntervalSince(since) >= Double(config.alertDelaySec) else { return nil }
@@ -992,11 +1129,58 @@ struct VisionAlertEscalator: Equatable, Sendable {
         issue = nil
         self.since = nil
         self.visualAt = nil
+        self.unknownSince = nil
         return VisionAlertEmission(
             kind: "posture",
             issue: next,
             severity: .voice,
             message: VisionAlertCopy.message(mode: mode, issue: next, severity: .voice)
+        )
+    }
+
+    func telemetry(
+        at now: Date,
+        config: VisionModeConfig,
+        hasSample: Bool,
+        hasIssue: Bool
+    ) -> (issueDurationSec: Double, visualThresholdSec: Int, voiceThresholdSec: Int, cooldownRemainingSec: Double, stage: VisionEscalationStage) {
+        let visualThreshold = max(1, config.alertDelaySec)
+        let voiceThreshold = max(visualThreshold + 1, config.alertDelaySec + config.voiceEscalationSec)
+        if let cooldownUntil, now < cooldownUntil {
+            return (
+                issueDurationSec: 0,
+                visualThresholdSec: visualThreshold,
+                voiceThresholdSec: voiceThreshold,
+                cooldownRemainingSec: max(0, cooldownUntil.timeIntervalSince(now)),
+                stage: .cooldown
+            )
+        }
+        let duration = since.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        if !hasSample {
+            return (
+                issueDurationSec: duration,
+                visualThresholdSec: visualThreshold,
+                voiceThresholdSec: voiceThreshold,
+                cooldownRemainingSec: 0,
+                stage: .unknown
+            )
+        }
+        if !hasIssue {
+            return (
+                issueDurationSec: 0,
+                visualThresholdSec: visualThreshold,
+                voiceThresholdSec: voiceThreshold,
+                cooldownRemainingSec: 0,
+                stage: .good
+            )
+        }
+        let stage: VisionEscalationStage = visualAt != nil ? .visual : .warning
+        return (
+            issueDurationSec: duration,
+            visualThresholdSec: visualThreshold,
+            voiceThresholdSec: voiceThreshold,
+            cooldownRemainingSec: 0,
+            stage: stage
         )
     }
 }
@@ -1295,6 +1479,7 @@ struct VisionFrameObservation: Equatable, Sendable {
     var hand: VisionHandSample? = nil
     /// False when this frame skipped body pose so a fast hand sample cannot clear a posture issue.
     var bodyPoseEvaluated: Bool = true
+    var missingKeypoints: [String] = []
 
     init(
         at: Date,
@@ -1304,7 +1489,8 @@ struct VisionFrameObservation: Equatable, Sendable {
         posture: VisionPostureFrameSample?,
         analysisFailed: Bool = false,
         hand: VisionHandSample? = nil,
-        bodyPoseEvaluated: Bool = true
+        bodyPoseEvaluated: Bool = true,
+        missingKeypoints: [String] = []
     ) {
         self.at = at
         self.lumaMean = lumaMean
@@ -1314,6 +1500,7 @@ struct VisionFrameObservation: Equatable, Sendable {
         self.analysisFailed = analysisFailed
         self.hand = hand
         self.bodyPoseEvaluated = bodyPoseEvaluated
+        self.missingKeypoints = missingKeypoints
     }
 }
 
@@ -1354,6 +1541,8 @@ struct VisionEngine: Equatable, Sendable {
     private(set) var presence: VisionPresenceState = .unknown
     private(set) var postureState: VisionPostureState = .unknown
     private(set) var activeIssue: PostureIssueKind?
+    private(set) var liveMetrics: VisionLiveMetrics?
+    private(set) var previewActiveUntil: Date?
     private(set) var settings = VisionSettings.defaults
     private(set) var calibrations = VisionCalibrationStore()
     private(set) var pauseUntil: String?
@@ -1439,8 +1628,12 @@ struct VisionEngine: Equatable, Sendable {
         )
     }
 
+    var isPreviewActive: Bool {
+        previewActiveUntil != nil
+    }
+
     var capturePlan: VisionCapturePlan {
-        VisionCapturePlan.resolve(mode: mode, runtimeState: runtimeState)
+        VisionCapturePlan.resolve(mode: mode, runtimeState: runtimeState, previewActive: isPreviewActive)
     }
 
     var mutesWorkVoice: Bool {
@@ -1588,7 +1781,31 @@ struct VisionEngine: Equatable, Sendable {
             let started = VisionTime.date(from: command.issuedAt) ?? now
             beginSignRecording(request, recordingId: command.id, at: started)
             return ""
+        case .startPreview:
+            let seconds = min(300, max(15, command.previewSeconds ?? 120))
+            let started = VisionTime.date(from: command.issuedAt) ?? now
+            previewActiveUntil = started.addingTimeInterval(Double(seconds))
+            return ""
+        case .stopPreview:
+            previewActiveUntil = nil
+            return ""
+        case .testVoice:
+            return "坐姿语音提醒测试正常，如果姿势偏移，我会这样提醒你。"
         }
+    }
+
+    mutating func syncPreviewDeadline(_ raw: String?, at now: Date) -> Bool {
+        let nextDeadline: Date? = {
+            guard let raw, let date = VisionTime.date(from: raw), date > now else { return nil }
+            return date
+        }()
+        if previewActiveUntil == nextDeadline { return false }
+        previewActiveUntil = nextDeadline
+        return true
+    }
+
+    mutating func stopPreview() {
+        previewActiveUntil = nil
     }
 
     mutating func setGesturesEnabled(_ enabled: Bool) -> (speech: String, changed: Bool) {
@@ -1838,6 +2055,10 @@ struct VisionEngine: Equatable, Sendable {
         let recordingEffect = advanceSignRecording(hand: nil, at: now)
         var changed = false
         var prompt: String?
+        if let deadline = previewActiveUntil, now >= deadline {
+            previewActiveUntil = nil
+            changed = true
+        }
         if runtimeState == .paused, let deadline = pauseDeadline, now >= deadline {
             _ = resume(at: now)
             changed = true
@@ -1908,6 +2129,7 @@ struct VisionEngine: Equatable, Sendable {
             latched.presence = presence
             latched.postureState = postureState
             latched.activeIssue = activeIssue
+            latched.liveMetrics = liveMetrics
             latched.calibration = calibration
             let holdsQuietFinger = latched.mode == .homework && latched.gestureEvent?.kind == .quietFinger
             if holdsQuietFinger {
@@ -2225,6 +2447,7 @@ struct VisionEngine: Equatable, Sendable {
             presence: presence,
             postureState: postureState,
             activeIssue: activeIssue,
+            liveMetrics: runtimeState == .occluded ? nil : liveMetrics,
             calibration: calibration,
             completedCalibration: completed,
             alertEvent: alert,
@@ -2341,6 +2564,8 @@ struct VisionEngine: Equatable, Sendable {
             postureState: postureState,
             activeIssue: activeIssue,
             activeAlert: activeAlert,
+            liveMetrics: liveMetrics,
+            previewActiveUntil: previewActiveUntil.map(VisionTime.string(from:)),
             lastGesture: lastGesture,
             calibration: calibration,
             calibrations: calibrations,
@@ -2375,6 +2600,7 @@ struct VisionEngine: Equatable, Sendable {
         sedentaryVisualAt = nil
         sedentaryCooldownUntil = nil
         cancelSignRecording()
+        liveMetrics = nil
         lastPostureEval = nil
         if resetPresence {
             presenceDebouncer.reset()
@@ -2491,10 +2717,44 @@ struct VisionEngine: Equatable, Sendable {
         guard runtimeState == .active || runtimeState == .starting, let activeMode else {
             return .none
         }
+        let activeConfig = config(for: activeMode)
         guard presence == .present, let posture = frame.posture else {
             activeIssue = nil
             postureState = .unknown
-            _ = escalator.observe(issue: nil, at: frame.at, config: config(for: activeMode), mode: activeMode)
+            _ = escalator.observe(
+                issue: nil,
+                at: frame.at,
+                config: activeConfig,
+                mode: activeMode,
+                isUnknown: presence == .present
+            )
+            let progress = escalator.telemetry(
+                at: frame.at,
+                config: activeConfig,
+                hasSample: false,
+                hasIssue: false
+            )
+            let missing = frame.missingKeypoints.isEmpty
+                ? (presence == .present ? ["left_shoulder", "right_shoulder", "nose"] : ["person"])
+                : frame.missingKeypoints
+            liveMetrics = VisionLiveMetrics(
+                confidence: 0,
+                shoulderAngleDeg: 0,
+                headTiltDeg: 0,
+                headToShoulderRatio: 0,
+                scaleMetric: 0,
+                forwardLeanOffset: 0,
+                hasHeadTilt: false,
+                hasForwardLean: false,
+                hasShoulderAngle: false,
+                missingKeypoints: missing,
+                issueDurationSec: progress.issueDurationSec,
+                visualThresholdSec: progress.visualThresholdSec,
+                voiceThresholdSec: progress.voiceThresholdSec,
+                cooldownRemainingSec: progress.cooldownRemainingSec,
+                stage: progress.stage,
+                activeIssues: []
+            )
             return .none
         }
         if runtimeState == .starting { runtimeState = .active }
@@ -2511,8 +2771,34 @@ struct VisionEngine: Equatable, Sendable {
         let emission = escalator.observe(
             issue: activeIssue,
             at: frame.at,
-            config: config(for: activeMode),
-            mode: activeMode
+            config: activeConfig,
+            mode: activeMode,
+            isUnknown: false
+        )
+        let progress = escalator.telemetry(
+            at: frame.at,
+            config: activeConfig,
+            hasSample: true,
+            hasIssue: !issues.isEmpty
+        )
+        let stage: VisionEscalationStage = emission?.severity == .voice ? .voice : progress.stage
+        liveMetrics = VisionLiveMetrics(
+            confidence: min(1, max(0, posture.confidence)),
+            shoulderAngleDeg: posture.shoulderAngleDeg,
+            headTiltDeg: posture.headTiltDeg,
+            headToShoulderRatio: posture.headToShoulderRatio,
+            scaleMetric: posture.scaleMetric,
+            forwardLeanOffset: posture.forwardLeanOffset,
+            hasHeadTilt: posture.hasHeadTilt,
+            hasForwardLean: posture.hasForwardLean,
+            hasShoulderAngle: posture.hasShoulderAngle,
+            missingKeypoints: nil,
+            issueDurationSec: progress.issueDurationSec,
+            visualThresholdSec: progress.visualThresholdSec,
+            voiceThresholdSec: progress.voiceThresholdSec,
+            cooldownRemainingSec: progress.cooldownRemainingSec,
+            stage: stage,
+            activeIssues: issues
         )
         guard let emission else { return .none }
         record(emission, at: frame.at)
@@ -3130,11 +3416,19 @@ final class VisionControlGate {
             if command.action == .calibrate {
                 return false
             }
+            if command.action == .startPreview || command.action == .stopPreview || command.action == .testVoice {
+                _ = engine.apply(command, at: now)
+                return true
+            }
             let activates = command.action == .setMode && command.mode != nil && command.mode != .off
             let issued = VisionTime.date(from: command.issuedAt)
             let strictlyNewer = issued != nil && localOffRequestedAt != nil && issued! > localOffRequestedAt!
             guard activates, strictlyNewer else { return false }
             localOffGuard = false
+        }
+        if command.action == .startPreview || command.action == .stopPreview || command.action == .testVoice {
+            _ = engine.apply(command, at: now)
+            return true
         }
         epoch += 1
         inflightEpochs.removeAll()
@@ -3154,7 +3448,7 @@ final class VisionControlGate {
         switch command.action {
         case .setMode, .pause, .resume, .calibrate:
             break
-        case .updateSettings, .recordSign:
+        case .updateSettings, .recordSign, .startPreview, .stopPreview, .testVoice:
             return false
         }
         guard let applied = lastAppliedSnapshotAt, let issued = VisionTime.date(from: command.issuedAt) else {
@@ -3198,6 +3492,9 @@ final class VisionControlGate {
         } else if syncPause(snapshot, to: &engine, at: now) {
             changed = true
         }
+        if engine.syncPreviewDeadline(snapshot.previewActiveUntil, at: now) {
+            changed = true
+        }
         return changed
     }
 
@@ -3239,6 +3536,22 @@ enum VisionAPIRequestBuilder {
             body: JSONEncoder().encode(payload),
             timeout: 5
         )
+    }
+
+    static func previewIngestRequest(
+        origin: LoopbackOrigin,
+        token: String,
+        jpegData: Data
+    ) throws -> URLRequest {
+        guard let url = VoiceAPIRequestBuilder.endpointURL(origin: origin, path: "/api/v1/vision/preview-ingest") else {
+            throw VoiceAPIError.invalidEndpoint
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        request.httpMethod = "POST"
+        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.httpBody = jpegData
+        return request
     }
 
     static func streamURL(origin: LoopbackOrigin) -> URL? {

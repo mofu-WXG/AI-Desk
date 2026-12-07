@@ -7,9 +7,10 @@ import type {
   VisionSettings,
   VisionSnapshot,
 } from "@ai-desk/shared";
-import { Camera, ShieldCheck } from "lucide-react";
+import { Camera, ShieldCheck, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ConsoleCameraTester } from "./ConsoleCameraTester";
+import { ConsolePostureDashboard } from "./ConsolePostureDashboard";
 import {
   deleteVisionSign,
   pauseVision,
@@ -17,6 +18,7 @@ import {
   setVisionMode,
   startVisionCalibration,
   startVisionSignRecording,
+  testVisionVoice,
   updateVisionSettings,
   updateVisionSign,
   type VisionWriteResult,
@@ -491,10 +493,21 @@ export function ConsoleVisionSection({
         <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("resume", () => resumeVision(token))}>
           {busy === "resume" ? "处理中..." : "恢复检测"}
         </button>
+        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("test-voice", () => testVisionVoice(token))}>
+          <Volume2 className="h-3.5 w-3.5" />
+          {busy === "test-voice" ? "发送中..." : "测试坐姿语音"}
+        </button>
       </div>
       {!token && <p className="text-xs text-[#8a4d16]">这些操作需要当前标签页里的管理员会话令牌。</p>}
 
-      <ConsoleCameraTester vision={vision} voiceInputDeviceName={voiceInputDeviceName} />
+      <ConsolePostureDashboard vision={vision} />
+
+      <ConsoleCameraTester
+        vision={vision}
+        adminToken={adminToken}
+        nowMs={nowMs}
+        voiceInputDeviceName={voiceInputDeviceName}
+      />
 
       <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
         {(["computer", "homework"] as const).map((mode) => {

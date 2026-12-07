@@ -251,8 +251,8 @@ func runVisionLogicTests() {
     for index in shoulders.indices {
         calibration.add(postureSample(shoulder: shoulders[index], tilt: tilts[index], ratio: ratios[index], scale: 1.2, lean: 0.1))
     }
-    calibration.add(postureSample(confidence: 0.49, shoulder: 1000, ratio: 9))
-    expect(calibration.acceptedCount == 5, "calibration drops frames under 0.5 confidence")
+    calibration.add(postureSample(confidence: 0.29, shoulder: 1000, ratio: 9))
+    expect(calibration.acceptedCount == 5, "calibration drops frames under 0.30 confidence")
     expect(calibration.progress(at: t0).totalSec == 3, "calibration lasts 3 seconds")
     expect(calibration.finalize(at: t0.addingTimeInterval(2.999)) == .pending, "calibration waits for 3 seconds")
     if case .completed(let baseline) = calibration.finalize(at: t0.addingTimeInterval(3)) {
@@ -1848,6 +1848,77 @@ func runVisionLogicTests() {
     let sfFire = sameFrame.ingest(visionFrame(at: sfVisualAt.addingTimeInterval(12.0), hand: okHand))
     expect(sfFire.gesture?.kind == .okSign, "OK fires on the exact escalation frame")
     expect(sfFire.voicePrompt == nil && sameFrame.activeAlert == nil, "OK suppresses sedentary voice prompt on the same frame")
+
+    // V1.2-07 Regression: brief unknown dropout (<= 2.5s) and cross-issue switch do not reset voice escalation
+    var tolerant = VisionAlertEscalator()
+    let hwCfg = VisionSettings.defaults.homework
+    _ = tolerant.observe(issue: .headLow, at: t0, config: hwCfg, mode: .homework)
+    expect(
+        tolerant.observe(issue: nil, at: t0.addingTimeInterval(5), config: hwCfg, mode: .homework, isUnknown: true) == nil,
+        "unknown dropout starts grace window without firing"
+    )
+    expect(
+        tolerant.observe(issue: nil, at: t0.addingTimeInterval(7), config: hwCfg, mode: .homework, isUnknown: true) == nil,
+        "2s unknown stays inside grace window"
+    )
+    expect(
+        tolerant.observe(issue: .slouch, at: t0.addingTimeInterval(7.2), config: hwCfg, mode: .homework) == nil,
+        "resuming with a different bad posture inside 2.5s grace preserves the streak"
+    )
+    let switchedVisual = tolerant.observe(issue: .slouch, at: t0.addingTimeInterval(10), config: hwCfg, mode: .homework)
+    expect(switchedVisual?.severity == .visual, "switching bad posture kind keeps continuous streak and fires visual")
+    _ = tolerant.observe(issue: nil, at: t0.addingTimeInterval(15), config: hwCfg, mode: .homework, isUnknown: true)
+    expect(
+        tolerant.observe(issue: .tooClose, at: t0.addingTimeInterval(17), config: hwCfg, mode: .homework) == nil,
+        "resuming inside 2.5s grace after visual preserves voice escalation countdown"
+    )
+    let switchedVoice = tolerant.observe(issue: .tooClose, at: t0.addingTimeInterval(20), config: hwCfg, mode: .homework)
+    expect(switchedVoice?.severity == .voice, "brief unknown + issue switch still escalates cleanly to voice")
+
+    var expiredUnknown = VisionAlertEscalator()
+    _ = expiredUnknown.observe(issue: .headLow, at: t0, config: hwCfg, mode: .homework)
+    _ = expiredUnknown.observe(issue: nil, at: t0.addingTimeInterval(5), config: hwCfg, mode: .homework, isUnknown: true)
+    _ = expiredUnknown.observe(issue: nil, at: t0.addingTimeInterval(8), config: hwCfg, mode: .homework, isUnknown: true)
+    expect(
+        expiredUnknown.observe(issue: .headLow, at: t0.addingTimeInterval(10), config: hwCfg, mode: .homework) == nil,
+        "unknown exceeding 2.5s grace resets the escalation timer"
+    )
+
+    // V1.2-07 Regression: homework bowed head without nose falls back to eyes/ears/neck
+    let bowedNoNose = VisionPoseMetrics.sample(from: VisionPoseMetricsInput(
+        nose: nil,
+        leftEye: VisionJoint(x: 0.46, y: 0.58, confidence: 0.36),
+        rightEye: VisionJoint(x: 0.54, y: 0.58, confidence: 0.35),
+        leftEar: nil,
+        rightEar: nil,
+        neck: VisionJoint(x: 0.50, y: 0.54, confidence: 0.40),
+        leftShoulder: VisionJoint(x: 0.32, y: 0.50, confidence: 0.38),
+        rightShoulder: VisionJoint(x: 0.68, y: 0.50, confidence: 0.34),
+        faceWidth: nil
+    ))
+    expect(bowedNoNose != nil, "downturned homework pose without nose succeeds via eye anchor at >= 0.30 confidence")
+    expect(
+        VisionPoseMetrics.missingKeypoints(from: VisionPoseMetricsInput(
+            nose: nil, leftEye: nil, rightEye: nil, leftEar: nil, rightEar: nil, neck: nil,
+            leftShoulder: VisionJoint(x: 0.3, y: 0.5, confidence: 0.4),
+            rightShoulder: nil, faceWidth: nil
+        ), personDetected: true) == ["right_shoulder", "nose"],
+        "missingKeypoints reports exact missing joints for graphical dashboard"
+    )
+
+    // V1.2-07 Regression: opt-in calibration preview activates capture even while mode is off and stops on expiry/stop
+    var previewEngine = VisionEngine()
+    previewEngine.notePermission(.granted)
+    expect(previewEngine.capturePlan.running == false, "off mode with no preview keeps capture stopped")
+    _ = previewEngine.apply(VisionCommandEvent(
+        id: "cmd-preview-start",
+        action: .startPreview,
+        previewSeconds: 60,
+        issuedAt: VisionTime.string(from: t0)
+    ), at: t0)
+    expect(previewEngine.isPreviewActive && previewEngine.capturePlan.running && !previewEngine.capturePlan.audioInputPermitted, "start_preview enables video-only capture even when mode is off")
+    let expiredPreview = previewEngine.tick(at: t0.addingTimeInterval(61))
+    expect(expiredPreview.changed && !previewEngine.isPreviewActive && !previewEngine.capturePlan.running, "preview auto-expires and stops capture cleanly")
 
     print("VisionLogic: \(checks - start) checks passed (total \(checks))")
 }

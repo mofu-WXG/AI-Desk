@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+  computeSilhouetteGeometry,
+  evaluatePostureGauges,
+  missingKeypointLabel,
+  resolveActiveBaseline,
+} from "../dist-test/src/lib/posture-visual.js";
+import { isVisionSnapshot } from "../dist-test/src/lib/api.js";
+import {
   analyzeRgbaFrame,
   buildVideoOnlyConstraints,
   classifyCameraError,
@@ -155,18 +162,99 @@ test("readVideoFrameCounter and computeMeasuredFps rely on displayed frame count
   assert.equal(computeMeasuredFps(10, 0), null);
 });
 
-test("camera tester stays strictly browser-local, video-only, and free of persistence or uploads", () => {
+test("camera tester stays strictly video-only and free of browser frame uploads or persistence", () => {
   const libSource = readFileSync(new URL("../src/lib/camera-test.ts", import.meta.url), "utf8");
   const componentSource = readFileSync(
     new URL("../src/components/ConsoleCameraTester.tsx", import.meta.url),
     "utf8",
   );
 
+  assert.doesNotMatch(libSource, /\bfetch\s*\(/);
   for (const source of [libSource, componentSource]) {
-    assert.doesNotMatch(source, /\bfetch\s*\(/);
     assert.doesNotMatch(source, /\bWebSocket\b/);
     assert.doesNotMatch(source, /\blocalStorage\b|\bsessionStorage\b/);
     assert.doesNotMatch(source, /\btoDataURL\b|\btoBlob\b|\bMediaRecorder\b/);
     assert.doesNotMatch(source, /audio\s*:\s*true/);
   }
+});
+
+test("posture-visual evaluates 5 gauges against calibrated vs default baselines and clamps SVG geometry", () => {
+  const defaultHw = resolveActiveBaseline("homework");
+  assert.equal(defaultHw.isCalibrated, false);
+  assert.equal(defaultHw.headToShoulderRatio, 0.4);
+
+  const calibrated = resolveActiveBaseline("computer", {
+    mode: "computer",
+    shoulderAngleDeg: 1,
+    headTiltDeg: 0,
+    headToShoulderRatio: 0.6,
+    scaleMetric: 0.4,
+    forwardLeanOffset: 0.02,
+    calibratedAt: "2026-12-07T12:00:00.000Z",
+    deviceName: "Brio 505",
+  });
+  assert.equal(calibrated.isCalibrated, true);
+
+  const live = {
+    confidence: 0.85,
+    shoulderAngleDeg: 13,
+    headTiltDeg: -18,
+    headToShoulderRatio: 0.36,
+    scaleMetric: 0.52,
+    forwardLeanOffset: 0.30,
+    hasHeadTilt: true,
+    hasForwardLean: true,
+    hasShoulderAngle: true,
+    issueDurationSec: 14.5,
+    visualThresholdSec: 12,
+    voiceThresholdSec: 24,
+    cooldownRemainingSec: 0,
+    stage: "visual",
+    activeIssues: ["head_low", "head_tilt", "shoulder_uneven", "too_close", "slouch"],
+  };
+
+  const gauges = evaluatePostureGauges("computer", calibrated, live);
+  assert.equal(gauges.length, 5);
+  assert.equal(gauges.every((g) => g.exceeded && g.available), true);
+
+  const geom = computeSilhouetteGeometry("computer", calibrated, live);
+  assert.ok(geom.current);
+  assert.ok(geom.current.headCy > geom.standard.headCy, "lower head ratio drops SVG head lower");
+  assert.ok(geom.current.headRx > geom.standard.headRx, "larger scale metric enlarges SVG head");
+
+  assert.equal(computeSilhouetteGeometry("computer", calibrated, null).current, null);
+  assert.equal(missingKeypointLabel("nose"), "面部 / 鼻尖");
+  assert.equal(missingKeypointLabel("left_shoulder"), "左肩");
+
+  assert.equal(
+    isVisionSnapshot({
+      mode: "computer",
+      runtimeState: "active",
+      permission: "granted",
+      deviceName: "Brio 505",
+      presence: "present",
+      seatedSeconds: 30,
+      awaySeconds: 0,
+      postureState: "alert",
+      activeIssue: "head_low",
+      activeAlert: null,
+      liveMetrics: live,
+      previewActiveUntil: "2026-12-07T12:02:00.000Z",
+      calibration: null,
+      calibrations: {},
+      pauseUntil: null,
+      settings: {
+        computer: { sedentaryMinutes: 50, awayResetMinutes: 2, alertDelaySec: 12, voiceEscalationSec: 12, cooldownSec: 180 },
+        homework: { sedentaryMinutes: 35, awayResetMinutes: 2, alertDelaySec: 10, voiceEscalationSec: 10, cooldownSec: 150 },
+        muteWorkVoiceInHomework: true,
+        suppressFeishuWhenPresent: false,
+        homeworkFeishuReport: true,
+        autoNightLightOffMinutes: null,
+        gesturesEnabled: false,
+      },
+      todayStats: {},
+      lastUpdatedAt: "2026-12-07T12:00:00.000Z",
+    }),
+    true,
+  );
 });
