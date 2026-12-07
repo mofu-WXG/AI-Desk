@@ -552,6 +552,19 @@ export type VisionPermissionState =
   | "restricted"
   | "unavailable";
 export type VisionPresenceState = "present" | "away" | "unknown";
+export type VisionSeatState = "present" | "candidate_away" | "left_seat" | "out_of_frame" | "unknown";
+export type VisionReminderLevel = "free" | "relaxed" | "strict" | "hell";
+export type VisionForwardDirection = "left" | "right";
+export const VISION_REMINDER_INTERVALS = { free: 600, relaxed: 300, strict: 180, hell: 90 } as const;
+export type VisionStudyPhase = "working" | "waiting" | "rest_ready" | "resting" | "rest_paused" | "complete" | "unknown";
+
+export interface VisionStudyProgress {
+  phase: VisionStudyPhase;
+  focusedSeconds: number;
+  remainingSeconds: number | null;
+  restTargetSeconds: 20 | 60 | null;
+  plannedBreak: boolean;
+}
 export type VisionPostureState = "good" | "warning" | "alert" | "unknown";
 export type PostureIssueKind =
   | "slouch"
@@ -645,6 +658,7 @@ export interface VisionCalibrationBaseline {
   forwardLeanOffset: number;
   calibratedAt: string;
   deviceName: string | null;
+  seat?: { centerX: number; centerY: number; shoulderWidth: number };
 }
 
 export interface VisionModeConfig {
@@ -664,6 +678,8 @@ export interface VisionSettings {
   autoNightLightOffMinutes: number | null;
   gesturesEnabled: boolean;
   cameraRotate180: boolean;
+  reminderLevels?: Partial<Record<VisionActiveMode, VisionReminderLevel>>;
+  forwardDirections?: Partial<Record<VisionActiveMode, VisionForwardDirection>>;
 }
 
 export const VISION_SETTINGS_BOUNDS = {
@@ -696,11 +712,13 @@ export const DEFAULT_VISION_SETTINGS: VisionSettings = {
   autoNightLightOffMinutes: null,
   gesturesEnabled: false,
   cameraRotate180: false,
+  reminderLevels: { computer: "relaxed", homework: "relaxed" },
+  forwardDirections: {},
 };
 
 export interface VisionAlertBanner {
   id: string;
-  kind: "posture" | "sedentary" | "calibration";
+  kind: "posture" | "sedentary" | "calibration" | "away" | "study_break";
   issue?: PostureIssueKind;
   severity: VisionAlertSeverity;
   message: string;
@@ -769,6 +787,8 @@ export interface VisionSnapshot {
   permission: VisionPermissionState;
   deviceName: string | null;
   presence: VisionPresenceState;
+  seatState?: VisionSeatState;
+  study?: VisionStudyProgress | null;
   seatedSeconds: number;
   awaySeconds: number;
   postureState: VisionPostureState;
@@ -799,6 +819,7 @@ export interface VisionCommandEvent {
     | "record_sign"
     | "start_preview"
     | "stop_preview"
+    | "start_break"
     | "test_voice";
   mode?: VisionMode;
   targetMode?: VisionActiveMode;
@@ -822,13 +843,15 @@ export interface VisionStateReportRequest {
   permission: VisionPermissionState;
   deviceName?: string | null;
   presence: VisionPresenceState;
+  seatState?: VisionSeatState;
+  study?: VisionStudyProgress | null;
   postureState: VisionPostureState;
   activeIssue?: PostureIssueKind | null;
   liveMetrics?: VisionLiveMetrics | null;
   calibration?: VisionCalibrationProgress | null;
   completedCalibration?: VisionCalibrationBaseline | null;
   alertEvent?: {
-    kind: "posture" | "sedentary";
+    kind: "posture" | "sedentary" | "away" | "study_break";
     issue?: PostureIssueKind;
     severity: VisionAlertSeverity;
     message: string;
@@ -877,6 +900,8 @@ export interface VisionSettingsUpdateRequest {
   autoNightLightOffMinutes?: number | null;
   gesturesEnabled?: boolean;
   cameraRotate180?: boolean;
+  reminderLevels?: Partial<Record<VisionActiveMode, VisionReminderLevel>>;
+  forwardDirections?: Partial<Record<VisionActiveMode, VisionForwardDirection>>;
 }
 
 export interface VisionActionResponse {
