@@ -7,6 +7,9 @@ import { readFeishuQueryPolicy } from "./feishu-query/policy.js";
 import { parseHomeSceneConfig } from "./home-scenes.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
+import { startLanGateway } from "./lan-gateway.js";
+import type { LanGatewayHandle } from "./lan-gateway.js";
+import { parseLanGatewayEnv } from "./network-access.js";
 import { startServer } from "./server.js";
 import { defaultVoiceBridgeTokenPath } from "./voice-bridge.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
@@ -37,6 +40,8 @@ try {
   if (process.env.AI_DESK_FEISHU_QUERY_ENABLED === "1" && !feishuQueryPolicy) {
     process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
   }
+  const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
+  const lanConfig = parseLanGatewayEnv(process.env);
   const app = await startServer({
     memoDirectories: AI_DESK_MEMO_VAULT && AI_DESK_MEMO_DIR && AI_DESK_MEMO_STAGING
       ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
@@ -54,7 +59,7 @@ try {
     voiceLlmCredentialProvider: createMacKeychainVoiceLlmCredentialProvider(),
     ttsCacheDir,
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
-    adminToken: process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken(),
+    adminToken,
     feishuQuery: feishuQueryPolicy && {
       policy: feishuQueryPolicy,
       report: (failure) => { process.stderr.write(`飞书任务查询异常（${failure}）\n`); },
@@ -62,13 +67,33 @@ try {
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();
+  let lanGateway: LanGatewayHandle | undefined;
   if (address && typeof address !== "string") {
     process.stdout.write(`AI Desk 已在 http://127.0.0.1:${address.port} 监听\n`);
+    if (lanConfig) {
+      try {
+        lanGateway = await startLanGateway({
+          host: lanConfig.host,
+          port: lanConfig.port,
+          upstreamPort: address.port,
+          adminToken: adminToken ?? "",
+          tlsCert: readFileSync(lanConfig.tlsCertPath),
+          tlsKey: readFileSync(lanConfig.tlsKeyPath),
+          mdnsHost: lanConfig.mdnsHost,
+        });
+        process.stdout.write(`AI Desk 局域网加密控制台已在 https://${lanGateway.host}:${lanGateway.port}/console 监听\n`);
+      } catch (error) {
+        await app.close().catch(() => {});
+        throw error;
+      }
+    }
   }
   const shutdown = () => {
-    app.close().catch(() => {
-      process.stderr.write("AI Desk 关闭失败\n");
-      process.exitCode = 1;
+    Promise.allSettled([lanGateway?.close(), app.close()]).then((results) => {
+      if (results.some((result) => result.status === "rejected")) {
+        process.stderr.write("AI Desk 关闭失败\n");
+        process.exitCode = 1;
+      }
     });
   };
   process.once("SIGINT", shutdown);

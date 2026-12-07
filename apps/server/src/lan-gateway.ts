@@ -1,0 +1,735 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { request as httpRequest } from "node:http";
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import type { Server as HttpsServer } from "node:https";
+import type { Duplex } from "node:stream";
+import WebSocket, { WebSocketServer } from "ws";
+import {
+  defaultLanPort,
+  isLoopbackIp,
+  isMdnsLocalHost,
+  isPrivateIpv4,
+  normalizeIpAddress,
+  resolveLanTlsOrigin,
+} from "./network-access.js";
+
+const sessionCookieName = "ai_desk_lan_session";
+const defaultSessionTtlMs = 12 * 60 * 60 * 1_000;
+const defaultSessionSweepIntervalMs = 30_000;
+const maxActiveSessions = 32;
+const loginWindowMs = 60_000;
+const loginWindowLimit = 10;
+const maxTrackedLoginPeers = 256;
+const maxLoginBodyBytes = 4_096;
+const maxProxyBodyBytes = 4 * 1024 * 1024;
+const maxClientWsPayloadBytes = 4_096;
+const maxWsBufferedBytes = 1_048_576;
+
+// Internal native Swift bridge endpoints are strictly loopback-only and never reachable via LAN.
+const loopbackOnlyPaths = [
+  "/api/v1/vision/state",
+  "/api/v1/voice/state",
+  "/api/v1/memos/voice",
+] as const;
+
+const publicStaticExactPaths = new Set([
+  "/",
+  "/desk",
+  "/desk/",
+  "/console",
+  "/console/",
+  "/favicon.svg",
+  "/favicon.ico",
+  "/favicon.png",
+  "/apple-touch-icon.png",
+  "/manifest.webmanifest",
+  "/site.webmanifest",
+  "/robots.txt",
+]);
+
+const safeAssetSegmentPattern = /^[A-Za-z0-9._-]+$/;
+
+const hopByHopHeaders = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "trailers",
+  "transfer-encoding",
+  "upgrade",
+  "cookie",
+  "content-length",
+]);
+
+export interface LanGatewayOptions {
+  host: string;
+  port?: number;
+  upstreamPort: number;
+  adminToken: string;
+  tlsCert: string | Buffer;
+  tlsKey: string | Buffer;
+  mdnsHost?: string;
+  now?: () => number;
+  sessionTtlMs?: number;
+  sessionSweepIntervalMs?: number;
+  allowLoopbackBindForTest?: boolean;
+}
+
+export interface LanGatewayHandle {
+  server: HttpsServer;
+  host: string;
+  port: number;
+  close(): Promise<void>;
+}
+
+interface SessionRecord {
+  id: string;
+  digest: Buffer;
+  expiresAt: number;
+}
+
+interface PeerRateBucket {
+  windowStart: number;
+  count: number;
+}
+
+interface CanonicalRequestPath {
+  rawPath: string;
+  canonicalPath: string;
+  forwardPath: string;
+  search: string;
+}
+
+const sha256 = (value: string): Buffer => createHash("sha256").update(value).digest();
+
+function parseCookieHeader(header: string | undefined): string | undefined {
+  if (!header) return;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key !== sessionCookieName) continue;
+    const value = part.slice(idx + 1).trim();
+    if (value.length >= 16 && value.length <= 128 && /^[A-Za-z0-9_-]+$/.test(value)) {
+      return value;
+    }
+  }
+}
+
+export function canonicalizeGatewayUrl(rawUrl: string | undefined): CanonicalRequestPath | undefined {
+  if (!rawUrl || !rawUrl.startsWith("/")) return;
+  if (/[\x00-\x1f\x7f\\#]/.test(rawUrl)) return;
+
+  const queryIndex = rawUrl.indexOf("?");
+  const rawPath = queryIndex >= 0 ? rawUrl.slice(0, queryIndex) : rawUrl;
+  const search = queryIndex >= 0 ? rawUrl.slice(queryIndex) : "";
+
+  if (rawPath === "/") {
+    return { rawPath: "/", canonicalPath: "/", forwardPath: "/", search };
+  }
+
+  const trimmedTrailing = rawPath.endsWith("/") && rawPath.length > 1 ? rawPath.slice(0, -1) : rawPath;
+  const rawSegments = trimmedTrailing.slice(1).split("/");
+  const decodedSegments: string[] = [];
+  const forwardSegments: string[] = [];
+
+  for (const rawSegment of rawSegments) {
+    if (!rawSegment) return;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      return;
+    }
+    if (!decoded || decoded === "." || decoded === ".." || /[/\\\x00-\x1f\x7f]/.test(decoded)) {
+      return;
+    }
+    decodedSegments.push(decoded);
+    // encodeURIComponent leaves unreserved RFC 3986 chars unencoded so upstream sees canonical route names.
+    forwardSegments.push(encodeURIComponent(decoded));
+  }
+
+  return {
+    rawPath,
+    canonicalPath: `/${decodedSegments.join("/")}`,
+    forwardPath: `/${forwardSegments.join("/")}`,
+    search,
+  };
+}
+
+export function isPublicStaticRequestPath(rawPath: string): boolean {
+  if (rawPath.includes("%")) return false;
+  if (publicStaticExactPaths.has(rawPath)) return true;
+  if (!rawPath.startsWith("/assets/")) return false;
+  const segments = rawPath.slice("/assets/".length).split("/");
+  if (segments.length === 0) return false;
+  return segments.every((segment) => segment !== "." && segment !== ".." && safeAssetSegmentPattern.test(segment));
+}
+
+export function isLoopbackOnlyPath(canonicalPath: string): boolean {
+  const lower = canonicalPath.toLowerCase();
+  return loopbackOnlyPaths.some((blocked) => lower === blocked || lower.startsWith(`${blocked}/`));
+}
+
+function hasUnexpectedReadBodyHeaders(headers: IncomingHttpHeaders): boolean {
+  if (headers["transfer-encoding"] !== undefined) return true;
+  const cl = headers["content-length"];
+  if (cl === undefined) return false;
+  const raw = Array.isArray(cl) ? cl.join(",") : cl;
+  return raw.trim() !== "0";
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraHeaders?: Record<string, string>) {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Length": String(Buffer.byteLength(payload)),
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function rejectUpgrade(socket: Duplex, statusCode: 400 | 401 | 403 | 404, statusText: string) {
+  socket.write(
+    `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+  );
+  socket.destroy();
+}
+
+function readBoundedBodyBuffer(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.pause();
+        fail(new Error("body_too_large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", () => fail(new Error("stream_error")));
+    req.on("aborted", () => fail(new Error("stream_aborted")));
+  });
+}
+
+function buildUpstreamHeaders(
+  incoming: IncomingHttpHeaders,
+  upstreamPort: number,
+  options: { rewriteOrigin: boolean; injectAdminToken?: string; bodyLength?: number },
+): Record<string, string | string[]> {
+  const out: Record<string, string | string[]> = {};
+  for (const [rawKey, value] of Object.entries(incoming)) {
+    if (value === undefined) continue;
+    const key = rawKey.toLowerCase();
+    if (hopByHopHeaders.has(key) || key === "host" || key === "origin" || key === "authorization") {
+      continue;
+    }
+    out[key] = value;
+  }
+  out.host = `127.0.0.1:${upstreamPort}`;
+  if (options.rewriteOrigin) {
+    out.origin = `http://127.0.0.1:${upstreamPort}`;
+  }
+  if (options.injectAdminToken) {
+    out.authorization = `Bearer ${options.injectAdminToken}`;
+  }
+  if (options.bodyLength !== undefined) {
+    out["content-length"] = String(options.bodyLength);
+  }
+  return out;
+}
+
+export async function startLanGateway(options: LanGatewayOptions): Promise<LanGatewayHandle> {
+  const boundHost = options.host.trim();
+  const validHost = isPrivateIpv4(boundHost)
+    || (options.allowLoopbackBindForTest === true && isLoopbackIp(boundHost));
+  if (!validHost) {
+    throw new RangeError("invalid_lan_host");
+  }
+  const requestedPort = options.port ?? defaultLanPort;
+  if (!Number.isSafeInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535) {
+    throw new RangeError("invalid_lan_port");
+  }
+  if (!Number.isSafeInteger(options.upstreamPort) || options.upstreamPort < 1 || options.upstreamPort > 65_535) {
+    throw new RangeError("invalid_upstream_port");
+  }
+  const adminToken = options.adminToken.trim();
+  if (!adminToken) {
+    throw new RangeError("admin_token_required_for_lan");
+  }
+  const allowedMdnsHost = options.mdnsHost?.trim().toLowerCase();
+  if (allowedMdnsHost && !isMdnsLocalHost(allowedMdnsHost)) {
+    throw new RangeError("invalid_lan_mdns_host");
+  }
+
+  const now = options.now ?? (() => Date.now());
+  const sessionTtlMs = options.sessionTtlMs ?? defaultSessionTtlMs;
+  const sessionSweepIntervalMs = options.sessionSweepIntervalMs ?? defaultSessionSweepIntervalMs;
+  if (!Number.isSafeInteger(sessionTtlMs) || sessionTtlMs < 10) {
+    throw new RangeError("invalid_session_ttl");
+  }
+  if (!Number.isSafeInteger(sessionSweepIntervalMs) || sessionSweepIntervalMs < 10) {
+    throw new RangeError("invalid_session_sweep_interval");
+  }
+
+  const adminDigest = sha256(adminToken);
+  const sessions = new Map<string, SessionRecord>();
+  const loginBuckets = new Map<string, PeerRateBucket>();
+  let boundPort = requestedPort;
+
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: maxClientWsPayloadBytes,
+  });
+  const activeWsPairs = new Set<{ sessionId: string; client: WebSocket; upstream: WebSocket }>();
+
+  function terminateSessionSockets(sessionId: string) {
+    for (const pair of activeWsPairs) {
+      if (pair.sessionId !== sessionId) continue;
+      activeWsPairs.delete(pair);
+      pair.client.terminate();
+      pair.upstream.terminate();
+    }
+  }
+
+  // Single revocation path used by logout, expiry sweeps, and capacity eviction.
+  function revokeSession(sessionId: string) {
+    sessions.delete(sessionId);
+    terminateSessionSockets(sessionId);
+  }
+
+  function pruneSessions(ts: number) {
+    for (const [key, session] of sessions) {
+      if (session.expiresAt <= ts) {
+        revokeSession(key);
+      }
+    }
+  }
+
+  const sessionSweepTimer = setInterval(() => {
+    pruneSessions(now());
+  }, sessionSweepIntervalMs);
+  sessionSweepTimer.unref();
+
+  function checkAndConsumeLoginQuota(peerKey: string, checkedAt: number): { allowed: true } | { allowed: false; retryAfterSec: number } {
+    for (const [key, bucket] of loginBuckets) {
+      if (checkedAt - bucket.windowStart >= loginWindowMs || checkedAt < bucket.windowStart) {
+        loginBuckets.delete(key);
+      }
+    }
+    let bucket = loginBuckets.get(peerKey);
+    if (!bucket) {
+      if (loginBuckets.size >= maxTrackedLoginPeers) {
+        const oldest = loginBuckets.keys().next().value;
+        if (oldest) loginBuckets.delete(oldest);
+      }
+      bucket = { windowStart: checkedAt, count: 0 };
+      loginBuckets.set(peerKey, bucket);
+    }
+    if (bucket.count >= loginWindowLimit) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.windowStart + loginWindowMs - checkedAt) / 1_000));
+      return { allowed: false, retryAfterSec };
+    }
+    bucket.count += 1;
+    return { allowed: true };
+  }
+
+  function findValidSession(req: IncomingMessage): SessionRecord | undefined {
+    const cookieId = parseCookieHeader(req.headers.cookie);
+    if (!cookieId) return;
+    const ts = now();
+    pruneSessions(ts);
+    const candidateDigest = sha256(cookieId);
+    for (const session of sessions.values()) {
+      if (timingSafeEqual(session.digest, candidateDigest) && session.expiresAt > ts) {
+        return session;
+      }
+    }
+  }
+
+  function createSession(): SessionRecord {
+    const ts = now();
+    pruneSessions(ts);
+    if (sessions.size >= maxActiveSessions) {
+      const oldestKey = sessions.keys().next().value;
+      if (oldestKey) revokeSession(oldestKey);
+    }
+    const id = randomBytes(32).toString("base64url");
+    const record: SessionRecord = {
+      id,
+      digest: sha256(id),
+      expiresAt: ts + sessionTtlMs,
+    };
+    sessions.set(id, record);
+    return record;
+  }
+
+  function resolveExpectedOrigin(req: IncomingMessage): string | undefined {
+    return resolveLanTlsOrigin({
+      hostHeader: req.headers.host,
+      localAddress: req.socket.localAddress,
+      localPort: req.socket.localPort,
+      remoteAddress: req.socket.remoteAddress,
+      boundHost,
+      boundPort,
+      allowedMdnsHost,
+    });
+  }
+
+  const server = createHttpsServer(
+    {
+      cert: options.tlsCert,
+      key: options.tlsKey,
+      minVersion: "TLSv1.2",
+    },
+    (req, res) => {
+      void handleHttpRequest(req, res);
+    },
+  );
+
+  async function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    if (!expectedOrigin) {
+      sendJson(res, 403, { ok: false, error: "lan_origin_rejected" });
+      return;
+    }
+
+    const parsed = canonicalizeGatewayUrl(req.url);
+    if (!parsed) {
+      sendJson(res, 400, { ok: false, error: "invalid_url" });
+      return;
+    }
+
+    const { rawPath, canonicalPath, forwardPath, search } = parsed;
+    const method = (req.method ?? "GET").toUpperCase();
+    const isReadMethod = method === "GET" || method === "HEAD";
+
+    if (isReadMethod && hasUnexpectedReadBodyHeaders(req.headers)) {
+      sendJson(res, 400, { ok: false, error: "body_not_allowed" });
+      return;
+    }
+
+    if (isLoopbackOnlyPath(canonicalPath)) {
+      sendJson(res, 403, { ok: false, error: "loopback_only_route" });
+      return;
+    }
+
+    // LAN session endpoints (over TLS only).
+    if (canonicalPath === "/api/v1/lan/session") {
+      if (method === "GET") {
+        const session = findValidSession(req);
+        sendJson(res, 200, {
+          authenticated: Boolean(session),
+          mode: "lan_tls",
+          host: boundHost,
+          port: boundPort,
+        });
+        return;
+      }
+      if (method === "POST") {
+        if (req.headers.origin !== expectedOrigin) {
+          sendJson(res, 403, { ok: false, error: "origin_rejected" });
+          return;
+        }
+        const peerKey = normalizeIpAddress(req.socket.remoteAddress) || "unknown";
+        const quota = checkAndConsumeLoginQuota(peerKey, now());
+        if (!quota.allowed) {
+          sendJson(res, 429, { ok: false, error: "rate_limited" }, { "Retry-After": String(quota.retryAfterSec) });
+          return;
+        }
+
+        let body: unknown;
+        try {
+          const buf = await readBoundedBodyBuffer(req, maxLoginBodyBytes);
+          body = buf.length > 0 ? JSON.parse(buf.toString("utf8")) : {};
+        } catch (error) {
+          const code = error instanceof Error && error.message === "body_too_large" ? 413 : 400;
+          sendJson(res, code, { ok: false, error: "invalid_login_payload" });
+          return;
+        }
+        const candidate =
+          body && typeof body === "object" && !Array.isArray(body) && typeof (body as { token?: unknown }).token === "string"
+            ? (body as { token: string }).token.trim()
+            : "";
+        if (!candidate || !timingSafeEqual(adminDigest, sha256(candidate))) {
+          sendJson(res, 401, { ok: false, error: "invalid_admin_token" });
+          return;
+        }
+
+        const session = createSession();
+        const maxAgeSec = Math.max(1, Math.floor(sessionTtlMs / 1_000));
+        sendJson(
+          res,
+          200,
+          { ok: true, authenticated: true, mode: "lan_tls" },
+          {
+            "Set-Cookie": `${sessionCookieName}=${session.id}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`,
+          },
+        );
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+      return;
+    }
+
+    if (canonicalPath === "/api/v1/lan/logout") {
+      if (method !== "POST") {
+        sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+        return;
+      }
+      if (req.headers.origin !== expectedOrigin) {
+        sendJson(res, 403, { ok: false, error: "origin_rejected" });
+        return;
+      }
+      const session = findValidSession(req);
+      if (session) {
+        revokeSession(session.id);
+      }
+      sendJson(
+        res,
+        200,
+        { ok: true, authenticated: false },
+        {
+          "Set-Cookie": `${sessionCookieName}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`,
+        },
+      );
+      return;
+    }
+
+    // Explicit allowlist of unauthenticated static UI assets (zero personal data).
+    if (isPublicStaticRequestPath(rawPath)) {
+      if (!isReadMethod) {
+        sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+        return;
+      }
+      proxyHttp(req, res, rawPath + search, undefined, { rewriteOrigin: false });
+      return;
+    }
+
+    // Reject any unknown non-API path instead of falling through to static proxying.
+    if (canonicalPath !== "/api" && !canonicalPath.startsWith("/api/")) {
+      sendJson(res, 404, { ok: false, error: "not_found" });
+      return;
+    }
+
+    // All /api/v1/* endpoints require an active authenticated LAN TLS session.
+    const session = findValidSession(req);
+    if (!session) {
+      sendJson(res, 401, { ok: false, error: "lan_session_required" });
+      return;
+    }
+
+    if (
+      (!isReadMethod && req.headers.origin !== expectedOrigin)
+      || (isReadMethod && req.headers.origin !== undefined && req.headers.origin !== expectedOrigin)
+    ) {
+      sendJson(res, 403, { ok: false, error: "origin_rejected" });
+      return;
+    }
+
+    let bodyBuffer: Buffer | undefined;
+    if (!isReadMethod) {
+      try {
+        bodyBuffer = await readBoundedBodyBuffer(req, maxProxyBodyBytes);
+      } catch (error) {
+        const code = error instanceof Error && error.message === "body_too_large" ? 413 : 400;
+        sendJson(res, code, { ok: false, error: "invalid_request_body" });
+        return;
+      }
+      // Revalidate after async body buffering so logout/expiry/eviction mid-upload cannot commit a write.
+      if (!findValidSession(req)) {
+        sendJson(res, 401, { ok: false, error: "lan_session_required" });
+        return;
+      }
+    }
+
+    proxyHttp(req, res, forwardPath + search, bodyBuffer, {
+      rewriteOrigin: req.headers.origin === expectedOrigin,
+      injectAdminToken: adminToken,
+    });
+  }
+
+  function proxyHttp(
+    req: IncomingMessage,
+    res: ServerResponse,
+    targetPath: string,
+    bodyBuffer: Buffer | undefined,
+    proxyOpts: { rewriteOrigin: boolean; injectAdminToken?: string },
+  ) {
+    const upstreamReq = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port: options.upstreamPort,
+        method: req.method,
+        path: targetPath,
+        headers: buildUpstreamHeaders(req.headers, options.upstreamPort, {
+          ...proxyOpts,
+          bodyLength: bodyBuffer !== undefined ? bodyBuffer.length : undefined,
+        }),
+      },
+      (upstreamRes) => {
+        const headers: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(upstreamRes.headers)) {
+          if (v === undefined) continue;
+          const lower = k.toLowerCase();
+          if (hopByHopHeaders.has(lower) && lower !== "content-length") continue;
+          headers[k] = v;
+        }
+        res.writeHead(upstreamRes.statusCode ?? 502, headers);
+        upstreamRes.pipe(res);
+      },
+    );
+
+    upstreamReq.on("error", () => {
+      if (!res.headersSent) {
+        sendJson(res, 502, { ok: false, error: "upstream_unavailable" });
+      } else {
+        res.destroy();
+      }
+    });
+
+    req.on("aborted", () => {
+      upstreamReq.destroy();
+    });
+
+    if (bodyBuffer !== undefined) {
+      upstreamReq.end(bodyBuffer);
+    } else {
+      upstreamReq.end();
+    }
+  }
+
+  server.on("upgrade", (req, socket, head) => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    if (!expectedOrigin) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
+    if (req.headers.origin !== expectedOrigin) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
+    const session = findValidSession(req);
+    if (!session) {
+      rejectUpgrade(socket, 401, "Unauthorized");
+      return;
+    }
+
+    const parsed = canonicalizeGatewayUrl(req.url);
+    if (!parsed) {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (parsed.canonicalPath !== "/api/v1/stream") {
+      rejectUpgrade(socket, 404, "Not Found");
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (clientWs) => {
+      const upstreamUrl = `ws://127.0.0.1:${options.upstreamPort}${parsed.forwardPath}${parsed.search}`;
+      let upstreamWs: WebSocket;
+      try {
+        upstreamWs = new WebSocket(upstreamUrl, {
+          headers: { origin: `http://127.0.0.1:${options.upstreamPort}` },
+          maxPayload: maxWsBufferedBytes,
+        });
+      } catch {
+        clientWs.terminate();
+        return;
+      }
+      const pair = { sessionId: session.id, client: clientWs, upstream: upstreamWs };
+      activeWsPairs.add(pair);
+
+      const cleanup = () => {
+        activeWsPairs.delete(pair);
+        if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+          clientWs.terminate();
+        }
+        if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
+          upstreamWs.terminate();
+        }
+      };
+
+      upstreamWs.on("message", (data, isBinary) => {
+        if (clientWs.readyState !== WebSocket.OPEN) return;
+        if (clientWs.bufferedAmount >= maxWsBufferedBytes) {
+          cleanup();
+          return;
+        }
+        try {
+          clientWs.send(data, { binary: isBinary });
+        } catch {
+          cleanup();
+        }
+      });
+      clientWs.on("message", (data, isBinary) => {
+        if (upstreamWs.readyState !== WebSocket.OPEN) return;
+        if (upstreamWs.bufferedAmount >= maxWsBufferedBytes) {
+          cleanup();
+          return;
+        }
+        try {
+          upstreamWs.send(data, { binary: isBinary });
+        } catch {
+          cleanup();
+        }
+      });
+      upstreamWs.on("close", cleanup);
+      upstreamWs.on("error", cleanup);
+      clientWs.on("close", cleanup);
+      clientWs.on("error", cleanup);
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(requestedPort, boundHost, () => {
+      server.removeListener("error", reject);
+      const addr = server.address();
+      if (addr && typeof addr !== "string") {
+        boundPort = addr.port;
+      }
+      resolve();
+    });
+  });
+
+  return {
+    server,
+    host: boundHost,
+    port: boundPort,
+    async close() {
+      clearInterval(sessionSweepTimer);
+      for (const pair of activeWsPairs) {
+        pair.client.terminate();
+        pair.upstream.terminate();
+      }
+      activeWsPairs.clear();
+      sessions.clear();
+      await new Promise<void>((resolve) => {
+        wss.close(() => {
+          server.close(() => resolve());
+        });
+      });
+    },
+  };
+}

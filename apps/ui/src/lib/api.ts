@@ -2083,3 +2083,58 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
     return null;
   }
 }
+
+export interface LanSessionStatus {
+  authenticated: boolean;
+  mode: "lan_tls";
+  host?: string;
+  port?: number;
+}
+
+export async function fetchLanSession(signal?: AbortSignal): Promise<LanSessionStatus | null> {
+  try {
+    const res = await fetch("/api/v1/lan/session", { cache: "no-store", signal });
+    if (!res.ok) return null;
+    const body = (await res.json()) as Record<string, unknown>;
+    if (typeof body.authenticated !== "boolean" || body.mode !== "lan_tls") return null;
+    return {
+      authenticated: body.authenticated,
+      mode: "lan_tls",
+      host: typeof body.host === "string" ? body.host : undefined,
+      port: typeof body.port === "number" ? body.port : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function loginLanSession(
+  token: string,
+): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+  try {
+    const res = await fetch("/api/v1/lan/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    if (res.ok) return { ok: true };
+    if (res.status === 401) {
+      return { ok: false, status: 401, message: "管理员会话令牌不正确，请核对后重试" };
+    }
+    if (res.status === 429) {
+      return { ok: false, status: 429, message: "尝试过于频繁，请稍后再试" };
+    }
+    return { ok: false, status: res.status, message: `局域网登录失败（HTTP ${res.status}）` };
+  } catch {
+    return { ok: false, status: 0, message: "无法连接 AI Desk 加密网关，请检查网络或证书信任状态" };
+  }
+}
+
+export async function logoutLanSession(): Promise<boolean> {
+  try {
+    const res = await fetch("/api/v1/lan/logout", { method: "POST" });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
