@@ -5,14 +5,16 @@ import type {
   ComponentStatusDetail, PostureIssueKind, VisionActionResponse, VisionActiveMode, VisionAlertBanner,
   VisionAlertSeverity, VisionCalibrationBaseline, VisionCalibrationProgress, VisionCommandEvent,
   VisionCustomSignPhrase, VisionCustomSignsResponse, VisionDailySummary, VisionEscalationStage,
-  VisionGestureEvent, VisionLiveMetrics, VisionMissingKeypoint, VisionMode,
-  VisionModeConfig, VisionPermissionState, VisionPostureState, VisionPresenceState, VisionRuntimeState,
-  VisionSettings, VisionSignRecordingProgress, VisionSnapshot,
+  VisionForwardDirection, VisionGestureEvent, VisionLiveMetrics, VisionMissingKeypoint, VisionMode,
+  VisionModeConfig, VisionPermissionState, VisionPostureState, VisionPresenceState, VisionReminderLevel,
+  VisionRuntimeState, VisionSeatState, VisionSettings, VisionSignRecordingProgress, VisionSnapshot,
+  VisionStudyPhase, VisionStudyProgress,
 } from "@ai-desk/shared";
 import {
-  buildHomeworkReport, clampVisionSettings, normalizeVisionTimestamp, safeVisionDeviceName, safeVisionSummary,
+  buildHomeworkReport, clampVisionSettings, normalizeVisionTimestamp, parseVisionForwardDirections,
+  parseVisionReminderLevels, safeVisionDeviceName, safeVisionSummary,
   sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignRecord, sanitizeVisionCustomSignUpdate,
-  sanitizeVisionGestureEvent, sanitizeVisionSignRecording, visionSettingsFromUnknown,
+  sanitizeVisionGestureEvent, sanitizeVisionSignRecording, visionSeatZone, visionSettingsFromUnknown,
 } from "./safe-data.js";
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import { VisionCommitRejected } from "./store.js";
@@ -28,6 +30,10 @@ const permissions = new Set<VisionPermissionState>([
   "granted", "denied", "not_determined", "restricted", "unavailable",
 ]);
 const presences = new Set<VisionPresenceState>(["present", "away", "unknown"]);
+const seatStates = new Set<VisionSeatState>(["present", "candidate_away", "left_seat", "out_of_frame", "unknown"]);
+const studyPhases = new Set<VisionStudyPhase>([
+  "working", "waiting", "rest_ready", "resting", "rest_paused", "complete", "unknown",
+]);
 const postures = new Set<VisionPostureState>(["good", "warning", "alert", "unknown"]);
 const issues = new Set<PostureIssueKind>(["slouch", "head_low", "head_tilt", "too_close", "shoulder_uneven"]);
 const severities = new Set<VisionAlertSeverity>(["visual", "voice"]);
@@ -74,13 +80,16 @@ interface ParsedState {
   permission: VisionPermissionState;
   deviceName?: string | null;
   presence: VisionPresenceState;
+  seatState?: VisionSeatState;
+  study?: VisionStudyProgress | null;
+  nativeTiming: boolean;
   postureState: VisionPostureState;
   activeIssue?: PostureIssueKind | null;
   liveMetrics?: VisionLiveMetrics | null;
   calibration?: VisionCalibrationProgress | null;
   completedCalibration?: VisionCalibrationBaseline | null;
   alertEvent?: {
-    kind: "posture" | "sedentary";
+    kind: VisionReportAlertKind;
     issue?: PostureIssueKind;
     severity: VisionAlertSeverity;
     message: string;
@@ -161,11 +170,53 @@ function enumValue<T extends string>(value: unknown, allowed: Set<T>): T | undef
   return typeof value === "string" && allowed.has(value as T) ? value as T : undefined;
 }
 
+type VisionReportAlertKind = "posture" | "sedentary" | "away" | "study_break";
+const reportAlertKinds = new Set<VisionReportAlertKind>(["posture", "sedentary", "away", "study_break"]);
+
 function copySettings(settings: VisionSettings): VisionSettings {
   return {
     ...settings,
     computer: { ...settings.computer },
     homework: { ...settings.homework },
+    reminderLevels: settings.reminderLevels ? { ...settings.reminderLevels } : {},
+    forwardDirections: settings.forwardDirections ? { ...settings.forwardDirections } : {},
+  };
+}
+
+function copyCalibration(value: VisionCalibrationBaseline): VisionCalibrationBaseline {
+  return {
+    ...value,
+    ...(value.seat ? { seat: { ...value.seat } } : {}),
+  };
+}
+
+function copyStudy(value: VisionStudyProgress): VisionStudyProgress {
+  return { ...value };
+}
+
+function mergeReminderLevels(
+  base: VisionSettings["reminderLevels"],
+  patch: unknown,
+): Partial<Record<VisionActiveMode, VisionReminderLevel>> | undefined {
+  const parsed = parseVisionReminderLevels(patch);
+  if (!parsed) return;
+  return {
+    computer: parsed.computer ?? base?.computer ?? "relaxed",
+    homework: parsed.homework ?? base?.homework ?? "relaxed",
+  };
+}
+
+function mergeForwardDirections(
+  base: VisionSettings["forwardDirections"],
+  patch: unknown,
+): Partial<Record<VisionActiveMode, VisionForwardDirection>> | undefined {
+  const parsed = parseVisionForwardDirections(patch);
+  if (!parsed) return;
+  return {
+    ...(base?.computer ? { computer: base.computer } : {}),
+    ...(base?.homework ? { homework: base.homework } : {}),
+    ...(parsed.computer ? { computer: parsed.computer } : {}),
+    ...(parsed.homework ? { homework: parsed.homework } : {}),
   };
 }
 
@@ -178,6 +229,8 @@ function parseCalibration(value: unknown): VisionCalibrationBaseline | undefined
   if (!mode || !finiteIn(row.shoulderAngleDeg, -180, 180) || !finiteIn(row.headTiltDeg, -180, 180)
     || !finiteIn(row.headToShoulderRatio, 0, 10) || !finiteIn(row.scaleMetric, 0.01, 100)
     || !finiteIn(row.forwardLeanOffset, -5, 5) || !calibratedAt || deviceName === undefined) return;
+  const seat = row.seat === undefined ? undefined : visionSeatZone(row.seat);
+  if (row.seat !== undefined && !seat) return;
   return {
     mode,
     shoulderAngleDeg: row.shoulderAngleDeg,
@@ -187,6 +240,28 @@ function parseCalibration(value: unknown): VisionCalibrationBaseline | undefined
     forwardLeanOffset: row.forwardLeanOffset,
     calibratedAt,
     deviceName,
+    ...(seat ? { seat } : {}),
+  };
+}
+
+function parseStudy(value: unknown): VisionStudyProgress | null | undefined {
+  if (value === null) return null;
+  const row = asRecord(value);
+  if (!row) return;
+  const phase = enumValue(row.phase, studyPhases);
+  const remaining = row.remainingSeconds;
+  const restTarget = row.restTargetSeconds;
+  if (!phase
+    || !intIn(row.focusedSeconds, 0, 86_400)
+    || !(remaining === null || intIn(remaining, 0, 3_600))
+    || !(restTarget === null || restTarget === 20 || restTarget === 60)
+    || typeof row.plannedBreak !== "boolean") return;
+  return {
+    phase,
+    focusedSeconds: row.focusedSeconds,
+    remainingSeconds: remaining,
+    restTargetSeconds: restTarget,
+    plannedBreak: row.plannedBreak,
   };
 }
 
@@ -281,6 +356,20 @@ function parseState(body: unknown): ParsedState | undefined {
   if (reportId === null || reportSeq === null || captureEpoch === null || calibrationId === null || recordingId === null) return;
   const deviceName = row.deviceName === undefined ? undefined : safeVisionDeviceName(row.deviceName);
   if (row.deviceName !== undefined && deviceName === undefined) return;
+  const hasSeatState = Object.hasOwn(row, "seatState");
+  const hasStudy = Object.hasOwn(row, "study");
+  let seatState: VisionSeatState | undefined;
+  if (hasSeatState) {
+    // An explicit null is a capability marker: the native shell supports the seat state but
+    // cannot judge it right now, which is exactly "unknown".
+    if (row.seatState === null) seatState = "unknown";
+    else {
+      seatState = enumValue(row.seatState, seatStates);
+      if (!seatState) return;
+    }
+  }
+  const study = !hasStudy ? undefined : parseStudy(row.study);
+  if (hasStudy && study === undefined) return;
   const activeIssue = row.activeIssue === undefined || row.activeIssue === null
     ? row.activeIssue as null | undefined
     : enumValue(row.activeIssue, issues);
@@ -296,13 +385,22 @@ function parseState(body: unknown): ParsedState | undefined {
   let alertEvent: ParsedState["alertEvent"];
   if (row.alertEvent !== undefined && row.alertEvent !== null) {
     const alert = asRecord(row.alertEvent);
-    const kind = alert && (alert.kind === "posture" || alert.kind === "sedentary") ? alert.kind : undefined;
+    const kind = alert && typeof alert.kind === "string" && reportAlertKinds.has(alert.kind as VisionReportAlertKind)
+      ? alert.kind as VisionReportAlertKind
+      : undefined;
     const severity = alert ? enumValue(alert.severity, severities) : undefined;
     const issue = alert?.issue === undefined ? undefined : enumValue(alert.issue, issues);
-    const message = safeVisionSummary(alert?.message) ?? (kind === "sedentary" ? "久坐提醒" : "坐姿提醒");
+    const fallbackMessage = kind === "sedentary" ? "久坐提醒" : kind === "away" ? "座位空了" : kind === "study_break" ? "该休息了" : "坐姿提醒";
+    const message = safeVisionSummary(alert?.message) ?? fallbackMessage;
     const triggeredAt = alert?.triggeredAt === undefined ? undefined : visionTime(alert.triggeredAt) ?? "";
     if (!alert || !kind || !severity || (alert.issue !== undefined && !issue) || triggeredAt === "") return;
-    alertEvent = { kind, severity, message, ...(issue ? { issue } : {}), ...(triggeredAt ? { triggeredAt } : {}) };
+    alertEvent = {
+      kind,
+      severity,
+      message,
+      ...(kind === "posture" && issue ? { issue } : {}),
+      ...(triggeredAt ? { triggeredAt } : {}),
+    };
   } else if (row.alertEvent === null) alertEvent = null;
   let gestureEvent: ParsedState["gestureEvent"];
   if (row.gestureEvent !== undefined && row.gestureEvent !== null) {
@@ -333,6 +431,9 @@ function parseState(body: unknown): ParsedState | undefined {
   if (row.reason !== undefined && !reason) return;
   return {
     mode, runtimeState, permission, presence, postureState, deltaPresentSec, deltaGoodPostureSec,
+    nativeTiming: hasSeatState || hasStudy,
+    ...(seatState !== undefined ? { seatState } : {}),
+    ...(study !== undefined ? { study } : {}),
     ...(reportId ? { reportId } : {}),
     ...(reportSeq !== undefined ? { reportSeq } : {}),
     ...(captureEpoch !== undefined ? { captureEpoch } : {}),
@@ -391,6 +492,9 @@ export class VisionEngine {
   #permission: VisionPermissionState = "not_determined";
   #deviceName: string | null = null;
   #presence: VisionPresenceState = "unknown";
+  #seatState: VisionSeatState | undefined;
+  #study: VisionStudyProgress | null | undefined;
+  #nativeTiming = false;
   #seatedMs = 0;
   #awayMs = 0;
   #posture: VisionPostureState = "unknown";
@@ -471,6 +575,8 @@ export class VisionEngine {
       permission: this.#permission,
       deviceName: this.#deviceName,
       presence: this.#presence,
+      ...(this.#seatState !== undefined ? { seatState: this.#seatState } : {}),
+      ...(this.#study !== undefined ? { study: this.#study ? copyStudy(this.#study) : null } : {}),
       seatedSeconds: Math.floor(this.#seatedMs / 1000),
       awaySeconds: Math.floor(this.#awayMs / 1000),
       postureState: this.#posture,
@@ -485,8 +591,8 @@ export class VisionEngine {
       lastGesture: this.#lastGesture ? { ...this.#lastGesture } : null,
       calibration: this.#calibration ? { ...this.#calibration } : null,
       calibrations: {
-        ...(this.#calibrations.computer ? { computer: { ...this.#calibrations.computer } } : {}),
-        ...(this.#calibrations.homework ? { homework: { ...this.#calibrations.homework } } : {}),
+        ...(this.#calibrations.computer ? { computer: copyCalibration(this.#calibrations.computer) } : {}),
+        ...(this.#calibrations.homework ? { homework: copyCalibration(this.#calibrations.homework) } : {}),
       },
       customSigns: this.#signsCopy(),
       signRecording: this.#signRecording ? { ...this.#signRecording } : null,
@@ -563,6 +669,9 @@ export class VisionEngine {
     this.#seatedMs = 0;
     this.#awayMs = 0;
     this.#breakCounted = false;
+    this.#seatState = undefined;
+    this.#study = undefined;
+    this.#nativeTiming = false;
     this.#sedentaryVisualStartedAtMs = 0;
     this.#sedentaryCycleId = undefined;
     this.#lastValidReportAtMs = 0;
@@ -618,6 +727,9 @@ export class VisionEngine {
       this.#seatedMs = 0;
       this.#awayMs = 0;
       this.#breakCounted = false;
+      this.#seatState = undefined;
+      this.#study = undefined;
+      this.#nativeTiming = false;
       this.#sedentaryVisualStartedAtMs = 0;
       this.#sedentaryCycleId = undefined;
       this.#lastValidReportAtMs = 0;
@@ -683,11 +795,19 @@ export class VisionEngine {
     const allowed = new Set([
       "computer", "homework", "muteWorkVoiceInHomework", "suppressFeishuWhenPresent",
       "homeworkFeishuReport", "autoNightLightOffMinutes", "gesturesEnabled", "cameraRotate180",
+      "reminderLevels", "forwardDirections",
     ]);
     if (Object.keys(row).some((key) => !allowed.has(key))) return this.#fail("invalid_vision_settings");
     const computer = mergeModeConfig(this.#settings.computer, row.computer, "computer");
     const homework = mergeModeConfig(this.#settings.homework, row.homework, "homework");
     if (!computer || !homework) return this.#fail("invalid_vision_settings");
+    const reminderLevels = row.reminderLevels === undefined
+      ? { ...(this.#settings.reminderLevels ?? {}) }
+      : mergeReminderLevels(this.#settings.reminderLevels, row.reminderLevels);
+    const forwardDirections = row.forwardDirections === undefined
+      ? { ...(this.#settings.forwardDirections ?? {}) }
+      : mergeForwardDirections(this.#settings.forwardDirections, row.forwardDirections);
+    if (!reminderLevels || !forwardDirections) return this.#fail("invalid_vision_settings");
     const next: VisionSettings = {
       computer, homework,
       muteWorkVoiceInHomework: this.#settings.muteWorkVoiceInHomework,
@@ -696,6 +816,8 @@ export class VisionEngine {
       autoNightLightOffMinutes: this.#settings.autoNightLightOffMinutes,
       gesturesEnabled: this.#settings.gesturesEnabled,
       cameraRotate180: this.#settings.cameraRotate180,
+      reminderLevels,
+      forwardDirections,
     };
     if (row.muteWorkVoiceInHomework !== undefined) {
       if (typeof row.muteWorkVoiceInHomework !== "boolean") return this.#fail("invalid_vision_settings");
@@ -725,16 +847,25 @@ export class VisionEngine {
     const valid = visionSettingsFromUnknown(next);
     if (!valid) return this.#fail("invalid_vision_settings");
     const rotatedChanged = this.#settings.cameraRotate180 !== valid.cameraRotate180;
-    this.#store.writeVisionSettings(valid);
+    // Flipping the mount invalidates the seat zone and posture baseline. The settings write and
+    // calibration purge share one transaction, then an empty calibration set is published so a
+    // delayed completion report can never reinstall the old geometry.
+    this.#store.writeVisionSettings(valid, { clearCalibrations: rotatedChanged });
     this.#settings = copySettings(valid);
     if (rotatedChanged) {
+      this.#calibrations = {};
+      this.#calibration = null;
+      this.#activeCalibrationId = undefined;
+      this.#calibrationStartedAtMs = 0;
       this.#previewFrame = null;
       this.#liveMetrics = null;
+      if (this.#runtime === "calibrating") this.#runtime = this.#mode === "off" ? "off" : "active";
+      this.#record("画面旋转 180°，已作废旧坐姿校准");
     }
-    const command = this.#emitSettings();
+    const command = rotatedChanged ? this.#emitSettings({ calibrations: {} }) : this.#emitSettings();
     this.#touch();
     this.#publish();
-    return this.#ok(command, "已更新视觉感知设置");
+    return this.#ok(command, rotatedChanged ? "已更新视觉感知设置，请重新校准坐姿" : "已更新视觉感知设置");
   }
 
   listCustomSigns(): VisionCustomSignsResponse {
@@ -862,6 +993,21 @@ export class VisionEngine {
     return this.#ok(command, "已发送坐姿语音测试指令到 Mac mini");
   }
 
+  startBreak(body: unknown): VisionActionResponse {
+    const row = body === undefined || body === null ? {} : asRecord(body);
+    if (!row || Object.keys(row).length > 0) return this.#fail("invalid_vision_break");
+    const nowMs = Math.trunc(this.#now());
+    this.#advance(nowMs);
+    if (this.#mode === "off") return this.#fail("vision_off", "视觉感知未开启");
+    if (this.#mode !== "homework") {
+      return this.#fail("vision_not_homework", "只有写作业模式可以开始护眼休息");
+    }
+    const command = this.#emit({ action: "start_break", mode: this.#mode });
+    this.#touch();
+    this.#publish();
+    return this.#ok(command, "已通知 Mac mini 开始护眼休息");
+  }
+
   ingestPreviewFrame(buffer: Buffer): { ok: true } | { ok: false; reason: string; status: number } {
     const nowMs = Math.trunc(this.#now());
     const advanced = this.#advance(nowMs);
@@ -903,6 +1049,11 @@ export class VisionEngine {
     const parsed = parseState(body);
     if (!parsed) return this.#fail("invalid_vision_state");
     if (parsed.mode !== this.#mode) return this.#fail("mode_mismatch");
+    // Mark the timing source before advancing so the very first native-driven report cannot
+    // race one last server-scheduled sedentary tick.
+    if (parsed.nativeTiming && (this.#mode === "computer" || this.#mode === "homework")) {
+      this.#nativeTiming = true;
+    }
     const nowMs = Math.trunc(this.#now());
     const hadActiveRecording = Boolean(this.#signRecording?.active);
     const advanced = this.#advance(nowMs);
@@ -1030,6 +1181,7 @@ export class VisionEngine {
         this.#runtime = "error";
         this.#presence = "unknown";
         this.#liveMetrics = null;
+        this.#markTimingUnknown();
         this.#lastActiveReportAtMs = 0;
         this.#reason = "report_stale";
       }
@@ -1041,8 +1193,15 @@ export class VisionEngine {
     this.#runtime = "error";
     this.#presence = "unknown";
     this.#liveMetrics = null;
+    this.#markTimingUnknown();
     this.#lastActiveReportAtMs = 0;
     this.#reason = "report_stale";
+  }
+
+  /** Freeze the forwarded study numbers but stop claiming a seat/study judgement. */
+  #markTimingUnknown(): void {
+    if (this.#nativeTiming || this.#seatState !== undefined) this.#seatState = "unknown";
+    if (this.#study) this.#study = { ...this.#study, phase: "unknown" };
   }
 
   #advanceCalibration(nowMs: number): void {
@@ -1097,6 +1256,9 @@ export class VisionEngine {
   }
 
   #maybeSedentary(nowMs: number): void {
+    // The native shell owns the study/seat timeline once it reports seatState/study. Server-side
+    // scheduling here would duplicate its break and away voice prompts.
+    if (this.#nativeTiming) return;
     if (this.#mode !== "computer" && this.#mode !== "homework") return;
     if (this.#runtime !== "active" || this.#presence !== "present" || !this.#observationFresh(nowMs)) return;
     const config = this.#activeConfig();
@@ -1167,6 +1329,21 @@ export class VisionEngine {
       expiresAt: new Date(Date.parse(triggeredAt) + cooldown).toISOString(),
     };
     return !same;
+  }
+
+  #applyTimingAlert(alert: NonNullable<ParsedState["alertEvent"]>): void {
+    const triggeredAt = alert.triggeredAt ?? new Date(Math.trunc(this.#now())).toISOString();
+    const current = this.#alert;
+    const same = current?.kind === alert.kind && current.triggeredAt === triggeredAt;
+    const cooldown = (this.#activeConfig()?.cooldownSec ?? 180) * 1000;
+    this.#alert = {
+      id: same && current ? current.id : randomUUID(),
+      kind: alert.kind,
+      severity: alert.severity,
+      message: alert.message,
+      triggeredAt,
+      expiresAt: new Date(Date.parse(triggeredAt) + cooldown).toISOString(),
+    };
   }
 
   #maybeDispatchHomeworkReport(): boolean {
@@ -1356,6 +1533,26 @@ export class VisionEngine {
         this.#liveMetrics = null;
       }
     }
+    // A report that carries seatState/study (even explicit nulls) marks a native shell that owns
+    // the study timer. From then on the server forwards the numbers instead of scheduling its own
+    // duplicate sedentary cycle. Losing sight of the shell freezes the numbers and marks the
+    // judgement fields unknown rather than inferring a state.
+    if (parsed.nativeTiming && (this.#mode === "computer" || this.#mode === "homework")) {
+      this.#nativeTiming = true;
+    }
+    if (hardStop) {
+      if (this.#nativeTiming || this.#seatState !== undefined) this.#seatState = "unknown";
+      // The shell can still carry valid study numbers through an occlusion, but the server must
+      // not claim a phase it cannot observe. A missing study keeps the last numbers frozen.
+      if (parsed.study !== undefined) {
+        this.#study = parsed.study ? { ...parsed.study, phase: "unknown" } : null;
+      } else if (this.#study) {
+        this.#study = { ...this.#study, phase: "unknown" };
+      }
+    } else {
+      if (parsed.seatState !== undefined) this.#seatState = parsed.seatState;
+      if (parsed.study !== undefined) this.#study = parsed.study ? copyStudy(parsed.study) : null;
+    }
     if (
       parsed.calibration
       && this.#calibration?.active
@@ -1435,7 +1632,12 @@ export class VisionEngine {
       this.#sessionGoodSec += commit.stats?.delta.goodPostureSeconds ?? 0;
       if ((commit.stats?.delta.postureAlertCount ?? 0) > 0) this.#sessionPostureAlerts += 1;
     }
-    if (parsed.alertEvent?.kind === "posture" && !occluded) this.#applyPostureAlert(parsed.alertEvent);
+    if (parsed.alertEvent && !occluded) {
+      if (parsed.alertEvent.kind === "posture") this.#applyPostureAlert(parsed.alertEvent);
+      else if (parsed.alertEvent.kind === "away" || parsed.alertEvent.kind === "study_break") {
+        this.#applyTimingAlert(parsed.alertEvent);
+      }
+    }
     this.#noteCursor(parsed);
     const nowMs = Math.trunc(this.#now());
     this.#lastValidReportAtMs = nowMs;
@@ -1527,11 +1729,12 @@ export class VisionEngine {
     }
   }
 
-  #emitSettings(): VisionCommandEvent {
+  #emitSettings(extra: Pick<VisionCommandEvent, "calibrations"> = {}): VisionCommandEvent {
     return this.#emit({
       action: "update_settings",
       settings: copySettings(this.#settings),
       customSigns: this.#signsCopy(),
+      ...(extra.calibrations ? { calibrations: extra.calibrations } : {}),
     });
   }
 

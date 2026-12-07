@@ -424,6 +424,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         calibrate: (body) => visionEngine.calibrate(body),
         pause: (body) => visionEngine.pause(body),
         resume: () => visionEngine.resume(),
+        startBreak: (body) => visionEngine.startBreak(body),
         updateSettings: (body) => visionEngine.updateSettings(body),
         snapshot: () => visionEngine.snapshot(),
       },
@@ -488,6 +489,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       || reason === "vision_paused"
       || reason === "vision_unavailable"
       || reason === "vision_sign_limit"
+      || reason === "vision_not_homework"
     ) {
       return 409;
     }
@@ -1001,6 +1003,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.post<{ Body: unknown }>("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) => (
       runVisionAction(reply, () => visionEngine.updateSettings(request.body))
+    ));
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/break", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.startBreak(request.body))
     ));
 
     routes.post<{ Body: unknown }>("/api/v1/vision/preview/start", { onRequest: guardVisionWrite }, (request, reply) => (

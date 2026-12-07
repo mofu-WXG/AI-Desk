@@ -12,8 +12,9 @@ import type {
   HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
   SmartHomeDevice, SmartHomeSnapshot, VisionActiveMode, VisionCustomSignCreateRequest, VisionCustomSignRecordRequest,
-  VisionCustomSignUpdateRequest, VisionGestureAction, VisionGestureKind, VisionModeConfig, VisionSettings,
-  VisionSignRecordingProgress, VoiceLifecycleState, VoiceLlmStatus, VoicePermissionState, VoiceSnapshot,
+  VisionCustomSignUpdateRequest, VisionForwardDirection, VisionGestureAction, VisionGestureKind, VisionModeConfig,
+  VisionReminderLevel, VisionSettings, VisionSignRecordingProgress, VoiceLifecycleState, VoiceLlmStatus,
+  VoicePermissionState, VoiceSnapshot,
   VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import { deskRole, safeDeskPreferences } from "./voice-preferences.js";
@@ -726,6 +727,104 @@ function clampVisionInt(value: unknown, min: number, max: number, fallback: numb
     : fallback;
 }
 
+const visionActiveModes = ["computer", "homework"] as const;
+const visionReminderLevels = new Set<VisionReminderLevel>(["free", "relaxed", "strict", "hell"]);
+const visionForwardDirections = new Set<VisionForwardDirection>(["left", "right"]);
+
+function plainRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function visionReminderLevelValue(value: unknown): VisionReminderLevel | undefined {
+  return typeof value === "string" && visionReminderLevels.has(value as VisionReminderLevel)
+    ? value as VisionReminderLevel
+    : undefined;
+}
+
+function visionForwardDirectionValue(value: unknown): VisionForwardDirection | undefined {
+  return typeof value === "string" && visionForwardDirections.has(value as VisionForwardDirection)
+    ? value as VisionForwardDirection
+    : undefined;
+}
+
+/** Strictly parse a partial reminder-level document, rejecting unknown modes and values. */
+export function parseVisionReminderLevels(
+  value: unknown,
+): Partial<Record<VisionActiveMode, VisionReminderLevel>> | undefined {
+  const row = plainRecord(value);
+  if (!row) return;
+  if (Object.keys(row).some((key) => key !== "computer" && key !== "homework")) return;
+  const levels: Partial<Record<VisionActiveMode, VisionReminderLevel>> = {};
+  for (const mode of visionActiveModes) {
+    if (!Object.hasOwn(row, mode)) continue;
+    const level = visionReminderLevelValue(row[mode]);
+    if (!level) return;
+    levels[mode] = level;
+  }
+  return levels;
+}
+
+/** Strictly parse a partial forward-direction document, rejecting unknown modes and values. */
+export function parseVisionForwardDirections(
+  value: unknown,
+): Partial<Record<VisionActiveMode, VisionForwardDirection>> | undefined {
+  const row = plainRecord(value);
+  if (!row) return;
+  if (Object.keys(row).some((key) => key !== "computer" && key !== "homework")) return;
+  const directions: Partial<Record<VisionActiveMode, VisionForwardDirection>> = {};
+  for (const mode of visionActiveModes) {
+    if (!Object.hasOwn(row, mode)) continue;
+    const direction = visionForwardDirectionValue(row[mode]);
+    if (!direction) return;
+    directions[mode] = direction;
+  }
+  return directions;
+}
+
+function defaultReminderLevels(): Required<Record<VisionActiveMode, VisionReminderLevel>> {
+  return {
+    computer: DEFAULT_VISION_SETTINGS.reminderLevels?.computer ?? "relaxed",
+    homework: DEFAULT_VISION_SETTINGS.reminderLevels?.homework ?? "relaxed",
+  };
+}
+
+function clampReminderLevels(value: unknown): Required<Record<VisionActiveMode, VisionReminderLevel>> {
+  const fallback = defaultReminderLevels();
+  const row = plainRecord(value);
+  if (!row) return fallback;
+  return {
+    computer: visionReminderLevelValue(row.computer) ?? fallback.computer,
+    homework: visionReminderLevelValue(row.homework) ?? fallback.homework,
+  };
+}
+
+function clampForwardDirections(value: unknown): Partial<Record<VisionActiveMode, VisionForwardDirection>> {
+  const row = plainRecord(value);
+  if (!row) return {};
+  const directions: Partial<Record<VisionActiveMode, VisionForwardDirection>> = {};
+  for (const mode of visionActiveModes) {
+    const direction = visionForwardDirectionValue(row[mode]);
+    if (direction) directions[mode] = direction;
+  }
+  return directions;
+}
+
+/** Validate the optional seat zone saved with a posture calibration. */
+export function visionSeatZone(value: unknown): { centerX: number; centerY: number; shoulderWidth: number } | undefined {
+  const row = plainRecord(value);
+  if (!row) return;
+  const allowed = new Set(["centerX", "centerY", "shoulderWidth"]);
+  if (Object.keys(row).some((key) => !allowed.has(key)) || Object.keys(row).length !== allowed.size) return;
+  const centerX = row.centerX;
+  const centerY = row.centerY;
+  const shoulderWidth = row.shoulderWidth;
+  if (typeof centerX !== "number" || !Number.isFinite(centerX) || centerX < 0 || centerX > 1
+    || typeof centerY !== "number" || !Number.isFinite(centerY) || centerY < 0 || centerY > 1
+    || typeof shoulderWidth !== "number" || !Number.isFinite(shoulderWidth)
+    || shoulderWidth <= 0 || shoulderWidth > 1.5) return;
+  return { centerX, centerY, shoulderWidth };
+}
+
 function modeBounds(mode: VisionActiveMode) {
   return {
     sedentary: VISION_SETTINGS_BOUNDS[mode].sedentaryMinutes,
@@ -781,6 +880,8 @@ export function clampVisionSettings(value: unknown): VisionSettings {
       autoNightLightOffMinutes: DEFAULT_VISION_SETTINGS.autoNightLightOffMinutes,
       gesturesEnabled: DEFAULT_VISION_SETTINGS.gesturesEnabled,
       cameraRotate180: DEFAULT_VISION_SETTINGS.cameraRotate180,
+      reminderLevels: defaultReminderLevels(),
+      forwardDirections: {},
     };
   }
   const row = value as Record<string, unknown>;
@@ -803,6 +904,8 @@ export function clampVisionSettings(value: unknown): VisionSettings {
       ? row.gesturesEnabled : DEFAULT_VISION_SETTINGS.gesturesEnabled,
     cameraRotate180: typeof row.cameraRotate180 === "boolean"
       ? row.cameraRotate180 : DEFAULT_VISION_SETTINGS.cameraRotate180,
+    reminderLevels: clampReminderLevels(row.reminderLevels),
+    forwardDirections: clampForwardDirections(row.forwardDirections),
   };
 }
 
@@ -813,7 +916,7 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
     "computer", "homework", "muteWorkVoiceInHomework", "suppressFeishuWhenPresent",
     "homeworkFeishuReport", "autoNightLightOffMinutes", "gesturesEnabled",
   ];
-  const allowed = new Set([...required, "cameraRotate180"]);
+  const allowed = new Set([...required, "cameraRotate180", "reminderLevels", "forwardDirections"]);
   const keys = Object.keys(row);
   if (keys.some((key) => !allowed.has(key)) || required.some((key) => !Object.hasOwn(row, key))) return;
   const computer = visionModeConfig("computer", row.computer);
@@ -826,6 +929,15 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
     || typeof row.gesturesEnabled !== "boolean"
     || (row.cameraRotate180 !== undefined && typeof row.cameraRotate180 !== "boolean")
     || !(night === null || visionInt(night, 1, 180))) return;
+  // Legacy settings predate reminder tiers and forward directions. Missing fields default to
+  // the two-mode relaxed baseline; an explicitly submitted document is validated strictly.
+  const reminderLevels = row.reminderLevels === undefined
+    ? defaultReminderLevels()
+    : parseVisionReminderLevels(row.reminderLevels);
+  const forwardDirections = row.forwardDirections === undefined
+    ? {}
+    : parseVisionForwardDirections(row.forwardDirections);
+  if (!reminderLevels || !forwardDirections) return;
   return {
     computer, homework,
     muteWorkVoiceInHomework: row.muteWorkVoiceInHomework,
@@ -834,6 +946,8 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
     autoNightLightOffMinutes: night,
     gesturesEnabled: row.gesturesEnabled,
     cameraRotate180: row.cameraRotate180 ?? DEFAULT_VISION_SETTINGS.cameraRotate180,
+    reminderLevels,
+    forwardDirections,
   };
 }
 

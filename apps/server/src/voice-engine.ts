@@ -446,6 +446,7 @@ export interface VoiceEngineContext {
     calibrate: (body: unknown) => VisionActionResponse;
     pause: (body: unknown) => VisionActionResponse;
     resume: () => VisionActionResponse;
+    startBreak?: (body: unknown) => VisionActionResponse;
     updateSettings: (body: unknown) => VisionActionResponse;
     snapshot: () => VisionSnapshot;
   };
