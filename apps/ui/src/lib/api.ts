@@ -1580,7 +1580,8 @@ export function isVisionSettings(value: unknown): value is VisionSettings {
     typeof value.suppressFeishuWhenPresent === "boolean" &&
     typeof value.homeworkFeishuReport === "boolean" &&
     (value.autoNightLightOffMinutes === null || isFiniteNonNegative(value.autoNightLightOffMinutes)) &&
-    typeof value.gesturesEnabled === "boolean"
+    typeof value.gesturesEnabled === "boolean" &&
+    (value.cameraRotate180 === undefined || typeof value.cameraRotate180 === "boolean")
   );
 }
 

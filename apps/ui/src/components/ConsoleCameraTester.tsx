@@ -8,6 +8,7 @@ import {
   Laptop,
   Monitor,
   RefreshCw,
+  RotateCw,
   ShieldCheck,
   Video,
 } from "lucide-react";
@@ -147,13 +148,18 @@ export function ConsoleCameraTester({
   adminToken,
   nowMs,
   voiceInputDeviceName,
+  rotateBusy = false,
+  onToggleRotate180,
 }: {
   vision?: VisionSnapshot;
   adminToken: string;
   nowMs: number;
   voiceInputDeviceName?: string | null;
+  rotateBusy?: boolean;
+  onToggleRotate180?: (next: boolean) => void;
 }) {
   const token = adminToken.trim();
+  const cameraRotate180 = vision?.settings.cameraRotate180 === true;
   const [sourceTab, setSourceTab] = useState<PreviewSourceTab>(() =>
     isRemoteLanBrowser() ? "host" : "host",
   );
@@ -802,12 +808,31 @@ export function ConsoleCameraTester({
               机位网格：{showGuide ? "开" : "关"}
             </button>
 
+            {onToggleRotate180 && (
+              <button
+                type="button"
+                className={cameraRotate180 ? PRIMARY : BUTTON}
+                aria-pressed={cameraRotate180}
+                disabled={!token || !vision || rotateBusy}
+                onClick={() => onToggleRotate180(!cameraRotate180)}
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                {rotateBusy ? "切换中..." : `反装旋转 180°：${cameraRotate180 ? "开" : "关"}`}
+              </button>
+            )}
+
             {hostPreviewRunning && serverPreviewRemainingSec > 0 && (
               <span className="rounded-full border border-[#b8d2bc] bg-[#e5f3e7] px-2.5 py-0.5 font-mono-tabular text-[11px] text-[#1f4d2b]">
                 剩余 {serverPreviewRemainingSec} 秒自动关闭 · 已收 {hostFrameCount} 帧
               </span>
             )}
           </div>
+
+          {cameraRotate180 && (
+            <p className="rounded-lg border border-[#c6d1c3] bg-[#eaf1e6] px-3 py-1.5 text-xs text-[#28482f]">
+              已启用摄像头 <strong>180° 倒装旋转</strong>：Mac mini 端姿态识别、手势识别与上方预览画面同步翻转 180°。反装固定后建议重新做一次「3 秒校准」。
+            </p>
+          )}
 
           {!token && (
             <p className="text-xs text-[#8a4d16]">

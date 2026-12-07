@@ -168,6 +168,50 @@ struct VisionSettings: Codable, Equatable, Sendable {
     var homeworkFeishuReport: Bool
     var autoNightLightOffMinutes: Int?
     var gesturesEnabled: Bool
+    var cameraRotate180: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case computer
+        case homework
+        case muteWorkVoiceInHomework
+        case suppressFeishuWhenPresent
+        case homeworkFeishuReport
+        case autoNightLightOffMinutes
+        case gesturesEnabled
+        case cameraRotate180
+    }
+
+    init(
+        computer: VisionModeConfig,
+        homework: VisionModeConfig,
+        muteWorkVoiceInHomework: Bool,
+        suppressFeishuWhenPresent: Bool,
+        homeworkFeishuReport: Bool,
+        autoNightLightOffMinutes: Int?,
+        gesturesEnabled: Bool,
+        cameraRotate180: Bool = false
+    ) {
+        self.computer = computer
+        self.homework = homework
+        self.muteWorkVoiceInHomework = muteWorkVoiceInHomework
+        self.suppressFeishuWhenPresent = suppressFeishuWhenPresent
+        self.homeworkFeishuReport = homeworkFeishuReport
+        self.autoNightLightOffMinutes = autoNightLightOffMinutes
+        self.gesturesEnabled = gesturesEnabled
+        self.cameraRotate180 = cameraRotate180
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        computer = try container.decode(VisionModeConfig.self, forKey: .computer)
+        homework = try container.decode(VisionModeConfig.self, forKey: .homework)
+        muteWorkVoiceInHomework = try container.decode(Bool.self, forKey: .muteWorkVoiceInHomework)
+        suppressFeishuWhenPresent = try container.decode(Bool.self, forKey: .suppressFeishuWhenPresent)
+        homeworkFeishuReport = try container.decode(Bool.self, forKey: .homeworkFeishuReport)
+        autoNightLightOffMinutes = try container.decodeIfPresent(Int.self, forKey: .autoNightLightOffMinutes)
+        gesturesEnabled = try container.decode(Bool.self, forKey: .gesturesEnabled)
+        cameraRotate180 = try container.decodeIfPresent(Bool.self, forKey: .cameraRotate180) ?? false
+    }
 
     static let defaults = VisionSettings(
         computer: VisionModeConfig(
@@ -188,8 +232,19 @@ struct VisionSettings: Codable, Equatable, Sendable {
         suppressFeishuWhenPresent: false,
         homeworkFeishuReport: true,
         autoNightLightOffMinutes: nil,
-        gesturesEnabled: false
+        gesturesEnabled: false,
+        cameraRotate180: false
     )
+}
+
+/// EXIF orientation raw values matching `CGImagePropertyOrientation` (`.up == 1`, `.down == 3` for 180° inverted mounts).
+enum VisionFrameOrientation: UInt32, Equatable, Sendable {
+    case up = 1
+    case down = 3
+
+    static func resolve(rotate180: Bool) -> VisionFrameOrientation {
+        rotate180 ? .down : .up
+    }
 }
 
 struct VisionAlertBanner: Codable, Equatable, Sendable {
@@ -1823,8 +1878,21 @@ struct VisionEngine: Equatable, Sendable {
 
     mutating func replaceSettings(_ next: VisionSettings) {
         let wasEnabled = settings.gesturesEnabled
+        let wasRotated = settings.cameraRotate180
         settings = next
         if wasEnabled && !next.gesturesEnabled { gestureTracker.reset() }
+        if wasRotated != next.cameraRotate180 {
+            escalator.reset()
+            gestureTracker.reset()
+            calibrationSession = nil
+            calibration = nil
+            liveMetrics = nil
+            activeIssue = nil
+            postureState = .unknown
+            if runtimeState == .calibrating {
+                runtimeState = .active
+            }
+        }
     }
 
     mutating func replaceCalibrations(_ store: VisionCalibrationStore) {
@@ -3416,7 +3484,7 @@ final class VisionControlGate {
             if command.action == .calibrate {
                 return false
             }
-            if command.action == .startPreview || command.action == .stopPreview || command.action == .testVoice {
+            if command.action == .startPreview || command.action == .stopPreview || command.action == .testVoice || command.action == .updateSettings {
                 _ = engine.apply(command, at: now)
                 return true
             }

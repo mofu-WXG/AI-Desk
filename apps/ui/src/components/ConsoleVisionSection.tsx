@@ -85,6 +85,7 @@ const FALLBACK_SETTINGS: VisionSettings = {
   homeworkFeishuReport: true,
   autoNightLightOffMinutes: null,
   gesturesEnabled: false,
+  cameraRotate180: false,
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -462,7 +463,16 @@ export function ConsoleVisionSection({
       <div className="grid grid-cols-2 gap-2 text-xs min-[880px]:grid-cols-3 min-[1200px]:grid-cols-6">
         <StatusChip label="模式" value={vision ? visionModeLabel(vision.mode) : "—"} />
         <StatusChip label="运行态" value={vision ? visionRuntimeStateLabel(vision.runtimeState) : "—"} />
-        <StatusChip label="镜头" value={vision?.deviceName?.trim() || "未识别设备"} />
+        <StatusChip
+          label="镜头"
+          value={
+            vision?.deviceName?.trim()
+              ? `${vision.deviceName.trim()}${vision.settings.cameraRotate180 ? " · 180°倒装" : ""}`
+              : vision?.settings.cameraRotate180
+                ? "未识别设备 · 180°倒装"
+                : "未识别设备"
+          }
+        />
         <StatusChip label="在席" value={vision ? visionPresenceLabel(vision.presence) : "—"} />
         <StatusChip label="连续在席" value={vision ? formatDuration(vision.seatedSeconds) : "—"} />
         <StatusChip
@@ -507,6 +517,21 @@ export function ConsoleVisionSection({
         adminToken={adminToken}
         nowMs={nowMs}
         voiceInputDeviceName={voiceInputDeviceName}
+        rotateBusy={busy === "rotate-180"}
+        onToggleRotate180={(next) => {
+          void run("rotate-180", async () => {
+            const result = await updateVisionSettings({ cameraRotate180: next }, token);
+            if (result.ok) {
+              return {
+                ...result,
+                message: next
+                  ? "已开启摄像头 180° 倒装识别（姿态、手势与预览画面同步旋转，反装固定后建议重新做一次 3 秒校准）"
+                  : "已关闭摄像头 180° 旋转，恢复正常方向识别",
+              };
+            }
+            return result;
+          });
+        }}
       />
 
       <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
@@ -556,6 +581,7 @@ export function ConsoleVisionSection({
             suppressFeishuWhenPresent: draft.suppressFeishuWhenPresent,
             homeworkFeishuReport: draft.homeworkFeishuReport,
             gesturesEnabled: draft.gesturesEnabled,
+            cameraRotate180: draft.cameraRotate180,
           };
           void run("settings", () => updateVisionSettings(payload, token));
         }}
@@ -567,15 +593,26 @@ export function ConsoleVisionSection({
           <Toggle label="电脑模式在席静默飞书推送" checked={draft.suppressFeishuWhenPresent} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, suppressFeishuWhenPresent: checked })); }} />
           <Toggle label="写作业结束推送脱敏飞书日报" checked={draft.homeworkFeishuReport} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, homeworkFeishuReport: checked })); }} />
         </div>
-        <Toggle
-          label="启用本地手势控制（21 点手部骨骼 · 零录像）"
-          checked={draft.gesturesEnabled}
-          disabled={disabled || !hasSnapshot}
-          onChange={(checked) => {
-            setDirty(true);
-            setDraft((current) => ({ ...current, gesturesEnabled: checked }));
-          }}
-        />
+        <div className="grid grid-cols-1 gap-2 min-[880px]:grid-cols-2">
+          <Toggle
+            label="启用本地手势控制（21 点手部骨骼 · 零录像）"
+            checked={draft.gesturesEnabled}
+            disabled={disabled || !hasSnapshot}
+            onChange={(checked) => {
+              setDirty(true);
+              setDraft((current) => ({ ...current, gesturesEnabled: checked }));
+            }}
+          />
+          <Toggle
+            label="摄像头画面旋转 180°（反装/倒装摄像头 · 同步作用于识别与预览）"
+            checked={draft.cameraRotate180}
+            disabled={disabled || !hasSnapshot}
+            onChange={(checked) => {
+              setDirty(true);
+              setDraft((current) => ({ ...current, cameraRotate180: checked }));
+            }}
+          />
+        </div>
         <button type="submit" className={PRIMARY} disabled={disabled || !hasSnapshot || !dirty}>
           {busy === "settings" ? "保存中..." : "保存双模式设置"}
         </button>

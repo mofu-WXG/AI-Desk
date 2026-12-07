@@ -234,6 +234,8 @@ test("parseStreamMessage accepts vision snapshots and vision commands, and rejec
   assert.equal(parseStreamMessage(JSON.stringify({ kind: "vision_command", command: { ...command, action: "pause", pauseMinutes: 0 } })), null);
   assert.equal(parseStreamMessage(JSON.stringify({ kind: "vision_command", command: { ...command, action: "pause", pauseMinutes: 61 } })), null);
   assert.equal(isVisionSnapshot(makeVision({ settings: { ...makeVisionSettings(), gesturesEnabled: "yes" } })), false);
+  assert.equal(isVisionSnapshot(makeVision({ settings: { ...makeVisionSettings(), cameraRotate180: true } })), true);
+  assert.equal(isVisionSnapshot(makeVision({ settings: { ...makeVisionSettings(), cameraRotate180: "180" } })), false);
 });
 
 test("vision stream updates keep seq and the disconnect freeze, and expired alerts stay expired", () => {

@@ -780,6 +780,7 @@ export function clampVisionSettings(value: unknown): VisionSettings {
       homeworkFeishuReport: DEFAULT_VISION_SETTINGS.homeworkFeishuReport,
       autoNightLightOffMinutes: DEFAULT_VISION_SETTINGS.autoNightLightOffMinutes,
       gesturesEnabled: DEFAULT_VISION_SETTINGS.gesturesEnabled,
+      cameraRotate180: DEFAULT_VISION_SETTINGS.cameraRotate180,
     };
   }
   const row = value as Record<string, unknown>;
@@ -800,17 +801,21 @@ export function clampVisionSettings(value: unknown): VisionSettings {
         : DEFAULT_VISION_SETTINGS.autoNightLightOffMinutes,
     gesturesEnabled: typeof row.gesturesEnabled === "boolean"
       ? row.gesturesEnabled : DEFAULT_VISION_SETTINGS.gesturesEnabled,
+    cameraRotate180: typeof row.cameraRotate180 === "boolean"
+      ? row.cameraRotate180 : DEFAULT_VISION_SETTINGS.cameraRotate180,
   };
 }
 
 export function visionSettingsFromUnknown(value: unknown): VisionSettings | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const row = value as Record<string, unknown>;
-  const allowed = [
+  const required = [
     "computer", "homework", "muteWorkVoiceInHomework", "suppressFeishuWhenPresent",
     "homeworkFeishuReport", "autoNightLightOffMinutes", "gesturesEnabled",
   ];
-  if (Object.keys(row).length !== allowed.length || allowed.some((key) => !Object.hasOwn(row, key))) return;
+  const allowed = new Set([...required, "cameraRotate180"]);
+  const keys = Object.keys(row);
+  if (keys.some((key) => !allowed.has(key)) || required.some((key) => !Object.hasOwn(row, key))) return;
   const computer = visionModeConfig("computer", row.computer);
   const homework = visionModeConfig("homework", row.homework);
   const night = row.autoNightLightOffMinutes;
@@ -819,6 +824,7 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
     || typeof row.suppressFeishuWhenPresent !== "boolean"
     || typeof row.homeworkFeishuReport !== "boolean"
     || typeof row.gesturesEnabled !== "boolean"
+    || (row.cameraRotate180 !== undefined && typeof row.cameraRotate180 !== "boolean")
     || !(night === null || visionInt(night, 1, 180))) return;
   return {
     computer, homework,
@@ -827,6 +833,7 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
     homeworkFeishuReport: row.homeworkFeishuReport,
     autoNightLightOffMinutes: night,
     gesturesEnabled: row.gesturesEnabled,
+    cameraRotate180: row.cameraRotate180 ?? DEFAULT_VISION_SETTINGS.cameraRotate180,
   };
 }
 

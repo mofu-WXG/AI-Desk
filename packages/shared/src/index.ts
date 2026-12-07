@@ -663,6 +663,7 @@ export interface VisionSettings {
   homeworkFeishuReport: boolean;
   autoNightLightOffMinutes: number | null;
   gesturesEnabled: boolean;
+  cameraRotate180: boolean;
 }
 
 export const VISION_SETTINGS_BOUNDS = {
@@ -694,6 +695,7 @@ export const DEFAULT_VISION_SETTINGS: VisionSettings = {
   homeworkFeishuReport: true,
   autoNightLightOffMinutes: null,
   gesturesEnabled: false,
+  cameraRotate180: false,
 };
 
 export interface VisionAlertBanner {
@@ -874,6 +876,7 @@ export interface VisionSettingsUpdateRequest {
   homeworkFeishuReport?: boolean;
   autoNightLightOffMinutes?: number | null;
   gesturesEnabled?: boolean;
+  cameraRotate180?: boolean;
 }
 
 export interface VisionActionResponse {

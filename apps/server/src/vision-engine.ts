@@ -682,7 +682,7 @@ export class VisionEngine {
     if (!row) return this.#fail("invalid_vision_settings");
     const allowed = new Set([
       "computer", "homework", "muteWorkVoiceInHomework", "suppressFeishuWhenPresent",
-      "homeworkFeishuReport", "autoNightLightOffMinutes", "gesturesEnabled",
+      "homeworkFeishuReport", "autoNightLightOffMinutes", "gesturesEnabled", "cameraRotate180",
     ]);
     if (Object.keys(row).some((key) => !allowed.has(key))) return this.#fail("invalid_vision_settings");
     const computer = mergeModeConfig(this.#settings.computer, row.computer, "computer");
@@ -695,6 +695,7 @@ export class VisionEngine {
       homeworkFeishuReport: this.#settings.homeworkFeishuReport,
       autoNightLightOffMinutes: this.#settings.autoNightLightOffMinutes,
       gesturesEnabled: this.#settings.gesturesEnabled,
+      cameraRotate180: this.#settings.cameraRotate180,
     };
     if (row.muteWorkVoiceInHomework !== undefined) {
       if (typeof row.muteWorkVoiceInHomework !== "boolean") return this.#fail("invalid_vision_settings");
@@ -712,6 +713,10 @@ export class VisionEngine {
       if (typeof row.gesturesEnabled !== "boolean") return this.#fail("invalid_vision_settings");
       next.gesturesEnabled = row.gesturesEnabled;
     }
+    if (row.cameraRotate180 !== undefined) {
+      if (typeof row.cameraRotate180 !== "boolean") return this.#fail("invalid_vision_settings");
+      next.cameraRotate180 = row.cameraRotate180;
+    }
     if (row.autoNightLightOffMinutes !== undefined) {
       const night = row.autoNightLightOffMinutes;
       if (!(night === null || intIn(night, 1, 180))) return this.#fail("invalid_vision_settings");
@@ -719,8 +724,13 @@ export class VisionEngine {
     }
     const valid = visionSettingsFromUnknown(next);
     if (!valid) return this.#fail("invalid_vision_settings");
+    const rotatedChanged = this.#settings.cameraRotate180 !== valid.cameraRotate180;
     this.#store.writeVisionSettings(valid);
     this.#settings = copySettings(valid);
+    if (rotatedChanged) {
+      this.#previewFrame = null;
+      this.#liveMetrics = null;
+    }
     const command = this.#emitSettings();
     this.#touch();
     this.#publish();

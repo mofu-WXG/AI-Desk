@@ -1920,5 +1920,28 @@ func runVisionLogicTests() {
     let expiredPreview = previewEngine.tick(at: t0.addingTimeInterval(61))
     expect(expiredPreview.changed && !previewEngine.isPreviewActive && !previewEngine.capturePlan.running, "preview auto-expires and stops capture cleanly")
 
+    // V1.2-08 Regression: 180-degree camera rotation for inverted mounting
+    expect(VisionSettings.defaults.cameraRotate180 == false, "cameraRotate180 defaults to false")
+    expect(VisionFrameOrientation.resolve(rotate180: false) == .up && VisionFrameOrientation.resolve(rotate180: false).rawValue == 1, "normal mount maps to EXIF .up (1)")
+    expect(VisionFrameOrientation.resolve(rotate180: true) == .down && VisionFrameOrientation.resolve(rotate180: true).rawValue == 3, "inverted mount maps to EXIF .down (3)")
+    let legacySettingsJSON = """
+    {"computer":{"sedentaryMinutes":50,"awayResetMinutes":2,"alertDelaySec":12,"voiceEscalationSec":12,"cooldownSec":180},"homework":{"sedentaryMinutes":35,"awayResetMinutes":2,"alertDelaySec":10,"voiceEscalationSec":10,"cooldownSec":150},"muteWorkVoiceInHomework":true,"suppressFeishuWhenPresent":false,"homeworkFeishuReport":true,"autoNightLightOffMinutes":null,"gesturesEnabled":false}
+    """
+    let decodedLegacy = try? JSONDecoder().decode(VisionSettings.self, from: Data(legacySettingsJSON.utf8))
+    expect(decodedLegacy?.cameraRotate180 == false, "legacy settings JSON without cameraRotate180 decodes cleanly as false")
+
+    var rotateEngine = VisionEngine()
+    let rotateGate = VisionControlGate()
+    _ = rotateGate.begin(.setMode(.off), at: t0)
+    var rotatedSettings = VisionSettings.defaults
+    rotatedSettings.cameraRotate180 = true
+    let appliedRotate = rotateGate.apply(command: VisionCommandEvent(
+        id: "cmd-rotate-180",
+        action: .updateSettings,
+        settings: rotatedSettings,
+        issuedAt: VisionTime.string(from: t0.addingTimeInterval(1))
+    ), to: &rotateEngine, at: t0.addingTimeInterval(1))
+    expect(appliedRotate && rotateEngine.settings.cameraRotate180 == true, "update_settings applies cameraRotate180 even while mode is off (preview alignment)")
+
     print("VisionLogic: \(checks - start) checks passed (total \(checks))")
 }

@@ -80,6 +80,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     private var detailedAnalysis = false
     private var runHandPose = false
     private var previewEnabled = false
+    private var rotate180 = false
     private var lastPreviewEmit = Date.distantPast
     private let previewCIContext = CIContext(options: [.useSoftwareRenderer: false])
     private var lastBodyPoseAt = Date.distantPast
@@ -105,7 +106,12 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         installObserversIfNeeded()
     }
 
-    func setInterval(_ interval: TimeInterval?, runHandPose: Bool = false, previewEnabled: Bool = false) {
+    func setInterval(
+        _ interval: TimeInterval?,
+        runHandPose: Bool = false,
+        previewEnabled: Bool = false,
+        rotate180: Bool = false
+    ) {
         lock.lock()
         let previous = minimumInterval
         if let interval {
@@ -121,6 +127,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         }
         self.runHandPose = interval != nil && runHandPose
         self.previewEnabled = previewEnabled
+        self.rotate180 = rotate180
         if !previewEnabled {
             lastPreviewEmit = .distantPast
         }
@@ -133,9 +140,10 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         preset: VisionCapturePreset,
         interval: TimeInterval?,
         runHandPose: Bool = false,
-        previewEnabled: Bool = false
+        previewEnabled: Bool = false,
+        rotate180: Bool = false
     ) -> UInt64 {
-        setInterval(interval, runHandPose: runHandPose, previewEnabled: previewEnabled)
+        setInterval(interval, runHandPose: runHandPose, previewEnabled: previewEnabled, rotate180: rotate180)
         lock.lock()
         let sameCamera = currentID == uniqueID && currentPreset == preset && acceptingFrames
         let current = generation
@@ -196,6 +204,7 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         if due { lastEmit = now }
         let previewDue = accepting && previewEnabled && now.timeIntervalSince(lastPreviewEmit) >= 0.25
         if previewDue { lastPreviewEmit = now }
+        let rotated = rotate180
         let handPose = runHandPose
         var bodyPose = true
         if due && handPose {
@@ -205,7 +214,11 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         lock.unlock()
         guard due || previewDue else { return }
         guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
-        if previewDue, let jpeg = VisionFrameAnalyzer.previewJpeg(from: sampleBuffer, context: previewCIContext) {
+        if previewDue, let jpeg = VisionFrameAnalyzer.previewJpeg(
+            from: sampleBuffer,
+            context: previewCIContext,
+            rotate180: rotated
+        ) {
             if VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) {
                 onPreviewFrame?(token, jpeg)
             }
@@ -215,7 +228,8 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
             from: sampleBuffer,
             detailed: detailed,
             runHandPose: handPose,
-            runBodyPose: bodyPose
+            runBodyPose: bodyPose,
+            rotate180: rotated
         ) else { return }
         guard VisionCaptureRace.shouldAcceptFrame(token: token, generation: currentGeneration()) else { return }
         onFrame?(token, observation)
@@ -456,7 +470,8 @@ private enum VisionFrameAnalyzer {
         from sampleBuffer: CMSampleBuffer,
         detailed: Bool,
         runHandPose: Bool = false,
-        runBodyPose: Bool = true
+        runBodyPose: Bool = true,
+        rotate180: Bool = false
     ) -> VisionFrameObservation? {
         guard let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return VisionFrameAnalysis.failed(at: Date())
@@ -490,7 +505,10 @@ private enum VisionFrameAnalyzer {
             return request
         }()
         if let handRequest { requests.append(handRequest) }
-        let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .up, options: [:])
+        let orientation = CGImagePropertyOrientation(
+            rawValue: VisionFrameOrientation.resolve(rotate180: rotate180).rawValue
+        ) ?? .up
+        let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: orientation, options: [:])
         do {
             try handler.perform(requests)
         } catch {
@@ -531,12 +549,25 @@ private enum VisionFrameAnalyzer {
     }
 
     /// Encodes a downscaled in-memory JPEG (max 640px wide, zero disk I/O) only while opt-in calibration preview is active.
-    static func previewJpeg(from sampleBuffer: CMSampleBuffer, context: CIContext) -> Data? {
+    static func previewJpeg(
+        from sampleBuffer: CMSampleBuffer,
+        context: CIContext,
+        rotate180: Bool = false
+    ) -> Data? {
         guard let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
         let width = CVPixelBufferGetWidth(pixel)
         let height = CVPixelBufferGetHeight(pixel)
         guard width > 0, height > 0 else { return nil }
-        let source = CIImage(cvPixelBuffer: pixel)
+        let raw = CIImage(cvPixelBuffer: pixel)
+        let source: CIImage
+        if rotate180 {
+            let orientation = CGImagePropertyOrientation(
+                rawValue: VisionFrameOrientation.resolve(rotate180: true).rawValue
+            ) ?? .down
+            source = raw.oriented(orientation)
+        } else {
+            source = raw
+        }
         let maxWidth: CGFloat = 640
         let scale = min(1.0, maxWidth / CGFloat(width))
         let scaled = scale < 1.0
@@ -1009,7 +1040,8 @@ final class VisionController {
             preset: engine.isPreviewActive ? .desk : VisionCapturePreset.resolve(interval: interval),
             interval: interval,
             runHandPose: engine.shouldRunHandPose,
-            previewEnabled: engine.isPreviewActive
+            previewEnabled: engine.isPreviewActive,
+            rotate180: engine.settings.cameraRotate180
         )
     }
 

@@ -2425,3 +2425,48 @@ test("offline Chinese commands toggle gesture control without calling the model"
   equal((await json(app, "/api/v1/vision")).mode, "computer");
   equal(requests.length, 0);
 });
+
+test("cameraRotate180 persists in vision settings, clears stale preview frame, and validates strictly", async (t) => {
+  const fixture = setup(t);
+  const { app, stateHeaders } = await startApp(fixture);
+
+  const initial = await json(app, "/api/v1/vision");
+  equal(initial.settings.cameraRotate180, false);
+
+  // Reject non-boolean values
+  const invalid = await post(app, "/api/v1/vision/settings", { cameraRotate180: "180" });
+  equal(invalid.statusCode, 400);
+
+  // Start preview and ingest a frame, then flip cameraRotate180 and verify stale frame is cleared
+  equal((await post(app, "/api/v1/vision/preview/start", { seconds: 60 })).statusCode, 200);
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const ingestRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/vision/preview-ingest",
+    headers: {
+      ...stateHeaders,
+      "content-type": "image/jpeg",
+    },
+    payload: jpeg,
+  });
+  equal(ingestRes.statusCode, 204);
+
+  const flipped = await post(app, "/api/v1/vision/settings", { cameraRotate180: true });
+  equal(flipped.statusCode, 200);
+  const flippedBody = flipped.json();
+  equal(flippedBody.snapshot.settings.cameraRotate180, true);
+  equal(flippedBody.command.action, "update_settings");
+  equal(flippedBody.command.settings.cameraRotate180, true);
+
+  // Frame from before rotation flip must be cleared (204 waiting for rotated frame)
+  const frameAfterFlip = await app.inject({
+    method: "GET",
+    url: "/api/v1/vision/preview-frame",
+    headers: consoleHeaders,
+  });
+  equal(frameAfterFlip.statusCode, 204);
+
+  const restored = await post(app, "/api/v1/vision/settings", { cameraRotate180: false });
+  equal(restored.statusCode, 200);
+  equal((await json(app, "/api/v1/vision")).settings.cameraRotate180, false);
+});
