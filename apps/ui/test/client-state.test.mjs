@@ -832,7 +832,7 @@ test("desk HTTP and WebSocket accept optional home inventory and reject malforme
 
 test("desk directory presents available physical devices and does not show inventory components", () => {
   const tablet = {
-    id: "device-a", alias: "平板", area: "书房", entityIds: ["sensor.battery", "sensor.display"],
+    id: "device-a", alias: "平板", area: "书房", entityIds: [inventorySensor.entityId],
     available: true, activity: null,
   };
   const vacuum = {
@@ -840,18 +840,23 @@ test("desk directory presents available physical devices and does not show inven
     available: true, activity: "working",
   };
   const disconnected = { ...tablet, id: "device-c", alias: "离线设备", available: false };
+  const climate = { ...inventorySensor, entityId: "climate.study", alias: "空调", domain: "climate", state: "dry", measurements: [] };
+  const airConditioner = {
+    id: "device-d", alias: "空调", area: "书房", entityIds: [climate.entityId], available: true, activity: null,
+  };
   const home = makeHomeSnapshot({
-    inventory: { areas: ["客厅", "书房"], entities: [inventorySensor], devices: [tablet, disconnected, vacuum] },
+    inventory: { areas: ["客厅", "书房"], entities: [inventorySensor, climate], devices: [tablet, disconnected, vacuum, airConditioner] },
   });
   const message = parseStreamMessage(JSON.stringify({ kind: "home", home }));
   assert.deepEqual(getDeskHomeDirectory(message.home), {
-    totalCount: 3,
+    totalCount: 4,
     devices: [
       { id: "device-b", alias: "扫地机器人", area: "客厅", reading: "工作中" },
-      { id: "device-a", alias: "平板", area: "书房", reading: "状态待确认" },
+      { id: "device-d", alias: "空调", area: "书房", reading: "除湿模式" },
+      { id: "device-a", alias: "平板", area: "书房", reading: "读数 23.4°C" },
     ],
   });
-  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 3, devices: [] });
+  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 4, devices: [] });
   assert.deepEqual(getDeskHomeDirectory({ ...home, inventory: { ...home.inventory, devices: [] } }), {
     totalCount: 0, devices: [],
   });

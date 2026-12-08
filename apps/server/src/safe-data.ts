@@ -4,7 +4,7 @@ import {
   isHomeHvacMode, isHomeInventoryDeviceId, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
 } from "@ai-desk/ha-client";
 import {
-  cleanDisplayText, cleanModelToken, DEFAULT_VISION_SETTINGS, failureReasons, homeInventoryDomains, homeInventoryMeasurements,
+  cleanDisplayText, cleanModelToken, DEFAULT_VISION_SETTINGS, failureReasons, homeHvacActions, homeInventoryDomains, homeInventoryMeasurements,
   homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOUNDS,
 } from "@ai-desk/shared";
 import type {
@@ -283,11 +283,14 @@ function safeHomeInventory(inventory: SmartHomeSnapshot["inventory"], offline: b
         && homeInventoryUnits.includes(item.unit) && Number.isFinite(item.value)
         ? [{ kind: item.kind, value: item.value, unit: item.unit }] : []) : [];
     const area = cleanHomeLabel(entity.area, 48);
+    const hvacAction = available && entity.domain === "climate"
+      ? homeHvacActions.find((action) => action === entity.hvacAction) : undefined;
     seen.add(entity.entityId);
     entities.push({
       entityId: entity.entityId, domain: entity.domain, alias: cleanHomeLabel(entity.alias, 48) ?? "家居设备",
       area: area && areas.has(area) ? area : null, available,
       state: offline || (!available && state !== "unknown") ? "unavailable" : state, measurements,
+      ...(hvacAction && { hvacAction }),
       ...(available && entity.domain === "binary_sensor" && (state === "on" || state === "off")
         && entity.connected === (state === "on") && { connected: entity.connected }),
     });

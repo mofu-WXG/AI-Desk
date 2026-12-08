@@ -112,6 +112,48 @@ test("spoken AC batch stops sending after a device action cannot be audited", as
   equal(db.prepare("SELECT count(*) AS count FROM events WHERE type = 'home.action'").get().count, 1);
 });
 
+test("a voice power follow-up reads only the pending climate entity and keeps the full sample timestamp", async (t) => {
+  const fixture = setup(t);
+  const id = "climate.bedroom";
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [entity(id, "卧室空调", "climate")],
+    states: [state(id, "dry", { friendly_name: "卧室空调", hvac_modes: ["off", "dry"], hvac_action: "drying" })],
+    handle({ method, path, send }) {
+      if (method !== "POST" || path !== "/api/services/climate/turn_off") return false;
+      send([]);
+      return true;
+    },
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0, pollMs: 60_000,
+  });
+  const app = await fixture.start({ homeProvider, adminToken: token });
+  const initial = await until(() => json(app, homePath), ({ status }) => status === "healthy");
+  equal(initial.inventory.entities.find(({ entityId }) => entityId === id).hvacAction, "drying");
+  equal((await response(app, { entityId: id, action: "turn_off" })).json().outcome, "accepted_unconfirmed");
+  const turn = (text) => app.inject({ method: "POST", url: "/api/v1/voice/turn", headers, payload: { source: "console", text } });
+  const afterControl = ha.calls.length;
+  match((await turn("帮我查询卧室空调状态")).json().replyText, /卧室空调除湿模式/);
+  equal(ha.calls.length, afterControl);
+  const waiting = (await turn("卧室空调关了吗")).json();
+  match(waiting.replyText, /上次指令尚未回读确认/);
+  ok(waiting.turn.presentation.detail.rows.some(({ label, value }) => label === "指令回读" && value === "尚未确认"));
+  equal(ha.calls.length, afterControl + 1);
+  ha.devices.get(id).state = "off";
+  ha.devices.get(id).attributes.hvac_action = "off";
+  const followup = (await turn("卧室空调关了吗")).json();
+  match(followup.replyText, /卧室空调已关闭/);
+  deepEqual(followup.turn.toolCalls.map(({ name }) => name), ["get_smart_home_status"]);
+  deepEqual(ha.calls.slice(afterControl + 1).map(({ method, path }) => ({ method, path })),
+    [{ method: "GET", path: `/api/states/${id}` }]);
+  const refreshed = await json(app, homePath);
+  equal(refreshed.sampledAt, initial.sampledAt);
+  equal(refreshed.lastOkAt, initial.lastOkAt);
+  equal(refreshed.devices[0].unconfirmed, undefined);
+  await turn("卧室空调关了吗");
+  equal(ha.calls.length, afterControl + 2);
+});
+
 test("scene preflight makes zero writes for an unauthorized step and voice uses the same runner", async (t) => {
   const fixture = setup(t);
   const ha = await mockHa(t, fixture.directory, {

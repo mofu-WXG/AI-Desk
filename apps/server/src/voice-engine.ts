@@ -61,6 +61,7 @@ import type { WeatherLocation } from "./voice-weather.js";
 
 const maxHistoryTurns = 20;
 const maxToolRounds = 3;
+const homeSnapshotMaxAgeMs = 35_000;
 const maxToolCallsPerRound = 4;
 const defaultTimeoutMs = 20_000;
 const defaultWakeWord = "你好小桌";
@@ -433,6 +434,7 @@ export interface VoiceEngineContext {
   getHostMetrics: () => HostMetricsSnapshot;
   getModelUsage: () => ModelUsageSnapshot | undefined;
   getSmartHomeStatus: () => SmartHomeSnapshot;
+  refreshPendingHomeDevice?: (entityId: string) => Promise<void> | undefined;
   executeSmartHomeAction: (input: unknown) => Promise<HomeActionResponse>;
   runHomeScene?: (scene: HomeSceneId) => Promise<HomeSceneResult>;
   getDefaultWeatherLocation?: () => WeatherLocation;
@@ -1171,6 +1173,15 @@ export class VoiceEngine {
         } else if (climatePower) {
           replyText = await this.#runClimatePower(climatePower, homeTurn.snapshot, toolCalls);
         } else if (homeQuery) {
+          const recentHomeSample = this.#now() - Date.parse(homeTurn.snapshot.sampledAt ?? "") <= homeSnapshotMaxAgeMs;
+          if (homeQuery.climateStatus === "power" && recentHomeSample && this.#context.refreshPendingHomeDevice) {
+            const target = describePhysicalHome(inventory, homeQuery, homeTurn.snapshot.sampledAt)?.climateEntityId;
+            if (target && homeTurn.snapshot.devices.some(({ entityId, unconfirmed, readback }) =>
+              entityId === target && unconfirmed && readback === "confirmed")) {
+              await this.#context.refreshPendingHomeDevice(target);
+              homeTurn.snapshot = this.#context.getSmartHomeStatus();
+            }
+          }
           replyText = this.#getSmartHomeStatus(homeQuery, toolCalls).summary;
         } else if (spokenVision) {
           if (spokenVision.invalidPause) {
@@ -1197,8 +1208,9 @@ export class VoiceEngine {
 
       const visionResults = toolCalls.filter(({ name }) => visionToolNames.has(name));
       const homeResults = toolCalls.filter((call) => call.name === "get_smart_home_status");
+      const homeControls = toolCalls.filter((call) => call.name === "control_smart_home");
       if (homeResults.length || visionResults.length) {
-        const homeFacts = toolCalls.filter(({ name }) => name === "get_smart_home_status" || name === "control_smart_home");
+        const homeFacts = homeControls.length ? homeControls : homeResults;
         const facts = [...homeFacts, ...visionResults];
         replyText = [...new Set(facts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
       } else if (isHomeInventoryRead(userText) && !toolCalls.length) {
@@ -1220,7 +1232,7 @@ export class VoiceEngine {
       const legacyVoiceChanged = toolCalls.some((call) => call.name === "set_voice_persona" && call.ok);
       const roleVoice = legacyVoiceChanged ? this.#readTtsVoice() : this.#readDeskPreferences().roles[role].voice;
       const historyCleared = homeTurn.cleared === true;
-      const detail = historyCleared ? undefined : homeTurn.result?.detail;
+      const detail = historyCleared || homeControls.length ? undefined : homeTurn.result?.detail;
       const redact = (value: string) => redactSecrets(value, secretsToRedact);
       const presentation: VoiceTurnPresentation = {
         role,
@@ -1306,6 +1318,9 @@ export class VoiceEngine {
     }
 
     const endpoint = `${baseUrl.href.replace(/\/+$/, "")}/chat/completions`;
+    const inventoryOnly = isHomeInventoryRead(userText);
+    const tools = inventoryOnly ? voiceToolDefinitions.filter(({ function: tool }) => tool.name === "get_smart_home_status")
+      : voiceToolDefinitions;
     const messages: ChatMessage[] = [{ role: "system", content: this.#buildSystemPrompt() }];
     for (const past of this.#turns.slice(-maxHistoryTurns)) {
       messages.push({ role: "user", content: past.userText });
@@ -1322,7 +1337,7 @@ export class VoiceEngine {
       };
       // Always advertise tools. Omitting them on the last round made DeepSeek
       // fall back to printing its DSML tool-call markup as plain content.
-      body.tools = voiceToolDefinitions;
+      body.tools = tools;
       body.tool_choice = "auto";
 
       let response: Response;
@@ -1374,7 +1389,7 @@ export class VoiceEngine {
             id: "",
             type: "function",
             function: { name: call.name, arguments: JSON.stringify(call.args) },
-          })));
+          }))).filter(({ function: tool }) => !inventoryOnly || tool?.name === "get_smart_home_status");
 
       if (requestedCalls.length > 0) {
         if (step < maxToolRounds) {
@@ -2273,9 +2288,13 @@ export class VoiceEngine {
     const canRead = payload.configured && !payload.connectionIssue && Boolean(snapshot.sampledAt);
     const physical = canRead ? describePhysicalHome(snapshot.inventory, args, snapshot.sampledAt) : undefined;
     let summary = physical?.summary ?? this.#summarizeSmartHome(payload, args);
+    const pending = args.climateStatus === "power" && physical?.climateEntityId && snapshot.devices.some(({ entityId, unconfirmed }) =>
+      entityId === physical.climateEntityId && unconfirmed);
+    if (pending) summary += "上次指令尚未回读确认。";
     if (!canRead && args.field === "温度") summary += "当前温度、目标温度和采样时间均无法确认。";
-    const detail = physical?.detail ?? (canRead && !physical && args.scope !== "controllable" && args.countOnly !== true
+    let detail = physical?.detail ?? (canRead && !physical && args.scope !== "controllable" && args.countOnly !== true
       ? describeHomeEntities(snapshot.inventory, args, snapshot.sampledAt) : undefined);
+    if (detail && pending) detail = { ...detail, rows: [{ label: "指令回读", value: "尚未确认" }, ...detail.rows] };
     if (this.#homeTurn) this.#homeTurn.result = { summary, detail, context: physical?.context };
     toolCalls.push({ name: "get_smart_home_status", ok: canRead, summary });
     if (!detail) return { ...payload, ok: canRead, summary };
@@ -2296,7 +2315,7 @@ export class VoiceEngine {
     ].includes(home.reason);
     const connectionIssue = home.status === "offline" ? "ha_unreachable"
       : sourceFailed ? home.reason
-      : !Number.isFinite(sampleTime) || this.#now() - sampleTime > 35_000 ? "stale_home_sample" : undefined;
+      : !Number.isFinite(sampleTime) || this.#now() - sampleTime > homeSnapshotMaxAgeMs ? "stale_home_sample" : undefined;
     if (home.status === "unconfigured" || connectionIssue) {
       return {
         configured: home.status !== "unconfigured", status: home.status, configuredCount: 0, availableCount: 0, devices: [],

@@ -28,7 +28,7 @@ export function DeskSmartHomePanel({
           ? "未接入 Home Assistant"
           : status === "offline"
             ? "Home Assistant 已离线"
-            : "暂无在线设备";
+            : "暂无可用设备";
 
   return (
     <div className="flex flex-col flex-1 min-h-0 pt-[0.95cqw] gap-[0.75cqw]">
@@ -45,7 +45,7 @@ export function DeskSmartHomePanel({
             {homeStatusLabel(status)}
           </span>
           <span className="font-mono-tabular text-[#d4dfd3] whitespace-nowrap">
-            在线 {devices.length}/{totalCount}
+            可用 {devices.length}/{totalCount}
           </span>
           <span className="font-mono-tabular text-[#a7bbad] truncate">
             {formatTimeWithSeconds(home?.sampledAt)}
@@ -54,7 +54,7 @@ export function DeskSmartHomePanel({
       )}
 
       {connected && devices.length > 0 ? (
-        <DeskScrollingRows label="在线家居设备" active secondsPerRow={secondsPerRow}>
+        <DeskScrollingRows label="可用家居设备" active secondsPerRow={secondsPerRow}>
           {devices.map((device) => (
             <li key={device.id} className="desk-device-row">
               <div className="min-w-0">

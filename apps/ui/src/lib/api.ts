@@ -74,6 +74,7 @@ import type {
   VisionSnapshot,
   VisionStudyPhase,
   VisionStudyProgress,
+  homeHvacActions,
   homeInventoryDomains,
   homeInventoryMeasurements,
   homeInventoryStates,
@@ -282,6 +283,9 @@ const VALID_HOME_INVENTORY_STATES = new Set<unknown>([
   "idle", "playing", "paused", "standby", "buffering", "cleaning", "docked", "returning", "error", "measured",
   "unknown", "unavailable",
 ] satisfies typeof homeInventoryStates);
+const VALID_HOME_HVAC_ACTIONS = new Set<unknown>([
+  "off", "idle", "cooling", "defrosting", "drying", "fan", "heating", "preheating",
+] satisfies typeof homeHvacActions);
 const VALID_HOME_INVENTORY_MEASUREMENTS = new Set<unknown>([
   "reading", "brightness", "temperature", "target_temperature", "position", "humidity", "battery", "power", "volume", "speed",
 ] satisfies typeof homeInventoryMeasurements);
@@ -371,6 +375,8 @@ function isHomeInventoryEntity(value: unknown): boolean {
     VALID_HOME_INVENTORY_DOMAINS.has(entity.domain) &&
     typeof entity.available === "boolean" &&
     VALID_HOME_INVENTORY_STATES.has(entity.state) &&
+    (entity.hvacAction === undefined || (entity.domain === "climate" && entity.available === true
+      && VALID_HOME_HVAC_ACTIONS.has(entity.hvacAction))) &&
     Array.isArray(entity.measurements) &&
     entity.measurements.every(isHomeInventoryMeasurement)
   );

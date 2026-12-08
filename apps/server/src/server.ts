@@ -394,6 +394,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       getHostMetrics: () => metrics,
       getModelUsage: () => modelUsage,
       getSmartHomeStatus: () => home,
+      refreshPendingHomeDevice: (entityId) => homeProvider?.refreshPendingDevice?.(entityId),
       executeSmartHomeAction: async (input) => {
         const { result, auditFailed } = await executeHomeAction(input);
         if (auditFailed) {

@@ -270,6 +270,88 @@ const entity = (entityId, alias, area, state, measurements = []) => ({
 });
 const m = (kind, value, unit) => ({ kind, value, unit });
 
+test("explicit climate reads list every unit and distinguish mode, actual activity and target temperature", async () => {
+  const living = entity("climate.living", "客厅空调", "客厅", "off");
+  const bedroom = entity("climate.bedroom", "卧室空调", "卧室", "dry", [
+    m("temperature", 20.5, "°C"), m("target_temperature", 23, "°C"),
+  ]);
+  const other = { ...entity("climate.other", "大宝房空调", "大宝房", "dry"), hvacAction: "drying" };
+  const target = entity("sensor.target_temperature", "卧室空调目标温度", "卧室", "measured", [m("reading", 27, "°C")]);
+  const home = {
+    status: "healthy", sampledAt: when, lastOkAt: when, devices: [], configuredCount: 0, onlineCount: 0,
+    inventory: {
+      areas: ["客厅", "卧室", "大宝房"], entities: [living, bedroom, other, target],
+      devices: [
+        physical(living.alias, living.area, [living.entityId], { activity: "idle" }),
+        physical(bedroom.alias, bedroom.area, [target.entityId, bedroom.entityId], { activity: null }),
+        physical(other.alias, other.area, [other.entityId]),
+      ],
+    },
+  };
+  let modelCalls = 0;
+  let mutations = 0;
+  const engine = new VoiceEngine({
+    context: {
+      getSmartHomeStatus: () => home,
+      executeSmartHomeAction() { mutations++; throw new Error("unexpected write"); },
+    },
+    credentialProvider: { async read() { return { baseUrl: "http://127.0.0.1:8000", model: "fixture" }; } },
+    async fetch() { modelCalls++; throw new Error("unexpected model call"); },
+  });
+  const ask = (text) => engine.handleTurn({ text, source: "wake_word" });
+  const all = await ask("查询当前所有空调的状态");
+  match(all.replyText, /客厅空调已关闭.*卧室空调除湿模式.*大宝房空调除湿模式/);
+  deepEqual(all.turn.presentation.detail.rows.map(({ value }) => value), ["已关闭", "除湿模式", "除湿模式"]);
+  for (const text of ["空调状态", "家里三台空调的状态分别是什么"]) {
+    const result = await ask(text);
+    equal(result.replyText, all.replyText, text);
+    deepEqual(result.turn.toolCalls.map(({ name }) => name), ["get_smart_home_status"], text);
+  }
+  match((await ask("它关了吗")).replyText, /你想查哪台空调/);
+  const room = await ask("帮我查询卧室空调状态");
+  match(room.replyText, /卧室空调除湿模式，当前温度 20\.5°C，目标温度 23°C/);
+  ok(room.turn.presentation.detail.rows.some(({ value }) => value.includes("目标温度 23°C")));
+  ok(room.turn.presentation.detail.rows.every(({ value }) => !value.includes("27°C")));
+  equal(room.turn.toolCalls[0].name, "get_smart_home_status");
+  match((await ask("现在正在除湿吗")).replyText, /卧室空调除湿模式，实际运行状态暂未上报/);
+  match((await ask("卧室空调现在正在除湿吗")).replyText, /除湿模式，实际运行状态暂未上报/);
+  match((await ask("大宝房空调现在正在除湿吗")).replyText, /除湿模式，正在除湿/);
+  match((await ask("大宝房空调在做什么")).replyText, /除湿模式，正在除湿/);
+  match((await ask("卧室空调详情")).replyText, /除湿模式，实际运行状态暂未上报/);
+  match((await ask("客厅空调关了吗")).replyText, /客厅空调已关闭/);
+  equal(modelCalls, 0);
+  equal(mutations, 0);
+});
+
+test("model-routed climate reads cannot send a command or invent a status without a lookup", async () => {
+  let modelCalls = 0;
+  let mutations = 0;
+  const engine = new VoiceEngine({
+    context: {
+      getSmartHomeStatus: () => ({ status: "unconfigured", sampledAt: null, lastOkAt: null, devices: [], configuredCount: 0, onlineCount: 0 }),
+      executeSmartHomeAction() { mutations++; throw new Error("unexpected write"); },
+    },
+    credentialProvider: { async read() { return { baseUrl: "https://fixture.example", apiKey: "synthetic", model: "fixture" }; } },
+    async fetch(_url, options) {
+      modelCalls++;
+      const body = JSON.parse(options.body);
+      deepEqual(body.tools.map(({ function: tool }) => tool.name), ["get_smart_home_status"]);
+      return Response.json({ choices: [{ message: {
+        content: "卧室空调已关闭。",
+        tool_calls: [{ id: "write", type: "function", function: {
+          name: "control_smart_home", arguments: JSON.stringify({ entityId: "climate.bedroom", action: "turn_off" }),
+        } }],
+      } }] });
+    },
+  });
+  for (const text of ["我想了解卧室空调的当前设定温度", "卧室空调在做什么呢", "卧室空调的详情呢", "卧室空调关闭了吗呢"]) {
+    const result = await engine.handleTurn({ text, source: "wake_word" });
+    match(result.replyText, /没有读到 Home Assistant/, text);
+  }
+  equal(modelCalls, 4);
+  equal(mutations, 0);
+});
+
 test("physical home queries resolve a room, follow only the previous group, and preserve complete tall results", async () => {
   const living = entity("climate.living", "空调控制器", "客厅", "cool", [m("temperature", 26.4, "°C"), m("target_temperature", 23, "°C")]);
   const bedroom = entity("climate.bedroom", "空调控制器", "卧室", "heat", [m("temperature", 18, "°C"), m("target_temperature", 19, "°C")]);
@@ -313,7 +395,7 @@ test("physical home queries resolve a room, follow only the previous group, and 
   match(follow.replyText, /湿度 43%/);
   ok(!JSON.stringify(follow).includes("80%"));
   const status = await ask("客厅中央空调现在是什么状态");
-  match(status.speechText, /中央空调工作中/);
+  match(status.speechText, /中央空调制冷模式/);
   const overview = await ask("客厅有哪些设备？");
   equal(overview.turn.presentation.detail.rows.length, 30);
   match(overview.replyText, /30 台/);

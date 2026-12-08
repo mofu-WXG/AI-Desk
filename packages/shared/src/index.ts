@@ -191,6 +191,9 @@ export const homeInventoryStates = [
 export const homeInventoryMeasurements = [
   "reading", "brightness", "temperature", "target_temperature", "position", "humidity", "battery", "power", "volume", "speed",
 ] as const;
+export const homeHvacActions = [
+  "off", "idle", "cooling", "defrosting", "drying", "fan", "heating", "preheating",
+] as const;
 export const homeInventoryUnits = [
   "", "%", "°C", "°F", "W", "kW", "kWh", "Wh", "V", "A", "mA", "mV", "ppm", "µg/m³", "μg/m³", "hPa", "Pa",
   "lx", "dB", "s", "min", "h", "d", "L", "m³", "°", "mm", "cm", "m", "km", "g", "kg", "Hz", "kHz", "m/s", "km/h",
@@ -205,6 +208,7 @@ export interface HomeInventoryEntity {
   available: boolean;
   /** Only HA's explicit connectivity sensor, never inferred from availability. */
   connected?: boolean;
+  hvacAction?: (typeof homeHvacActions)[number];
   state: (typeof homeInventoryStates)[number];
   measurements: Array<{
     kind: (typeof homeInventoryMeasurements)[number];
@@ -304,6 +308,7 @@ export interface SmartHomeProvider {
   getSnapshot(): SmartHomeSnapshot;
   onUpdate(listener: (snapshot: SmartHomeSnapshot) => void): () => void;
   executeAction(request: HomeActionRequest): Promise<HomeActionResponse>;
+  refreshPendingDevice?(entityId: string): Promise<void>;
   getAllowlist?(): Promise<HomeAllowlistResult>;
   editAllowlist?(change: HomeAllowlistChange): Promise<HomeAllowlistResult>;
 }

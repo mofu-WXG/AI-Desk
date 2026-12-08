@@ -108,6 +108,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
 
   stop(): void {
     clearTimeout(this.#timer);
+    this.#timer = undefined;
     const session = this.#session;
     this.#session = undefined;
     session?.lifecycle.abort();
@@ -116,6 +117,36 @@ class HomeAssistantProvider implements SmartHomeProvider {
 
   getSnapshot(): SmartHomeSnapshot {
     return this.#snapshot;
+  }
+
+  async refreshPendingDevice(entityId: string): Promise<void> {
+    const session = this.#session;
+    const pending = this.#pending.get(entityId);
+    if (!session || !pending || pending.deadline <= performance.now() || this.#editingAllowlist || session.actionPending) return;
+    if (session.polling) return session.polling;
+    const entry = this.#entities.allowed.get(entityId);
+    const connection = session.connection;
+    const sampledAt = this.#snapshot.sampledAt;
+    if (!session.ready || !entry || !connection || !sampledAt || this.#isForbidden(entityId)) return;
+
+    session.polling = (async () => {
+      const state = await session.transport.request(
+        connection, `/api/states/${entityId}`, Math.min(this.#timeoutMs, 1_000), session.lifecycle.signal,
+      );
+      if (this.#session !== session) return;
+      if (!state.ok) {
+        if (state.reason === "ha_auth_failed") this.#markFailure(session, state.reason, sampledAt);
+        return;
+      }
+      if (asRecord(state.value)?.entity_id !== entityId) return;
+      this.#setDevice(entry, state.value, session, true);
+      // A single read can resolve the command without making the other entities fresher.
+      this.#publishDeviceReadback(session);
+    })().finally(() => {
+      session.polling = undefined;
+      if (!this.#timer) this.#poll(session);
+    });
+    return session.polling;
   }
 
   async getAllowlist(): Promise<HomeAllowlistResult> {
@@ -147,7 +178,10 @@ class HomeAssistantProvider implements SmartHomeProvider {
         entry = { entityId: change.entityId, category, alias, room, readback: change.readback };
       }
       this.#entities = await editHomeEntities(this.#entitiesPath, change.entityId, entry);
-      if (change.operation === "remove") this.#devices.delete(change.entityId);
+      if (change.operation === "remove") {
+        this.#devices.delete(change.entityId);
+        this.#pending.delete(change.entityId);
+      }
       return this.#publicAllowlist(this.#entities);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
@@ -184,7 +218,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     if (this.#isForbidden(request.entityId)) return rejectHomeAction(response, "forbidden_l4_device", "L4");
     const session = this.#session;
     // The first configuration load can reveal an L4 alias, even with missing credentials.
-    await session?.polling;
+    while (session?.polling) await session.polling;
     if (this.#editingAllowlist) return rejectHomeAction(response, "home_busy");
     const checked = parseHomeActionRequest(request);
     if (this.#isForbidden(request.entityId)) return rejectHomeAction(response, "forbidden_l4_device", "L4");
@@ -216,7 +250,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
       if (!current.ok) {
         if (current.status === 404) {
           this.#setDevice(currentEntry, undefined, session);
-          this.#publishDevices(session, this.#time());
+          this.#publishDeviceReadback(session);
           return rejectHomeAction(response, "device_unavailable", response.permissionLevel);
         }
         this.#markFailure(session, current.reason);
@@ -224,7 +258,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
       }
       this.#setDevice(currentEntry, current.value, session);
       decision = policy();
-      this.#publishDevices(session, this.#time());
+      this.#publishDeviceReadback(session);
       if (!decision.allowed) return rejectHomeAction(response, decision.reason, decision.permissionLevel);
       if (checked.action === "set_temperature" && !session.unit) {
         return rejectHomeAction(response, "capability_unsupported", decision.permissionLevel);
@@ -286,7 +320,10 @@ class HomeAssistantProvider implements SmartHomeProvider {
   #schedule(session: Session): void {
     if (this.#session !== session || session.actionPending || session.polling || this.#editingAllowlist) return;
     clearTimeout(this.#timer);
-    this.#timer = setTimeout(() => this.#poll(session), this.#pollMs).unref();
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      this.#poll(session);
+    }, this.#pollMs).unref();
   }
 
   #poll(session: Session): void {
@@ -385,7 +422,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     return { value: await read(), sampledAt: this.#now() };
   }
 
-  #setDevice(entity: HomeEntity, value: unknown, session: Session): SmartHomeDevice | undefined {
+  #setDevice(entity: HomeEntity, value: unknown, session: Session, updateInventory = session.actionPending): SmartHomeDevice | undefined {
     const accessToken = session.connection!.accessToken;
     const device = parseDevice(entity, value, session.unit, accessToken);
     if (device === "forbidden") this.#restricted.add(entity.entityId);
@@ -407,7 +444,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
       }
     }
     this.#devices.set(entity.entityId, device);
-    if (session.actionPending && session.inventory) {
+    if (updateInventory && session.inventory) {
       const { areas, observations } = session.inventory;
       const id = entity.entityId;
       const observed = observations.get(id);
@@ -420,7 +457,11 @@ class HomeAssistantProvider implements SmartHomeProvider {
     return device;
   }
 
-  #publishDevices(session: Session, at: string): void {
+  #publishDeviceReadback(session: Session): void {
+    this.#publishDevices(session, this.#snapshot.sampledAt, this.#snapshot.lastOkAt);
+  }
+
+  #publishDevices(session: Session, at: string | null, lastOkAt: string | null = at): void {
     const devices = [...this.#devices.values()];
     const onlineCount = devices.filter(({ available }) => available).length;
     const unitMissing = !session.unit && devices.some(({ category }) => category === "climate");
@@ -428,7 +469,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
       : unitMissing ? "ha_temperature_unit_unavailable" : undefined;
     const inventory = session.inventory && projectHomeInventory(session.inventory, (id) => this.#isForbidden(id));
     this.#publish({
-      status: reason ? "degraded" : "healthy", sampledAt: at, lastOkAt: at,
+      status: reason ? "degraded" : "healthy", sampledAt: at, lastOkAt,
       configuredCount: devices.length, onlineCount,
       ...(unitMissing && { temperatureControlAvailable: false }),
       devices, inventory, ...(reason && { reason }),
@@ -443,6 +484,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     session.unit = undefined;
     session.ready = false;
     this.#devices.clear();
+    this.#pending.clear();
     this.#restricted.clear();
     this.#snapshot = emptyHomeSnapshot;
   }
@@ -454,7 +496,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     });
   }
 
-  #markFailure(session: Session, reason: TransportFailure): void {
+  #markFailure(session: Session, reason: TransportFailure, sampledAt = this.#time()): void {
     session.ready = false;
     session.areaCache = undefined;
     session.registryCache = undefined;
@@ -475,7 +517,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     const inventory = session.inventory && projectHomeInventory(session.inventory, (id) => this.#isForbidden(id), true);
     this.#publish({
       ...this.#snapshot, status: reason === "ha_unreachable" ? "offline" : "degraded", reason,
-      sampledAt: this.#time(), onlineCount: 0, configuredCount: devices.length, devices, ...(inventory && { inventory }),
+      sampledAt, onlineCount: 0, configuredCount: devices.length, devices, ...(inventory && { inventory }),
     });
   }
 
@@ -508,10 +550,10 @@ class HomeAssistantProvider implements SmartHomeProvider {
       const device = this.#setDevice(entity, result.value, session);
       if (device && performance.now() <= deadline && matchesHomeAction(request, device)) {
         delete device.unconfirmed;
-        this.#publishDevices(session, this.#time());
+        this.#publishDeviceReadback(session);
         return device;
       }
-      this.#publishDevices(session, this.#time());
+      this.#publishDeviceReadback(session);
       if (!device) return;
     }
   }
