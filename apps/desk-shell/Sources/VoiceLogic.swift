@@ -42,16 +42,20 @@ struct VoiceWakeMatch: Equatable, Sendable {
 }
 
 enum VoiceEndpointTimings {
-    static let completeQuestionSubmitSeconds: TimeInterval = 0.65
-    static let silenceSubmitSeconds: TimeInterval = 1.05
-    static let shortFragmentSubmitSeconds: TimeInterval = 1.65
+    static let completeQuestionSubmitSeconds: TimeInterval = 0.95
+    static let silenceSubmitSeconds: TimeInterval = 1.55
+    static let shortFragmentSubmitSeconds: TimeInterval = 2.0
     static let noSpeechTimeoutSeconds: TimeInterval = 8.0
     static let followUpListeningSeconds: TimeInterval = 6.5
     static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
     static let wakeCommandGraceMilliseconds = 280
-    static let postReminderEchoGuardMilliseconds: Int = 250
-    static let postSpeechEchoGuardMilliseconds: Int = 350
+    static let wakeSpeechExtendMilliseconds = 240
+    static let wakeSpeechMaxExtensions = 3
+    static let postReminderEchoGuardMilliseconds: Int = 200
+    static let postSpeechEchoGuardMilliseconds: Int = 180
+    static let normalRestartDelayMilliseconds: Int = 20
+    static let preRollMaxSeconds: TimeInterval = 0.65
     static let transcriptThrottleMilliseconds = 250
     static let playbackCommandSettleMilliseconds = 300
     static let playbackPauseLimitSeconds = 60
@@ -65,6 +69,74 @@ enum VoiceEndpointTimings {
             return completeQuestionSubmitSeconds
         }
         return silenceSubmitSeconds
+    }
+}
+
+enum VoiceSpeechHints {
+    static let domainContextualStrings: [String] = [
+        "感知", "书桌感知", "开启感知", "打开感知", "关闭感知", "视觉感知",
+        "校准坐姿", "校验坐姿", "坐姿", "写作业模式", "电脑模式", "飞书推送",
+        "客厅空调", "除湿", "制冷", "制热", "灯光", "窗帘", "智能家居",
+        "闹钟", "提醒", "取消闹钟", "停止响铃", "备忘", "记住", "晓晓", "云希",
+        "模型用量", "主机指标",
+    ]
+}
+
+struct VoicePreRollQueue<Element> {
+    private struct Entry {
+        let element: Element
+        let duration: TimeInterval
+        let capturedAt: ContinuousClock.Instant
+    }
+
+    let maxDuration: TimeInterval
+    private(set) var isEnabled = true
+    private var entries: [Entry] = []
+    private(set) var totalDuration: TimeInterval = 0
+
+    init(maxDuration: TimeInterval = VoiceEndpointTimings.preRollMaxSeconds) {
+        self.maxDuration = max(0, maxDuration)
+    }
+
+    mutating func setEnabled(_ enabled: Bool, clearWhenDisabled: Bool = true) {
+        isEnabled = enabled
+        if !enabled && clearWhenDisabled {
+            clear()
+        }
+    }
+
+    mutating func append(
+        _ element: Element,
+        duration: TimeInterval,
+        capturedAt: ContinuousClock.Instant = .now
+    ) {
+        guard isEnabled, maxDuration > 0, duration.isFinite, duration > 0 else { return }
+        entries.append(Entry(element: element, duration: duration, capturedAt: capturedAt))
+        totalDuration += duration
+        while entries.count > 1 && totalDuration > maxDuration {
+            totalDuration -= entries.removeFirst().duration
+        }
+        if totalDuration < 0 { totalDuration = 0 }
+    }
+
+    mutating func drain(
+        maxAge: Duration? = nil,
+        notBefore: ContinuousClock.Instant? = nil,
+        now: ContinuousClock.Instant = .now
+    ) -> [Element] {
+        guard !entries.isEmpty else { return [] }
+        let items = entries.compactMap { entry -> Element? in
+            if let notBefore, entry.capturedAt < notBefore { return nil }
+            if let maxAge, entry.capturedAt.duration(to: now) > maxAge { return nil }
+            return entry.element
+        }
+        clear()
+        return items
+    }
+
+    mutating func clear() {
+        entries.removeAll(keepingCapacity: true)
+        totalDuration = 0
     }
 }
 
@@ -144,6 +216,13 @@ enum VoiceWakeFeedback: String, Equatable {
     // Index 1 in the server's fixed WAKE_PHRASES table.
     static let readyAudioIndex = 1
 
+    private static let trailingSayCompounds: Set<Character> = [
+        "明", "话", "法", "服", "教", "笑", "谎", "唱", "书", "道",
+    ]
+    private static let standaloneLeadingWordsAfterSay: [String] = [
+        "明天", "明早", "明晚", "明日", "明年",
+    ]
+
     func commandText(from transcript: String) -> String {
         let ignored = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         func compact(_ value: String) -> String {
@@ -151,19 +230,53 @@ enum VoiceWakeFeedback: String, Equatable {
         }
         let text = VoiceTextCleaner.clean(transcript)
         let prompt = compact(rawValue)
-        let compact = compact(text)
-        guard !compact.isEmpty else { return "" }
-        var tail = compact[...]
-        while tail.hasPrefix(prompt) { tail = tail.dropFirst(prompt.count) }
-        if tail.isEmpty || prompt.contains(tail) { return "" }
-        var remaining = compact.unicodeScalars.count - tail.unicodeScalars.count
-        guard remaining > 0 else { return text }
+        let compactText = compact(text)
+        guard !compactText.isEmpty else { return "" }
+        func isEchoFragment(_ value: Substring) -> Bool {
+            value.isEmpty || value == "我" || (value.count >= 2 && prompt.contains(value))
+        }
+        // Suppress incremental/truncated echoes of "我在请说" (including "在请", "在请说", "请说"),
+        // without erasing single opening user characters ("请"/"说"/"在").
+        if isEchoFragment(compactText[...]) {
+            return ""
+        }
+        var tail = compactText[...]
+        var strippedCount = 0
+        while tail.hasPrefix(prompt) {
+            let afterPrompt = tail.dropFirst(prompt.count)
+            // Keep phrases like "我在，请说明原因" intact when "说" merges directly into a compound word without separator,
+            // while still stripping before standalone words like "明天/明早..." ("我在请说明天早上八点...").
+            if let nextChar = afterPrompt.first,
+               Self.trailingSayCompounds.contains(nextChar),
+               !Self.standaloneLeadingWordsAfterSay.contains(where: { afterPrompt.hasPrefix($0) }) {
+                let candidateOffset = Self.scalarOffset(in: text, afterNonIgnoredCount: strippedCount + prompt.count, ignored: ignored)
+                let hadSeparatorBeforeNext = candidateOffset < text.unicodeScalars.endIndex
+                    && ignored.contains(text.unicodeScalars[candidateOffset])
+                if !hadSeparatorBeforeNext {
+                    break
+                }
+            }
+            tail = afterPrompt
+            strippedCount += prompt.count
+        }
+        if isEchoFragment(tail) {
+            return ""
+        }
+        guard strippedCount > 0 else { return text }
+        let offset = Self.scalarOffset(in: text, afterNonIgnoredCount: strippedCount, ignored: ignored)
+        return String(text.unicodeScalars[offset...]).trimmingCharacters(in: ignored)
+    }
+
+    private static func scalarOffset(
+        in text: String, afterNonIgnoredCount count: Int, ignored: CharacterSet
+    ) -> String.UnicodeScalarView.Index {
+        var remaining = count
         var offset = text.unicodeScalars.startIndex
-        while remaining > 0 {
+        while remaining > 0 && offset < text.unicodeScalars.endIndex {
             if !ignored.contains(text.unicodeScalars[offset]) { remaining -= 1 }
             text.unicodeScalars.formIndex(after: &offset)
         }
-        return String(text.unicodeScalars[offset...]).trimmingCharacters(in: ignored)
+        return offset
     }
 }
 
