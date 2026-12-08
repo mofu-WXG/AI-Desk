@@ -530,9 +530,13 @@ private enum VisionFrameAnalyzer {
                 faceWidth: faceRequest?.results?.first.map { Double($0.boundingBox.width) }
             )
         }
-        let postures = poseInputs.compactMap { VisionPoseMetrics.sample(from: $0) }
+        let poses = poseInputs.map { input in (input, VisionPoseMetrics.sample(from: input)) }
+        let postures = poses.compactMap { $0.1 }
+        let partialPoses = poses.compactMap { input, full in
+            full == nil ? VisionPoseMetrics.partialSample(from: input) : nil
+        }
         let posture = postures.first
-        let personDetected = !(personRequest.results?.isEmpty ?? true) || posture != nil
+        let personDetected = !(personRequest.results?.isEmpty ?? true) || posture != nil || !partialPoses.isEmpty
         let missingKeypoints = posture == nil
             ? VisionPoseMetrics.missingKeypoints(from: poseInputs.first, personDetected: personDetected)
             : []
@@ -550,6 +554,7 @@ private enum VisionFrameAnalyzer {
                 return VisionPersonRegion(minX: rect.minX, maxX: rect.maxX, minY: rect.minY, maxY: rect.maxY)
             },
             otherPostures: Array(postures.dropFirst()),
+            partialPoses: partialPoses,
             cameraRotate180: rotate180
         )
     }

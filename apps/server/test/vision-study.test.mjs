@@ -374,7 +374,7 @@ test("the vision break route shares the vision write rate limiter", async (t) =>
   ok(limited.headers["retry-after"]);
 });
 
-test("an existing vision_calibrations table gains a nullable seat_json column on restart", async (t) => {
+test("older calibrations migrate without losing their baseline", async (t) => {
   const fixture = setup(t);
   const now = Date.parse("2026-12-08T04:00:00.000Z");
   let { app } = await startApp(fixture, { now: () => now });
@@ -382,8 +382,10 @@ test("an existing vision_calibrations table gains a nullable seat_json column on
 
   const reader = fixture.reader();
   reader.exec("ALTER TABLE vision_calibrations DROP COLUMN seat_json");
+  reader.exec("ALTER TABLE vision_calibrations DROP COLUMN head_forward_json");
   const columnsBefore = reader.prepare("PRAGMA table_info(vision_calibrations)").all().map(({ name }) => name);
   ok(!columnsBefore.includes("seat_json"));
+  ok(!columnsBefore.includes("head_forward_json"));
   reader.prepare(`
     INSERT INTO vision_calibrations (mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
       scale_metric, forward_lean_offset, calibrated_at, device_name)
@@ -393,9 +395,48 @@ test("an existing vision_calibrations table gains a nullable seat_json column on
   ({ app } = await startApp(fixture, { now: () => now }));
   const columnsAfter = reader.prepare("PRAGMA table_info(vision_calibrations)").all().map(({ name }) => name);
   ok(columnsAfter.includes("seat_json"));
+  ok(columnsAfter.includes("head_forward_json"));
   const vision = await json(app, "/api/v1/vision");
   equal(vision.calibrations.computer.shoulderAngleDeg, 2.5);
   equal(vision.calibrations.computer.seat, undefined);
+  equal(vision.calibrations.computer.headForward, undefined);
+});
+
+test("partial pose telemetry and the optional calibration reference survive the native boundary", async (t) => {
+  const fixture = setup(t);
+  const now = Date.parse("2026-12-08T04:00:00.000Z");
+  const headForward = { noseX: 0.53, noseNeckOffset: 0.08 };
+  const seat = { centerX: 0.5, centerY: 0.5, shoulderWidth: 0.2 };
+  const liveMetrics = {
+    confidence: 0.9, shoulderAngleDeg: 0, headTiltDeg: 0, headToShoulderRatio: 0,
+    scaleMetric: 0, forwardLeanOffset: 0, hasHeadTilt: false, hasForwardLean: false,
+    hasShoulderAngle: false, partialPose: true, headForwardDelta: 0.4516,
+    missingKeypoints: ["right_shoulder", "neck"], issueDurationSec: 39,
+    visualThresholdSec: 45, voiceThresholdSec: 45, cooldownRemainingSec: 0,
+    activeIssues: ["slouch"], stage: "warning",
+  };
+  let { app, stateHeaders } = await startApp(fixture, { now: () => now });
+  equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  equal((await post(app, "/api/v1/vision/calibrate", { mode: "computer", calibrationId: "cal-partial" })).statusCode, 200);
+  const complete = report({
+    mode: "computer", reportId: "new-baseline", calibrationId: "cal-partial",
+    completedCalibration: baseline("computer", new Date(now).toISOString(), { seat, headForward }),
+  });
+  const invalid = await post(app, "/api/v1/vision/state", {
+    ...complete, completedCalibration: { ...complete.completedCalibration, headForward: { ...headForward, noseX: 2 } },
+  }, stateHeaders);
+  equal(invalid.statusCode, 400, invalid.body);
+  const saved = await post(app, "/api/v1/vision/state", complete, stateHeaders);
+  equal(saved.statusCode, 200, saved.body);
+  const state = await post(app, "/api/v1/vision/state", report({
+    mode: "computer", reportId: "partial-pose", postureState: "warning", activeIssue: "slouch",
+    seatState: "present", liveMetrics,
+  }), stateHeaders);
+  equal(state.statusCode, 200, state.body);
+  deepEqual(state.json().snapshot.liveMetrics, { ...liveMetrics, headForwardDelta: 0.452 });
+  await app.close();
+  ({ app } = await startApp(fixture, { now: () => now }));
+  deepEqual((await json(app, "/api/v1/vision")).calibrations.computer.headForward, headForward);
 });
 
 test("calibration seat zones persist, are bounded, and a camera rotation purges every baseline", async (t) => {

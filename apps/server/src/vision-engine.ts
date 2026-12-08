@@ -14,7 +14,7 @@ import {
   buildHomeworkReport, clampVisionSettings, normalizeVisionTimestamp, parseVisionForwardDirections,
   parseVisionReminderLevels, safeVisionDeviceName, safeVisionSummary,
   sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignRecord, sanitizeVisionCustomSignUpdate,
-  sanitizeVisionGestureEvent, sanitizeVisionSignRecording, visionSeatZone, visionSettingsFromUnknown,
+  sanitizeVisionGestureEvent, sanitizeVisionSignRecording, visionHeadForward, visionSeatZone, visionSettingsFromUnknown,
 } from "./safe-data.js";
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import { VisionCommitRejected } from "./store.js";
@@ -39,7 +39,7 @@ const postures = new Set<VisionPostureState>(["good", "warning", "alert", "unkno
 const issues = new Set<PostureIssueKind>(["slouch", "head_low", "head_tilt", "too_close", "shoulder_uneven"]);
 const severities = new Set<VisionAlertSeverity>(["visual", "voice"]);
 const escalationStages = new Set<VisionEscalationStage>(["good", "warning", "visual", "voice", "cooldown", "unknown"]);
-const missingKeypointKinds = new Set<VisionMissingKeypoint>(["person", "nose", "left_shoulder", "right_shoulder", "eyes", "ears"]);
+const missingKeypointKinds = new Set<VisionMissingKeypoint>(["person", "nose", "neck", "left_shoulder", "right_shoulder", "eyes", "ears"]);
 const modeLabels: Record<VisionMode, string> = { off: "关闭", computer: "电脑", homework: "写作业" };
 const maxTickSeconds = 86_400;
 const calibrationSeconds = 3;
@@ -190,6 +190,7 @@ function copyCalibration(value: VisionCalibrationBaseline): VisionCalibrationBas
   return {
     ...value,
     ...(value.seat ? { seat: { ...value.seat } } : {}),
+    ...(value.headForward ? { headForward: { ...value.headForward } } : {}),
   };
 }
 
@@ -233,7 +234,9 @@ function parseCalibration(value: unknown): VisionCalibrationBaseline | undefined
     || !finiteIn(row.headToShoulderRatio, 0, 10) || !finiteIn(row.scaleMetric, 0.01, 100)
     || !finiteIn(row.forwardLeanOffset, -5, 5) || !calibratedAt || deviceName === undefined) return;
   const seat = row.seat === undefined ? undefined : visionSeatZone(row.seat);
+  const headForward = row.headForward === undefined ? undefined : visionHeadForward(row.headForward);
   if (row.seat !== undefined && !seat) return;
+  if (row.headForward !== undefined && (!headForward || !seat)) return;
   return {
     mode,
     shoulderAngleDeg: row.shoulderAngleDeg,
@@ -244,6 +247,7 @@ function parseCalibration(value: unknown): VisionCalibrationBaseline | undefined
     calibratedAt,
     deviceName,
     ...(seat ? { seat } : {}),
+    ...(headForward ? { headForward } : {}),
   };
 }
 
@@ -304,6 +308,8 @@ function parseLiveMetrics(value: unknown): VisionLiveMetrics | null | undefined 
     || (row.shoulderWidth !== undefined && !finiteIn(row.shoulderWidth, 0.001, 1.5))
     || (row.hasReliableHead !== undefined && typeof row.hasReliableHead !== "boolean")
     || (row.appliedReminderLevel !== undefined && !appliedReminderLevel)
+    || (row.partialPose !== undefined && typeof row.partialPose !== "boolean")
+    || (row.headForwardDelta !== undefined && (row.partialPose !== true || !finiteIn(row.headForwardDelta, -100, 100)))
     || !finiteIn(row.issueDurationSec, 0, 86_400)
     || !finiteIn(row.visualThresholdSec, 1, 600)
     || !finiteIn(row.voiceThresholdSec, 1, 1_200)
@@ -321,7 +327,7 @@ function parseLiveMetrics(value: unknown): VisionLiveMetrics | null | undefined 
   }
   let missingKeypoints: VisionMissingKeypoint[] | undefined;
   if (row.missingKeypoints !== undefined) {
-    if (!Array.isArray(row.missingKeypoints) || row.missingKeypoints.length > 6) return;
+    if (!Array.isArray(row.missingKeypoints) || row.missingKeypoints.length > missingKeypointKinds.size) return;
     missingKeypoints = [];
     for (const item of row.missingKeypoints) {
       const parsed = enumValue(item, missingKeypointKinds);
@@ -342,6 +348,8 @@ function parseLiveMetrics(value: unknown): VisionLiveMetrics | null | undefined 
     ...(typeof row.shoulderWidth === "number" ? { shoulderWidth: row.shoulderWidth } : {}),
     ...(typeof row.hasReliableHead === "boolean" ? { hasReliableHead: row.hasReliableHead } : {}),
     ...(appliedReminderLevel ? { appliedReminderLevel } : {}),
+    ...(typeof row.partialPose === "boolean" ? { partialPose: row.partialPose } : {}),
+    ...(typeof row.headForwardDelta === "number" ? { headForwardDelta: Math.round(row.headForwardDelta * 1000) / 1000 } : {}),
     ...(missingKeypoints && missingKeypoints.length > 0 ? { missingKeypoints } : {}),
     issueDurationSec: Math.round(row.issueDurationSec * 10) / 10,
     visualThresholdSec: Math.round(row.visualThresholdSec),

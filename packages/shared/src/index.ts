@@ -659,6 +659,7 @@ export interface VisionCalibrationBaseline {
   calibratedAt: string;
   deviceName: string | null;
   seat?: { centerX: number; centerY: number; shoulderWidth: number };
+  headForward?: { noseX: number; noseNeckOffset: number };
 }
 
 export interface VisionModeConfig {
@@ -750,6 +751,7 @@ export interface VisionCalibrationProgress {
 export type VisionMissingKeypoint =
   | "person"
   | "nose"
+  | "neck"
   | "left_shoulder"
   | "right_shoulder"
   | "eyes"
@@ -776,6 +778,9 @@ export interface VisionLiveMetrics {
   shoulderWidth?: number;
   hasReliableHead?: boolean;
   appliedReminderLevel?: VisionReminderLevel;
+  partialPose?: boolean;
+  /** Signed forward displacement in calibrated shoulder widths. Only set for a partial pose. */
+  headForwardDelta?: number;
   missingKeypoints?: VisionMissingKeypoint[];
   issueDurationSec: number;
   visualThresholdSec: number;

@@ -101,6 +101,8 @@ struct VisionLiveMetrics: Codable, Equatable, Sendable {
     var shoulderWidth: Double? = nil
     var hasReliableHead: Bool? = nil
     var appliedReminderLevel: VisionReminderLevel? = nil
+    var partialPose: Bool? = nil
+    var headForwardDelta: Double? = nil
 }
 
 struct VisionCalibrationBaseline: Equatable, Sendable {
@@ -113,6 +115,7 @@ struct VisionCalibrationBaseline: Equatable, Sendable {
     var calibratedAt: String
     var deviceName: String?
     var seat: VisionSeatAnchor? = nil
+    var headForward: VisionHeadForward? = nil
 }
 
 extension VisionCalibrationBaseline: Codable {
@@ -126,6 +129,7 @@ extension VisionCalibrationBaseline: Codable {
         case calibratedAt
         case deviceName
         case seat
+        case headForward
     }
 
     init(from decoder: Decoder) throws {
@@ -139,6 +143,7 @@ extension VisionCalibrationBaseline: Codable {
         calibratedAt = try container.decode(String.self, forKey: .calibratedAt)
         deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
         seat = try container.decodeIfPresent(VisionSeatAnchor.self, forKey: .seat)
+        headForward = try container.decodeIfPresent(VisionHeadForward.self, forKey: .headForward)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -151,6 +156,7 @@ extension VisionCalibrationBaseline: Codable {
         try container.encode(forwardLeanOffset, forKey: .forwardLeanOffset)
         try container.encode(calibratedAt, forKey: .calibratedAt)
         try container.encodeIfPresent(seat, forKey: .seat)
+        try container.encodeIfPresent(headForward, forKey: .headForward)
         // The server treats a missing deviceName as "leave the previous camera", so nil must be explicit null.
         if let deviceName {
             try container.encode(deviceName, forKey: .deviceName)
@@ -768,6 +774,26 @@ struct VisionPostureFrameSample: Equatable, Sendable {
     var hasHeadTilt: Bool = true
     var hasForwardLean: Bool = true
     var hasShoulderAngle: Bool = true
+    var headForward: VisionHeadForward? = nil
+}
+
+struct VisionHeadForward: Codable, Equatable, Sendable {
+    var noseX: Double
+    var noseNeckOffset: Double
+
+    func displacement(from reference: Self, shoulderWidth: Double, direction: VisionForwardDirection) -> Double {
+        let travel = (noseX - reference.noseX) * direction.sign
+        let extensionFromNeck = (noseNeckOffset - reference.noseNeckOffset) * direction.sign
+        return min(travel, extensionFromNeck) / shoulderWidth
+    }
+}
+
+struct VisionPartialPose: Equatable, Sendable {
+    var anchor: VisionJoint
+    var missingKeypoints: [String]
+    var headForward: VisionHeadForward?
+    var headTilt: Double?
+    var shoulderAngle: Double?
 }
 
 enum VisionPoseMetrics {
@@ -853,8 +879,41 @@ enum VisionPoseMetrics {
             hasReliableHead: head == input.nose,
             hasHeadTilt: hasHeadTilt,
             hasForwardLean: hasLean,
-            hasShoulderAngle: true
+            hasShoulderAngle: true,
+            headForward: headForward(from: input)
         )
+    }
+
+    static func partialSample(from input: VisionPoseMetricsInput) -> VisionPartialPose? {
+        let left = reliable(input.leftShoulder)
+        let right = reliable(input.rightShoulder)
+        let neck = reliable(input.neck)
+        let shoulders = midpoint(left, right)
+        guard let anchor = shoulders ?? neck ?? left ?? right else { return nil }
+        var missing: [String] = []
+        if left == nil { missing.append("left_shoulder") }
+        if right == nil { missing.append("right_shoulder") }
+        if reliable(input.nose) == nil { missing.append("nose") }
+        if neck == nil { missing.append("neck") }
+        return VisionPartialPose(
+            anchor: anchor,
+            missingKeypoints: missing,
+            headForward: headForward(from: input),
+            headTilt: (angle(input.leftEye, input.rightEye) ?? angle(input.leftEar, input.rightEar))?.degrees,
+            shoulderAngle: angle(left, right)?.degrees
+        )
+    }
+
+    private static func reliable(_ joint: VisionJoint?) -> VisionJoint? {
+        guard let joint, joint.confidence >= minimumConfidence,
+              (0...1).contains(joint.x), (0...1).contains(joint.y) else { return nil }
+        return joint
+    }
+
+    private static func headForward(from input: VisionPoseMetricsInput) -> VisionHeadForward? {
+        guard let nose = reliable(input.nose), let neck = reliable(input.neck),
+              nose.y > neck.y else { return nil }
+        return VisionHeadForward(noseX: nose.x, noseNeckOffset: nose.x - neck.x)
     }
 
     /// Uses nose when visible; falls back to eyes, ears, or neck when head is bowed during homework.
@@ -1092,6 +1151,7 @@ struct VisionCalibrationSession: Equatable, Sendable {
     private var scale: [Double] = []
     private var lean: [Double] = []
     private var seats: [VisionSeatAnchor] = []
+    private var headForwardSamples: [VisionHeadForward] = []
 
     init(mode: VisionActiveMode, startedAt: Date, deviceName: String?, calibrationId: String? = nil,
          requiresSeat: Bool = false, waitingForFirstFrame: Bool = false) {
@@ -1116,6 +1176,7 @@ struct VisionCalibrationSession: Equatable, Sendable {
         if sample.hasReliableHead { ratio.append(sample.headToShoulderRatio) }
         scale.append(sample.scaleMetric)
         if sample.hasForwardLean { lean.append(sample.forwardLeanOffset) }
+        if let headForward = sample.headForward { headForwardSamples.append(headForward) }
         if let seat = sample.seat,
            (0...1).contains(seat.centerX), (0...1).contains(seat.centerY), (0.02...1.5).contains(seat.shoulderWidth) {
             seats.append(seat)
@@ -1150,6 +1211,14 @@ struct VisionCalibrationSession: Equatable, Sendable {
         } else {
             seat = nil
         }
+        let headForward: VisionHeadForward?
+        if seat != nil, headForwardSamples.count >= 3,
+           let noseX = VisionStats.median(headForwardSamples.map(\.noseX)),
+           let offset = VisionStats.median(headForwardSamples.map(\.noseNeckOffset)) {
+            headForward = VisionHeadForward(noseX: noseX, noseNeckOffset: offset)
+        } else {
+            headForward = nil
+        }
         return .completed(VisionCalibrationBaseline(
             mode: mode,
             shoulderAngleDeg: VisionStats.median(shoulder) ?? fallback.shoulderAngleDeg,
@@ -1159,7 +1228,8 @@ struct VisionCalibrationSession: Equatable, Sendable {
             forwardLeanOffset: VisionStats.median(lean) ?? fallback.forwardLeanOffset,
             calibratedAt: VisionTime.string(from: now),
             deviceName: deviceName,
-            seat: seat
+            seat: seat,
+            headForward: headForward
         ))
     }
 }
@@ -1659,6 +1729,7 @@ struct VisionFrameObservation: Equatable, Sendable {
     var missingKeypoints: [String] = []
     var regions: [VisionPersonRegion] = []
     var otherPostures: [VisionPostureFrameSample] = []
+    var partialPoses: [VisionPartialPose] = []
     var cameraRotate180: Bool? = nil
 
     var postures: [VisionPostureFrameSample] {
@@ -1677,6 +1748,7 @@ struct VisionFrameObservation: Equatable, Sendable {
         missingKeypoints: [String] = [],
         regions: [VisionPersonRegion] = [],
         otherPostures: [VisionPostureFrameSample] = [],
+        partialPoses: [VisionPartialPose] = [],
         cameraRotate180: Bool? = nil
     ) {
         self.at = at
@@ -1690,6 +1762,7 @@ struct VisionFrameObservation: Equatable, Sendable {
         self.missingKeypoints = missingKeypoints
         self.regions = regions
         self.otherPostures = otherPostures
+        self.partialPoses = partialPoses
         self.cameraRotate180 = cameraRotate180
     }
 }
@@ -3084,10 +3157,12 @@ struct VisionEngine: Equatable, Sendable {
         }
         let activeConfig = config(for: activeMode)
         let appliedLevel = usesReminderLevels ? reminderLevel(for: activeMode) : nil
-        let sample = usesReminderLevels ? reminders.currentPosture : frame.posture
-        guard presence == .present, let posture = sample else {
+        let posture = usesReminderLevels ? reminders.currentPosture : frame.posture
+        let partial = usesReminderLevels ? reminders.currentPartialPose : nil
+        guard presence == .present, posture != nil || partial != nil else {
             activeIssue = nil
             postureState = .unknown
+            if usesReminderLevels, activeAlert?.kind == "posture" { activeAlert = nil }
             _ = escalator.observe(
                 issue: nil,
                 at: frame.at,
@@ -3127,8 +3202,9 @@ struct VisionEngine: Equatable, Sendable {
         }
         if runtimeState == .starting { runtimeState = .active }
         let baseline = calibrations[activeMode] ?? VisionPostureDefaults.baseline(for: activeMode, deviceName: deviceName)
-        let issues = usesReminderLevels ? reminders.issues
-            : VisionPostureEvaluator.issues(sample: posture, baseline: baseline, mode: activeMode)
+        let issues = usesReminderLevels ? reminders.issues : posture.map {
+            VisionPostureEvaluator.issues(sample: $0, baseline: baseline, mode: activeMode)
+        } ?? []
         activeIssue = issues.first
         if usesReminderLevels, let due = reminders.firstDueIssue(level: reminderLevel(for: activeMode), at: reminders.now) {
             activeIssue = due
@@ -3136,7 +3212,7 @@ struct VisionEngine: Equatable, Sendable {
         if usesReminderLevels, let alert = activeAlert, alert.kind == "posture",
            alert.issue.map({ !issues.contains($0) }) ?? true { activeAlert = nil }
         if issues.isEmpty {
-            postureState = .good
+            postureState = partial == nil ? .good : .unknown
         } else if activeAlert?.kind == "posture" {
             postureState = .alert
         } else {
@@ -3152,7 +3228,7 @@ struct VisionEngine: Equatable, Sendable {
         var progress = escalator.telemetry(
             at: frame.at,
             config: activeConfig,
-            hasSample: true,
+            hasSample: posture != nil,
             hasIssue: !issues.isEmpty
         )
         if let level = appliedLevel, let issue = activeIssue {
@@ -3163,25 +3239,27 @@ struct VisionEngine: Equatable, Sendable {
         }
         let stage: VisionEscalationStage = emission?.severity == .voice ? .voice : progress.stage
         liveMetrics = VisionLiveMetrics(
-            confidence: min(1, max(0, posture.confidence)),
-            shoulderAngleDeg: posture.shoulderAngleDeg,
-            headTiltDeg: posture.headTiltDeg,
-            headToShoulderRatio: posture.headToShoulderRatio,
-            scaleMetric: posture.scaleMetric,
-            forwardLeanOffset: posture.forwardLeanOffset,
-            hasHeadTilt: posture.hasHeadTilt,
-            hasForwardLean: posture.hasForwardLean,
-            hasShoulderAngle: posture.hasShoulderAngle,
-            missingKeypoints: nil,
+            confidence: min(1, max(0, posture?.confidence ?? partial?.anchor.confidence ?? 0)),
+            shoulderAngleDeg: posture?.shoulderAngleDeg ?? partial?.shoulderAngle ?? 0,
+            headTiltDeg: posture?.headTiltDeg ?? partial?.headTilt ?? 0,
+            headToShoulderRatio: posture?.headToShoulderRatio ?? 0,
+            scaleMetric: posture?.scaleMetric ?? 0,
+            forwardLeanOffset: posture?.forwardLeanOffset ?? 0,
+            hasHeadTilt: posture?.hasHeadTilt ?? (partial?.headTilt != nil),
+            hasForwardLean: posture?.hasForwardLean ?? false,
+            hasShoulderAngle: posture?.hasShoulderAngle ?? (partial?.shoulderAngle != nil),
+            missingKeypoints: partial?.missingKeypoints,
             issueDurationSec: progress.issueDurationSec,
             visualThresholdSec: progress.visualThresholdSec,
             voiceThresholdSec: progress.voiceThresholdSec,
             cooldownRemainingSec: progress.cooldownRemainingSec,
             stage: stage,
             activeIssues: issues,
-            shoulderWidth: posture.seat?.shoulderWidth,
-            hasReliableHead: posture.hasReliableHead,
-            appliedReminderLevel: appliedLevel
+            shoulderWidth: posture?.seat?.shoulderWidth,
+            hasReliableHead: posture?.hasReliableHead,
+            appliedReminderLevel: appliedLevel,
+            partialPose: partial.map { _ in true },
+            headForwardDelta: partial == nil ? nil : reminders.headForwardDelta
         )
         guard let emission else { return .none }
         record(emission, at: frame.at)

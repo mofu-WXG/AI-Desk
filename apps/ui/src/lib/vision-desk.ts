@@ -306,7 +306,7 @@ export function visibleVisionAlert(
     kind: "posture",
     issue: vision.activeIssue,
     severity: "visual",
-    message: "",
+    message: vision.liveMetrics.partialPose && vision.activeIssue === "slouch" ? "头有点向前伸，可以往回收一点。" : "",
     triggeredAt: updatedAt,
     expiresAt: new Date(updatedMs + 3_000).toISOString(),
   };

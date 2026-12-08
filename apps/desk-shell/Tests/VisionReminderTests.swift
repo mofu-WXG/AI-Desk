@@ -120,6 +120,7 @@ func runVisionReminderTests() {
            && strictMetrics?.activeIssues == [.tooClose] && strictMetrics?.voiceThresholdSec == 20
            && strictMetrics?.appliedReminderLevel == .strict,
            "an unchanged pose crosses the new threshold immediately after a settings update")
+    verifyPartialPoseTracking(at: origin)
 
     var reminder = VisionReminderCoordinator()
     func observe(_ second: Int, posture: VisionPostureFrameSample?, level: VisionReminderLevel = .relaxed,
@@ -284,4 +285,136 @@ func runVisionReminderTests() {
     engine.replaceSettings(rotated)
     expect(engine.calibrations.homework == nil, "flipping the camera discards the old seat calibration")
     print("VisionReminders: \(checks - start) checks passed (total \(checks))")
+}
+
+@MainActor
+private func verifyPartialPoseTracking(at origin: Date) {
+    func joint(_ x: Double, _ y: Double, confidence: Double = 0.95) -> VisionJoint {
+        VisionJoint(x: x, y: y, confidence: confidence)
+    }
+    let normalPose = VisionPoseMetricsInput(nose: joint(0.52, 0.66), leftEye: nil, rightEye: nil,
+        leftEar: nil, rightEar: nil, neck: joint(0.50, 0.55), leftShoulder: joint(0.4, 0.5),
+        rightShoulder: joint(0.6, 0.5), faceWidth: nil)
+    guard let full = VisionPoseMetrics.sample(from: normalPose) else {
+        expect(false, "fixture needs reliable shoulders and nose")
+        return
+    }
+    var calibration = VisionCalibrationSession(mode: .computer, startedAt: origin, deviceName: "Test Camera", requiresSeat: true)
+    for _ in 1...3 { calibration.add(full) }
+    guard case .completed(let calibrated) = calibration.finalize(at: origin.addingTimeInterval(3)),
+          let reference = calibrated.headForward else {
+        expect(false, "a complete calibration stores the median nose and neck reference")
+        return
+    }
+    var baseline = calibrated
+    expect(reference.noseX == 0.52, "the reference is stored in corrected image coordinates")
+
+    var occluded = normalPose
+    occluded.rightShoulder = joint(0.6, 0.5, confidence: 0.1)
+    guard let neutral = VisionPoseMetrics.partialSample(from: occluded) else {
+        expect(false, "a visible neck and shoulder produce a partial sample")
+        return
+    }
+    expect(VisionPoseMetrics.sample(from: occluded) == nil && neutral.missingKeypoints == ["right_shoulder"]
+        && neutral.shoulderAngle == nil, "the missing shoulder is never reconstructed")
+    var raisedArm = occluded
+    raisedArm.neck = joint(0.43, 0.57)
+    guard let handInterference = VisionPoseMetrics.partialSample(from: raisedArm) else { return }
+    var ahead = occluded
+    ahead.nose = joint(0.60, 0.63)
+    guard let forward = VisionPoseMetrics.partialSample(from: ahead) else { return }
+    var hiddenHead = ahead
+    hiddenHead.nose = nil
+    hiddenHead.neck = nil
+    guard let missing = VisionPoseMetrics.partialSample(from: hiddenHead) else { return }
+    expect(missing.headForward == nil && missing.missingKeypoints == ["right_shoulder", "nose", "neck"],
+           "a visible shoulder alone keeps a local anchor without inventing head measurements")
+
+    func frame(_ time: Int, full: VisionPostureFrameSample? = nil, partial: [VisionPartialPose] = []) -> VisionFrameObservation {
+        VisionFrameObservation(at: origin.addingTimeInterval(Double(time)), lumaMean: 0.5, lumaStdDev: 0.2,
+                               personDetected: full != nil || !partial.isEmpty, posture: full, partialPoses: partial)
+    }
+    var coordinator = VisionReminderCoordinator()
+    func observe(_ time: Int, full: VisionPostureFrameSample? = nil, partial: [VisionPartialPose] = []) {
+        coordinator.observe(frame: frame(time, full: full, partial: partial), mode: .computer, baseline: baseline,
+                            level: .relaxed, direction: .right, at: Double(time))
+    }
+    func due(_ time: Int) -> VisionReminderIntent? {
+        coordinator.next(mode: .computer, level: .relaxed, seatedSeconds: 0, sedentaryMinutes: 50, at: Double(time))
+    }
+    for time in 0...4 { observe(time, full: full) }
+    observe(5, partial: [forward])
+    expect(coordinator.seat.state == .present && coordinator.headForwardDelta == nil,
+           "the first partial frame preserves the seat briefly without advancing posture alerts")
+    for time in 6...10 { observe(time, partial: [neutral]) }
+    for time in 11...12 { observe(time, partial: [handInterference]) }
+    expect(coordinator.seat.state == .present && coordinator.issues.isEmpty && coordinator.headForwardDelta == 0,
+           "raising a hand or shifting only the neck cannot look like forward head travel")
+    for time in 13...57 { observe(time, partial: [forward]) }
+    expect(due(57) == nil && coordinator.issues == [.slouch],
+           "sustained forward head travel does not assert closeness or bypass the 45-second threshold")
+    observe(58, partial: [forward])
+    let reminder = due(58)
+    expect(reminder?.kind == .posture(.slouch) && reminder?.message.contains("头有点向前伸") == true,
+           "the sustained partial posture uses the existing slouch cooldown and truthful voice wording")
+    if let reminder {
+        let token = coordinator.reserve(reminder)
+        coordinator.didFinish(token, played: true, at: 58)
+    }
+    observe(59, partial: [missing])
+    expect(coordinator.seat.state == .present && coordinator.issues.isEmpty && coordinator.durations[.slouch] == 45,
+           "losing the nose and neck briefly pauses the issue while the seat remains credible")
+    observe(60, partial: [missing])
+    observe(61, partial: [missing])
+    expect(coordinator.durations[.slouch] == nil && due(61) == nil, "losing evidence for more than two seconds clears the issue")
+    for time in 62...109 { observe(time, partial: [forward]) }
+    expect(due(109) == nil, "the currently selected tier still governs repeated partial reminders")
+    observe(110, full: full)
+    observe(111, partial: [neutral])
+    observe(112, full: full)
+    expect(coordinator.currentPosture == nil, "separated full-visibility frames do not confirm recovery")
+    observe(113, full: full)
+    expect(coordinator.currentPosture == full && coordinator.currentPartialPose == nil, "two consecutive full frames recover complete detection")
+    for time in 114...117 { observe(time, full: full, partial: [neutral]) }
+    expect(coordinator.seat.state == .unknown && due(117) == nil, "two poses overlapping the seat cannot be attributed to its occupant")
+    for time in 118...121 { observe(time, full: full) }
+    for time in 122...147 { observe(time) }
+    expect(coordinator.seat.state == .outOfFrame && due(147)?.kind == .away, "verified empty frames still follow the normal away debounce")
+
+    var settings = VisionSettings.current
+    settings.forwardDirections = VisionModeValues(computer: .right, homework: nil)
+    var engine = VisionEngine(settings: settings)
+    engine.notePermission(.granted)
+    _ = engine.setMode(.computer, at: origin)
+    engine.replaceCalibrations(VisionCalibrationStore(computer: baseline))
+    for time in 0...4 { _ = engine.ingest(frame(time, full: full), monotonicAt: Double(time)) }
+    for time in 5...7 { _ = engine.ingest(frame(time, partial: [neutral]), monotonicAt: Double(time)) }
+    let report = engine.peekReport()
+    expect(report.presence == .present && report.postureState == .unknown && report.liveMetrics?.partialPose == true
+        && report.liveMetrics?.missingKeypoints == ["right_shoulder"],
+        "the report shows partial observation instead of a false good posture or absence")
+
+    var writing = VisionReminderCoordinator()
+    baseline.mode = .homework
+    var bowed = occluded
+    bowed.nose = joint(0.52, 0.58)
+    guard let naturallyBowed = VisionPoseMetrics.partialSample(from: bowed) else { return }
+    for time in 0...5 {
+        writing.observe(frame: frame(time, full: full), mode: .homework, baseline: baseline,
+                        level: .hell, direction: .right, at: Double(time))
+    }
+    let focused = writing.study.focused
+    for time in 6...10 {
+        writing.observe(frame: frame(time, partial: [naturallyBowed]), mode: .homework, baseline: baseline,
+                        level: .hell, direction: .right, at: Double(time))
+    }
+    expect(writing.issues.isEmpty && writing.study.focused == focused,
+           "ordinary vertical bowing is silent and uncertain rest or work does not advance the clock")
+    writing.startBreak()
+    for time in 11...60 {
+        writing.observe(frame: frame(time, partial: [forward]), mode: .homework, baseline: baseline,
+                        level: .hell, direction: .right, at: Double(time))
+    }
+    expect(writing.issues.isEmpty && writing.study.snapshot(at: 60).remainingSeconds == 20,
+           "a requested break pauses when it cannot be verified and keeps other posture prompts quiet")
 }

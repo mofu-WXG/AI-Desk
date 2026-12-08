@@ -53,7 +53,7 @@ import {
   visibleVisionAlert,
 } from "../dist-test/src/lib/vision-desk.js";
 import { voiceToolLabel } from "../dist-test/src/lib/voice.js";
-import { evaluatePostureGauges, resolveActiveBaseline } from "../dist-test/src/lib/posture-visual.js";
+import { computeSilhouetteGeometry, evaluatePostureGauges, resolveActiveBaseline } from "../dist-test/src/lib/posture-visual.js";
 
 test("pose gauges reflect configured tiers and the native shoulder-width scale", () => {
   const baseline = { ...resolveActiveBaseline("computer"), shoulderWidth: 0.2 };
@@ -74,6 +74,22 @@ test("pose gauges reflect configured tiers and the native shoulder-width scale",
   assert.equal(gauges("computer", "strict").slouch.enabled, false);
   assert.equal(gauges("homework", "hell", "left").head_low.enabled, false);
   assert.match(gauges("computer", "free").too_close.limitText, /35%.*40 秒/);
+});
+
+test("a partial pose displays only supported measurements", () => {
+  const baseline = resolveActiveBaseline("computer");
+  const live = {
+    partialPose: true, confidence: 0.92, activeIssues: ["slouch"], headForwardDelta: 0.4,
+    hasHeadTilt: true, headTiltDeg: 4, hasShoulderAngle: false, scaleMetric: 0,
+  };
+  const gauges = Object.fromEntries(evaluatePostureGauges("computer", baseline, live, "strict", "left")
+    .map(gauge => [gauge.key, gauge]));
+  assert.equal(computeSilhouetteGeometry("computer", baseline, live).current, null);
+  for (const key of ["too_close", "head_low", "shoulder_uneven"]) assert.equal(gauges[key].available, false);
+  assert.equal(gauges.head_tilt.available, true);
+  assert.equal(gauges.slouch.available, true);
+  assert.match(gauges.slouch.currentText, /0\.40 倍校准肩宽/);
+  assert.ok(gauges.slouch.ratioToLimit > 1);
 });
 
 const T0 = "2026-12-01T10:00:00.000Z";

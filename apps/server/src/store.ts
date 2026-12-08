@@ -16,7 +16,7 @@ import type {
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
 import { FeishuQueryInbox } from "./feishu-query/inbox.js";
-import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionSeatZone, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
+import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionHeadForward, visionSeatZone, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { deskRoleVoice, mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
@@ -135,7 +135,8 @@ const schema = `
     forward_lean_offset REAL NOT NULL,
     calibrated_at TEXT NOT NULL,
     device_name TEXT,
-    seat_json TEXT
+    seat_json TEXT,
+    head_forward_json TEXT
   );
 
   CREATE TABLE IF NOT EXISTS vision_daily_stats (
@@ -824,30 +825,35 @@ export class DeskStore {
   }
 
   readVisionCalibrations(): VisionCalibrationBaseline[] {
-    type CalibrationRow = Omit<VisionCalibrationBaseline, "seat"> & { seatJson: string | null };
+    type CalibrationRow = Omit<VisionCalibrationBaseline, "seat" | "headForward"> & {
+      seatJson: string | null;
+      headForwardJson: string | null;
+    };
+    function readJson(value: string | null): unknown {
+      if (value === null) return undefined;
+      try {
+        return JSON.parse(value) as unknown;
+      } catch {
+        return undefined;
+      }
+    }
     return this.#access(() => this.#db.prepare<[], CalibrationRow>(`
       SELECT mode, shoulder_angle_deg AS shoulderAngleDeg, head_tilt_deg AS headTiltDeg,
         head_to_shoulder_ratio AS headToShoulderRatio, scale_metric AS scaleMetric,
         forward_lean_offset AS forwardLeanOffset, calibrated_at AS calibratedAt, device_name AS deviceName,
-        seat_json AS seatJson
+        seat_json AS seatJson, head_forward_json AS headForwardJson
       FROM vision_calibrations
     `).all().map((row) => {
-      let seatValue: unknown;
-      if (row.seatJson !== null) {
-        try {
-          seatValue = JSON.parse(row.seatJson) as unknown;
-        } catch {
-          seatValue = undefined;
-        }
-      }
-      const seat = seatValue === undefined ? undefined : visionSeatZone(seatValue);
-      const { seatJson: _seatJson, ...baseline } = row;
+      const { seatJson, headForwardJson, ...baseline } = row;
+      const seat = visionSeatZone(readJson(seatJson));
+      const headForward = seat ? visionHeadForward(readJson(headForwardJson)) : undefined;
       return {
         ...baseline,
         deviceName: baseline.deviceName === null || baseline.deviceName === undefined
           ? null
           : canonicalVisionDeviceName(String(baseline.deviceName)),
         ...(seat ? { seat } : {}),
+        ...(headForward ? { headForward } : {}),
       };
     }));
   }
@@ -1632,7 +1638,7 @@ export class DeskStore {
       const displayColumns = ["project_name", "task_title", "model_provider", "model_id"];
       for (const [table, columns] of [
         ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at", "uncertain_at"]],
-        ["vision_calibrations", ["seat_json"]],
+        ["vision_calibrations", ["seat_json", "head_forward_json"]],
       ] as const) {
         const existing = new Set(
           (this.#db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()).map((col) => col.name),
@@ -1747,22 +1753,24 @@ export class DeskStore {
   #visionCalibration(baseline: VisionCalibrationBaseline): VisionCalibrationBaseline {
     const deviceName = baseline.deviceName === null ? null : canonicalVisionDeviceName(String(baseline.deviceName ?? ""));
     const seat = baseline.seat === undefined ? undefined : visionSeatZone(baseline.seat);
+    const headForward = baseline.headForward === undefined ? undefined : visionHeadForward(baseline.headForward);
     if ((baseline.mode !== "computer" && baseline.mode !== "homework")
       || !Number.isFinite(baseline.shoulderAngleDeg) || !Number.isFinite(baseline.headTiltDeg)
       || !Number.isFinite(baseline.headToShoulderRatio) || !Number.isFinite(baseline.scaleMetric)
       || !Number.isFinite(baseline.forwardLeanOffset) || !isTimestamp(baseline.calibratedAt)
-      || (baseline.seat !== undefined && !seat)) {
+      || (baseline.seat !== undefined && !seat)
+      || (baseline.headForward !== undefined && (!headForward || !seat))) {
       throw new TypeError("invalid_vision_calibration");
     }
-    return { ...baseline, deviceName, ...(seat ? { seat } : {}) };
+    return { ...baseline, deviceName, ...(seat ? { seat } : {}), ...(headForward ? { headForward } : {}) };
   }
 
   #upsertVisionCalibration(baseline: VisionCalibrationBaseline): void {
     this.#db.prepare(`
       INSERT INTO vision_calibrations (mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
-        scale_metric, forward_lean_offset, calibrated_at, device_name, seat_json)
+        scale_metric, forward_lean_offset, calibrated_at, device_name, seat_json, head_forward_json)
       VALUES (@mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
-        @forwardLeanOffset, @calibratedAt, @deviceName, @seatJson)
+        @forwardLeanOffset, @calibratedAt, @deviceName, @seatJson, @headForwardJson)
       ON CONFLICT (mode) DO UPDATE SET
         shoulder_angle_deg = excluded.shoulder_angle_deg,
         head_tilt_deg = excluded.head_tilt_deg,
@@ -1771,8 +1779,13 @@ export class DeskStore {
         forward_lean_offset = excluded.forward_lean_offset,
         calibrated_at = excluded.calibrated_at,
         device_name = excluded.device_name,
-        seat_json = excluded.seat_json
-    `).run({ ...baseline, seatJson: baseline.seat ? JSON.stringify(baseline.seat) : null });
+        seat_json = excluded.seat_json,
+        head_forward_json = excluded.head_forward_json
+    `).run({
+      ...baseline,
+      seatJson: baseline.seat ? JSON.stringify(baseline.seat) : null,
+      headForwardJson: baseline.headForward ? JSON.stringify(baseline.headForward) : null,
+    });
   }
 
   #visionStats(stats: NonNullable<VisionObservationCommit["stats"]>) {

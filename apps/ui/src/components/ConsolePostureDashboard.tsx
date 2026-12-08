@@ -131,7 +131,9 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
           {level && live?.appliedReminderLevel && live.appliedReminderLevel !== level && (
             <span role="status">档位已保存，等待摄像头应用</span>
           )}
-          {live && live.confidence > 0 ? (
+          {live?.partialPose ? (
+            <span>部分识别 · 在席</span>
+          ) : live && live.confidence > 0 ? (
             <span>骨架置信度 {Math.round(live.confidence * 100)}%</span>
           ) : (
             <span>{isOff ? "请先开启电脑或写作业模式" : "等待有效骨架识别"}</span>
@@ -167,7 +169,7 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
                 className="inline-block h-2 w-2 rounded-full"
                 style={{ backgroundColor: currentStroke }}
               />
-              {current ? (hasIssues ? "实时姿态（偏差）" : "实时姿态（端正）") : "未识别姿态"}
+              {current ? (hasIssues ? "实时姿态（偏差）" : "实时姿态（端正）") : live?.partialPose ? "实时姿态（部分识别）" : "未识别姿态"}
             </span>
           </div>
 
@@ -278,6 +280,12 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
             <p className="text-center text-[11px] text-[#5b6864]">
               开启「电脑模式」或「写作业模式」后开始实时绘制姿态对比。
             </p>
+          ) : live?.partialPose ? (
+            <div className="rounded-lg border border-[#e5d9c3] bg-[#fff9ef] px-2.5 py-1.5 text-[11px] text-[#7a4b16]">
+              {live.missingKeypoints?.length ? `未看清${live.missingKeypoints.map(missingKeypointLabel).join("、")}。` : "关键点不完整。"}
+              {hasIssues && `当前偏差 · ${live.activeIssues.map((issue) => issue === "slouch" ? "头部前伸" : postureIssueLabel(issue)).join("、")}`}
+              {level && level !== "free" && !vision?.calibrations[activeMode]?.headForward && " 完成一次 3 秒校准后可启用遮挡时的头部前伸检测。"}
+            </div>
           ) : !current ? (
             <div className="flex items-start gap-1.5 rounded-lg border border-[#e5d9c3] bg-[#fff9ef] px-2.5 py-1.5 text-[11px] text-[#7a4b16]">
               <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />

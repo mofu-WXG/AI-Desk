@@ -11,7 +11,7 @@ import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
   HostMetricsSnapshot,
   ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
-  SmartHomeDevice, SmartHomeSnapshot, VisionActiveMode, VisionCustomSignCreateRequest, VisionCustomSignRecordRequest,
+  SmartHomeDevice, SmartHomeSnapshot, VisionActiveMode, VisionCalibrationBaseline, VisionCustomSignCreateRequest, VisionCustomSignRecordRequest,
   VisionCustomSignUpdateRequest, VisionForwardDirection, VisionGestureAction, VisionGestureKind, VisionModeConfig,
   VisionReminderLevel, VisionSettings, VisionSignRecordingProgress, VoiceLifecycleState, VoiceLlmStatus,
   VoicePermissionState, VoiceSnapshot,
@@ -823,6 +823,16 @@ export function visionSeatZone(value: unknown): { centerX: number; centerY: numb
     || typeof shoulderWidth !== "number" || !Number.isFinite(shoulderWidth)
     || shoulderWidth <= 0 || shoulderWidth > 1.5) return;
   return { centerX, centerY, shoulderWidth };
+}
+
+export function visionHeadForward(value: unknown): NonNullable<VisionCalibrationBaseline["headForward"]> | undefined {
+  const row = plainRecord(value);
+  if (!row || Object.keys(row).length !== 2) return;
+  const { noseX, noseNeckOffset } = row;
+  if (typeof noseX !== "number" || !Number.isFinite(noseX) || noseX < 0 || noseX > 1
+    || typeof noseNeckOffset !== "number" || !Number.isFinite(noseNeckOffset)
+    || noseNeckOffset < -1 || noseNeckOffset > 1) return;
+  return { noseX, noseNeckOffset };
 }
 
 function modeBounds(mode: VisionActiveMode) {

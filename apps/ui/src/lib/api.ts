@@ -1522,6 +1522,7 @@ const VISION_ESCALATION_STAGES = new Set<VisionEscalationStage>([
 const VISION_MISSING_KEYPOINTS = new Set<VisionMissingKeypoint>([
   "person",
   "nose",
+  "neck",
   "left_shoulder",
   "right_shoulder",
   "eyes",
@@ -1666,6 +1667,12 @@ function isVisionCalibrationBaseline(value: unknown, mode?: VisionActiveMode): v
   if (!isPlainObject(value)) return false;
   if (!isEnumMember(VISION_ACTIVE_MODES, value.mode)) return false;
   if (mode !== undefined && value.mode !== mode) return false;
+  const head = value.headForward;
+  if (head !== undefined && (
+    !isVisionCalibrationSeat(value.seat) || !isPlainObject(head) ||
+    !isFiniteNumber(head.noseX) || head.noseX < 0 || head.noseX > 1 ||
+    !isFiniteNumber(head.noseNeckOffset) || Math.abs(head.noseNeckOffset) > 1
+  )) return false;
   return (
     isFiniteNumber(value.shoulderAngleDeg) &&
     isFiniteNumber(value.headTiltDeg) &&
@@ -1834,6 +1841,10 @@ function isVisionLiveMetrics(value: unknown): value is VisionLiveMetrics {
     (value.shoulderWidth !== undefined && (!isFiniteNumber(value.shoulderWidth) || value.shoulderWidth <= 0 || value.shoulderWidth > 1.5)) ||
     (value.hasReliableHead !== undefined && typeof value.hasReliableHead !== "boolean") ||
     (value.appliedReminderLevel !== undefined && !isVisionReminderLevel(value.appliedReminderLevel)) ||
+    (value.partialPose !== undefined && typeof value.partialPose !== "boolean") ||
+    (value.headForwardDelta !== undefined && (
+      value.partialPose !== true || !isFiniteNumber(value.headForwardDelta) || Math.abs(value.headForwardDelta) > 100
+    )) ||
     !isFiniteNonNegative(value.issueDurationSec) ||
     !isFiniteNonNegative(value.visualThresholdSec) ||
     !isFiniteNonNegative(value.voiceThresholdSec) ||
