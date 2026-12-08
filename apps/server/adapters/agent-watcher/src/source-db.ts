@@ -35,6 +35,7 @@ export interface AttemptRow {
   attempt_ordinal: number;
   status: string;
   payload_json: string;
+  thread_deleted_at: string | null;
 }
 
 interface SourceStatements {
@@ -125,6 +126,8 @@ function prepareSource(db: Database.Database): SourceStatements {
   const subagentColumns = db.prepare("PRAGMA table_info(orchestration_v2_projection_subagents)").all() as { name: string }[];
   const supported = ["child_thread_id", "thread_id", "run_id", "status"]
     .every((name) => subagentColumns.some((column) => column.name === name));
+  const threadColumns = db.prepare("PRAGMA table_info(orchestration_v2_projection_threads)").all() as { name: string }[];
+  const deletedAt = threadColumns.some(({ name }) => name === "deleted_at") ? "t.deleted_at" : "NULL";
   return {
     first: db.prepare(`
       SELECT e.sequence FROM orchestration_events e ORDER BY e.sequence LIMIT 1`),
@@ -154,8 +157,11 @@ function prepareSource(db: Database.Database): SourceStatements {
       LEFT JOIN projection_projects p ON p.project_id = t.project_id
       ORDER BY r.run_id`),
     attempts: db.prepare(`
-      SELECT a.attempt_id, a.thread_id, a.run_id, a.attempt_ordinal, a.status, a.payload_json
-      FROM orchestration_v2_projection_run_attempts a ORDER BY a.run_id, a.attempt_ordinal`),
+      SELECT a.attempt_id, a.thread_id, a.run_id, a.attempt_ordinal, a.status, a.payload_json,
+        ${deletedAt} AS thread_deleted_at
+      FROM orchestration_v2_projection_run_attempts a
+      LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id
+      ORDER BY a.run_id, a.attempt_ordinal`),
     resolveAttempt: db.prepare(`
       SELECT a.attempt_ordinal, p.project_id, p.title AS project_title, t.title AS thread_title,
         r.status AS run_status, a.attempt_id = json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt

@@ -153,6 +153,8 @@ export function buildBaseline(
 
   for (const row of read.statements.attempts.all()) {
     const run = projections.get(row.run_id);
+    // T3 removes runs when it deletes a thread and can leave attempt rows behind.
+    if (!run && isSourceTime(row.thread_deleted_at)) continue;
     const payload = parseObject(row.payload_json, problem);
     const state = attemptState(row.status);
     if (!run || !state || !isSourceId(row.attempt_id) || row.thread_id !== run.threadId

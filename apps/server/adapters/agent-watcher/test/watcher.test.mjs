@@ -376,6 +376,31 @@ test("anchor deletion, rewrite and sequence rollback require a new baseline", as
   }
 });
 
+test("an anchor lost to thread deletion resyncs past retained attempt rows", async (t) => {
+  const { db, path } = makeSource(t);
+  const anchor = addRun(db, "deleted-run", "completed");
+  const watcher = createWatcher({ path });
+  const before = baseline(watcher);
+  const checkpointKey = Object.keys(before.cursor.attempts)[0];
+  db.exec("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN deleted_at TEXT");
+  const head = addEvent(db, { type: "thread.deleted", time: T2 });
+  db.prepare("DELETE FROM orchestration_events WHERE sequence = ?").run(anchor);
+  db.exec("DELETE FROM orchestration_v2_projection_runs");
+  assert.equal(watcher.snapshot().reason, "projection_incomplete");
+
+  const updates = subscribe(t, watcher, before.cursor);
+  const pending = await next(updates, "resyncRequired");
+  assert.equal(pending.reason, "anchor_missing");
+  assert.equal(pending.snapshot.complete, false);
+  db.prepare("UPDATE orchestration_v2_projection_threads SET deleted_at = ?").run(T2);
+
+  const recovered = await next(updates, "resyncRequired");
+  assert.equal(recovered.snapshot.complete, true);
+  assert.equal(recovered.snapshot.cursor.sequence, head);
+  assert.deepEqual(recovered.snapshot.runs, []);
+  assert.equal(recovered.snapshot.cursor.attempts[checkpointKey].terminalTimes.completed, T1);
+});
+
 test("fully pruned source establishes an anchorless baseline and resumes above its watermark", async (t) => {
   const fixture = makeSource(t);
   addRun(fixture.db, "historical", "completed");
