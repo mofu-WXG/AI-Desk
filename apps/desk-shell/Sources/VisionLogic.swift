@@ -798,6 +798,7 @@ struct VisionPartialPose: Equatable, Sendable {
 
 enum VisionPoseMetrics {
     static let minimumConfidence = 0.30
+    private static let minimumShoulderWidth = 0.02
 
     static func missingKeypoints(from input: VisionPoseMetricsInput?, personDetected: Bool) -> [String] {
         guard let input else {
@@ -827,7 +828,7 @@ enum VisionPoseMetrics {
             return nil
         }
         let shoulderWidth = hypot(right.x - left.x, right.y - left.y)
-        guard shoulderWidth >= 0.02 else { return nil }
+        guard shoulderWidth >= minimumShoulderWidth else { return nil }
         let shoulderMidX = (left.x + right.x) / 2
         let shoulderMidY = (left.y + right.y) / 2
         let shoulderAngle = VisionAngle.undirectedLine(from: left, to: right)
@@ -895,12 +896,18 @@ enum VisionPoseMetrics {
         if right == nil { missing.append("right_shoulder") }
         if reliable(input.nose) == nil { missing.append("nose") }
         if neck == nil { missing.append("neck") }
+        let shoulderAngle: Double? = if let left, let right,
+                                         hypot(right.x - left.x, right.y - left.y) >= minimumShoulderWidth {
+            VisionAngle.undirectedLine(from: left, to: right)
+        } else {
+            nil
+        }
         return VisionPartialPose(
             anchor: anchor,
             missingKeypoints: missing,
             headForward: headForward(from: input),
             headTilt: (angle(input.leftEye, input.rightEye) ?? angle(input.leftEar, input.rightEar))?.degrees,
-            shoulderAngle: angle(left, right)?.degrees
+            shoulderAngle: shoulderAngle
         )
     }
 
@@ -3177,7 +3184,7 @@ struct VisionEngine: Equatable, Sendable {
                 hasIssue: false
             )
             let missing = frame.missingKeypoints.isEmpty
-                ? (presence == .present ? ["left_shoulder", "right_shoulder", "nose"] : ["person"])
+                ? (frame.personDetected ? nil : ["person"])
                 : frame.missingKeypoints
             liveMetrics = VisionLiveMetrics(
                 confidence: 0,
@@ -3248,7 +3255,7 @@ struct VisionEngine: Equatable, Sendable {
             hasHeadTilt: posture?.hasHeadTilt ?? (partial?.headTilt != nil),
             hasForwardLean: posture?.hasForwardLean ?? false,
             hasShoulderAngle: posture?.hasShoulderAngle ?? (partial?.shoulderAngle != nil),
-            missingKeypoints: partial?.missingKeypoints,
+            missingKeypoints: partial.flatMap { $0.missingKeypoints.isEmpty ? nil : $0.missingKeypoints },
             issueDurationSec: progress.issueDurationSec,
             visualThresholdSec: progress.visualThresholdSec,
             voiceThresholdSec: progress.voiceThresholdSec,

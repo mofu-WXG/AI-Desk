@@ -292,7 +292,8 @@ export function visibleVisionAlert(
   if (!vision) return null;
   const alert = vision.activeAlert;
   if (alert && Date.parse(alert.expiresAt) > nowMs && alert.kind !== "calibration"
-    && (alert.kind !== "posture" || vision.postureState !== "good")
+    && (alert.kind !== "posture" || (vision.postureState !== "good"
+      && (!vision.liveMetrics?.partialPose || (alert.issue && vision.liveMetrics.activeIssues.includes(alert.issue)))))
     && (alert.kind !== "away" || isAwayFromSeat(vision))
     && (alert.kind !== "study_break" || (vision.mode === "homework" && vision.study?.phase !== "unknown"))) {
     return alert;

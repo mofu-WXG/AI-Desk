@@ -164,6 +164,15 @@ test("a fresh posture warning can replace an expired banner while voice is busy"
   assert.equal(visibleVisionAlert(vision, Date.parse(T2)), null);
 });
 
+test("correcting head extension dismisses a stale banner during partial tracking", () => {
+  const activeAlert = makeAlert({ issue: "slouch", severity: "voice" });
+  const snapshot = makeVision({ activeAlert, liveMetrics: { partialPose: true, activeIssues: ["slouch"] } });
+  assert.equal(visibleVisionAlert(snapshot, Date.parse(T1)), activeAlert);
+  const corrected = { ...snapshot, postureState: "unknown", activeIssue: null,
+    liveMetrics: { partialPose: true, activeIssues: [] } };
+  assert.equal(visibleVisionAlert(corrected, Date.parse(T1)), null);
+});
+
 function makeSnapshot(overrides = {}) {
   return {
     schemaVersion: 1,

@@ -317,6 +317,16 @@ private func verifyPartialPoseTracking(at origin: Date) {
     }
     expect(VisionPoseMetrics.sample(from: occluded) == nil && neutral.missingKeypoints == ["right_shoulder"]
         && neutral.shoulderAngle == nil, "the missing shoulder is never reconstructed")
+    var sideOn = normalPose
+    sideOn.leftShoulder = joint(0.5, 0.5)
+    sideOn.rightShoulder = joint(0.501, 0.514)
+    guard let overlap = VisionPoseMetrics.partialSample(from: sideOn) else {
+        expect(false, "a side-on body still provides local pose evidence")
+        return
+    }
+    expect(VisionPoseMetrics.sample(from: sideOn) == nil && overlap.shoulderAngle == nil
+        && overlap.missingKeypoints.isEmpty && overlap.headForward == reference,
+        "overlapping shoulder projections disable the unstable angle but preserve the available landmarks")
     var raisedArm = occluded
     raisedArm.neck = joint(0.43, 0.57)
     guard let handInterference = VisionPoseMetrics.partialSample(from: raisedArm) else { return }
@@ -329,6 +339,8 @@ private func verifyPartialPoseTracking(at origin: Date) {
     guard let missing = VisionPoseMetrics.partialSample(from: hiddenHead) else { return }
     expect(missing.headForward == nil && missing.missingKeypoints == ["right_shoulder", "nose", "neck"],
            "a visible shoulder alone keeps a local anchor without inventing head measurements")
+    var edgePose = neutral
+    edgePose.anchor.x = 0.93
 
     func frame(_ time: Int, full: VisionPostureFrameSample? = nil, partial: [VisionPartialPose] = []) -> VisionFrameObservation {
         VisionFrameObservation(at: origin.addingTimeInterval(Double(time)), lumaMean: 0.5, lumaStdDev: 0.2,
@@ -344,8 +356,8 @@ private func verifyPartialPoseTracking(at origin: Date) {
     }
     for time in 0...4 { observe(time, full: full) }
     observe(5, partial: [forward])
-    expect(coordinator.seat.state == .present && coordinator.headForwardDelta == nil,
-           "the first partial frame preserves the seat briefly without advancing posture alerts")
+    expect(coordinator.seat.state == .present && coordinator.currentPartialPose == nil && coordinator.headForwardDelta == nil,
+           "the first partial frame preserves the seat briefly without publishing posture measurements")
     for time in 6...10 { observe(time, partial: [neutral]) }
     for time in 11...12 { observe(time, partial: [handInterference]) }
     expect(coordinator.seat.state == .present && coordinator.issues.isEmpty && coordinator.headForwardDelta == 0,
@@ -373,13 +385,21 @@ private func verifyPartialPoseTracking(at origin: Date) {
     observe(111, partial: [neutral])
     observe(112, full: full)
     expect(coordinator.currentPosture == nil, "separated full-visibility frames do not confirm recovery")
-    observe(113, full: full)
+    coordinator.observe(frame: frame(114, full: full), mode: .computer, baseline: baseline,
+                        level: .relaxed, direction: .right, at: 114.5)
+    expect(coordinator.currentPosture == nil, "a gap longer than two seconds cannot pair full-visibility frames")
+    observe(115, full: full)
     expect(coordinator.currentPosture == full && coordinator.currentPartialPose == nil, "two consecutive full frames recover complete detection")
-    for time in 114...117 { observe(time, full: full, partial: [neutral]) }
-    expect(coordinator.seat.state == .unknown && due(117) == nil, "two poses overlapping the seat cannot be attributed to its occupant")
-    for time in 118...121 { observe(time, full: full) }
-    for time in 122...147 { observe(time) }
-    expect(coordinator.seat.state == .outOfFrame && due(147)?.kind == .away, "verified empty frames still follow the normal away debounce")
+    for time in 116...119 { observe(time, full: full, partial: [neutral]) }
+    expect(coordinator.seat.state == .unknown && due(119) == nil, "two poses overlapping the seat cannot be attributed to its occupant")
+    for time in 120...123 { observe(time, full: full) }
+    observe(124)
+    for time in 125...148 { observe(time, partial: [edgePose]) }
+    expect(coordinator.seat.state == .candidateAway && due(148) == nil, "an edge pose without a person rectangle preserves the absence debounce")
+    observe(149, partial: [edgePose])
+    expect(coordinator.seat.state == .leftSeat && due(149)?.kind == .away, "an edge pose outside the seat doesn't reset confirmed absence")
+    observe(150)
+    expect(coordinator.seat.state == .outOfFrame && due(150)?.kind == .away, "empty frames still qualify as away")
 
     var settings = VisionSettings.current
     settings.forwardDirections = VisionModeValues(computer: .right, homework: nil)
@@ -388,11 +408,33 @@ private func verifyPartialPoseTracking(at origin: Date) {
     _ = engine.setMode(.computer, at: origin)
     engine.replaceCalibrations(VisionCalibrationStore(computer: baseline))
     for time in 0...4 { _ = engine.ingest(frame(time, full: full), monotonicAt: Double(time)) }
-    for time in 5...7 { _ = engine.ingest(frame(time, partial: [neutral]), monotonicAt: Double(time)) }
+    _ = engine.ingest(frame(5, partial: [neutral]), monotonicAt: 5)
+    let firstPartial = engine.peekReport()
+    expect(firstPartial.presence == .present && firstPartial.liveMetrics?.partialPose == nil
+        && firstPartial.liveMetrics?.confidence == 0, "an unconfirmed partial frame leaves the last seat state but publishes no posture data")
+    _ = engine.ingest(frame(6, partial: [neutral]), monotonicAt: 6)
     let report = engine.peekReport()
     expect(report.presence == .present && report.postureState == .unknown && report.liveMetrics?.partialPose == true
         && report.liveMetrics?.missingKeypoints == ["right_shoulder"],
         "the report shows partial observation instead of a false good posture or absence")
+    _ = engine.ingest(frame(7, partial: [overlap]), monotonicAt: 7)
+    let overlappingMetrics = engine.peekReport().liveMetrics
+    expect(overlappingMetrics?.partialPose == true && overlappingMetrics?.hasShoulderAngle == false
+        && overlappingMetrics?.missingKeypoints == nil, "overlapping points are not labeled missing")
+    var nearLeft = neutral
+    nearLeft.anchor.x = 0.35
+    var nearRight = neutral
+    nearRight.anchor.x = 0.65
+    nearRight.headTilt = 30
+    _ = engine.ingest(frame(8, partial: [nearLeft]), monotonicAt: 8)
+    _ = engine.ingest(frame(9, partial: [nearRight]), monotonicAt: 9)
+    let jumpingMetrics = engine.peekReport().liveMetrics
+    expect(jumpingMetrics?.partialPose == nil && jumpingMetrics?.hasHeadTilt == false,
+           "a jumping local anchor cannot publish head tilt from an unconfirmed association")
+    _ = engine.ingest(frame(10, full: full), monotonicAt: 10)
+    let recoveringMetrics = engine.peekReport().liveMetrics
+    expect(recoveringMetrics?.confidence == 0 && recoveringMetrics?.missingKeypoints == nil,
+           "the first recovered frame needs confirmation without inventing missing joints")
 
     var writing = VisionReminderCoordinator()
     baseline.mode = .homework
@@ -417,4 +459,10 @@ private func verifyPartialPoseTracking(at origin: Date) {
     }
     expect(writing.issues.isEmpty && writing.study.snapshot(at: 60).remainingSeconds == 20,
            "a requested break pauses when it cannot be verified and keeps other posture prompts quiet")
+    for time in 61...81 {
+        writing.observe(frame: frame(time, partial: [edgePose]), mode: .homework, baseline: baseline,
+                        level: .hell, direction: .right, at: Double(time))
+    }
+    expect(writing.study.snapshot(at: 81).phase == .complete,
+           "a visible person away from the seat can complete a planned break without a person rectangle")
 }

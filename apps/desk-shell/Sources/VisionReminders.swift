@@ -381,7 +381,7 @@ struct VisionReminderCoordinator: Equatable, Sendable {
         let posture = selection.full
         let wasPartial = currentPartialPose != nil
         currentPosture = seated ? posture : nil
-        currentPartialPose = seat.state == .present ? selection.partial : nil
+        currentPartialPose = seated ? selection.partial : nil
         headForwardDelta = nil
         if seated {
             if awayEpisodeActive { absenceEpoch += 1 }
@@ -454,7 +454,7 @@ struct VisionReminderCoordinator: Equatable, Sendable {
             return (.unknown, nil, nil)
         }
         if let sample = full.first {
-            if recoveringFullPose, !priorFullRecovery {
+            if recoveringFullPose, !priorFullRecovery || elapsed > 2 {
                 previousWasFullRecovery = true
                 return (.seated, nil, nil)
             }
@@ -467,9 +467,9 @@ struct VisionReminderCoordinator: Equatable, Sendable {
             let stable = previousPartial.map {
                 elapsed <= 2 && hypot($0.x - sample.anchor.x, $0.y - sample.anchor.y) <= max(0.08, anchor.shoulderWidth)
             } ?? false
-            return (stable ? .seated : .unknown, nil, sample)
+            return stable ? (.seated, nil, sample) : (.unknown, nil, nil)
         }
-        if !partial.isEmpty || (!frame.partialPoses.isEmpty && frame.postures.isEmpty && frame.regions.isEmpty) {
+        if !partial.isEmpty {
             return (.unknown, nil, nil)
         }
         return (VisionSeatTracker.evidence(frame: frame, seat: anchor), nil, nil)
