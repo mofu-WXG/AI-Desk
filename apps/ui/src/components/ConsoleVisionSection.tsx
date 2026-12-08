@@ -57,12 +57,6 @@ const CUSTOM_SIGN_LIMIT = 15;
 const SIGN_NAME_MAX = 24;
 const SIGN_PHRASE_MAX = 80;
 const REMINDER_LEVELS: readonly VisionReminderLevel[] = ["free", "relaxed", "strict", "hell"];
-const HOMEWORK_TIER_RULES: Record<VisionReminderLevel, string> = {
-  free: "靠书本太近 +35%（持续 40 秒），不检前倾 / 肩线 / 头部侧倾；同类语音间隔 10 分钟（600 秒）。",
-  relaxed: "默认档：靠书本太近 +28%（20 秒）、向书桌明显前倾 0.30 倍肩宽（45 秒）；同类语音间隔 5 分钟（300 秒）。",
-  strict: "靠书本太近 +22%（20 秒）、前倾 0.24（45 秒）、肩线侧斜 14°（25 秒）；同类语音间隔 3 分钟（180 秒）。",
-  hell: "靠书本太近 +16%（20 秒）、前倾 0.18（45 秒）、肩线侧斜 10°（25 秒）、头部侧倾 15°（25 秒）；同类语音间隔 90 秒。",
-};
 const BUILTIN_GESTURES = [
   { gesture: "✋ 摊掌", computer: "停止闹钟 / 暂停播报", homework: "停止闹钟 / 静音坐姿语音" },
   { gesture: "👌 OK", computer: "确认提醒已读", homework: "确认坐姿或休息提醒" },
@@ -248,9 +242,7 @@ function ReminderTierPicker({
         })}
       </div>
       <p className="text-[11px] leading-relaxed text-[#5b6864]">
-        {mode === "homework"
-          ? HOMEWORK_TIER_RULES[level]
-          : `电脑模式沿用既有坐姿检测维度，同一坐姿问题与离席语音至少间隔 ${visionReminderIntervalLabel(level)}（${VISION_REMINDER_INTERVALS[level]} 秒）；旧版姿势延迟/升级/冷却秒数已由档位统一接管。`}
+        点选即保存。切换到该模式后，可在姿态图形仪查看本档启用的提醒与阈值。
       </p>
     </div>
   );
@@ -609,7 +601,7 @@ export function ConsoleVisionSection({
     }
   }, [vision?.reason]);
 
-  async function run(key: string, action: () => Promise<VisionWriteResult>): Promise<VisionWriteResult | undefined> {
+  async function run(key: string, action: () => Promise<VisionWriteResult>, keepDraft = false): Promise<VisionWriteResult | undefined> {
     if (lock.current || !token) return;
     lock.current = true;
     setBusy(key);
@@ -621,7 +613,7 @@ export function ConsoleVisionSection({
         text: result.ok ? (result.message ?? "视觉感知已更新") : result.message,
       });
       if (result.ok) {
-        setDirty(false);
+        if (!keepDraft) setDirty(false);
         await onUpdated();
       }
       return result;
@@ -637,15 +629,13 @@ export function ConsoleVisionSection({
   }
 
   function patchReminderLevel(mode: VisionActiveMode, level: VisionReminderLevel) {
-    setDirty(true);
-    setDraft((current) => ({
-      ...current,
-      reminderLevels: {
-        computer: current.reminderLevels?.computer ?? "relaxed",
-        homework: current.reminderLevels?.homework ?? "relaxed",
-        [mode]: level,
-      },
-    }));
+    if (level === (vision?.settings.reminderLevels?.[mode] ?? "relaxed")) return;
+    void run(`tier-${mode}`, async () => {
+      const result = await updateVisionSettings({ reminderLevels: { [mode]: level } }, token);
+      return result.ok
+        ? { ...result, message: `${visionModeLabel(mode)}已保存为${visionReminderLevelLabel(level)}档` }
+        : result;
+    }, true);
   }
 
   function patchForwardDirection(mode: VisionActiveMode, direction: VisionForwardDirection) {
@@ -924,10 +914,6 @@ export function ConsoleVisionSection({
             homeworkFeishuReport: draft.homeworkFeishuReport,
             gesturesEnabled: draft.gesturesEnabled,
             cameraRotate180: draft.cameraRotate180,
-            reminderLevels: {
-              computer: draft.reminderLevels?.computer ?? "relaxed",
-              homework: draft.reminderLevels?.homework ?? "relaxed",
-            },
             ...(Object.keys(forwardDirections).length > 0 ? { forwardDirections } : {}),
           };
           void run("settings", () => updateVisionSettings(payload, token));
@@ -937,7 +923,7 @@ export function ConsoleVisionSection({
           title="💻 电脑模式"
           mode="computer"
           config={draft.computer}
-          level={draft.reminderLevels?.computer ?? "relaxed"}
+          level={vision?.settings.reminderLevels?.computer ?? "relaxed"}
           forwardDirection={draft.forwardDirections?.computer}
           cameraRotate180={draft.cameraRotate180}
           disabled={disabled || !hasSnapshot}
@@ -949,7 +935,7 @@ export function ConsoleVisionSection({
           title="✏️ 写作业模式"
           mode="homework"
           config={draft.homework}
-          level={draft.reminderLevels?.homework ?? "relaxed"}
+          level={vision?.settings.reminderLevels?.homework ?? "relaxed"}
           forwardDirection={draft.forwardDirections?.homework}
           cameraRotate180={draft.cameraRotate180}
           disabled={disabled || !hasSnapshot}

@@ -155,6 +155,39 @@ test("legacy settings default both reminder tiers to relaxed and partial updates
   equal(reloaded.settings.muteWorkVoiceInHomework, false);
 });
 
+test("voice tier queries read saved settings without requiring an LLM", async (t) => {
+  const fixture = setup(t);
+  const { app } = await startApp(fixture);
+  const mode = await post(app, "/api/v1/vision/mode", { mode: "computer" });
+  equal(mode.statusCode, 200);
+  const set = await post(app, "/api/v1/vision/settings", { reminderLevels: { computer: "strict", homework: "hell" } });
+  equal(set.statusCode, 200);
+  const ask = async (text) => {
+    const response = await post(app, "/api/v1/voice/turn", { text, source: "console" }, { authorization: `Bearer ${adminToken}` });
+    equal(response.statusCode, 200, response.body);
+    equal(response.json().turn.toolCalls[0]?.name, "get_vision_status");
+    return response.json().replyText;
+  };
+  ok((await ask("电脑模式现在是什么档位")).includes("严格档"));
+  ok((await ask("写作业模式的提醒档位是什么")).includes("地狱档"));
+  ok((await ask("当前是什么档")).includes("严格档"));
+  ok((await ask("有哪些档位")).includes("自在十分钟"));
+});
+
+test("fresh camera reports with unknown presence still keep the native engine online", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-08T04:00:00.000Z");
+  const { app, stateHeaders } = await startApp(fixture, { now: () => now });
+  equal((await post(app, "/api/v1/vision/mode", { mode: "homework" })).statusCode, 200);
+  equal((await post(app, "/api/v1/vision/state", report(), stateHeaders)).statusCode, 200);
+  for (let index = 0; index < 6; index++) {
+    now += 2_000;
+    equal((await post(app, "/api/v1/vision/state", report({ presence: "unknown" }), stateHeaders)).statusCode, 200);
+    now += 2_000;
+    equal((await json(app, "/api/v1/vision")).runtimeState, "active");
+  }
+});
+
 test("native reports forward seat and study state, accept explicit nulls, and reject out-of-bounds values", async (t) => {
   const fixture = setup(t);
   const now = Date.parse("2026-12-08T04:00:00.000Z");

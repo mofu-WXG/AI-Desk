@@ -98,6 +98,9 @@ struct VisionLiveMetrics: Codable, Equatable, Sendable {
     var cooldownRemainingSec: Double
     var stage: VisionEscalationStage
     var activeIssues: [PostureIssueKind]
+    var shoulderWidth: Double? = nil
+    var hasReliableHead: Bool? = nil
+    var appliedReminderLevel: VisionReminderLevel? = nil
 }
 
 struct VisionCalibrationBaseline: Equatable, Sendable {
@@ -3080,6 +3083,7 @@ struct VisionEngine: Equatable, Sendable {
             return .none
         }
         let activeConfig = config(for: activeMode)
+        let appliedLevel = usesReminderLevels ? reminderLevel(for: activeMode) : nil
         let sample = usesReminderLevels ? reminders.currentPosture : frame.posture
         guard presence == .present, let posture = sample else {
             activeIssue = nil
@@ -3116,7 +3120,8 @@ struct VisionEngine: Equatable, Sendable {
                 voiceThresholdSec: progress.voiceThresholdSec,
                 cooldownRemainingSec: progress.cooldownRemainingSec,
                 stage: progress.stage,
-                activeIssues: []
+                activeIssues: [],
+                appliedReminderLevel: appliedLevel
             )
             return .none
         }
@@ -3150,8 +3155,7 @@ struct VisionEngine: Equatable, Sendable {
             hasSample: true,
             hasIssue: !issues.isEmpty
         )
-        if usesReminderLevels, let issue = activeIssue {
-            let level = reminderLevel(for: activeMode)
+        if let level = appliedLevel, let issue = activeIssue {
             let threshold = level.duration(for: issue)
             let held = reminders.durations[issue] ?? 0
             let cooldown = reminders.lastPostureVoice[issue].map { max(0, level.repeatSeconds - (reminders.now - $0)) } ?? 0
@@ -3174,7 +3178,10 @@ struct VisionEngine: Equatable, Sendable {
             voiceThresholdSec: progress.voiceThresholdSec,
             cooldownRemainingSec: progress.cooldownRemainingSec,
             stage: stage,
-            activeIssues: issues
+            activeIssues: issues,
+            shoulderWidth: posture.seat?.shoulderWidth,
+            hasReliableHead: posture.hasReliableHead,
+            appliedReminderLevel: appliedLevel
         )
         guard let emission else { return .none }
         record(emission, at: frame.at)

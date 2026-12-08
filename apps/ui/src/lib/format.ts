@@ -1,3 +1,4 @@
+import { VISION_REMINDER_INTERVALS, VISION_REMINDER_LABELS } from "@ai-desk/shared/vision-tiers";
 import type {
   ComponentHealth,
   ComponentStatusDetail,
@@ -376,20 +377,10 @@ export function visionSeatStateLabel(seatState: VisionSeatState): string {
   }
 }
 
-/** Mirrors VISION_REMINDER_INTERVALS in @ai-desk/shared (browser bundle stays type-only). */
-export const VISION_REMINDER_INTERVALS = { free: 600, relaxed: 300, strict: 180, hell: 90 } as const;
+export { VISION_REMINDER_INTERVALS };
 
 export function visionReminderLevelLabel(level: VisionReminderLevel): string {
-  switch (level) {
-    case "free":
-      return "自在";
-    case "relaxed":
-      return "宽松";
-    case "strict":
-      return "严格";
-    case "hell":
-      return "地狱";
-  }
+  return VISION_REMINDER_LABELS[level];
 }
 
 export function visionReminderIntervalLabel(level: VisionReminderLevel): string {

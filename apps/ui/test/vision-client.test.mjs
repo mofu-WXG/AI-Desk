@@ -53,6 +53,28 @@ import {
   visibleVisionAlert,
 } from "../dist-test/src/lib/vision-desk.js";
 import { voiceToolLabel } from "../dist-test/src/lib/voice.js";
+import { evaluatePostureGauges, resolveActiveBaseline } from "../dist-test/src/lib/posture-visual.js";
+
+test("pose gauges reflect configured tiers and the native shoulder-width scale", () => {
+  const baseline = { ...resolveActiveBaseline("computer"), shoulderWidth: 0.2 };
+  const live = { confidence: 0.9, headToShoulderRatio: 0.62, hasReliableHead: true,
+    scaleMetric: 1, shoulderWidth: 0.25, hasForwardLean: true, forwardLeanOffset: -0.2 };
+  const gauges = (mode, level, direction) =>
+    Object.fromEntries(evaluatePostureGauges(mode, baseline, live, level, direction).map(gauge => [gauge.key, gauge]));
+  const relaxed = gauges("computer", "relaxed", "left");
+  const strict = gauges("computer", "strict", "left");
+  assert.match(relaxed.too_close.limitText, /28%.*20 秒/);
+  assert.match(strict.too_close.limitText, /22%.*20 秒/);
+  assert.match(strict.too_close.currentText, /放大 \+25%/);
+  assert.ok(relaxed.too_close.ratioToLimit < 1 && strict.too_close.ratioToLimit > 1);
+  assert.equal(relaxed.shoulder_uneven.enabled, false);
+  assert.match(strict.shoulder_uneven.limitText, /14°/);
+  assert.ok(strict.slouch.ratioToLimit > 0);
+  assert.equal(gauges("computer", "strict", "right").slouch.ratioToLimit, 0);
+  assert.equal(gauges("computer", "strict").slouch.enabled, false);
+  assert.equal(gauges("homework", "hell", "left").head_low.enabled, false);
+  assert.match(gauges("computer", "free").too_close.limitText, /35%.*40 秒/);
+});
 
 const T0 = "2026-12-01T10:00:00.000Z";
 const T1 = "2026-12-01T10:00:10.000Z";

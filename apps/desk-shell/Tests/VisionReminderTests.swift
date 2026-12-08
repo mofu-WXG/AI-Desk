@@ -94,6 +94,33 @@ func runVisionReminderTests() {
     let baseline = VisionCalibrationBaseline(mode: .homework, shoulderAngleDeg: 0, headTiltDeg: 0,
                                              headToShoulderRatio: 0.55, scaleMetric: 0.2, forwardLeanOffset: 0,
                                              calibratedAt: VisionTime.string(from: origin), deviceName: "Test Camera", seat: seatAnchor)
+    var tierEngine = VisionEngine(settings: .current)
+    tierEngine.notePermission(.granted)
+    _ = tierEngine.setMode(.computer, at: origin)
+    var computerBaseline = baseline
+    computerBaseline.mode = .computer
+    tierEngine.replaceCalibrations(VisionCalibrationStore(computer: computerBaseline))
+    var moderatelyClose = neutral
+    moderatelyClose.seat?.shoulderWidth = 0.25
+    for second in 0...4 {
+        _ = tierEngine.ingest(VisionFrameObservation(at: origin.addingTimeInterval(Double(second)), lumaMean: 0.5,
+                          lumaStdDev: 0.2, personDetected: true, posture: moderatelyClose), monotonicAt: Double(second))
+    }
+    let relaxedMetrics = tierEngine.peekReport().liveMetrics
+    expect(relaxedMetrics?.shoulderWidth == 0.25 && relaxedMetrics?.activeIssues == []
+           && relaxedMetrics?.appliedReminderLevel == .relaxed,
+           "25 percent closer remains inside the relaxed limit")
+    var stricter = tierEngine.settings
+    stricter.reminderLevels?.computer = .strict
+    tierEngine.replaceSettings(stricter)
+    _ = tierEngine.ingest(VisionFrameObservation(at: origin.addingTimeInterval(5), lumaMean: 0.5,
+                      lumaStdDev: 0.2, personDetected: true, posture: moderatelyClose), monotonicAt: 5)
+    let strictMetrics = tierEngine.peekReport().liveMetrics
+    expect(strictMetrics?.shoulderWidth == relaxedMetrics?.shoulderWidth
+           && strictMetrics?.activeIssues == [.tooClose] && strictMetrics?.voiceThresholdSec == 20
+           && strictMetrics?.appliedReminderLevel == .strict,
+           "an unchanged pose crosses the new threshold immediately after a settings update")
+
     var reminder = VisionReminderCoordinator()
     func observe(_ second: Int, posture: VisionPostureFrameSample?, level: VisionReminderLevel = .relaxed,
                  person: Bool? = nil, regions: [VisionPersonRegion] = []) {

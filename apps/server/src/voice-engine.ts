@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { cleanDisplayText, cleanModelToken, defaultDeskPreferences } from "@ai-desk/shared";
+import { cleanDisplayText, cleanModelToken, defaultDeskPreferences, VISION_REMINDER_INTERVALS, VISION_REMINDER_LABELS } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail,
   DeskPreferences,
@@ -32,6 +32,7 @@ import type {
   VoiceTurnRequest,
   VoiceTurnResponse,
   VisionActionResponse,
+  VisionActiveMode,
   VisionCommandEvent,
   VisionMode,
   VisionSnapshot,
@@ -97,6 +98,7 @@ const systemPrompt = [
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
   "书桌视觉感知是只读 L0：打开感知默认用 set_vision_mode 切到 computer，切换写作业或关闭也用 set_vision_mode。3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询摄像头、模式或统计必须调用 get_vision_status。播报必须以工具返回的 summary 和 runtimeState 为准，starting 只表示正在启动。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
+  "用户问坐姿或视觉感知的提醒档位时，必须用 get_vision_status，查询当前或指定模式用 topic=tier，查询有哪些档用 topic=tier_options。",
   "控制设备后的播报只能引用 control_smart_home 返回的 outcome、message 与 device 事实：outcome 为 accepted_unconfirmed 时只能说已发送、设备状态尚未确认，禁止声称已打开、已关闭或已切换模式；严禁根据目标温度猜测或推断空调模式。",
   "控制设备前必须先从 get_smart_home_status 返回的实体 entityId 字段取得目标设备的白名单实体 ID；不得使用设备分组 id、房间名、别名或猜测的 ID。若控制返回 entity_not_allowed，必须先查询设备再用返回的 entityId 重试。",
   "询问家居状态时调用 get_smart_home_status，将问句转成筛选条件。设备用 devices，实体用 entities，白名单用 controllable。在线状态和有可用数据分别查询。不要从问题或模型记忆中推断数量、设备名称和状态。",
@@ -399,8 +401,15 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "get_vision_status",
-      description: "查询当前视觉感知模式、在席状态、连续久坐秒数和今日学习统计。不返回设备路径或图像。",
-      parameters: { type: "object", properties: {}, additionalProperties: false },
+      description: "查询视觉感知模式、在席状态、连续久坐、学习统计或提醒档位。",
+      parameters: {
+        type: "object",
+        properties: {
+          topic: { type: "string", enum: ["posture", "tier", "tier_options"] },
+          mode: { type: "string", enum: ["computer", "homework"], description: "查询指定模式的档位，省略时使用当前模式" },
+        },
+        additionalProperties: false,
+      },
     },
   },
 ] as const;
@@ -751,6 +760,14 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 const visionModeLabels: Record<VisionMode, string> = { off: "关闭", computer: "电脑", homework: "写作业" };
+const visionTierChoices = "自在十分钟、宽松五分钟、严格三分钟、地狱九十秒";
+
+function visionTierSpeech(snapshot: VisionSnapshot, mode: VisionActiveMode): string {
+  const level = snapshot.settings.reminderLevels?.[mode] ?? "relaxed";
+  const seconds = VISION_REMINDER_INTERVALS[level];
+  const interval = seconds % 60 === 0 ? `${seconds / 60}分钟` : `${seconds}秒`;
+  return `${visionModeLabels[mode]}模式是${VISION_REMINDER_LABELS[level]}档，同类语音提醒间隔${interval}`;
+}
 const visionRuntimeSpeech: Record<VisionSnapshot["runtimeState"], string> = {
   off: "视觉感知现在是关闭的",
   starting: "摄像头正在启动",
@@ -801,6 +818,14 @@ function normalizeVisionUtterance(text: string): string {
 
 export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | undefined {
   const spoken = normalizeVisionUtterance(text);
+  const tierQuestion = /^(?:查询|查看|告诉我)?(?:(?:现在|当前)的?)?(电脑模式|写作业模式|作业模式)?(?:现在|的)?(?:坐姿|感知|提醒)?(?:(?:是|用的)?(?:什么|哪个|哪一)档位?|档位(?:是什么|是哪个档|是多少|呢)?)吗?$/u.exec(spoken);
+  if (tierQuestion) {
+    const mode = tierQuestion[1] === "电脑模式" ? "computer" : tierQuestion[1] ? "homework" : undefined;
+    return { tool: "get_vision_status", args: { topic: "tier", mode } };
+  }
+  if (/^(?:坐姿|感知|提醒)?(?:有哪几档|有哪些档位|档位有哪些|档位怎么分|不同档位有什么区别|各档位有什么区别)$/u.test(spoken)) {
+    return { tool: "get_vision_status", args: { topic: "tier_options" } };
+  }
   if (["打开手势控制", "开启手势控制"].includes(spoken)) {
     return { tool: "set_vision_mode", args: { gesturesEnabled: true } };
   }
@@ -1742,7 +1767,15 @@ export class VoiceEngine {
     try {
       if (toolName === "get_vision_status") {
         const snapshot = vision.snapshot();
-        const summary = args.topic === "posture" ? this.#postureSpokenSummary(snapshot) : undefined;
+        let summary = args.topic === "posture" ? this.#postureSpokenSummary(snapshot) : undefined;
+        if (args.topic === "tier_options") {
+          summary = `四档的同类语音提醒间隔为${visionTierChoices}，可在控制台点选`;
+        } else if (args.topic === "tier") {
+          const mode = args.mode === "computer" || args.mode === "homework" ? args.mode : snapshot.mode;
+          summary = mode === "off"
+            ? `检测已关闭。已保存的设置是${visionTierSpeech(snapshot, "computer")}，${visionTierSpeech(snapshot, "homework")}`
+            : visionTierSpeech(snapshot, mode);
+        }
         const payload = this.#visionStatusPayload(snapshot, summary);
         const spoken = typeof payload.summary === "string" ? payload.summary : "已查询视觉感知状态";
         toolCalls.push({ name: toolName, ok: true, summary: spoken });
@@ -1839,12 +1872,13 @@ export class VoiceEngine {
     } : undefined;
     const homeworkMinutes = Math.floor((snapshot.todayStats.homework?.presentSeconds ?? 0) / 60);
     const runtime = visionRuntimeSpeech[snapshot.runtimeState];
-    const status = snapshot.mode === "off" ? runtime : `当前是${visionModeLabels[snapshot.mode]}模式，${runtime}`;
+    const status = snapshot.mode === "off" ? runtime : `当前${visionTierSpeech(snapshot, snapshot.mode)}，${runtime}`;
     const spoken = summary ?? `${status}，今日写作业 ${homeworkMinutes} 分钟`;
     return {
       ok: true,
       mode: snapshot.mode,
       runtimeState: snapshot.runtimeState,
+      reminderLevels: snapshot.settings.reminderLevels,
       presence: snapshot.presence,
       seatedSeconds: snapshot.seatedSeconds,
       awaySeconds: snapshot.awaySeconds,

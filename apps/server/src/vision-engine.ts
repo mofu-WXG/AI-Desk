@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { DEFAULT_VISION_SETTINGS, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOUNDS } from "@ai-desk/shared";
+import { DEFAULT_VISION_SETTINGS, VISION_CUSTOM_SIGN_LIMITS, VISION_REMINDER_LABELS, VISION_SETTINGS_BOUNDS } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, PostureIssueKind, VisionActionResponse, VisionActiveMode, VisionAlertBanner,
   VisionAlertSeverity, VisionCalibrationBaseline, VisionCalibrationProgress, VisionCommandEvent,
@@ -22,6 +22,7 @@ import type { DeskStore, VisionObservationCommit } from "./store.js";
 
 const visionModes = new Set<VisionMode>(["off", "computer", "homework"]);
 const activeModes = new Set<VisionActiveMode>(["computer", "homework"]);
+const reminderLevels = new Set(Object.keys(VISION_REMINDER_LABELS) as VisionReminderLevel[]);
 const runtimeStates = new Set<VisionRuntimeState>([
   "off", "starting", "active", "calibrating", "paused", "occluded",
   "permission_denied", "device_missing", "error",
@@ -288,6 +289,7 @@ function parseLiveMetrics(value: unknown): VisionLiveMetrics | null | undefined 
   const row = asRecord(value);
   if (!row) return;
   const stage = enumValue(row.stage, escalationStages);
+  const appliedReminderLevel = enumValue(row.appliedReminderLevel, reminderLevels);
   if (
     !stage
     || !finiteIn(row.confidence, 0, 1)
@@ -299,6 +301,9 @@ function parseLiveMetrics(value: unknown): VisionLiveMetrics | null | undefined 
     || typeof row.hasHeadTilt !== "boolean"
     || typeof row.hasForwardLean !== "boolean"
     || typeof row.hasShoulderAngle !== "boolean"
+    || (row.shoulderWidth !== undefined && !finiteIn(row.shoulderWidth, 0.001, 1.5))
+    || (row.hasReliableHead !== undefined && typeof row.hasReliableHead !== "boolean")
+    || (row.appliedReminderLevel !== undefined && !appliedReminderLevel)
     || !finiteIn(row.issueDurationSec, 0, 86_400)
     || !finiteIn(row.visualThresholdSec, 1, 600)
     || !finiteIn(row.voiceThresholdSec, 1, 1_200)
@@ -334,6 +339,9 @@ function parseLiveMetrics(value: unknown): VisionLiveMetrics | null | undefined 
     hasHeadTilt: row.hasHeadTilt,
     hasForwardLean: row.hasForwardLean,
     hasShoulderAngle: row.hasShoulderAngle,
+    ...(typeof row.shoulderWidth === "number" ? { shoulderWidth: row.shoulderWidth } : {}),
+    ...(typeof row.hasReliableHead === "boolean" ? { hasReliableHead: row.hasReliableHead } : {}),
+    ...(appliedReminderLevel ? { appliedReminderLevel } : {}),
     ...(missingKeypoints && missingKeypoints.length > 0 ? { missingKeypoints } : {}),
     issueDurationSec: Math.round(row.issueDurationSec * 10) / 10,
     visualThresholdSec: Math.round(row.visualThresholdSec),
@@ -1204,7 +1212,7 @@ export class VisionEngine {
       return;
     }
     if (this.#runtime !== "active") return;
-    const referenceMs = this.#lastActiveReportAtMs || this.#modeStartedAtMs || this.#lastValidReportAtMs;
+    const referenceMs = this.#lastValidReportAtMs || this.#modeStartedAtMs;
     if (!referenceMs || nowMs - referenceMs <= this.#staleAfterMs) return;
     this.#runtime = "error";
     this.#presence = "unknown";

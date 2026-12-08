@@ -555,7 +555,7 @@ export type VisionPresenceState = "present" | "away" | "unknown";
 export type VisionSeatState = "present" | "candidate_away" | "left_seat" | "out_of_frame" | "unknown";
 export type VisionReminderLevel = "free" | "relaxed" | "strict" | "hell";
 export type VisionForwardDirection = "left" | "right";
-export const VISION_REMINDER_INTERVALS = { free: 600, relaxed: 300, strict: 180, hell: 90 } as const;
+export { VISION_REMINDER_INTERVALS, VISION_REMINDER_LABELS, VISION_POSTURE_PROFILES } from "./vision-tiers.js";
 export type VisionStudyPhase = "working" | "waiting" | "rest_ready" | "resting" | "rest_paused" | "complete" | "unknown";
 
 export interface VisionStudyProgress {
@@ -773,6 +773,9 @@ export interface VisionLiveMetrics {
   hasHeadTilt: boolean;
   hasForwardLean: boolean;
   hasShoulderAngle: boolean;
+  shoulderWidth?: number;
+  hasReliableHead?: boolean;
+  appliedReminderLevel?: VisionReminderLevel;
   missingKeypoints?: VisionMissingKeypoint[];
   issueDurationSec: number;
   visualThresholdSec: number;

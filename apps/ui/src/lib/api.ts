@@ -1831,6 +1831,9 @@ function isVisionLiveMetrics(value: unknown): value is VisionLiveMetrics {
     typeof value.hasHeadTilt !== "boolean" ||
     typeof value.hasForwardLean !== "boolean" ||
     typeof value.hasShoulderAngle !== "boolean" ||
+    (value.shoulderWidth !== undefined && (!isFiniteNumber(value.shoulderWidth) || value.shoulderWidth <= 0 || value.shoulderWidth > 1.5)) ||
+    (value.hasReliableHead !== undefined && typeof value.hasReliableHead !== "boolean") ||
+    (value.appliedReminderLevel !== undefined && !isVisionReminderLevel(value.appliedReminderLevel)) ||
     !isFiniteNonNegative(value.issueDurationSec) ||
     !isFiniteNonNegative(value.visualThresholdSec) ||
     !isFiniteNonNegative(value.voiceThresholdSec) ||
