@@ -889,6 +889,11 @@ func runVisionLogicTests() {
         expect(offEngine.mode == .homework && offGate.admitsSnapshot(requestedAt: offGate.epoch),
                "the accepted calibration releases the off guard for later snapshots")
     }
+    var lostCamera = VisionEngine()
+    _ = lostCamera.beginCalibration(target: .computer, calibrationId: "interrupted-cal", at: started)
+    lostCamera.noteSessionInterrupted(at: started.addingTimeInterval(1))
+    expect(lostCamera.calibration == nil && lostCamera.tick(at: started.addingTimeInterval(4)).voicePrompt == nil,
+           "a camera interruption retires a half-collected calibration")
 
     var paused = activeEngine(.computer, at: started)
     let pauseGate = VisionControlGate()

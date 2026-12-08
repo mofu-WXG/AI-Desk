@@ -2183,6 +2183,7 @@ struct VisionEngine: Equatable, Sendable {
 
     mutating func noteCaptureFailed(_ message: String) {
         guard mode != .off else { return }
+        cancelCalibrationSampling()
         runtimeState = .error
         reason = message.isEmpty ? "摄像头打开失败" : message
         presence = .unknown
@@ -2227,6 +2228,7 @@ struct VisionEngine: Equatable, Sendable {
 
     mutating func noteCaptureStopped(at now: Date) {
         guard mode != .off else { return }
+        cancelCalibrationSampling()
         freezeTiming(at: now)
         presence = .unknown
         postureState = .unknown
@@ -2242,6 +2244,7 @@ struct VisionEngine: Equatable, Sendable {
 
     mutating func noteSessionInterrupted(at now: Date) {
         guard mode != .off else { return }
+        cancelCalibrationSampling()
         runtimeState = .error
         reason = "摄像头被中断"
         presence = .unknown
@@ -2251,6 +2254,13 @@ struct VisionEngine: Equatable, Sendable {
         presenceDebouncer.reset()
         cancelSignRecording()
         freezeTiming(at: now)
+    }
+
+    private mutating func cancelCalibrationSampling() {
+        guard calibrationSession != nil else { return }
+        calibrationSession = nil
+        calibration = nil
+        boundCalibrationId = nil
     }
 
     mutating func noteSessionInterruptionEnded(at now: Date) {
