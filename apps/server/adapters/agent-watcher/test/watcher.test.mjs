@@ -399,6 +399,14 @@ test("an anchor lost to thread deletion resyncs past retained attempt rows", asy
   assert.equal(recovered.snapshot.cursor.sequence, head);
   assert.deepEqual(recovered.snapshot.runs, []);
   assert.equal(recovered.snapshot.cursor.attempts[checkpointKey].terminalTimes.completed, T1);
+
+  db.exec(`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id)
+    SELECT 'live-thread', project_id FROM projection_projects`);
+  db.prepare(`INSERT INTO orchestration_v2_projection_run_attempts
+    VALUES ('unresolved-attempt', 'live-thread', 'missing-run', 1, 'pending', ?)`).run(JSON.stringify({
+    id: "unresolved-attempt", runId: "missing-run", attemptOrdinal: 1, status: "pending",
+  }));
+  assert.equal(watcher.snapshot().reason, "projection_incomplete");
 });
 
 test("fully pruned source establishes an anchorless baseline and resumes above its watermark", async (t) => {
