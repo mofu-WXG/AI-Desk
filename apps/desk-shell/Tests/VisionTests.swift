@@ -896,11 +896,11 @@ func runVisionLogicTests() {
     ), "a fresh calibrate command is applied")
     expect(anchored.calibration?.startedAt == calIssued, "calibration is anchored to the command issuedAt")
     expect(anchored.peekReport().calibrationId == nil, "calibrationId stays nil instead of sending a timestamp when no server UUID is bound")
-    expect(anchorGate.apply(
+    expect(!anchorGate.apply(
         command: visionCommand(id: "cal-replay", action: .calibrate, targetMode: .computer, issuedAt: calIssued),
         to: &anchored,
         at: t0.addingTimeInterval(90)
-    ), "a reconnect can deliver the calibration again")
+    ), "a reconnect replay at the same server time is ignored")
     expect(anchored.calibration?.startedAt == calIssued, "a reconnect replay does not move the calibration deadline")
     let pauseDeadline = VisionTime.date(from: exactStamp)!
     _ = paused.tick(at: pauseDeadline.addingTimeInterval(-0.05))

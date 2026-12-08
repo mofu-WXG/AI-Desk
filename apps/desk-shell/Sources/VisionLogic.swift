@@ -1950,6 +1950,7 @@ struct VisionEngine: Equatable, Sendable {
         }
         if let existing = calibrationSession,
            existing.mode == resolved,
+           existing.calibrationId == calibrationId,
            abs(existing.startedAt.timeIntervalSince(now)) < 0.001 {
             calibration = existing.progress(at: now)
             runtimeState = .calibrating
@@ -3000,7 +3001,7 @@ struct VisionEngine: Equatable, Sendable {
         clockChanged: Bool
     ) -> VisionEngineEffect {
         var session = session
-        if frame.personDetected, let posture = frame.posture {
+        if frame.at >= session.startedAt, frame.personDetected, let posture = frame.posture {
             session.add(posture)
         }
         calibrationSession = session
@@ -3668,6 +3669,7 @@ final class VisionControlGate {
     private(set) var modeAckPending = false
     private var calibrateSyncsMode = false
     private var calibrationKey: String?
+    private var lastAppliedControlCommandAt: Date?
     private var deduper = VisionCommandDeduper()
 
     var inflight: Int { inflightEpochs.count }
@@ -3784,6 +3786,10 @@ final class VisionControlGate {
         inflightEpochs.removeAll()
         calibrateSyncsMode = false
         _ = engine.apply(command, at: now)
+        if (command.action == .setMode || command.action == .calibrate || command.action == .pause || command.action == .resume),
+           let issued = VisionTime.date(from: command.issuedAt) {
+            lastAppliedControlCommandAt = issued
+        }
         if command.action == .setMode, let mode = command.mode {
             serverMode = mode
             modeAckPending = false
@@ -3803,19 +3809,18 @@ final class VisionControlGate {
         case .updateSettings, .recordSign, .startPreview, .stopPreview, .testVoice, .startBreak:
             return false
         }
-        guard let applied = lastAppliedSnapshotAt, let issued = VisionTime.date(from: command.issuedAt) else {
-            return false
-        }
-        return issued <= applied
+        guard let issued = VisionTime.date(from: command.issuedAt) else { return false }
+        return lastAppliedSnapshotAt.map { issued <= $0 } == true
+            || lastAppliedControlCommandAt.map { issued <= $0 } == true
     }
 
     @discardableResult
     func apply(snapshot: VisionSnapshot, requestedAt requested: UInt64, to engine: inout VisionEngine, at now: Date) -> Bool {
         guard admitsSnapshot(requestedAt: requested) else { return false }
         if let raw = snapshot.lastUpdatedAt, let stamp = VisionTime.date(from: raw) {
-            if lastAppliedSnapshotAt.map({ stamp > $0 }) ?? true {
-                lastAppliedSnapshotAt = stamp
-            }
+            guard lastAppliedSnapshotAt.map({ stamp >= $0 }) ?? true,
+                  lastAppliedControlCommandAt.map({ stamp >= $0 }) ?? true else { return false }
+            lastAppliedSnapshotAt = stamp
         }
         var changed = false
         if snapshot.settings != engine.settings {
