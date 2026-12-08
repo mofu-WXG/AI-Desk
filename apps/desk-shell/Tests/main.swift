@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 
 var checks = 0
@@ -802,7 +801,9 @@ expect(reminderDeduplicator.lastPlayedKey == "reminder-2:1", "duplicates do not 
 reminderDeduplicator.reset()
 expect(reminderDeduplicator.lastPlayedKey == nil, "clears the last played key on reset")
 expect(reminderDeduplicator.shouldPlay(id: "alarm-1", ringCount: 1), "allows the first round again after reset")
-expect(VoiceEndpointTimings.postReminderEchoGuardMilliseconds == 250, "uses a 250ms echo guard after a reminder")
+expect(VoiceEndpointTimings.postReminderEchoGuardMilliseconds == 200, "uses a 200ms echo guard after a reminder")
+expect(VoiceEndpointTimings.postSpeechEchoGuardMilliseconds == 180, "uses a 180ms echo guard with warm audio engine")
+expect(VoiceEndpointTimings.normalRestartDelayMilliseconds == 20, "restarts clean idle recognition without a 250ms deaf gap")
 
 let reminderPoll = try VoiceAPIRequestBuilder.buildReminderListRequest(origin: envConfig.origin)
 expect(reminderPoll.url?.absoluteString == "http://localhost:4171/api/v1/voice/reminders", "polls reminders at the configured loopback origin")
@@ -824,11 +825,11 @@ do {
 }
 expect(rejectedBadReminderToken, "rejects an invalid reminder bridge token")
 
-expect(VoiceEndpointTimings.silenceSubmitSeconds == 1.05 && VoiceEndpointTimings.shortFragmentSubmitSeconds == 1.65
+expect(VoiceEndpointTimings.silenceSubmitSeconds == 1.55 && VoiceEndpointTimings.shortFragmentSubmitSeconds == 2.0
        && VoiceEndpointTimings.maxListeningSeconds == 25, "uses separate endpoint deadlines for complete phrases and fragments")
-expect(VoiceEndpointTimings.submissionDelay(for: "客厅现在多少度") == 0.65, "ends a complete short question sooner")
-expect(VoiceEndpointTimings.submissionDelay(for: "把客厅的空调") == 1.05, "gives incomplete requests time to continue")
-expect(VoiceEndpointTimings.submissionDelay(for: "空调") == 1.65, "preserves the short fragment window")
+expect(VoiceEndpointTimings.submissionDelay(for: "客厅现在多少度") == 0.95, "ends a complete short question sooner")
+expect(VoiceEndpointTimings.submissionDelay(for: "把客厅的空调") == 1.55, "gives incomplete requests time to continue")
+expect(VoiceEndpointTimings.submissionDelay(for: "空调") == 2.0, "preserves the short fragment window")
 let splitReply = VoiceReplyParts.split("客厅空调已开启。现在可以查看设备的实时温度和设定温度。")
 expect(splitReply.first == "客厅空调已开启。" && splitReply.remainder == "现在可以查看设备的实时温度和设定温度。",
        "splits a reply at the first complete sentence without losing any text")
@@ -910,102 +911,6 @@ expect(oneShotWake.command == nil && oneShotWake.takeAcknowledgement(),
        "a first revision back to wake-only retracts the request and still permits one acknowledgement")
 
 let wakeStartedAt = ContinuousClock.now
-var skippedWake = VoiceWakeExchange(startedAt: wakeStartedAt)
-skippedWake.skipAcknowledgement()
-reviseWake("帮我查一下天气", exchange: &skippedWake)
-reviseWake("", exchange: &skippedWake)
-expect(!skippedWake.shouldAcknowledge && !skippedWake.takeAcknowledgement(now: wakeStartedAt)
-       && !skippedWake.acknowledged && !skippedWake.canFallbackToLocal(now: wakeStartedAt),
-       "a skipped prompt stays suppressed through empty transcript revisions and never counts as playback")
-reviseWake("我在，请说，查一下天气", exchange: &skippedWake)
-expect(skippedWake.command == "我在，请说，查一下天气", "does not strip a prompt the assistant never spoke")
-expect(VoiceWakeAudioHandoff.recognizedEnd(segments: [(0.25, 0.5), (0.1, 0.2), (0.75, 0)]) == 0.75,
-       "keeps the last valid timed speech when the final segment is untimed punctuation")
-expect(VoiceWakeAudioHandoff.recognizedEnd(segments: [(0, 0), (-1, 0.5), (.infinity, 1), (0, .nan)]) == nil,
-       "requires valid nonzero speech timing before replaying any audio")
-let bufferedWakeFrames: Range<Int64> = 96_000..<156_000
-expect(VoiceWakeAudioHandoff.replayFrame(after: 2.25, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == 108_000,
-       "replays only the mic audio after the final wake segment, including the start of the next phrase")
-expect(VoiceWakeAudioHandoff.replayFrame(after: 0.125, sampleRate: 48_000, requestStart: 108_000, available: bufferedWakeFrames) == 114_000,
-       "uses the replacement task's audio start for a subsequent handoff")
-expect(VoiceWakeAudioHandoff.replayFrame(after: 1.5, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == nil,
-       "skips replay if the start of the next phrase could already have fallen out of the buffer")
-expect(VoiceWakeAudioHandoff.replayFrame(after: 1.999, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == 96_000,
-       "keeps buffered audio if the wake boundary fell just before the oldest frame")
-expect(VoiceWakeAudioHandoff.replayFrame(after: 3.250_1, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == nil,
-       "does not replay earlier audio when the wake boundary is ahead of all captured frames")
-for invalidBoundary in [0.0, -0.1, .infinity, .nan, 4.0] {
-    expect(VoiceWakeAudioHandoff.replayFrame(after: invalidBoundary, sampleRate: 48_000, requestStart: 0, available: bufferedWakeFrames) == nil,
-           "does not replay previous speech when the recognizer supplied an invalid boundary")
-}
-
-let wakeAudioFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
-func wakeAudioBuffer(_ samples: [Float], format: AVAudioFormat = wakeAudioFormat) -> AVAudioPCMBuffer {
-    let length = AVAudioFrameCount(samples.count)
-    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: length)!
-    buffer.frameLength = length
-    for (index, sample) in samples.enumerated() {
-        buffer.floatChannelData![0][index] = sample
-    }
-    return buffer
-}
-
-let wakeAudioBridge = VoiceAudioTapBridge()
-wakeAudioBridge.setConsumer(nil, retainingWakeAudio: true)
-let wakeBuffer = wakeAudioBuffer([0.1, 0.2, 0.3, 0.4])
-wakeAudioBridge.append(wakeBuffer)
-wakeBuffer.floatChannelData![0][2] = 0.9
-wakeAudioBridge.append(wakeAudioBuffer([0.5, 0.6]))
-var forwardedAudio: [Float] = []
-expect(wakeAudioBridge.replay(from: 2, to: { buffer in
-    if forwardedAudio.isEmpty {
-        // The tap must be able to supply more input while Apple Speech is receiving a replay batch.
-        wakeAudioBridge.append(wakeAudioBuffer([0.7, 0.8]))
-    }
-    let samples = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
-    forwardedAudio.append(contentsOf: samples)
-}), "replays a trimmed buffer and catches up to new tap input before going live")
-wakeAudioBridge.append(wakeAudioBuffer([0.9]))
-expect(forwardedAudio == [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
-       "delivers the original PCM once, in order, across replay and direct delivery")
-expect(wakeAudioBridge.replayFrame(after: 2.0 / 48_000) == 4,
-       "a subsequent handoff uses the first replayed frame as the new request's time base")
-expect(wakeAudioBridge.heardAudio(within: .seconds(5)), "retains recent input activity during replay")
-wakeAudioBridge.setConsumer(nil)
-expect(wakeAudioBridge.replayFrame(after: 2.0 / 48_000) == nil && wakeAudioBridge.heardAudio(within: .seconds(5)),
-       "an untimed recognition restart drops replay PCM but preserves recent voice activity")
-wakeAudioBridge.resetCapture()
-expect(wakeAudioBridge.replayFrame(after: 2.0 / 48_000) == nil && !wakeAudioBridge.heardAudio(within: .seconds(5)),
-       "ending capture clears wake audio and activity")
-
-let delayedWakeBridge = VoiceAudioTapBridge()
-delayedWakeBridge.setConsumer(nil, retainingWakeAudio: true)
-let halfSecond = wakeAudioBuffer(Array(repeating: 0, count: 24_000))
-for _ in 0..<4 { delayedWakeBridge.append(halfSecond) }
-delayedWakeBridge.append(wakeAudioBuffer(Array(repeating: 0, count: 2_400)))
-expect(delayedWakeBridge.replayFrame(after: 0.7) == 33_600,
-       "retains the start of the command when the wake final arrives 1.35 seconds after the wake word")
-for _ in 0..<4 { delayedWakeBridge.append(halfSecond) }
-expect(delayedWakeBridge.replayFrame(after: 0.7) == nil, "expires buffered wake audio outside the three-second window")
-
-let changedFormatBridge = VoiceAudioTapBridge()
-changedFormatBridge.setConsumer(nil, retainingWakeAudio: true)
-changedFormatBridge.append(wakeAudioBuffer([0.1, 0.2, 0.3]))
-let otherMicFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
-expect(!changedFormatBridge.replay(from: 1, to: { _ in
-    changedFormatBridge.append(wakeAudioBuffer([0.4, 0.5], format: otherMicFormat))
-}), "aborts an in-flight replay if the input format changes before live delivery")
-expect(changedFormatBridge.replayFrame(after: 1.0 / 48_000) == nil, "a format change invalidates the previous request's PCM timeline")
-
-let privateWakeBridge = VoiceAudioTapBridge()
-var deliveredPrivateFrames = 0
-privateWakeBridge.setConsumer({ deliveredPrivateFrames += Int($0.frameLength) }, retainingWakeAudio: true)
-privateWakeBridge.append(wakeAudioBuffer([0.1, 0.2]))
-privateWakeBridge.discardWakeAudio()
-privateWakeBridge.append(wakeAudioBuffer([0.3, 0.4]))
-expect(deliveredPrivateFrames == 4 && privateWakeBridge.replayFrame(after: 1.0 / 48_000) == nil,
-       "discarding wake history disables replay without interrupting current local recognition")
-
 var interruptedWake = VoiceWakeExchange(startedAt: wakeStartedAt)
 let nearWakeDeadline = wakeStartedAt.advanced(by: .milliseconds(7_999))
 let wakeDeadline = wakeStartedAt.advanced(by: .seconds(8))
@@ -1059,9 +964,56 @@ for (transcript, expected) in [
 }
 expect(VoiceWakeFeedback.ready.rawValue == "我在，请说", "matches the fixed cached audio phrase")
 expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说，客厅几度") == "客厅几度", "keeps speech immediately after the ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说，校准坐姿") == "校准坐姿", "keeps speech immediately after ready prompt for posture calibration")
 expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说").isEmpty, "never submits its own ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在请").isEmpty, "suppresses partial ready prompt prefix")
+expect(VoiceWakeFeedback.ready.commandText(from: "在，请").isEmpty, "suppresses truncated inner echo 在，请")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说，在请").isEmpty, "suppresses repeated truncated echo 在请 after ready prompt")
+expect(VoiceWakeFeedback.ready.commandText(from: "在，请说").isEmpty, "suppresses trailing echo missing leading char")
+expect(VoiceWakeFeedback.ready.commandText(from: "请说").isEmpty, "suppresses trailing ready prompt echo")
+expect(VoiceWakeFeedback.ready.commandText(from: "请") == "请", "does not erase opening character 请")
+expect(VoiceWakeFeedback.ready.commandText(from: "请问客厅几度") == "请问客厅几度", "keeps user question starting with 请问")
+expect(VoiceWakeFeedback.ready.commandText(from: "在吗") == "在吗", "keeps user utterance starting with 在")
+expect(VoiceWakeFeedback.ready.commandText(from: "说明一下") == "说明一下", "keeps user utterance starting with 说")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在，请说明原因") == "我在，请说明原因",
+       "keeps compound word 说明 intact without slicing into 明原因")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在请说明天早上八点提醒我起床") == "明天早上八点提醒我起床",
+       "strips unpunctuated ready prompt before standalone 明天 command")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在请说明早7点闹钟叫我") == "明早7点闹钟叫我",
+       "strips unpunctuated ready prompt before standalone 明早 command")
+expect(VoiceWakeFeedback.ready.commandText(from: "我在请说客厅几度") == "客厅几度",
+       "strips prompt prefix without separator when followed by an unrelated command")
 expect(VoiceWakeFeedback.ready.commandText(from: "我在家里，客厅几度") == "我在家里，客厅几度",
        "keeps a real command that begins like the ready prompt")
+
+// Pre-roll audio ring queue tests
+let preRollBase = ContinuousClock.now
+var preRoll = VoicePreRollQueue<String>(maxDuration: 0.6)
+preRoll.append("f1", duration: 0.25, capturedAt: preRollBase)
+preRoll.append("f2", duration: 0.25, capturedAt: preRollBase.advanced(by: .milliseconds(250)))
+preRoll.append("f3", duration: 0.25, capturedAt: preRollBase.advanced(by: .milliseconds(500)))
+expect(
+    preRoll.drain(maxAge: .milliseconds(650), now: preRollBase.advanced(by: .milliseconds(600))) == ["f2", "f3"],
+    "evicts oldest pre-roll frames beyond maxDuration in FIFO order"
+)
+expect(preRoll.drain().isEmpty, "draining pre-roll clears buffered frames so they never replay twice")
+preRoll.append("stale", duration: 0.2, capturedAt: preRollBase)
+preRoll.append("fresh", duration: 0.2, capturedAt: preRollBase.advanced(by: .milliseconds(900)))
+expect(
+    preRoll.drain(maxAge: .milliseconds(350), now: preRollBase.advanced(by: .milliseconds(1000))) == ["fresh"],
+    "drops stale pre-roll frames older than maxAge"
+)
+preRoll.append("echo-before", duration: 0.2, capturedAt: preRollBase)
+preRoll.setEnabled(false)
+preRoll.append("echo-during-tts", duration: 0.2, capturedAt: preRollBase)
+expect(preRoll.drain().isEmpty, "disabling pre-roll during TTS clears and drops speaker echo frames")
+preRoll.setEnabled(true)
+preRoll.append("speech-onset", duration: 0.2, capturedAt: preRollBase)
+expect(preRoll.drain() == ["speech-onset"], "re-enabling pre-roll captures fresh user speech onset")
+expect(
+    ["感知", "校准坐姿", "除湿", "闹钟"].allSatisfy { VoiceSpeechHints.domainContextualStrings.contains($0) },
+    "includes core Chinese domain vocabulary in ASR contextual hints"
+)
 let sampleReply = "小桌停止说话。" + String(repeating: "这是一句普通播报。", count: 18) + "小桌暂停回复说话。"
 let headEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 1, duration: 30)
 let tailEcho = VoicePlaybackCommand.echoWindow(sampleReply, elapsed: 29, duration: 30)
