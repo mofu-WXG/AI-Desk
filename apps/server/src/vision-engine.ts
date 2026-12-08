@@ -273,10 +273,13 @@ function parseProgress(value: unknown): VisionCalibrationProgress | null | undef
   if (!row) return;
   const mode = enumValue(row.mode, activeModes);
   const startedAt = visionTime(row.startedAt);
+  const calibrationId = optionalId(row.calibrationId);
+  if (calibrationId === null) return;
   if (typeof row.active !== "boolean" || !mode || !intIn(row.remainingSec, 0, calibrationSeconds)
     || row.totalSec !== calibrationSeconds || !startedAt) return;
   return {
     active: row.active, mode, remainingSec: row.remainingSec, totalSec: calibrationSeconds, startedAt,
+    ...(calibrationId ? { calibrationId } : {}),
   };
 }
 
@@ -756,7 +759,11 @@ export class VisionEngine {
     this.#runtime = "calibrating";
     this.#activeCalibrationId = calibrationId ?? randomUUID();
     this.#calibrationStartedAtMs = startedAtMs;
-    this.#calibration = { active: true, mode: target, remainingSec: calibrationSeconds, totalSec: calibrationSeconds, startedAt };
+    this.#calibration = {
+      active: true, mode: target, remainingSec: calibrationSeconds, totalSec: calibrationSeconds,
+      startedAt, calibrationId: this.#activeCalibrationId,
+    };
+    this.#reason = undefined;
     this.#signRecording = null;
     this.#activeRecordingId = undefined;
     this.#pauseUntil = null;
@@ -765,12 +772,14 @@ export class VisionEngine {
       action: "calibrate",
       mode: this.#mode,
       targetMode: target,
+      calibrationId: this.#activeCalibrationId,
       calibrations: this.snapshot().calibrations,
       settings: copySettings(this.#settings),
     });
     this.#touch();
     this.#publish();
-    return this.#ok(command, "请按标准姿势坐好，保持 3 秒");
+    return this.#ok(command, target === "homework" && this.#settings.reminderLevels
+      ? "按平时写字的姿势坐好，保持三秒" : "按平时看屏幕的姿势坐好，保持三秒");
   }
 
   pause(body: unknown): VisionActionResponse {
@@ -1519,6 +1528,13 @@ export class VisionEngine {
       || parsed.runtimeState === "error" || occluded;
     const clearPause = this.#reportClearsPause(parsed);
     const keepPause = this.#serverPauseActive() && !clearPause;
+    const calibrationFailed = this.#calibration?.active && parsed.runtimeState === "active"
+      && parsed.calibrationId === this.#activeCalibrationId && parsed.reason === "calibration_no_pose";
+    if (calibrationFailed) {
+      this.#calibration = null;
+      this.#activeCalibrationId = undefined;
+      this.#calibrationStartedAtMs = 0;
+    }
     if (commit.calibration) {
       this.#runtime = "active";
     } else if (this.#calibration?.active && !hardStop) {
@@ -1642,11 +1658,11 @@ export class VisionEngine {
         this.#activeRecordingId = undefined;
       }
     }
-    if (parsed.reason !== undefined) this.#reason = parsed.reason;
+    if (parsed.reason !== undefined && (parsed.reason !== "calibration_no_pose" || calibrationFailed)) this.#reason = parsed.reason;
     else if (
       this.#reason === "report_stale"
       || (commit.completedCustomSign && (this.#reason === "sign_recording_timeout" || this.#reason === "vision_sign_limit"))
-      || (commit.calibration && this.#reason === "calibration_timeout")
+      || (commit.calibration && (this.#reason === "calibration_timeout" || this.#reason === "calibration_no_pose"))
     ) {
       this.#reason = undefined;
     }

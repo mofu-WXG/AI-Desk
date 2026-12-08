@@ -739,6 +739,7 @@ export interface VisionDailySummary {
 }
 
 export interface VisionCalibrationProgress {
+  calibrationId?: string;
   active: boolean;
   mode: VisionActiveMode;
   remainingSec: number;
@@ -823,6 +824,7 @@ export interface VisionCommandEvent {
     | "test_voice";
   mode?: VisionMode;
   targetMode?: VisionActiveMode;
+  calibrationId?: string;
   pauseMinutes?: number;
   previewSeconds?: number;
   settings?: VisionSettings;

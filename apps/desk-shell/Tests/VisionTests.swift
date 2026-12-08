@@ -824,6 +824,35 @@ func runVisionLogicTests() {
     expect(!consoleGate.apply(snapshot: consoleSnapshot, requestedAt: consoleGate.epoch, to: &console, at: started.addingTimeInterval(0.4)), "the same calibration is not restarted")
     let consoleDone = console.ingest(visionFrame(at: started.addingTimeInterval(3), person: false, posture: nil))
     expect(consoleDone.voicePrompt == "坐姿校准完成。", "a synced calibration still completes from its original samples")
+    let newBaseline = console.calibrations.homework!
+    var delayedProgress = consoleSnapshot
+    var olderBaseline = newBaseline
+    olderBaseline.calibratedAt = startedRaw
+    olderBaseline.shoulderAngleDeg = 15
+    delayedProgress.calibrations.homework = olderBaseline
+    expect(!consoleGate.apply(snapshot: delayedProgress, requestedAt: consoleGate.epoch, to: &console,
+                              at: started.addingTimeInterval(3.1)), "delayed polling does not reopen a completed calibration")
+    expect(console.calibrations.homework == newBaseline && console.peekReport().completedCalibration == newBaseline,
+           "the new baseline remains active and available to upload when an older snapshot arrives")
+
+    var noPose = VisionEngine(settings: .current)
+    noPose.notePermission(.granted)
+    let failedGate = VisionControlGate()
+    var bound = consoleSnapshot
+    bound.settings = .current
+    bound.calibration?.calibrationId = "cal-no-pose"
+    expect(failedGate.apply(snapshot: bound, requestedAt: failedGate.epoch, to: &noPose, at: started.addingTimeInterval(1)),
+           "snapshot-only calibration starts when the camera process receives the request")
+    _ = noPose.ingest(visionFrame(at: started.addingTimeInterval(3.9)))
+    expect(noPose.tick(at: started.addingTimeInterval(3.9)).voicePrompt == nil,
+           "delivery time does not consume the observation window")
+    _ = noPose.tick(at: started.addingTimeInterval(4))
+    let failure = noPose.peekReport()
+    expect(failure.calibrationId == "cal-no-pose" && failure.reason == "calibration_no_pose"
+           && failure.completedCalibration == nil && failure.calibration == nil,
+           "insufficient seating samples report failure with the same request ID")
+    expect(!failedGate.apply(snapshot: bound, requestedAt: failedGate.epoch, to: &noPose, at: started.addingTimeInterval(4.1)),
+           "a delayed snapshot cannot restart the failed calibration")
 
     var paused = activeEngine(.computer, at: started)
     let pauseGate = VisionControlGate()

@@ -882,16 +882,19 @@ final class VisionController {
 
     @discardableResult
     func beginCalibration(target: VisionActiveMode?, source: String = "shell") -> String {
+        guard target != nil || engine.activeMode != nil else { return "请先打开电脑模式或写作业模式。" }
         refreshPermission()
         let now = Date()
+        let calibrationId = UUID().uuidString
         let epoch = gate.begin(.calibrate(target), at: now)
-        let speech = engine.beginCalibration(target: target, at: now)
+        let speech = engine.beginCalibration(target: target, calibrationId: calibrationId, at: now)
+        gate.noteLocalCalibration(engine.calibration)
         gate.expectModeAck(for: engine.mode)
         enqueueMutation { [weak self] in
             guard let self else { return }
             let ok = await self.send { token in
                 try VisionAPIRequestBuilder.calibrateRequest(
-                    origin: self.origin, token: token, mode: target, source: source
+                    origin: self.origin, token: token, mode: target, source: source, calibrationId: calibrationId
                 )
             }
             self.gate.complete(

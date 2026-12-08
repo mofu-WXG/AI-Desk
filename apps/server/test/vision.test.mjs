@@ -141,6 +141,39 @@ test("vision settings, calibrations and daily stats persist across restart and p
   }
 });
 
+test("only the current calibration can finish, and insufficient samples end it immediately", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-06T04:00:00.000Z");
+  const { app, stateHeaders } = await startApp(fixture, { now: () => now });
+  const start = async () => {
+    const reply = await post(app, "/api/v1/vision/calibrate", { mode: "computer" });
+    equal(reply.statusCode, 200, reply.body);
+    const { command, snapshot } = reply.json();
+    equal(command.calibrationId, snapshot.calibration.calibrationId);
+    return command.calibrationId;
+  };
+  const report = async (extra) => {
+    const reply = await post(app, "/api/v1/vision/state", stateReport(extra), stateHeaders);
+    equal(reply.statusCode, 200, reply.body);
+    return reply.json().snapshot;
+  };
+
+  const previous = await start();
+  now += 3_000;
+  const saved = baseline("computer", new Date(now).toISOString());
+  equal((await report({ calibrationId: previous, completedCalibration: saved })).calibrations.computer.calibratedAt, saved.calibratedAt);
+  const current = await start();
+  now += 3_000;
+  const stale = await report({ calibrationId: previous, reason: "calibration_no_pose" });
+  equal(stale.calibration.calibrationId, current);
+  equal(stale.reason, undefined);
+  const failure = await report({ calibrationId: current, reason: "calibration_no_pose" });
+  equal(failure.runtimeState, "active");
+  equal(failure.calibration, null);
+  equal(failure.reason, "calibration_no_pose");
+  equal(failure.calibrations.computer.calibratedAt, saved.calibratedAt);
+});
+
 test("mode, pause, resume and calibration broadcast vision snapshots and commands", async (t) => {
   const fixture = setup(t);
   let now = Date.parse("2026-12-06T04:00:00.000Z");

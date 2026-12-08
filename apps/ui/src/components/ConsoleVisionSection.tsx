@@ -867,7 +867,7 @@ export function ConsoleVisionSection({
                 <h3 className="text-sm font-semibold text-[#25322c]">{visionModeLabel(mode)}校准</h3>
                 {live && remaining !== null && (
                   <span className="rounded-full border border-[#c6d1c3] bg-[#eaf1e6] px-2 py-0.5 font-mono-tabular text-xs text-[#28482f]">
-                    剩余 {remaining} 秒
+                    {remaining > 0 ? `剩余 ${remaining} 秒` : "正在确认校准结果"}
                   </span>
                 )}
               </div>
@@ -879,15 +879,22 @@ export function ConsoleVisionSection({
               <p className="text-[11px] text-[#5b6864]">
                 前倾方向：{savedDirection ? visionForwardDirectionLabel(savedDirection) : "未设置（请在下方按旋转后画面选择左或右）"}
               </p>
-              {live && (
+              {live && remaining !== 0 && (
                 <p className="text-sm font-medium text-[#28482f]">
                   {mode === "homework" ? "按平时写字的姿势坐好" : "按平时看屏幕的姿势坐好"} · 3 秒校准中
+                </p>
+              )}
+              {!calibration && vision?.mode === mode && (vision.reason === "calibration_no_pose" || vision.reason === "calibration_timeout") && (
+                <p role="status" className="text-xs text-[#854627]">
+                  {vision.reason === "calibration_no_pose"
+                    ? "校准未完成。请让镜头看清头部和双肩，再试一次。"
+                    : "校准超时。请确认摄像头有画面，再试一次。"}
                 </p>
               )}
               <button
                 type="button"
                 className={BUTTON}
-                disabled={disabled}
+                disabled={disabled || Boolean(calibration)}
                 onClick={() => void run(`calibrate-${mode}`, () => startVisionCalibration({ mode, source: "console" }, token))}
               >
                 {busy === `calibrate-${mode}` ? "处理中..." : "开始 3 秒校准"}
