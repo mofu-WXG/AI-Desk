@@ -265,12 +265,14 @@ export function DeskVisionOverlay({
         aria-label="坐姿校准"
         className="mx-auto flex w-fit max-w-full min-w-0 shrink-0 items-center gap-[1.2cqw] overflow-hidden rounded-[0.75cqw] border border-[#9ec7b0] bg-[#1c2c24] px-[1.5cqw] py-[0.7cqw]"
       >
-        <span className="font-mono-tabular shrink-0 text-[3.1cqw] font-semibold leading-none text-[#d6f5c8]">
-          {resolved.remaining}
-        </span>
+        {resolved.remaining > 0 && (
+          <span className="font-mono-tabular shrink-0 text-[3.1cqw] font-semibold leading-none text-[#d6f5c8]">
+            {resolved.remaining}
+          </span>
+        )}
         <div className="min-w-0">
           <p className="truncate text-[2cqw] font-semibold leading-tight text-[#e7f6df]">
-            请端正坐好 · {total} 秒校准中
+            {resolved.remaining > 0 ? `保持平时的坐姿 · ${total} 秒校准中` : "正在确认校准结果"}
           </p>
           <p className="truncate text-[1.55cqw] leading-tight text-[#b7d2bc]">
             {visionModeLabel(resolved.calibration.mode)}

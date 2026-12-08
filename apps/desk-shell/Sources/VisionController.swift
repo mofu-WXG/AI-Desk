@@ -882,31 +882,35 @@ final class VisionController {
 
     @discardableResult
     func beginCalibration(target: VisionActiveMode?, source: String = "shell") -> String {
-        guard target != nil || engine.activeMode != nil else { return "请先打开电脑模式或写作业模式。" }
+        guard let target = target ?? engine.activeMode else { return "请先打开电脑模式或写作业模式。" }
         refreshPermission()
         let now = Date()
         let calibrationId = UUID().uuidString
         let epoch = gate.begin(.calibrate(target), at: now)
-        let speech = engine.beginCalibration(target: target, calibrationId: calibrationId, at: now)
-        gate.noteLocalCalibration(engine.calibration)
-        gate.expectModeAck(for: engine.mode)
         enqueueMutation { [weak self] in
             guard let self else { return }
-            let ok = await self.send { token in
+            guard self.gate.epoch == epoch else {
+                self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: false)
+                return
+            }
+            var reply: VisionActionResponse?
+            let delivery = await self.deliver(onAction: { reply = $0 }) { token in
                 try VisionAPIRequestBuilder.calibrateRequest(
                     origin: self.origin, token: token, mode: target, source: source, calibrationId: calibrationId
                 )
             }
-            self.gate.complete(
-                epoch: epoch,
-                kind: .calibrate(target),
-                succeeded: ok,
-                resolvedMode: self.engine.mode
-            )
-            if ok { await self.sendReport() }
+            let ok = delivery == .accepted && reply?.ok == true
+            self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: ok)
+            guard self.gate.epoch == epoch else { return } // A stream command or newer local request already won.
+            if ok, let snapshot = reply?.snapshot {
+                if self.gate.apply(snapshot: snapshot, requestedAt: epoch, to: &self.engine, at: Date()) {
+                    self.publish(forceReport: true)
+                }
+            } else {
+                self.onVoicePrompt?("暂时无法开始校准，请再试一次。")
+            }
         }
-        publish(forceReport: false)
-        return speech
+        return VisionSpeech.confirmation(for: .calibrate(target), engine: engine)
     }
 
     @discardableResult
@@ -1310,12 +1314,15 @@ final class VisionController {
     }
 
     private func finishStatePost(_ payload: VisionStateReportRequest, rejectStaleReason: Bool) async {
-        switch await deliver(rejectStaleReason: rejectStaleReason, { token in
+        var saved: VisionCalibrationStore?
+        switch await deliver(rejectStaleReason: rejectStaleReason, onAction: { saved = $0.snapshot?.calibrations }, { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
         }) {
         case .accepted:
+            if let prompt = engine.confirmCalibrationPersistence(payload, saved: saved) { onVoicePrompt?(prompt) }
             engine.acknowledge(payload)
         case .permanentRejection:
+            if let prompt = engine.confirmCalibrationPersistence(payload, saved: nil) { onVoicePrompt?(prompt) }
             engine.dropRejectedOneShot(payload)
         case .retryable:
             break
@@ -1337,6 +1344,7 @@ final class VisionController {
 
     private func deliver(
         rejectStaleReason: Bool = false,
+        onAction: (VisionActionResponse) -> Void = { _ in },
         _ make: (String) throws -> URLRequest
     ) async -> VisionStateDelivery {
         guard !isShutDown else { return .retryable }
@@ -1350,6 +1358,7 @@ final class VisionController {
                 return VisionStateDelivery.classify(statusCode: http.statusCode, reason: nil)
             }
             if let action = try? JSONDecoder().decode(VisionActionResponse.self, from: data) {
+                onAction(action)
                 if let command = action.command {
                     gate.noteEchoedCommand(id: command.id)
                 }

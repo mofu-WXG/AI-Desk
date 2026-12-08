@@ -1713,7 +1713,9 @@ function isVisionCalibrationProgress(value: unknown): value is VisionCalibration
     isEnumMember(VISION_ACTIVE_MODES, value.mode) &&
     isFiniteNonNegative(value.remainingSec) &&
     isFiniteNonNegative(value.totalSec) &&
-    isParseableTimestamp(value.startedAt)
+    isParseableTimestamp(value.startedAt) &&
+    (value.calibrationId === undefined ||
+      (typeof value.calibrationId === "string" && VISION_SESSION_ID_RE.test(value.calibrationId)))
   );
 }
 
@@ -1795,13 +1797,13 @@ function isVisionGestureEvent(value: unknown): value is VisionGestureEvent {
   );
 }
 
-const VISION_RECORDING_ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const VISION_SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
 
 function isVisionSignRecordingProgress(value: unknown): value is VisionSignRecordingProgress {
   if (!isPlainObject(value)) return false;
   if (
     value.recordingId !== undefined &&
-    (typeof value.recordingId !== "string" || !VISION_RECORDING_ID_RE.test(value.recordingId))
+    (typeof value.recordingId !== "string" || !VISION_SESSION_ID_RE.test(value.recordingId))
   ) {
     return false;
   }
@@ -1894,6 +1896,8 @@ export function isVisionCommandEvent(value: unknown): value is VisionCommandEven
   if (!isParseableTimestamp(value.issuedAt)) return false;
   if (value.mode !== undefined && !isEnumMember(VISION_MODES, value.mode)) return false;
   if (value.targetMode !== undefined && !isEnumMember(VISION_ACTIVE_MODES, value.targetMode)) return false;
+  if (value.calibrationId !== undefined
+    && (typeof value.calibrationId !== "string" || !VISION_SESSION_ID_RE.test(value.calibrationId))) return false;
   if (value.pauseMinutes !== undefined && !isIntegerInRange(value.pauseMinutes, 1, 60)) return false;
   if (value.previewSeconds !== undefined && !isIntegerInRange(value.previewSeconds, 15, 300)) return false;
   if (value.settings !== undefined && !isVisionSettings(value.settings)) return false;

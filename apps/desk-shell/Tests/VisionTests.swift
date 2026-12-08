@@ -490,12 +490,18 @@ func runVisionLogicTests() {
         at: calibrationStart.addingTimeInterval(3),
         posture: postureSample(shoulder: 9, ratio: 0.4)
     ))
-    expect(finished.voicePrompt == "坐姿校准完成。", "calibration completion is announced")
+    expect(finished.voicePrompt == nil, "collecting samples does not announce a successful save")
     expect(calibrated.runtimeState == .active, "calibration returns to active")
-    expect(calibrated.calibrations.homework != nil, "homework baseline is stored")
+    expect(calibrated.calibrations.homework == nil, "an unconfirmed baseline is not used")
     expect(calibrated.calibrations.computer == nil, "homework calibration does not replace computer")
-    let report = calibrated.consumeReport()
+    let report = calibrated.peekReport()
     expect(report.completedCalibration?.mode == .homework, "state report includes the new baseline once")
+    expect(calibrated.confirmCalibrationPersistence(report, saved: nil) != "坐姿校准完成。",
+           "an HTTP response without the new baseline cannot confirm the calibration")
+    let saved = VisionCalibrationStore(computer: nil, homework: report.completedCalibration)
+    expect(calibrated.confirmCalibrationPersistence(report, saved: saved) == "坐姿校准完成。",
+           "the stored baseline confirms the calibration")
+    calibrated.acknowledge(report)
     expect(calibrated.consumeReport().completedCalibration == nil, "the baseline is not reported twice")
 
     _ = calibrated.setMode(.off, at: calibrationStart.addingTimeInterval(4))
@@ -823,8 +829,10 @@ func runVisionLogicTests() {
     _ = console.ingest(visionFrame(at: started.addingTimeInterval(0.2)))
     expect(!consoleGate.apply(snapshot: consoleSnapshot, requestedAt: consoleGate.epoch, to: &console, at: started.addingTimeInterval(0.4)), "the same calibration is not restarted")
     let consoleDone = console.ingest(visionFrame(at: started.addingTimeInterval(3), person: false, posture: nil))
-    expect(consoleDone.voicePrompt == "坐姿校准完成。", "a synced calibration still completes from its original samples")
-    let newBaseline = console.calibrations.homework!
+    expect(consoleDone.changed && consoleDone.voicePrompt == nil, "a synced calibration waits for save confirmation")
+    let consoleReport = console.peekReport()
+    let newBaseline = consoleReport.completedCalibration!
+    _ = console.confirmCalibrationPersistence(consoleReport, saved: VisionCalibrationStore(computer: nil, homework: newBaseline))
     var delayedProgress = consoleSnapshot
     var olderBaseline = newBaseline
     olderBaseline.calibratedAt = startedRaw
@@ -846,13 +854,41 @@ func runVisionLogicTests() {
     _ = noPose.ingest(visionFrame(at: started.addingTimeInterval(3.9)))
     expect(noPose.tick(at: started.addingTimeInterval(3.9)).voicePrompt == nil,
            "delivery time does not consume the observation window")
-    _ = noPose.tick(at: started.addingTimeInterval(4))
+    expect(noPose.tick(at: started.addingTimeInterval(4)).voicePrompt == nil,
+           "camera warm-up does not consume the sampling window")
+    _ = noPose.tick(at: started.addingTimeInterval(7))
     let failure = noPose.peekReport()
     expect(failure.calibrationId == "cal-no-pose" && failure.reason == "calibration_no_pose"
            && failure.completedCalibration == nil && failure.calibration == nil,
            "insufficient seating samples report failure with the same request ID")
-    expect(!failedGate.apply(snapshot: bound, requestedAt: failedGate.epoch, to: &noPose, at: started.addingTimeInterval(4.1)),
+    noPose.acknowledge(failure)
+    let heartbeat = noPose.peekReport()
+    expect(heartbeat.calibrationId == nil && heartbeat.reason == nil, "a delivered failure does not leak into later reports")
+    expect(!failedGate.apply(snapshot: bound, requestedAt: failedGate.epoch, to: &noPose, at: started.addingTimeInterval(7.1)),
            "a delayed snapshot cannot restart the failed calibration")
+
+    for useCommand in [false, true] {
+        var offEngine = VisionEngine()
+        let offGate = VisionControlGate()
+        let offEpoch = offGate.begin(.setMode(.off), at: started.addingTimeInterval(-1))
+        let newer = visionCommand(id: "fresh-cal", action: .calibrate, targetMode: .homework, issuedAt: startedRaw)
+        expect(!offGate.apply(snapshot: consoleSnapshot, requestedAt: offEpoch, to: &offEngine, at: started),
+               "calibration progress cannot override an unacknowledged local off")
+        offGate.complete(epoch: offEpoch, kind: .setMode(.off), succeeded: true)
+        var legacy = consoleSnapshot
+        if useCommand {
+            expect(offGate.apply(command: newer, to: &offEngine, at: started),
+                   "a new explicit calibration command can restart a closed camera")
+            legacy.calibration?.startedAt = VisionTime.string(from: started.addingTimeInterval(-0.01))
+            expect(!offGate.apply(snapshot: legacy, requestedAt: offGate.epoch, to: &offEngine, at: started),
+                   "legacy progress does not restart its already accepted command")
+        } else {
+            expect(offGate.apply(snapshot: legacy, requestedAt: offEpoch, to: &offEngine, at: started),
+                   "fresh calibration progress can recover a missed command after confirmed off")
+        }
+        expect(offEngine.mode == .homework && offGate.admitsSnapshot(requestedAt: offGate.epoch),
+               "the accepted calibration releases the off guard for later snapshots")
+    }
 
     var paused = activeEngine(.computer, at: started)
     let pauseGate = VisionControlGate()
