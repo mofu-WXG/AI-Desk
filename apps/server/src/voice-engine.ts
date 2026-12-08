@@ -1432,8 +1432,11 @@ export class VoiceEngine {
       const outcome = { action, result: { ...result, message }, alias };
       outcomes.push(outcome);
       toolCalls.push({ name: "control_smart_home", ok: result.ok, summary: this.#summarizeControlOutcomes([outcome]) });
+      if (result.reason === "audit_unavailable") break;
     }
-    return this.#summarizeControlOutcomes(outcomes);
+    const summary = this.#summarizeControlOutcomes(outcomes);
+    const remaining = matches.length - outcomes.length;
+    return remaining > 0 ? `${summary}剩余 ${remaining} 台空调的指令未发送。` : summary;
   }
 
   #summarizeControlOutcomes(outcomes: VoiceControlOutcome[]): string {

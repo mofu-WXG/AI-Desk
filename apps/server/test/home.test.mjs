@@ -23,8 +23,8 @@ test("spoken AC power uses the allowlist and actual HA outcomes without the LLM"
   const ha = await mockHa(t, fixture.directory, {
     entries: [
       { ...entity("climate.living", "客厅空调", "climate"), room: "客厅" },
-      { ...entity("climate.bedroom", "卧室空调", "climate", "unconfirmed_ir"), room: "卧室" },
       { ...entity("climate.study", "书房空调", "climate"), room: "书房" },
+      { ...entity("climate.bedroom", "卧室空调", "climate", "unconfirmed_ir"), room: "卧室" },
     ],
     states: [state("climate.living", "off"), state("climate.bedroom", "off"),
       state("climate.study", "unavailable"), state("climate.guest", "off")],
@@ -68,7 +68,7 @@ test("spoken AC power uses the allowlist and actual HA outcomes without the LLM"
   match(all.replyText, /卧室空调：已发送开启指令，设备状态尚未确认/);
   match(all.replyText, /书房空调：.*不可用/);
   deepEqual(all.toolCalls.map(({ name, ok }) => [name, ok]), [
-    ["control_smart_home", true], ["control_smart_home", true], ["control_smart_home", false],
+    ["control_smart_home", true], ["control_smart_home", false], ["control_smart_home", true],
   ]);
   deepEqual(ha.posts().map(({ body }) => body.entity_id), ["climate.living", "climate.living", "climate.bedroom"]);
 
@@ -79,6 +79,37 @@ test("spoken AC power uses the allowlist and actual HA outcomes without the LLM"
   const actions = events.filter(({ type }) => type === "home.action");
   equal(actions.length, 5);
   match(actions[0].summary, /开启设备/);
+});
+
+test("spoken AC batch stops sending after a device action cannot be audited", async (t) => {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [entity("climate.living", "客厅空调", "climate"), entity("climate.bedroom", "卧室空调", "climate"),
+      entity("climate.study", "书房空调", "climate")],
+    states: [state("climate.living", "off"), state("climate.bedroom", "off"), state("climate.study", "off")],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  const app = await fixture.start({ adminToken: token, homeProvider });
+  await until(() => json(app, homePath), ({ status }) => status === "healthy");
+  const db = fixture.reader();
+  db.exec(`CREATE TRIGGER fail_batch_audit BEFORE INSERT ON events
+    WHEN NEW.type = 'home.action' AND EXISTS (SELECT 1 FROM events WHERE type = 'home.action')
+    BEGIN SELECT RAISE(ABORT, 'synthetic_disk_failure'); END;`);
+
+  const response = await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers, payload: { text: "打开所有空调", source: "console" },
+  });
+  equal(response.statusCode, 200, response.body);
+  const { turn } = response.json();
+  match(turn.replyText, /客厅空调：开启成功/);
+  match(turn.replyText, /卧室空调：审计记录写入失败，状态未确认/);
+  match(turn.replyText, /剩余 1 台空调的指令未发送/);
+  deepEqual(turn.toolCalls.map(({ ok }) => ok), [true, false]);
+  deepEqual(ha.posts().map(({ body }) => body.entity_id), ["climate.living", "climate.bedroom"]);
+  equal(ha.devices.get("climate.study").state, "off");
+  equal(db.prepare("SELECT count(*) AS count FROM events WHERE type = 'home.action'").get().count, 1);
 });
 
 test("scene preflight makes zero writes for an unauthorized step and voice uses the same runner", async (t) => {
