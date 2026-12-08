@@ -96,7 +96,7 @@ const systemPrompt = [
   "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
-  "书桌视觉感知是只读 L0：切换电脑、写作业或关闭用 set_vision_mode，3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询模式与今日统计用 get_vision_status。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
+  "书桌视觉感知是只读 L0：打开感知默认用 set_vision_mode 切到 computer，切换写作业或关闭也用 set_vision_mode。3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询摄像头、模式或统计必须调用 get_vision_status。播报必须以工具返回的 summary 和 runtimeState 为准，starting 只表示正在启动。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
   "控制设备后的播报只能引用 control_smart_home 返回的 outcome、message 与 device 事实：outcome 为 accepted_unconfirmed 时只能说已发送、设备状态尚未确认，禁止声称已打开、已关闭或已切换模式；严禁根据目标温度猜测或推断空调模式。",
   "控制设备前必须先从 get_smart_home_status 返回的实体 entityId 字段取得目标设备的白名单实体 ID；不得使用设备分组 id、房间名、别名或猜测的 ID。若控制返回 entity_not_allowed，必须先查询设备再用返回的 entityId 重试。",
   "询问家居状态时调用 get_smart_home_status，将问句转成筛选条件。设备用 devices，实体用 entities，白名单用 controllable。在线状态和有可用数据分别查询。不要从问题或模型记忆中推断数量、设备名称和状态。",
@@ -751,6 +751,18 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 const visionModeLabels: Record<VisionMode, string> = { off: "关闭", computer: "电脑", homework: "写作业" };
+const visionRuntimeSpeech: Record<VisionSnapshot["runtimeState"], string> = {
+  off: "视觉感知现在是关闭的",
+  starting: "摄像头正在启动",
+  active: "摄像头正在检测",
+  calibrating: "正在进行坐姿校准",
+  paused: "检测已暂停",
+  occluded: "镜头已遮挡，检测已暂停",
+  permission_denied: "没有摄像头权限",
+  device_missing: "摄像头未连接或没有画面",
+  error: "摄像头暂不可用",
+};
+const visionToolNames = new Set(["set_vision_mode", "calibrate_posture", "pause_vision", "get_vision_status"]);
 const cnDigit: Record<string, number> = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
 
 interface SpokenVisionCommand {
@@ -783,7 +795,8 @@ function normalizeVisionUtterance(text: string): string {
   return text.normalize("NFKC")
     .replace(/[\s，。！？、,!?]/gu, "")
     .replace(/(?<!\d)\.(?!\d)/gu, "")
-    .replace(/^(?:你好小桌|请帮我|帮我|请|小桌)+/u, "");
+    .replace(/^(?:你好小桌|请帮我|帮我|请|小桌)+/u, "")
+    .replace(/(?:一下|吧|呀)$/u, "");
 }
 
 export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | undefined {
@@ -795,13 +808,16 @@ export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | un
     return { tool: "set_vision_mode", args: { gesturesEnabled: false } };
   }
   if ([
-    "关闭坐姿检测", "关闭摄像头监控", "关掉视觉感知", "结束写作业",
+    "关闭坐姿检测", "关闭摄像头监控", "关掉视觉感知", "关闭视觉感知", "关闭视觉感知模式",
+    "关闭感知模式", "关闭感知", "结束写作业",
   ].includes(spoken)) return { tool: "set_vision_mode", args: { mode: "off" } };
   if ([
     "打开写作业模式", "开启学生坐姿检测", "切到写作业模式", "开始写作业了", "孩子要写作业了",
   ].includes(spoken)) return { tool: "set_vision_mode", args: { mode: "homework" } };
   if ([
     "打开电脑模式", "开启电脑坐姿检测", "切到电脑模式", "我要办公了",
+    "打开感知", "开启感知", "打开感知模式", "开启感知模式", "打开视觉感知", "开启视觉感知",
+    "打开视觉感知模式", "开启视觉感知模式",
   ].includes(spoken)) return { tool: "set_vision_mode", args: { mode: "computer" } };
   const pause = /^(?:暂停检测|先休息)(-?\d+(?:\.\d+)?|[零一二两三四五六七八九十]{1,3})分钟$/u.exec(spoken);
   if (pause?.[1]) {
@@ -815,7 +831,10 @@ export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | un
   if (spoken === "重新校准写作业坐姿") return { tool: "calibrate_posture", args: { mode: "homework" } };
   if (spoken === "校准坐姿") return { tool: "calibrate_posture", args: {} };
   if (spoken === "今天坐姿怎么样") return { tool: "get_vision_status", args: { topic: "posture" } };
-  if (spoken === "现在是什么检测模式" || spoken === "今天学了多久") {
+  if ([
+    "现在是什么检测模式", "今天学了多久", "摄像头", "摄像头开了吗",
+    "查询视觉感知状态", "视觉感知状态", "感知模式状态",
+  ].includes(spoken)) {
     return { tool: "get_vision_status", args: {} };
   }
 }
@@ -1147,10 +1166,12 @@ export class VoiceEngine {
         }
       }
 
+      const visionResults = toolCalls.filter(({ name }) => visionToolNames.has(name));
       const homeResults = toolCalls.filter((call) => call.name === "get_smart_home_status");
-      if (homeResults.length) {
+      if (homeResults.length || visionResults.length) {
         const homeFacts = toolCalls.filter(({ name }) => name === "get_smart_home_status" || name === "control_smart_home");
-        replyText = [...new Set(homeFacts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
+        const facts = [...homeFacts, ...visionResults];
+        replyText = [...new Set(facts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
       } else if (isHomeInventoryRead(userText) && !toolCalls.length) {
         replyText = "没有读到 Home Assistant 的查询结果。可以试试说出设备名、型号或所在区域。";
       }
@@ -1776,11 +1797,14 @@ export class VoiceEngine {
       }
       if (result.command) this.#visionCommand = result.command;
       const gesturesOnly = toolName === "set_vision_mode" && args.mode === undefined && typeof args.gesturesEnabled === "boolean";
-      const summary = toolName === "pause_vision" && args.resume === true && result.ok && result.command
-        ? "已恢复坐姿检测"
-        : gesturesOnly && result.ok
-          ? (args.gesturesEnabled ? "已打开手势控制" : "已关闭手势控制")
-          : result.message ?? (result.ok ? "已处理视觉感知指令" : "视觉感知指令未执行");
+      let summary = result.message ?? (result.ok ? "已处理视觉感知指令" : "视觉感知指令未执行");
+      if (gesturesOnly && result.ok) {
+        summary = args.gesturesEnabled ? "已打开手势控制" : "已关闭手势控制";
+      } else if (result.ok && toolName === "set_vision_mode" && result.snapshot.mode !== "off") {
+        summary = `已选择${visionModeLabels[result.snapshot.mode]}模式，${visionRuntimeSpeech[result.snapshot.runtimeState]}`;
+      } else if (result.ok && toolName === "pause_vision" && args.resume === true && result.command) {
+        summary = "已发送恢复检测指令，等待摄像头确认";
+      }
       const payload = this.#visionStatusPayload(result.snapshot, summary);
       toolCalls.push({ name: toolName, ok: result.ok, summary });
       return { ...payload, ok: result.ok, ...(result.reason ? { reason: result.reason } : {}) };
@@ -1814,7 +1838,9 @@ export class VoiceEngine {
       breakCount: stats.breakCount,
     } : undefined;
     const homeworkMinutes = Math.floor((snapshot.todayStats.homework?.presentSeconds ?? 0) / 60);
-    const spoken = summary ?? `当前是${visionModeLabels[snapshot.mode]}模式，今日写作业 ${homeworkMinutes} 分钟`;
+    const runtime = visionRuntimeSpeech[snapshot.runtimeState];
+    const status = snapshot.mode === "off" ? runtime : `当前是${visionModeLabels[snapshot.mode]}模式，${runtime}`;
+    const spoken = summary ?? `${status}，今日写作业 ${homeworkMinutes} 分钟`;
     return {
       ok: true,
       mode: snapshot.mode,

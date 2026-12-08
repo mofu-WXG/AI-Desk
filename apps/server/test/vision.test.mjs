@@ -263,8 +263,7 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
   const fixture = setup(t);
   let now = Date.parse("2026-12-06T04:00:00.000Z");
   const requests = [];
-  const app = await fixture.start({
-    adminToken,
+  const { app, stateHeaders } = await startApp(fixture, {
     now: () => now,
     voiceLlmCredentialProvider: {
       async read() {
@@ -281,7 +280,7 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
           ] } }],
         });
       }
-      return Response.json({ choices: [{ message: { content: "已切到写作业模式。" } }] });
+      return Response.json({ choices: [{ message: { content: "摄像头已开启，正在运行。" } }] });
     },
   });
   const speak = async (text) => {
@@ -291,12 +290,24 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
     return reply.json();
   };
 
-  const opened = await speak("你好小桌，打开电脑模式");
-  equal(opened.turn.mode, "local_fallback");
-  equal(opened.turn.toolCalls[0].name, "set_vision_mode");
-  equal(opened.visionCommand.action, "set_mode");
-  equal(opened.visionCommand.mode, "computer");
+  for (const phrase of ["你好小桌，打开电脑模式", "开启感知", "打开视觉感知", "小桌，打开感知模式吧"]) {
+    const opened = await speak(phrase);
+    equal(opened.turn.mode, "local_fallback");
+    equal(opened.turn.toolCalls[0].name, "set_vision_mode");
+    equal(opened.visionCommand.action, "set_mode");
+    equal(opened.visionCommand.mode, "computer");
+    match(opened.replyText, /摄像头正在启动/);
+    equal((await json(app, "/api/v1/vision")).runtimeState, "starting");
+    await speak("关闭感知");
+    equal((await json(app, "/api/v1/vision")).runtimeState, "off");
+  }
+  match((await speak("摄像头")).replyText, /感知现在是关闭的/);
   ok(!requests.length);
+
+  await speak("打开感知模式");
+  const cameraReport = await post(app, "/api/v1/vision/state", stateReport(), stateHeaders);
+  equal(cameraReport.statusCode, 200, cameraReport.body);
+  match((await speak("摄像头开了吗")).replyText, /摄像头正在检测/);
 
   const calibrated = await speak("小桌，校准坐姿");
   equal(calibrated.turn.toolCalls[0].name, "calibrate_posture");
@@ -309,7 +320,7 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
 
   const resumed = await speak("恢复坐姿检测");
   equal(resumed.turn.toolCalls[0].name, "pause_vision");
-  equal(resumed.turn.toolCalls[0].summary, "已恢复坐姿检测");
+  equal(resumed.turn.toolCalls[0].summary, "已发送恢复检测指令，等待摄像头确认");
   equal(resumed.visionCommand.action, "resume");
 
   const homework = await speak("孩子要写作业了");
@@ -330,6 +341,8 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
   ]);
   equal(model.visionCommand.action, "set_mode");
   equal(model.visionCommand.mode, "homework");
+  match(model.replyText, /摄像头正在启动/);
+  ok(!model.replyText.includes("正在运行"));
   const offered = requests[0].tools.map(({ function: tool }) => tool.name);
   for (const name of ["set_vision_mode", "calibrate_posture", "pause_vision", "get_vision_status"]) ok(offered.includes(name));
   const toolPayload = requests[1].messages.filter(({ role }) => role === "tool").map(({ content }) => JSON.parse(content)).join("\n");

@@ -535,6 +535,9 @@ func runVisionLogicTests() {
 
     let phrases: [(String, VisionOfflineAction)] = [
         ("打开电脑模式", .setMode(.computer)),
+        ("开启感知", .setMode(.computer)),
+        ("打开视觉感知", .setMode(.computer)),
+        ("帮我打开感知模式吧", .setMode(.computer)),
         ("开启电脑坐姿检测", .setMode(.computer)),
         ("切到电脑模式", .setMode(.computer)),
         ("我要办公了", .setMode(.computer)),
@@ -547,6 +550,7 @@ func runVisionLogicTests() {
         ("关闭坐姿检测", .setMode(.off)),
         ("关闭摄像头监控", .setMode(.off)),
         ("关掉视觉感知", .setMode(.off)),
+        ("关闭感知模式", .setMode(.off)),
         ("结束写作业", .setMode(.off)),
         ("暂停检测十分钟", .pause(minutes: 10)),
         ("先休息五分钟", .pause(minutes: 5)),
@@ -557,6 +561,7 @@ func runVisionLogicTests() {
         ("重新校准电脑坐姿", .calibrate(.computer)),
         ("重新校准写作业坐姿", .calibrate(.homework)),
         ("现在是什么检测模式", .queryStatus),
+        ("摄像头", .queryStatus),
         ("今天坐姿怎么样", .queryStatus),
         ("今天学了多久", .queryStatus),
         ("打开手势控制", .setGestures(true)),
@@ -567,11 +572,23 @@ func runVisionLogicTests() {
     for (phrase, action) in phrases {
         expect(parseOfflineVisionCommand(phrase) == action, "parses offline vision command \(phrase)")
     }
-    for phrase in ["暂停播报", "小桌停止说话", "继续说", "你好小桌", "打开电脑模式是什么意思", "暂停检测六十一分钟", "先休息"] {
+    for phrase in ["暂停播报", "小桌停止说话", "继续说", "你好小桌", "打开电脑模式是什么意思",
+                   "打开感知模式是什么意思", "暂停检测六十一分钟", "先休息"] {
         expect(parseOfflineVisionCommand(phrase) == nil, "does not steal \(phrase)")
     }
     expect(parseOfflineVisionCommand("结束写作业") != .setMode(.homework), "ending homework turns monitoring off")
     expect(parseOfflineVisionCommand("关闭手势控制") != .setMode(.off), "closing gestures does not turn monitoring off")
+
+    var captureSpeech = VisionEngine()
+    captureSpeech.notePermission(.granted)
+    expect(captureSpeech.setMode(.computer, at: t0).contains("摄像头正在启动"),
+           "offline mode selection does not claim capture has started")
+    captureSpeech.noteCaptureRunning()
+    expect(captureSpeech.statusSpeech().contains("摄像头正在检测"), "capture status follows the running session")
+    var deniedCapture = VisionEngine()
+    deniedCapture.notePermission(.denied)
+    expect(deniedCapture.setMode(.computer, at: t0).contains("没有摄像头权限"),
+           "offline mode selection reports denied camera permission")
 
     expect(!VisionWorkVoicePolicy.shouldSuppress(homeworkMute: false, role: .work, hasVisionCommand: false), "computer mode keeps a work-role reply")
     expect(VisionWorkVoicePolicy.shouldSuppress(homeworkMute: true, role: .work, hasVisionCommand: false), "homework mutes a work-role reply")

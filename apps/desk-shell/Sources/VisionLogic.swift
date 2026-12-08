@@ -1401,6 +1401,9 @@ enum VisionOfflineParser {
         "关闭摄像头监控": .setMode(.off),
         "关掉视觉感知": .setMode(.off),
         "关闭视觉感知": .setMode(.off),
+        "关闭视觉感知模式": .setMode(.off),
+        "关闭感知模式": .setMode(.off),
+        "关闭感知": .setMode(.off),
         "结束写作业": .setMode(.off),
         "关闭监控": .setMode(.off),
         "关掉摄像头": .setMode(.off),
@@ -1414,6 +1417,11 @@ enum VisionOfflineParser {
         "今天学了多久": .queryStatus,
         "当前检测模式": .queryStatus,
         "今天坐姿如何": .queryStatus,
+        "摄像头": .queryStatus,
+        "摄像头开了吗": .queryStatus,
+        "查询视觉感知状态": .queryStatus,
+        "视觉感知状态": .queryStatus,
+        "感知模式状态": .queryStatus,
         "打开写作业模式": .setMode(.homework),
         "开启写作业模式": .setMode(.homework),
         "开启学生坐姿检测": .setMode(.homework),
@@ -1432,6 +1440,14 @@ enum VisionOfflineParser {
         "切换电脑模式": .setMode(.computer),
         "我要办公了": .setMode(.computer),
         "我要办公": .setMode(.computer),
+        "打开感知": .setMode(.computer),
+        "开启感知": .setMode(.computer),
+        "打开感知模式": .setMode(.computer),
+        "开启感知模式": .setMode(.computer),
+        "打开视觉感知": .setMode(.computer),
+        "开启视觉感知": .setMode(.computer),
+        "打开视觉感知模式": .setMode(.computer),
+        "开启视觉感知模式": .setMode(.computer),
         "打开手势控制": .setGestures(true),
         "开启手势控制": .setGestures(true),
         "关闭手势控制": .setGestures(false),
@@ -1542,14 +1558,28 @@ enum VisionOfflineParser {
 }
 
 enum VisionSpeech {
+    static func runtimeStatus(_ state: VisionRuntimeState) -> String {
+        switch state {
+        case .off: return "视觉感知现在是关闭的"
+        case .starting: return "摄像头正在启动"
+        case .active: return "摄像头正在检测"
+        case .calibrating: return "正在进行坐姿校准"
+        case .paused: return "检测已暂停"
+        case .occluded: return "镜头已遮挡，检测已暂停"
+        case .permissionDenied: return "没有摄像头权限"
+        case .deviceMissing: return "摄像头未连接或没有画面"
+        case .error: return "摄像头暂不可用"
+        }
+    }
+
     static func confirmation(for action: VisionOfflineAction, engine: VisionEngine) -> String {
         switch action {
         case .setMode(.off):
             return "已关闭视觉感知。"
         case .setMode(.computer):
-            return "已打开电脑模式。"
+            return "已选择电脑模式，\(runtimeStatus(engine.runtimeState))。"
         case .setMode(.homework):
-            return "已打开写作业模式。"
+            return "已选择写作业模式，\(runtimeStatus(engine.runtimeState))。"
         case .pause(let minutes):
             return "已暂停检测\(minutes)分钟。"
         case .resume:
@@ -2799,13 +2829,18 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     func statusSpeech() -> String {
+        let captureStatus = VisionSpeech.runtimeStatus(runtimeState)
         switch mode {
         case .off:
             return "视觉感知现在是关闭的。"
         case .computer:
-            return "现在是电脑模式，\(presencePhrase())，已在座约\(max(seatedSeconds / 60, 0))分钟。"
+            return runtimeState == .active
+                ? "现在是电脑模式，\(captureStatus)，\(presencePhrase())，已在座约\(max(seatedSeconds / 60, 0))分钟。"
+                : "现在是电脑模式，\(captureStatus)。"
         case .homework:
-            return "现在是写作业模式，\(presencePhrase())，今天已学习约\(max(seatedSeconds / 60, 0))分钟。"
+            return runtimeState == .active
+                ? "现在是写作业模式，\(captureStatus)，\(presencePhrase())，今天已学习约\(max(seatedSeconds / 60, 0))分钟。"
+                : "现在是写作业模式，\(captureStatus)。"
         }
     }
 
