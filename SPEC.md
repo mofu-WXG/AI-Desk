@@ -230,7 +230,7 @@
 
 ### 9.7 副屏设备概览、语音详情与角色（H02-02）
 
-- 只读设备目录新增可选 `inventory.devices: HomeInventoryDevice[]`。每项为 `{ id, alias, area: string | null, entityIds: string[], available: boolean, activity: "idle" | "working" | "fault" | null }`。id 为本地不透明键。按 HA 登记的物理设备归并，组件保留在 entities 中。可独立辨识的整机可单列，归属不明的部件仅供查询。可用设备活动证据不足时显示「状态待确认」；确知离线的整机从概览隐藏。红线与权限沿用 §8.2。
+- 只读设备目录新增可选 `inventory.devices: HomeInventoryDevice[]`。每项为 `{ id, alias, area: string | null, entityIds: string[], available: boolean, activity: "idle" | "working" | "fault" | null }`。id 为本地不透明键。按 HA 登记的物理设备归并，组件保留在 entities 中。可独立辨识的整机可单列，归属不明的部件仅供查询。概览显示可用设备，以主空调实体的模式、整机活动、可用读数为状态依据。红线与权限沿用 §8.2。
 - `DeskRole = "resources" | "work" | "home" | "other"`，`DeskRoleVoice = VoiceTtsVoiceId | "macos"`。内置形象以四个角色 ID 命名。默认资源用 macOS 中文声，研发用云希，家居和其他用晓晓。每轮按实际问题或工具确定角色，返回的 `VoiceTurnResponse.roleVoice?` 专供该轮端侧播报。旧客户端仍可沿用全局声音。
 - `VoiceSnapshot.deskPreferences?: DeskPreferences` 包含 `bubbleSeconds`（8，2～120）、`detailSeconds`（20，5～300）、`scrollSecondsPerRow`（2，0.5～10）、`bubbleMotion`（true）和 `roles: Record<DeskRole,{avatar: DeskRole | "custom", voice: DeskRoleVoice, avatarRevision?: string}>`。GET /api/v1/voice 返回快照。POST /api/v1/voice/desk-preferences 接受部分更新，roles 按角色和已提供字段合并。POST /api/v1/voice/avatars/:role 接受 JSON { dataUrl } 的 PNG/WebP 小图，验证后选择自定义形象；GET 同路径返回图片，revision 用作缓存版本。写操作沿用控制台鉴权与限流。
 - `VoiceTurnRecord.presentation?` 为 `{ role: DeskRole, bubbleAnswer: string, detail?: { title: string, rows: Array<{label: string,value: string}>, sampledAt: string | null }, scrollCommand?: "pause" | "resume" | "back" }`。显示与播报采用同一轮结果。家居详情按已确认设备查相关字段，支持紧邻的「它」追问；同名且无法消歧时询问区域。长详情须完整展示，可分段获取。普通设备列表和详情均可纵向滚动，首尾各停两秒，详情至少展示一遍再自动返回。
@@ -245,6 +245,8 @@
 ### 9.9 家居语音统计与设备检索（H02-04）
 
 - 单轮使用同一份 Home Assistant 快照。整机、实体与控制白名单分开统计，响应区分范围总数、符合筛选条件的项数、有可用数据、不可用和未知。使用 HA 明确的连接证据判断在线或离线。无证据、证据冲突、采样超过 35 秒或 HA 读取失败时说明无法确认当前状态。
+- 明确的空调状态查询走只读路径。查询所有空调时逐台报送，查询单台时使用匹配实体的开关或模式。设定模式与 HA 上报的实际工作动作分别展示和播报。副屏设备概览优先展示已知模式、工作状态或可用读数。
+- 刚发送且尚未回读确认的指令，可在目标明确的开关状态追问中单独回读一次。单实体回读不得推进全屋采样时间；回读前后的状态不能混在控制动作的回复里。
 - 整机的可用状态以主要功能实体为准。可选 `availabilityUnknown` 标记主要功能缺少状态证据。主实体明确不可用时，仍可单独查询该设备有数据的传感器。
 - 设备检索使用 HA 区域、登记的原名、用户命名、品牌、型号及清洗后的 `ai_desk_aliases` 属性。目录可选字段 `inventory.devices[].aliases` 最多 8 条。只有明确报告连接状态的二值传感器才投影可选 `inventory.entities[].connected`。不同 HA 设备登记保持独立。打印机可通过类别、品牌和型号简称查询。
 - 多个候选时播报可区分的名称或区域。用户可回复型号、区域或序号，选定后继续用「它」「刚才那台」查询同一条记录。墨粉余量取该设备的读数，累计卡纸数与当前是否卡纸分别回答。
