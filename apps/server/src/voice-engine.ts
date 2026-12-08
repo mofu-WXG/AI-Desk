@@ -37,12 +37,12 @@ import type {
   VisionMode,
   VisionSnapshot,
 } from "@ai-desk/shared";
-import { matchSpokenHomeScene } from "./home-scenes.js";
+import { homeActionReasonMessage, matchSpokenHomeScene } from "./home-scenes.js";
 import { isSensitiveReminderContent, redactReminderUtterance, safeVoiceTurn } from "./safe-data.js";
 import type { DeskStore } from "./store.js";
 import {
   describeHomeEntities, describePhysicalHome, homeInventoryQueryDomains, isHomeInventoryRead, matchHomeInventoryQuestion,
-  matchPhysicalHomeQuestion, queryHomeInventory, summarizeHomeInventory,
+  matchPhysicalHomeQuestion, matchSpokenClimatePower, queryHomeInventory, summarizeHomeInventory,
 } from "./voice-home.js";
 import type { HomeVoiceContext, HomeVoiceResult } from "./voice-home.js";
 import {
@@ -632,6 +632,7 @@ export interface ParsedToolCallMarkup {
 interface VoiceControlOutcome {
   action: string;
   result: HomeActionResponse;
+  alias?: string;
 }
 
 const homeActionLabels: Record<string, string> = {
@@ -1123,14 +1124,15 @@ export class VoiceEngine {
       const scene = !localAck && !scrollCommand && !preference ? matchSpokenHomeScene(userText) : undefined;
       homeTurn.snapshot = this.#context.getSmartHomeStatus();
       const inventory = homeTurn.snapshot.inventory;
-      const homeQuery = !localAck && !scrollCommand && !preference && !scene
+      const climatePower = !localAck && !scrollCommand && !preference && !scene ? matchSpokenClimatePower(userText) : undefined;
+      const homeQuery = !localAck && !scrollCommand && !preference && !scene && !climatePower
         ? matchPhysicalHomeQuestion(userText, inventory, this.#homeContext) ?? matchHomeInventoryQuestion(userText, inventory)
         : undefined;
-      const spokenVision = !localAck && !scrollCommand && !preference && !scene && !homeQuery
+      const spokenVision = !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery
         ? matchSpokenVisionCommand(userText) : undefined;
-      const weather = !localAck && !scrollCommand && !preference && !scene && !homeQuery && !spokenVision
+      const weather = !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision
         ? matchWeatherQuestion(userText) : undefined;
-      const creds = localAck || scrollCommand || preference || scene || homeQuery || spokenVision || weather
+      const creds = localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || weather
         ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
@@ -1166,6 +1168,8 @@ export class VoiceEngine {
             && result.steps.every(({ status, reason }) =>
               (status === "confirmed" || status === "accepted_unconfirmed") && reason !== "audit_unavailable");
           toolCalls.push({ name: "run_home_scene", ok: completed, summary: replyText });
+        } else if (climatePower) {
+          replyText = await this.#runClimatePower(climatePower, homeTurn.snapshot, toolCalls);
         } else if (homeQuery) {
           replyText = this.#getSmartHomeStatus(homeQuery, toolCalls).summary;
         } else if (spokenVision) {
@@ -1404,9 +1408,37 @@ export class VoiceEngine {
     return toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "已完成处理。";
   }
 
+  async #runClimatePower(
+    command: NonNullable<ReturnType<typeof matchSpokenClimatePower>>,
+    home: SmartHomeSnapshot,
+    toolCalls: VoiceToolCallRecord[],
+  ): Promise<string> {
+    const { action, target } = command;
+    const all = /^(?:所有|全部|全家)(?:的)?空调$/u.test(target);
+    const climates = home.devices.filter(({ category }) => category === "climate");
+    const matches = all || target === "空调" ? climates : climates.filter(({ alias, room }) =>
+      target === alias || target === `${room}空调` || target === `${room}的空调`);
+    if (!matches.length || (!all && matches.length > 1)) {
+      const summary = matches.length > 1 ? "有多台空调，请说出房间或设备名称。"
+        : climates.length ? `找不到已授权的${target}。` : "当前没有可识别的已授权空调。";
+      toolCalls.push({ name: "control_smart_home", ok: false, summary });
+      return summary;
+    }
+
+    const outcomes: VoiceControlOutcome[] = [];
+    for (const { entityId, alias } of matches) {
+      const result = await this.#context.executeSmartHomeAction({ action, entityId });
+      const message = homeActionReasonMessage(result.reason) ?? result.message;
+      const outcome = { action, result: { ...result, message }, alias };
+      outcomes.push(outcome);
+      toolCalls.push({ name: "control_smart_home", ok: result.ok, summary: this.#summarizeControlOutcomes([outcome]) });
+    }
+    return this.#summarizeControlOutcomes(outcomes);
+  }
+
   #summarizeControlOutcomes(outcomes: VoiceControlOutcome[]): string {
-    const parts = outcomes.map(({ action, result }) => {
-      const alias = result.device?.alias ?? "家居设备";
+    const parts = outcomes.map(({ action, result, alias: target }) => {
+      const alias = result.device?.alias ?? target ?? "家居设备";
       if (!result.ok) return `${alias}：${result.message || "控制未成功"}`;
       const label = homeActionLabels[action] ?? "控制";
       if (result.outcome === "accepted_unconfirmed") {

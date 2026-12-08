@@ -15,6 +15,20 @@ export interface HomeVoiceResult {
 }
 export const homeInventoryQueryDomains = [...homeInventoryDomains, "sensors"] as const;
 
+export function matchSpokenClimatePower(text: string) {
+  const spoken = text.normalize("NFKC").trim()
+    .replace(/^(?:(?:你好小桌|小桌|请帮我|帮我|请)[,，\s]*)+/u, "")
+    .replace(/[。!！]+$/u, "").trim();
+  const prefix = /^(打开|开启|开|关闭|关掉|关上|关)\s*(?:一下\s*)?([\p{L}\p{N} ]*?空调)(?:一下|吧)?$/u.exec(spoken);
+  const objectFirst = prefix ? null
+    : /^把\s*([\p{L}\p{N} ]*?空调)\s*(?:都\s*)?(打开|开启|开|关闭|关掉|关上|关)(?:一下|吧)?$/u.exec(spoken);
+  const verb = prefix?.[1] ?? objectFirst?.[2];
+  const target = prefix?.[2] ?? objectFirst?.[1];
+  if (!verb || !target) return;
+  const action = (verb.startsWith("开") || verb === "打开") ? "turn_on" : "turn_off";
+  return { action, target: target.trim() } as const;
+}
+
 const stateNames: Record<HomeInventoryEntity["state"], string> = {
   on: "开启", off: "关闭", open: "打开", opening: "正在打开", closed: "已关闭", closing: "正在关闭",
   heat: "制热", cool: "制冷", heat_cool: "冷热自动", auto: "自动", dry: "除湿", fan_only: "送风",

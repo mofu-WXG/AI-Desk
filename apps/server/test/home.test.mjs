@@ -18,6 +18,69 @@ const response = (app, payload, requestHeaders = headers) => app.inject({
 });
 const componentStatuses = ["healthy", "stale", "offline", "degraded", "unknown"];
 
+test("spoken AC power uses the allowlist and actual HA outcomes without the LLM", async (t) => {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [
+      { ...entity("climate.living", "客厅空调", "climate"), room: "客厅" },
+      { ...entity("climate.bedroom", "卧室空调", "climate", "unconfirmed_ir"), room: "卧室" },
+      { ...entity("climate.study", "书房空调", "climate"), room: "书房" },
+    ],
+    states: [state("climate.living", "off"), state("climate.bedroom", "off"),
+      state("climate.study", "unavailable"), state("climate.guest", "off")],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  let llmCalls = 0;
+  const app = await fixture.start({
+    adminToken: token, homeProvider,
+    voiceLlmCredentialProvider: {
+      async read() { return { apiKey: "synthetic-llm-key", baseUrl: "https://llm.example.com/v1", model: "test-model" }; },
+    },
+    voiceFetch: async () => {
+      llmCalls++;
+      return Response.json({ choices: [{ message: { content: "已发送开启指令。" } }] });
+    },
+  });
+  await until(() => json(app, homePath), ({ configuredCount }) => configuredCount === 3);
+  const turn = async (text) => {
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers, payload: { source: "console", text },
+    });
+    equal(response.statusCode, 200, response.body);
+    return response.json().turn;
+  };
+
+  match((await turn("打开空调")).replyText, /多台空调/);
+  match((await turn("打开客房空调")).replyText, /找不到已授权/);
+  equal(ha.posts().length, 0);
+
+  const named = await turn("小桌，打开客厅空调。");
+  match(named.replyText, /客厅空调：开启成功/);
+  equal(named.mode, "local_fallback");
+  deepEqual(ha.posts().map(({ path, body }) => [path, body]), [
+    ["/api/services/climate/turn_on", { entity_id: "climate.living" }],
+  ]);
+
+  const all = await turn("打开所有空调");
+  match(all.replyText, /客厅空调：开启成功/);
+  match(all.replyText, /卧室空调：已发送开启指令，设备状态尚未确认/);
+  match(all.replyText, /书房空调：.*不可用/);
+  deepEqual(all.toolCalls.map(({ name, ok }) => [name, ok]), [
+    ["control_smart_home", true], ["control_smart_home", true], ["control_smart_home", false],
+  ]);
+  deepEqual(ha.posts().map(({ body }) => body.entity_id), ["climate.living", "climate.living", "climate.bedroom"]);
+
+  match((await turn("把客厅的空调关掉")).replyText, /客厅空调：关闭成功/);
+  equal(ha.posts().at(-1).path, "/api/services/climate/turn_off");
+  equal(llmCalls, 0);
+  const { events } = await json(app, eventsPath);
+  const actions = events.filter(({ type }) => type === "home.action");
+  equal(actions.length, 5);
+  match(actions[0].summary, /开启设备/);
+});
+
 test("scene preflight makes zero writes for an unauthorized step and voice uses the same runner", async (t) => {
   const fixture = setup(t);
   const ha = await mockHa(t, fixture.directory, {

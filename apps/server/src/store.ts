@@ -213,7 +213,7 @@ const deliverySummaries = {
   process_interrupted: "服务中断，飞书通知受理结果未知",
 };
 const homeActionLabels: Record<HomeActionRequest["action"] | "invalid", string> = {
-  turn_on: "开灯", turn_off: "关灯", set_brightness: "调节灯光亮度",
+  turn_on: "开启设备", turn_off: "关闭设备", set_brightness: "调节灯光亮度",
   set_hvac_mode: "设置空调模式", set_temperature: "设置空调温度",
   open: "打开窗帘", close: "关闭窗帘", stop: "停止窗帘", set_position: "设置窗帘位置",
   invalid: "家居动作",

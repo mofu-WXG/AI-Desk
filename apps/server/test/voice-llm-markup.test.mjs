@@ -156,7 +156,7 @@ test("control replies report only tool facts and never infer an AC mode", async 
     return chatResponse({ content: "已经打开，切到制热模式了。" });
   }, { homeAction: async () => homeActionResult() });
 
-  const result = await engine.handleTurn({ text: "帮我打开客厅空调", source: "console" });
+  const result = await engine.handleTurn({ text: "帮我打开客厅空调，再告诉我目标温度", source: "console" });
   equal(result.turn.mode, "llm");
   equal(result.turn.toolCalls[0].name, "control_smart_home");
   ok(!result.replyText.includes("制热"), "model-invented mode must not be spoken");
@@ -186,7 +186,7 @@ test("unconfirmed control replies never claim the device already changed", async
     }),
   });
 
-  const result = await engine.handleTurn({ text: "帮我打开客厅空调", source: "console" });
+  const result = await engine.handleTurn({ text: "帮我打开客厅空调，再告诉我目标温度", source: "console" });
   equal(result.replyText, "客厅空调：已发送开启指令，设备状态尚未确认。");
   ok(!result.replyText.includes("制热"));
   ok(!result.replyText.includes("已经打开"));
@@ -216,7 +216,7 @@ test("a whitelist miss tells the model how to resolve the entity instead of gues
     }),
   });
 
-  const result = await engine.handleTurn({ text: "帮我关掉客厅空调", source: "console" });
+  const result = await engine.handleTurn({ text: "帮我关掉客厅空调，再告诉我当前室温", source: "console" });
   const toolResult = JSON.parse(bodies[1].messages.find(({ role }) => role === "tool").content);
   equal(toolResult.reason, "entity_not_allowed");
   match(toolResult.hint, /get_smart_home_status/);
