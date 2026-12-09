@@ -214,7 +214,6 @@ Reviewed-by: <Codex-6.2-Sol / Gemini-4-Neon / Claude-Opus-5.5 / Claude-Sonnet-5.
 - **Antigravity 侧配额替代**：默认使用 **Gemini 4 Neon**（`antigravity / gemini-4-neon`）；当 Neon 达到配额上限时，使用 **Claude Opus 5.5**（`antigravity / claude-opus-5-5`）和 **Claude Sonnet 5.5**（`antigravity / claude-sonnet-5-5`）替代。
 - **GitHub 提交流程**：仓库绑定 `https://github.com/mofu-WXG/AI-Desk.git`，提交身份 `mofu-WXG <144998571+mofu-WXG@users.noreply.github.com>`；功能开发采用短生命周期分支 + PR（推荐 Squash Merge），合入前通过自动验证与独立审查。
 - **OpenCode DeepSeek 渠道**：优先 `deepseek/deepseek-flash`，额度受限时降级 `opencode/deepseek-v4.1-flash-free`；连续失败 ≥ 3 次严格触发 4.2 升级机制。
-- **Grok 当前停用（2026-12-08）**。AI Desk 的开发、审查和复审排班均移除 Grok，恢复使用须由项目负责人明确决定。
 - **Codex 与 Antigravity 交叉只读审查**。首审和复审均由与实现者不同厂家的模型负责，严禁自审。
   - **Codex 实现**（`codex / gpt-6.2-sol`）→ **Antigravity 独立只读审查**。优先 Gemini 4 Neon（`thought_level: high`），达上限时按上文使用 Claude Opus 5.5 / Sonnet 5.5。
   - **Antigravity 实现**（`gemini-4-neon` / `claude-opus-5-5` / `claude-sonnet-5-5`）→ **Codex 6.2 Sol 独立只读审查**（`codex / gpt-6.2-sol`, `reasoningEffort: high`；若 Codex 达配额上限，待恢复后完成审查）。
