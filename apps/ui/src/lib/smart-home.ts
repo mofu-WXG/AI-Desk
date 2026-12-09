@@ -310,6 +310,19 @@ export function getDeskHomeDirectory(home?: SmartHomeSnapshot): {
           const state = climates[0]!.state;
           return { id, alias, area, reading: state === "off" ? "已关闭" : `${hvacModeLabel(state)}模式` };
         }
+        const covers = members.filter(({ domain }) => domain === "cover");
+        if (covers.length === 1 && activity !== "fault") {
+          const { state, measurements } = covers[0]!;
+          const position = measurements.find(({ kind, unit, value }) =>
+            kind === "position" && unit === "%" && value >= 0 && value <= 100);
+          const hasCoverState = ["open", "opening", "closed", "closing"].includes(state);
+          const label = state === "closed" ? "已关闭" : coverStateLabel(state);
+          const percent = position && `${Number(position.value.toFixed(2))}%`;
+          const reading = hasCoverState
+            ? [label, percent].filter(Boolean).join(" · ")
+            : percent ? `开合 ${percent}` : "状态待确认";
+          return { id, alias, area, reading };
+        }
         const readings = members.flatMap(({ measurements }) => measurements);
         const measurement = readings.find(({ unit }) => unit) ?? readings[0];
         const reading = activity !== null ? ACTIVITY_LABELS[activity]

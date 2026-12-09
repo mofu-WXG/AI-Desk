@@ -863,6 +863,37 @@ test("desk directory presents available physical devices and does not show inven
   });
 });
 
+test("desk directory reports the curtain's state and position ahead of generic activity", () => {
+  const entityId = "cover.curtain";
+  const position = (value) => ({ kind: "position", value, unit: "%" });
+  const cases = [
+    ["closed", [position(0)], "idle", "已关闭 · 0%"],
+    ["closed", [], "idle", "已关闭"],
+    ["closed", [position(-1)], "idle", "已关闭"],
+    ["open", [position(42.5)], "idle", "已开 · 42.5%"],
+    ["opening", [position(0)], "working", "开启中 · 0%"],
+    ["closing", [position(100)], "working", "关闭中 · 100%"],
+    ["idle", [position(36)], "idle", "开合 36%"],
+    ["idle", [], "idle", "状态待确认"],
+    ["idle", [position(101)], "idle", "状态待确认"],
+    ["closed", [position(0)], "fault", "故障"],
+  ];
+  for (const [state, measurements, activity, expected] of cases) {
+    const home = makeHomeSnapshot({
+      inventory: {
+        areas: ["书房"],
+        entities: [inventorySensor, { ...inventorySensor, entityId, alias: "窗帘", domain: "cover", state, measurements }],
+        devices: [{
+          id: "device-cover", alias: "窗帘", area: "书房", entityIds: [inventorySensor.entityId, entityId],
+          available: true, activity,
+        }],
+      },
+    });
+    const message = parseStreamMessage(JSON.stringify({ kind: "home", home }));
+    assert.equal(getDeskHomeDirectory(message.home).devices[0].reading, expected, state);
+  }
+});
+
 test("pre-feature desk directory falls back to the control allowlist without revealing sensor entities", () => {
   const home = makeHomeSnapshot({ inventory: { areas: [], entities: [inventorySensor] } });
   const [light, climate, cover] = home.devices;
