@@ -36,6 +36,7 @@
   - `/desk` 右侧卡片升级为插件化面板槽（默认启用「主机资源」与「模型用量与期限」，预留 V1.0「智能家居」槽位），支持自动轮播（默认 15s）、锁定当前面板、键盘 `←`/`→` 切换与原生 `AI Desk.app` 菜单栏切换；
   - 独立低频只读采样器（默认 60s 周期，严禁阻塞 `agent-watcher`）：从 `~/.t3/caches/<instanceId>.json` 只读解析 Codex 配额窗口（`usedPercent` / `remainingPercent` / `windowMinutes` / `resetAt`，过期显式标 `stale`），从 `~/.t3/userdata/usage-scan-cache-v17.json` 与 `usage-model-rates.json` 聚合本地今日/近 7 天已观测 Token 与费用（`Asia/Shanghai`）；对无本地官方余量源的厂商（Grok / Antigravity / OpenCode-DeepSeek）严格标注「余量/期限不可读」，严禁伪造余量。
 - `type`：首次可信 `running` → `task.started`；运行级 `completed` → `task.completed`；运行级 `failed` → `task.failed`（允许直接失败）；`interrupted` → `task.updated`（退出活动数，不推送）；单步 `tool_call`/`command_execution` 失败不触发运行级失败。
+- **排队与准备**：T3 的 `queued`、`preparing`、`starting` 归入 `pending` 快照状态。轮询读过这些事件后推进来源游标，待明确运行再纳入活动数。
 - `sourceTime` / `observedAt`：`startedAt` / 首次运行终态 `completedAt`（UTC ISO 8601 毫秒）作为候选 `T0`，`observedAt` 记录采集器首次读到该事件的 UTC 时间；同一尝试的后续重复终态事件保留首次 `sourceTime` 并抑制二次通知。
 - `summary`：优先使用“项目名称（`projectName` 或本地别名，缺失时回退 12 位短 ID）+ 任务标题（`taskTitle`，缺失时回退 12 位短运行号）+ 固定状态短句”；`workspace_root` 原始文件路径、提示词正文、源码与原始命令输出仍严禁进入查询或响应；仅经白名单校验的 `failure.class`/`failure.code` 可细化短原因（当前 0.1.13 失败载荷无 `failure` 对象，默认输出“任务失败”）。
 
@@ -49,7 +50,7 @@
 - **完成（`completed`）**：同一 `attempt` 收到明确成功终态；副屏使用待机色系短暂突出展示，**生成 1 条完成通知**。
 - **失败（`failed`）**：同一 `attempt` 收到明确失败终态（**允许未先进入 `running` 即直接进入 `failed`**）；副屏使用告警色系展示短原因（活动任务数仍单独显示），**生成 1 条失败通知**。
 - **中断（`interrupted`）**：运行被人工中止或显式中断；退出活动任务计数并在副屏显示中断状态，**不触发完成或失败手机推送**（通过 `task.updated` 传递状态语义）。
-- **来源异常 / 未知（`stale` / `unknown` / `offline`）**：源失联、权限被撤销、格式不可解析或副屏连接超时时，**保留上次观测与任务并冻结任务计时**，显式标记过期/未知/离线，**严禁推断任务为完成或失败**。
+- **来源异常 / 未知（`stale` / `unknown` / `offline`）**：源失联、权限被撤销、格式不可解析或副屏连接超时时，**保留上次观测与任务并冻结任务计时**，显式标记过期/未知/离线。保留的活动任务数显示为「上次运行」，**严禁推断任务为完成或失败**。
 - **乱序与重放保护**：已达终态（`completed` / `failed`）的 `(source, projectId, runId, attempt)` 不得被晚到的 `running` 覆盖；即使源平台对同一尝试产生带新 `event_id` 的后续终态更新，也不得重复建立业务通知（按 `(source, projectId, runId, attempt, terminalState)` 幂等限次）；同一运行的新尝试须使用经证实的新 `attempt`。
 
 ### 3.2 副屏展示优先级

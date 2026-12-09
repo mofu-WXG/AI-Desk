@@ -27,6 +27,7 @@ function parseObject(text: string, problem: ReadProblem): JsonObject {
 
 function runState(status: unknown): RunState | undefined {
   switch (status) {
+    case "queued":
     case "preparing":
     case "starting":
       return "pending";

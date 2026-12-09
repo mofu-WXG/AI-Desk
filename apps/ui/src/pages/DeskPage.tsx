@@ -284,8 +284,12 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
               </span>
             )}
             {activeCount > 0 && (
-              <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.88cqw] py-[0.35cqw] text-[#c7ee99] text-[1.6cqw] font-mono-tabular font-semibold whitespace-nowrap shrink-0">
-                运行 {activeCount}
+              <span
+                className={`rounded-[0.65cqw] border px-[0.88cqw] py-[0.35cqw] text-[1.6cqw] font-mono-tabular font-semibold whitespace-nowrap shrink-0 ${isSourceHealthy
+                  ? "bg-[#263229] border-[#56715c] text-[#c7ee99]"
+                  : "bg-[#2f2923] border-[#745b43] text-[#e6c8a6]"}`}
+              >
+                {isSourceHealthy ? "运行" : "上次运行"} {activeCount}
               </span>
             )}
           </div>

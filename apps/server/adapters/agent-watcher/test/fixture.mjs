@@ -96,7 +96,7 @@ export function addRun(db, runId, status, {
     if (project) {
       db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?)")
         .run(runId, threadId, status, completedAt, JSON.stringify(payload));
-      const attemptStatus = status === "starting" || status === "preparing" ? "pending" : status;
+      const attemptStatus = ["queued", "starting", "preparing"].includes(status) ? "pending" : status;
       const attemptPayload = {
         id: activeAttemptId, runId, attemptOrdinal: attempt, status: attemptStatus, startedAt, completedAt, failure,
       };

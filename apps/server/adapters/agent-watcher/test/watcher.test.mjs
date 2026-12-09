@@ -77,6 +77,27 @@ test("probe and initial snapshot read live WAL without changing database or WAL 
   assertRedacted({ initial, probe }, [fixture.path]);
 });
 
+test("queued runs stay pending and the watcher continues through to running and completion", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  const queued = addRun(fixture.db, "queue-transition", "queued", { type: "run.created", startedAt: null });
+  const waiting = baseline(watcher);
+  assert.equal(waiting.cursor.sequence, queued);
+  assert.equal(waiting.activeCount, 0);
+  assert.deepEqual(waiting.runs.map(({ state }) => state), ["pending"]);
+
+  const running = addRun(fixture.db, "queue-transition", "running", { time: T1, startedAt: T1 });
+  const completed = addRun(fixture.db, "queue-transition", "completed", { time: T2, startedAt: T1 });
+  const page = await next(subscribe(t, watcher, initial.cursor), "changes");
+
+  assert.equal(page.cursor.sequence, completed);
+  assert.deepEqual(page.events.map(({ sourceSequence, state, shouldNotify }) => [sourceSequence, state, shouldNotify]), [
+    [running, "running", false], [completed, "completed", true],
+  ]);
+  assert.equal(baseline(watcher).activeCount, 0);
+});
+
 test("run models come from both supported run fields and never from the thread defaults", async (t) => {
   const fixture = makeSource(t);
   const watcher = createWatcher(fixture);
