@@ -176,6 +176,7 @@ test("voice bridge token creates 0600 file, reuses across restarts, rejects syml
 
   for (const [state, reason] of [
     ["speaking", "voice_playback_paused"], ["speaking", "voice_playback_stopped"],
+    ["speaking", "voice_playback_take_turn"],
     ["listening", "voice_not_heard"], ["idle", "voice_reply_timeout"], ["idle", "voice_reply_failed"],
   ]) {
     const publishState = (payload) => app.inject({

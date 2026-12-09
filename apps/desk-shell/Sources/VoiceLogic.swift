@@ -47,7 +47,7 @@ enum VoiceEndpointTimings {
     static let silenceSubmitSeconds: TimeInterval = 1.55
     static let shortFragmentSubmitSeconds: TimeInterval = 2.0
     static let noSpeechTimeoutSeconds: TimeInterval = 8.0
-    static let followUpListeningSeconds: TimeInterval = 6.5
+    static let followUpListeningSeconds: TimeInterval = 8
     static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
     static let wakeCommandGraceMilliseconds = 280
@@ -221,13 +221,17 @@ enum VoicePlaybackCommand: Equatable, Sendable {
     case stop
     case pause
     case resume
+    case takeTurn
 
+    private static let takeTurnAddresses = ["小桌", "小桌请", "小桌你", "小桌请你", "小桌你请"]
     private static let phrases: [String: Self] = [
         "闭嘴": .stop, "马上闭嘴": .stop, "立即闭嘴": .stop, "先闭嘴": .stop,
         "停": .stop, "停止说话": .stop, "停止播报": .stop, "别说": .stop, "别说了": .stop, "不要再说了": .stop,
         "暂停": .pause, "暂停一下": .pause, "暂停说话": .pause, "暂停播报": .pause, "暂停回复": .pause, "暂停回复说话": .pause,
         "继续": .resume, "继续说": .resume, "继续说话": .resume, "继续播报": .resume, "恢复播报": .resume,
+        "听我说": .takeTurn, "让我说": .takeTurn, "我来说": .takeTurn,
     ]
+    private static let takeTurnPhrases = phrases.compactMap { $0.value == .takeTurn ? $0.key : nil }
 
     static var hints: [String] { phrases.keys.sorted().map { "小桌" + $0 } }
 
@@ -245,14 +249,26 @@ enum VoicePlaybackCommand: Equatable, Sendable {
         return transcript
     }
 
-    static func match(_ transcript: String, audibleText: String = "") -> Self? {
-        let normalized = compact(transcript)
+    static func match(_ transcript: String, audibleText: String = "", replyText: String = "") -> Self? {
+        let compactText = compact(transcript)
+        let startsWithGreeting = compactText.hasPrefix("你好")
+        let normalized = startsWithGreeting ? String(compactText.dropFirst(2)) : compactText
         guard normalized.hasPrefix("小桌") else { return nil }
         var command = String(normalized.dropFirst(2))
         if command.hasPrefix("请") || command.hasPrefix("你") { command.removeFirst() }
         if command.hasSuffix("吧") { command.removeLast() }
         guard let match = phrases[command], !compact(audibleText).contains(normalized) else { return nil }
+        if startsWithGreeting && match != .takeTurn { return nil }
+        // The user can ask about the interruption itself. Its spoken examples must not interrupt it.
+        if match == .takeTurn && replyMentionsTakeTurn(replyText) { return nil }
         return match
+    }
+
+    static func replyMentionsTakeTurn(_ replyText: String) -> Bool {
+        let fullReply = compact(replyText)
+        return takeTurnAddresses.contains { address in
+            takeTurnPhrases.contains { fullReply.contains(address + $0) }
+        }
     }
 
     static func echoWindow(

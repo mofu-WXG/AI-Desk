@@ -842,6 +842,24 @@ let playbackCommands: [(String, VoicePlaybackCommand)] = [
     ("小桌别说", .stop), ("小桌暂停", .pause), ("小桌暂停回复说话", .pause), ("小桌继续", .resume),
     ("小桌，你闭嘴", .stop), ("小桌别说了吧", .stop), ("小桌停", .stop),
 ]
+expect(VoiceEndpointTimings.followUpListeningSeconds >= 8, "default visible reply has a full follow-up listening window")
+expect(VoicePlaybackCommand.match("小桌，听我说") == .takeTurn, "explicit playback interruption opens a listening turn")
+expect(VoicePlaybackCommand.match("你好小桌，我来说") == .takeTurn, "greeted explicit playback interruption works")
+expect(VoicePlaybackCommand.match("小桌听我说现在几点") == nil, "an utterance mixed with a request does not trigger as a playback control")
+expect(VoicePlaybackCommand.match("小桌听我说", replyText: "播报期间可以说小桌，听我说。") == nil, "the assistant cannot interrupt itself with its instructions")
+expect(VoicePlaybackCommand.match("你好小桌听我说", replyText: "播报期间可以说小桌，听我说。") == nil, "greeting insertion cannot bypass reply echo protection")
+expect(VoicePlaybackCommand.match("小桌听我说", replyText: "第二段：小桌，请听我说。") == nil,
+       "a polite interruption in any reply segment is filtered")
+expect(VoicePlaybackCommand.match("小桌听我说", audibleText: "接下来是重点", replyText: "小桌你来听。小桌请你让我说。") == nil,
+       "a delayed callback after the current segment changes still checks the whole reply")
+let automaticFollowUpStart = ContinuousClock.now
+let automaticFollowUpDeadline = automaticFollowUpStart.advanced(by: .seconds(VoiceEndpointTimings.followUpListeningSeconds))
+expect(VoiceListeningInterruption.resolve(command: nil, wakeDeadline: automaticFollowUpDeadline,
+       now: automaticFollowUpDeadline.advanced(by: .milliseconds(-1))) == .resumeWakeCapture,
+       "empty recognition inside the follow-up window can recover")
+expect(VoiceListeningInterruption.resolve(command: nil, wakeDeadline: automaticFollowUpDeadline,
+       now: automaticFollowUpDeadline) == .finishWithoutCommand,
+       "empty recognition at the original follow-up deadline does not reopen capture")
 for (text, command) in playbackCommands {
     expect(VoicePlaybackCommand.match(text) == command, "handles playback command \(text)")
 }
