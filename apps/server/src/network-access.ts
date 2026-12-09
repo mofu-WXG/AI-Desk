@@ -1,3 +1,5 @@
+import { networkInterfaces } from "node:os";
+
 const hostPortPattern = /^(\[[0-9a-f:.]+\]|[^:\s/\\@]+)(?::([0-9]{1,5}))?$/;
 const ipv4Pattern = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/;
 const mdnsLocalPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$/;
@@ -6,13 +8,11 @@ const ipv6LinkLocalPattern = /^fe[89ab][0-9a-f]:/i;
 
 export const defaultLanPort = 4171;
 
-export interface LanGatewayEnvConfig {
-  host: string;
+export type LanGatewayEnvConfig = ({ host: string; mdnsHost?: string } | { interfaceName: string; mdnsHost: string }) & {
   port: number;
   tlsCertPath: string;
   tlsKeyPath: string;
-  mdnsHost?: string;
-}
+};
 
 function parseIpv4Octets(value: string): [number, number, number, number] | undefined {
   const match = ipv4Pattern.exec(value);
@@ -62,8 +62,9 @@ export function parseLanGatewayEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): LanGatewayEnvConfig | undefined {
   const host = env.AI_DESK_LAN_HOST?.trim();
-  if (!host) return undefined;
-  if (!isPrivateIpv4(host)) {
+  const interfaceName = env.AI_DESK_LAN_INTERFACE?.trim();
+  if (!host && !interfaceName) return undefined;
+  if ((host && !isPrivateIpv4(host)) || (interfaceName && !/^[a-z][a-z0-9_.-]{0,31}$/i.test(interfaceName)) || (host && interfaceName)) {
     throw new RangeError("invalid_lan_host");
   }
 
@@ -83,14 +84,19 @@ export function parseLanGatewayEnv(
   if (rawMdns && !isMdnsLocalHost(rawMdns)) {
     throw new RangeError("invalid_lan_mdns_host");
   }
+  const common = { port, tlsCertPath, tlsKeyPath };
+  if (host) return { ...common, host, ...(rawMdns && { mdnsHost: rawMdns }) };
+  if (!interfaceName || !rawMdns) throw new RangeError("invalid_lan_mdns_host");
+  return { ...common, interfaceName, mdnsHost: rawMdns };
+}
 
-  return {
-    host,
-    port,
-    tlsCertPath,
-    tlsKeyPath,
-    ...(rawMdns ? { mdnsHost: rawMdns } : {}),
-  };
+export function resolveLanBindAddress(config: LanGatewayEnvConfig, interfaces = networkInterfaces()): string | undefined {
+  if ("host" in config) return config.host;
+  const addresses = new Set(interfaces[config.interfaceName]
+    ?.filter(({ address, family, internal }) => !internal && family === "IPv4" && isPrivateIpv4(address))
+    .map(({ address }) => address));
+  // An ambiguous interface must not silently choose a different subnet.
+  if (addresses.size === 1) return addresses.values().next().value;
 }
 
 export function resolveLanTlsOrigin(params: {

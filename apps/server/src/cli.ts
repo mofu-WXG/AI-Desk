@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
@@ -8,8 +9,8 @@ import { parseHomeSceneConfig } from "./home-scenes.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startLanGateway } from "./lan-gateway.js";
-import type { LanGatewayHandle } from "./lan-gateway.js";
-import { parseLanGatewayEnv } from "./network-access.js";
+import { monitorLanListener } from "./lan-listener.js";
+import { parseLanGatewayEnv, resolveLanBindAddress } from "./network-access.js";
 import { startServer } from "./server.js";
 import { defaultVoiceBridgeTokenPath } from "./voice-bridge.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
@@ -41,7 +42,6 @@ try {
     process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
   }
   const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
-  const lanConfig = parseLanGatewayEnv(process.env);
   const app = await startServer({
     memoDirectories: AI_DESK_MEMO_VAULT && AI_DESK_MEMO_DIR && AI_DESK_MEMO_STAGING
       ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
@@ -67,29 +67,43 @@ try {
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();
-  let lanGateway: LanGatewayHandle | undefined;
+  let lanListener: ReturnType<typeof monitorLanListener> | undefined;
   if (address && typeof address !== "string") {
     process.stdout.write(`AI Desk 已在 http://127.0.0.1:${address.port} 监听\n`);
-    if (lanConfig) {
-      try {
-        lanGateway = await startLanGateway({
-          host: lanConfig.host,
-          port: lanConfig.port,
-          upstreamPort: address.port,
-          adminToken: adminToken ?? "",
-          tlsCert: readFileSync(lanConfig.tlsCertPath),
-          tlsKey: readFileSync(lanConfig.tlsKeyPath),
-          mdnsHost: lanConfig.mdnsHost,
+    const reportUnavailable = () => process.stderr.write("AI Desk 局域网控制台暂不可用，本机服务继续运行。\n");
+    try {
+      const lanConfig = parseLanGatewayEnv(process.env);
+      if (lanConfig) {
+        lanListener = monitorLanListener({
+          address: () => resolveLanBindAddress(lanConfig),
+          reportUnavailable,
+          async start(host) {
+            const tlsCert = readFileSync(lanConfig.tlsCertPath);
+            if ("interfaceName" in lanConfig
+              && !new X509Certificate(tlsCert).checkHost(lanConfig.mdnsHost, { subject: "never", wildcards: false })) {
+              throw new Error("invalid_lan_tls_hostname");
+            }
+            const gateway = await startLanGateway({
+              host,
+              port: lanConfig.port,
+              upstreamPort: address.port,
+              adminToken: adminToken ?? "",
+              tlsCert,
+              tlsKey: readFileSync(lanConfig.tlsKeyPath),
+              mdnsHost: lanConfig.mdnsHost,
+            });
+            const hostname = lanConfig.mdnsHost ?? gateway.host;
+            process.stdout.write(`AI Desk 局域网加密控制台已在 https://${hostname}:${gateway.port}/console 监听\n`);
+            return gateway;
+          },
         });
-        process.stdout.write(`AI Desk 局域网加密控制台已在 https://${lanGateway.host}:${lanGateway.port}/console 监听\n`);
-      } catch (error) {
-        await app.close().catch(() => {});
-        throw error;
       }
+    } catch {
+      reportUnavailable();
     }
   }
   const shutdown = () => {
-    Promise.allSettled([lanGateway?.close(), app.close()]).then((results) => {
+    Promise.allSettled([lanListener?.close(), app.close()]).then((results) => {
       if (results.some((result) => result.status === "rejected")) {
         process.stderr.write("AI Desk 关闭失败\n");
         process.exitCode = 1;

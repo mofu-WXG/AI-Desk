@@ -702,17 +702,24 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, boundHost, () => {
-      server.removeListener("error", reject);
-      const addr = server.address();
-      if (addr && typeof addr !== "string") {
-        boundPort = addr.port;
-      }
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(requestedPort, boundHost, () => {
+        server.removeListener("error", reject);
+        const addr = server.address();
+        if (addr && typeof addr !== "string") {
+          boundPort = addr.port;
+        }
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    clearInterval(sessionSweepTimer);
+    wss.close();
+    server.close();
+    throw error;
+  }
 
   return {
     server,
@@ -729,6 +736,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       await new Promise<void>((resolve) => {
         wss.close(() => {
           server.close(() => resolve());
+          server.closeAllConnections();
         });
       });
     },

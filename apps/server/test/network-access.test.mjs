@@ -19,9 +19,11 @@ import {
   isPrivateIpv4,
   isPrivateLanIp,
   parseLanGatewayEnv,
+  resolveLanBindAddress,
   resolveLanTlsOrigin,
 } from "../dist/network-access.js";
 import { startServer } from "../dist/server.js";
+import { monitorLanListener } from "../dist/lan-listener.js";
 
 function findLocalPrivateIpv4() {
   const nets = networkInterfaces();
@@ -532,4 +534,56 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
     headers: { host: hostHeader, cookie: cookieHeader },
   });
   assert.equal(afterExpiry.statusCode, 401);
+});
+
+test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {
+  const env = {
+    AI_DESK_LAN_INTERFACE: "en1", AI_DESK_LAN_MDNS_HOST: "desk.local",
+    AI_DESK_LAN_TLS_CERT: "cert", AI_DESK_LAN_TLS_KEY: "key",
+  };
+  const config = parseLanGatewayEnv(env);
+  const iface = (address, family = "IPv4", internal = false) => ({ address, family, internal });
+  const other = [iface("10.0.0.1")];
+  assert.equal(resolveLanBindAddress(config, { en0: other }), undefined);
+  assert.equal(resolveLanBindAddress(config, { en0: other, en1: [iface("192.168.0.21"), iface("fe80::1", "IPv6")] }), "192.168.0.21");
+  assert.equal(resolveLanBindAddress(config, { en1: [iface("192.168.0.22")] }), "192.168.0.22");
+  assert.equal(resolveLanBindAddress(config, { en1: [iface("127.0.0.1", "IPv4", true), iface("8.8.8.8")] }), undefined);
+  assert.equal(resolveLanBindAddress(config, { en1: [iface("192.168.0.21"), iface("192.168.0.22")] }), undefined);
+  assert.throws(() => parseLanGatewayEnv({ ...env, AI_DESK_LAN_MDNS_HOST: "" }), /invalid_lan_mdns_host/);
+  assert.throws(() => parseLanGatewayEnv({ ...env, AI_DESK_LAN_HOST: "192.168.0.21" }), /invalid_lan_host/);
+});
+
+test("LAN listener retries a bind failure, rebinds after DHCP changes, and stops on interface loss", async () => {
+  let host = "192.168.0.21";
+  let fail = true;
+  const events = [];
+  const listener = monitorLanListener({
+    address: () => host,
+    async start(bind) {
+      events.push(`start ${bind}`);
+      if (fail) { fail = false; throw new Error("address was lost before bind"); }
+      return { host: bind, async close() { events.push(`close ${bind}`); } };
+    },
+    reportUnavailable: () => events.push("unavailable"),
+    intervalMs: 10,
+  });
+  const waitFor = async (count) => {
+    for (let attempt = 0; attempt < 100 && events.length < count; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(events.length, count);
+  };
+  try {
+    await waitFor(3);
+    host = "192.168.0.22";
+    await waitFor(5);
+    host = undefined;
+    await waitFor(7);
+    assert.deepEqual(events, [
+      "start 192.168.0.21", "unavailable", "start 192.168.0.21",
+      "close 192.168.0.21", "start 192.168.0.22", "close 192.168.0.22", "unavailable",
+    ]);
+  } finally {
+    await listener.close();
+  }
 });

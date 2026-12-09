@@ -296,7 +296,7 @@ export interface HomeAllowlistEntry {
 
 export type HomeAllowlistChange =
   | { operation: "add"; entityId: string; alias: string; room: string; readback: HomeReadbackMode }
-  | { operation: "remove"; entityId: string };
+  | { operation: "remove"; entityId: string; expected?: Omit<HomeAllowlistEntry, "entityId" | "blocked"> };
 
 export type HomeAllowlistResult = { entries: HomeAllowlistEntry[] } | {
   reason: "home_busy" | "invalid_allowlist" | "allowlist_conflict" | "device_not_eligible" | "allowlist_unavailable";

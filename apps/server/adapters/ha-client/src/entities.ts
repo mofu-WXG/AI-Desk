@@ -115,12 +115,18 @@ export async function loadHomeEntities(path: string): Promise<HomeEntityList> {
   }
 }
 
-export async function editHomeEntities(path: string, entityId: string, entry?: HomeEntity): Promise<HomeEntityList> {
+export async function editHomeEntities(
+  path: string, entityId: string, entry?: HomeEntity, expected?: Omit<HomeEntity, "entityId">,
+): Promise<HomeEntityList> {
   const { contents, stat } = await readHomeEntities(path).catch(() => { throw new Error("invalid_allowlist"); });
   const list = parseHomeEntities(contents);
   if (!Array.isArray(contents) || list.invalid) throw new Error("invalid_allowlist");
   if (entry && list.forbidden.has(entityId)) throw new Error("device_not_eligible");
-  if (entry && list.allowed.has(entityId)) throw new Error("allowlist_conflict");
+  const current = list.allowed.get(entityId);
+  if ((entry && current) || (expected && (!current || current.alias !== expected.alias
+    || current.room !== expected.room || current.category !== expected.category || current.readback !== expected.readback))) {
+    throw new Error("allowlist_conflict");
+  }
 
   const rows = contents.filter((item) => item.entityId !== entityId);
   if (!entry && rows.length === contents.length) return list;

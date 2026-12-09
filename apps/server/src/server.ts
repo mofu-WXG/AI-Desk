@@ -368,6 +368,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     context: {
       getDefaultWeatherLocation: () => store.getDefaultWeatherLocation(),
       runHomeScene: (scene) => homeScenes.run(scene),
+      ...(homeProvider?.getAllowlist && homeProvider.editAllowlist && { homeAllowlist: {
+        read: () => homeProvider.getAllowlist!(),
+        edit: (change) => homeProvider.editAllowlist!(change),
+      } }),
       getDeskStatus() {
         const checkedAt = now();
         const freshness = deskFreshness(checkedAt, collector.lastObservedAt, collector.sourceKnown, timing);
@@ -1432,7 +1436,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
 
       voiceTurnCount++;
-      const result = await voiceEngine.handleTurn({ text, source: triggerSource });
+      const native = triggerSource !== "console" && bridgeTokenAccess(request) === undefined;
+      const result = await voiceEngine.handleTurn({ text, source: triggerSource }, native);
       if (!result.ok) {
         const statusCode = result.reason === "voice_busy" ? 409 : 400;
         return reply.code(statusCode).send(result);

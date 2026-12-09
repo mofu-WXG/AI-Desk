@@ -618,3 +618,107 @@ test("a failed audit transaction does not emit an event or hide HA acceptance", 
   equal(messages.some(({ kind }) => kind === "event"), false);
   equal((await json(app, healthPath)).components.storage.status, "degraded");
 });
+
+test("native voice allowlist changes require a separate matching confirmation and never actuate HA", async (t) => {
+  const fixture = setup(t);
+  const id = "cover.bedroom";
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [],
+    states: [
+      state(id, "closed", { friendly_name: "卧室窗帘", current_position: 0 }),
+      state("climate.bedroom", "off", { friendly_name: "卧室空调" }),
+      state("cover.front", "closed", { friendly_name: "门锁" }),
+      state("cover.office1", "closed", { friendly_name: "书房窗帘" }),
+      state("cover.office2", "closed", { friendly_name: "书房窗帘" }),
+    ],
+    areas: [{ area: "卧室", entityIds: [id] }],
+  });
+  let now = Date.now();
+  const voiceBridgeTokenPath = `${fixture.directory}/voice.token`;
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, pollMs: 60_000, now: () => now,
+  });
+  let llmReads = 0;
+  const app = await fixture.start({
+    adminToken: token, homeProvider, voiceBridgeTokenPath, now: () => now,
+    voiceLlmCredentialProvider: { async read() { llmReads++; return null; } },
+  });
+  await until(() => json(app, homePath), ({ inventory }) => inventory?.entities.some(({ entityId }) => entityId === id));
+  const initialLlmReads = llmReads;
+  const bridge = (await readFile(voiceBridgeTokenPath, "utf8")).trim();
+  const nativeHeaders = { authorization: `Bearer ${bridge}` };
+  const speak = async (text, inputHeaders = nativeHeaders, source = "wake_word") => {
+    now += 2_000;
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers: inputHeaders, payload: { text, source },
+    });
+    equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  const contents = async () => JSON.parse(await readFile(ha.entitiesPath, "utf8"));
+  const add = "把卧室窗帘加入白名单";
+  const remove = "把卧室窗帘从白名单移除";
+  const challenge = async (text) => {
+    const reply = await speak(text);
+    equal(reply.turn.toolCalls[0].ok, false);
+    const code = /确认数字是([零一二三四五六七八九、]+)。/u.exec(reply.replyText)?.[1];
+    ok(code, reply.replyText);
+    return `确认白名单，${code}`;
+  };
+
+  match((await speak(add, headers)).replyText, /通过小桌麦克风/);
+  match((await speak("把门锁加入白名单")).replyText, /没有找到/);
+  match((await speak("把书房窗帘加入白名单")).replyText, /多个同名/);
+  match((await speak(add + "，顺便打开它")).replyText, /请说/);
+
+  const addConfirmation = await challenge(add);
+  deepEqual(await contents(), []);
+  match((await speak(addConfirmation, headers)).replyText, /通过小桌麦克风/);
+  match((await speak(addConfirmation, nativeHeaders, "console")).replyText, /通过小桌麦克风/);
+  deepEqual(await contents(), []);
+  const added = await speak(addConfirmation);
+  match(added.replyText, /已加入控制白名单/);
+  deepEqual(added.turn.toolCalls.map(({ name, ok }) => ({ name, ok })), [{ name: "edit_home_allowlist", ok: true }]);
+  equal((await contents())[0].entityId, id);
+  match((await speak(addConfirmation)).replyText, /没有有效/);
+  await until(() => json(app, homePath), ({ devices }) => devices.some(({ entityId }) => entityId === id));
+  for (const [query, requestHeaders] of [
+    ["确认白名单里有多少个实体", nativeHeaders],
+    ["白名单里增加了哪些设备", headers],
+  ]) {
+    const read = await speak(query, requestHeaders);
+    deepEqual(read.turn.toolCalls.map(({ name }) => name), ["get_smart_home_status"]);
+    match(read.replyText, /控制白名单/);
+    equal((await contents()).length, 1);
+  }
+
+  const cancelled = await challenge(remove);
+  match((await speak("取消")).replyText, /已取消/);
+  match((await speak(cancelled)).replyText, /没有有效/);
+  equal((await contents()).length, 1);
+
+  const incorrect = await challenge(remove);
+  const wrong = incorrect.replace(/[零一二三四五六七八九]$/u, (digit) => digit === "零" ? "一" : "零");
+  match((await speak(wrong)).replyText, /确认内容不匹配/);
+  match((await speak(incorrect)).replyText, /没有有效/);
+  equal((await contents()).length, 1);
+
+  const expired = await challenge(remove);
+  now += 45_000;
+  match((await speak(expired)).replyText, /没有有效/);
+  equal((await contents()).length, 1);
+
+  const changed = await challenge(remove);
+  const original = (await contents())[0];
+  await writeFile(ha.entitiesPath, JSON.stringify([{ ...original, alias: "新版卧室窗帘" }]));
+  match((await speak(changed)).replyText, /白名单未修改/);
+  equal((await contents())[0].alias, "新版卧室窗帘");
+  const removed = await speak(await challenge("把新版卧室窗帘从白名单移除"));
+  match(removed.replyText, /已移出控制白名单/);
+  deepEqual(await contents(), []);
+  const climate = await speak(await challenge("添加卧室空调到白名单"));
+  match(climate.replyText, /已加入控制白名单/);
+  equal((await contents())[0].readback, "unconfirmed_ir");
+  equal(ha.posts().length, 0);
+  equal(llmReads, initialLlmReads);
+});

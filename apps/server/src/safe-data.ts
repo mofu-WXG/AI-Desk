@@ -413,7 +413,7 @@ const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", 
 const voicePanelIds = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
 const voicePanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
 const voiceToolNames = new Set([
-  "run_home_scene",
+  "run_home_scene", "edit_home_allowlist",
   "get_desk_status", "get_host_metrics", "get_model_usage", "get_smart_home_status",
   "switch_desk_panel", "control_smart_home", "get_weather", "get_current_time",
   "remember_memory", "forget_memory", "list_memories", "set_voice_persona",

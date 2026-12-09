@@ -177,7 +177,9 @@ class HomeAssistantProvider implements SmartHomeProvider {
           || !room || room !== change.room.trim() || room.includes(token)) return { reason: "device_not_eligible" };
         entry = { entityId: change.entityId, category, alias, room, readback: change.readback };
       }
-      this.#entities = await editHomeEntities(this.#entitiesPath, change.entityId, entry);
+      this.#entities = await editHomeEntities(
+        this.#entitiesPath, change.entityId, entry, change.operation === "remove" ? change.expected : undefined,
+      );
       if (change.operation === "remove") {
         this.#devices.delete(change.entityId);
         this.#pending.delete(change.entityId);

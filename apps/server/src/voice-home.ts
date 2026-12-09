@@ -202,6 +202,16 @@ function matchInventoryOverview(question: string, inventory: Inventory | undefin
   };
 }
 
+export function matchHomeAllowlistQuestion(text: string): Record<string, unknown> | undefined {
+  const question = text.normalize("NFKC").trim().replace(/[。！？!?]+$/u, "").replace(/\s+/gu, "");
+  const match = /^(?:请问|请确认|确认一下|确认|查一下|看看)?(?:当前|现在)?(?:智能家居)?(?:控制)?白名单(?:里|中|上)?(?:现在|当前)?(?:有|增加了|加入了|新增了)?(多少(?:个|台)?|几个|几台|哪些|哪几个|哪几台)(?:可控)?(?:实体|设备|窗帘|空调|灯光)?(?:呢|吗)?$/u.exec(question);
+  if (!match) return;
+  const countOnly = /^(?:多少|几)/u.test(match[1]!);
+  const domain = /窗帘(?:呢|吗)?$/u.test(question) ? "cover"
+    : /空调(?:呢|吗)?$/u.test(question) ? "climate" : /灯光(?:呢|吗)?$/u.test(question) ? "light" : undefined;
+  return { scope: "controllable", ...(domain ? { domain } : { reportTotal: true }), ...(countOnly ? { countOnly } : { listDevices: true }) };
+}
+
 export function matchHomeInventoryQuestion(text: string, inventory: Inventory | undefined): Record<string, unknown> | undefined {
   const question = text.trim().replace(/[。！？!?]+$/u, "")
     .replace(/^(?:请问|给我查一下|帮我查一下|帮我看一下|查一下|看一下|看看)\s*/u, "")
@@ -210,7 +220,7 @@ export function matchHomeInventoryQuestion(text: string, inventory: Inventory | 
   if (actionOrCompound.test(question)) return;
   const normalized = normalize(question);
   if (areaQuestion.test(normalized)) return { listAreas: true };
-  const overview = matchInventoryOverview(normalized, inventory);
+  const overview = matchHomeAllowlistQuestion(question) ?? matchInventoryOverview(normalized, inventory);
   if (overview) return overview;
   if (homeOverview.test(normalized) || homeDeviceOverview.test(normalized)) {
     return { ...availabilityFilter(normalized), ...(normalized.includes("传感器") && { domain: "sensors" }) };

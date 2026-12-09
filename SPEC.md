@@ -136,6 +136,7 @@
 2. 推送与家居凭据/令牌（飞书 Webhook/签名密钥、Home Assistant Base URL 与 Long-Lived Access Token）仅存 macOS Keychain；SQLite、仓库、浏览器响应与日志中均不得出现明文密钥、Token 或凭据 URL。
 3. 返回给 `/desk`、`/console` 与手机推送的项目展示信息允许直接显示清洗后的项目名称（`projectName`）与任务标题（`taskTitle`），但仍严禁泄露 `workspace_root` 等原始文件路径、用户提示词正文、源码片段、访问凭据与原始命令输出。
 4. 浏览器写接口（如 `POST /api/v1/notify/test`、告警标为已读、`POST /api/v1/home/action`）必须校验同源 `Origin`、本地管理会话（Bearer Token）与服务端限流。
+5. 可选局域网 HTTPS 控制台单独监听指定的私网 IPv4。可使用固定地址，或配置 `AI_DESK_LAN_INTERFACE` 与证书 SAN 中的 `AI_DESK_LAN_MDNS_HOST`，用该网口的唯一私网 IPv4 监听，并按约 5 秒检查地址变化。网口失联、地址冲突或 TLS 启动异常时，本机回环服务继续运行。地址变动时关闭旧监听及其会话。
 
 ---
 
@@ -241,6 +242,9 @@
 - `GET /api/v1/voice/wake-words` 返回 `{words:string[]}`。`POST` 同一路径接受 `{words:string[]}`，以 SQLite 持久化并返回保存后的同一结构。写入口须使用控制台同源与管理员令牌。侧边应用在空闲时同步生效。最多 16 条，单条 2～32 个字母、数字、组合符或空格，去重。空列表恢复 App 自带及启动配置的词表。自定义词追加到该词表，播报控制口令使用 §9.1 的固定前缀。
 - `GET /api/v1/home/allowlist` 返回 `{entries: HomeAllowlistEntry[]}`。`POST` 同一路径接受 `{operation:"add", entityId, alias, room, readback}` 或 `{operation:"remove", entityId}`，成功返回 `{entries}`。两个入口使用控制台同源鉴权和管理员令牌（GET 可过同源校验的浏览器请求）。`HomeAllowlistEntry = {entityId:string, alias:string, room:string, category:HomeDeviceCategory, readback:HomeReadbackMode, blocked?:true}`。界面从已发现目录选择实体，以名称、区域和回读方式确认。旧授权被实时安全策略封禁时，管理员可通过占位条目撤销授权。
 - 使用现有本机授权 JSON，保留旧条目。添加仅接受当前 HA 目录中可用且经过安全检查的 `light`、`climate`、`cover`，类别由服务端确定。L4 拒绝添加。撤销在写成功后即生效，配置修改与控制动作不得交叠。原文件失效时报告错误，保存使用同目录原子替换。授权操作本身只更新配置，一切设备动作走 §8.2。
+
+- 本机原生语音可说「把设备名称加入白名单」或「把设备名称从白名单移除」。服务端从实时目录或已授权条目解析唯一设备，复述房间、名称、操作及三个随机数字。在 45 秒内用原生麦克风另说一轮「确认白名单」加对应数字后才写入。说「取消」、收到错误数字、开始其他本机语音轮次或重启即失效。一次确认只使用一次。浏览器和模型不能代替确认；麦克风确认不做声纹识别。
+- 确认时重新校验待加入实体的身份、状态与安全规则，移除时核对已确认条目仍未变化。空调语音新增默认标记回读未确认，灯光及窗帘沿用 HA 状态回读。白名单变更不向 HA 发送设备控制，控制台认证与 L4 封禁沿用原规则。语音历史记录处理结果，白名单交互不进入模型上下文。
 
 ### 9.9 家居语音统计与设备检索（H02-04）
 

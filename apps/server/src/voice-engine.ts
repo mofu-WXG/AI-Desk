@@ -12,6 +12,8 @@ import type {
   DeskRunCard,
   DeskVisualState,
   HomeActionResponse,
+  HomeAllowlistChange,
+  HomeAllowlistResult,
   HomeSceneId,
   HomeSceneResult,
   HostMetricsSnapshot,
@@ -45,6 +47,7 @@ import {
   matchPhysicalHomeQuestion, matchSpokenClimatePower, queryHomeInventory, summarizeHomeInventory,
 } from "./voice-home.js";
 import type { HomeVoiceContext, HomeVoiceResult } from "./voice-home.js";
+import { VoiceHomeAllowlist } from "./voice-home-allowlist.js";
 import {
   isLoopbackLlmUrl,
   validateVoiceLlmApiKey,
@@ -435,6 +438,10 @@ export interface VoiceEngineContext {
   getModelUsage: () => ModelUsageSnapshot | undefined;
   getSmartHomeStatus: () => SmartHomeSnapshot;
   refreshPendingHomeDevice?: (entityId: string) => Promise<void> | undefined;
+  homeAllowlist?: {
+    read(): Promise<HomeAllowlistResult>;
+    edit(change: HomeAllowlistChange): Promise<HomeAllowlistResult>;
+  };
   executeSmartHomeAction: (input: unknown) => Promise<HomeActionResponse>;
   runHomeScene?: (scene: HomeSceneId) => Promise<HomeSceneResult>;
   getDefaultWeatherLocation?: () => WeatherLocation;
@@ -903,9 +910,11 @@ export class VoiceEngine {
   #visionCommand: VisionCommandEvent | undefined;
   #homeContext?: HomeVoiceContext;
   #homeTurn?: HomeVoiceTurn;
+  readonly #homeAllowlist: VoiceHomeAllowlist;
 
   constructor(options: VoiceEngineOptions) {
     this.#context = options.context;
+    this.#homeAllowlist = new VoiceHomeAllowlist(options.context.homeAllowlist);
     this.#credentialProvider = options.credentialProvider;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? Date.now;
@@ -1083,13 +1092,14 @@ export class VoiceEngine {
   clearHistory(): VoiceSnapshot {
     this.#turns = [];
     this.#homeContext = undefined;
+    this.#homeAllowlist.clear();
     // A turn already awaiting the model must not restore cleared history or device context.
     if (this.#homeTurn) this.#homeTurn.cleared = true;
     this.#lastUpdatedAt = this.#isoNow();
     return this.#emitUpdate();
   }
 
-  async handleTurn(request: VoiceTurnRequest): Promise<VoiceTurnResponse> {
+  async handleTurn(request: VoiceTurnRequest, native = false): Promise<VoiceTurnResponse> {
     if (this.#turnInFlight) {
       const busyText = "正在处理上一条语音指令，请稍候。";
       return { ok: false, replyText: busyText, speechText: busyText, reason: "voice_busy" };
@@ -1116,25 +1126,27 @@ export class VoiceEngine {
     const secretsToRedact: string[] = [...this.#extraSecrets];
 
     try {
-      const localAck = isReminderAcknowledgement(userText) && this.#readReminderSummary()?.ringingReminder;
+      homeTurn.snapshot = this.#context.getSmartHomeStatus();
+      const allowlist = await this.#homeAllowlist.handle(userText, native, homeTurn.snapshot, this.#now);
+      if (homeTurn.cleared) this.#homeAllowlist.clear();
+      const localAck = !allowlist && isReminderAcknowledgement(userText) && this.#readReminderSummary()?.ringingReminder;
       const lastPresentation = this.#turns.at(-1)?.presentation;
       const detailInContext = Boolean(lastPresentation?.detail || lastPresentation?.scrollCommand === "pause"
         || lastPresentation?.scrollCommand === "resume");
-      const scrollCommand = !localAck ? matchDeskScrollCommand(userText, detailInContext) : undefined;
-      const preference = !localAck && !scrollCommand
+      const scrollCommand = !allowlist && !localAck ? matchDeskScrollCommand(userText, detailInContext) : undefined;
+      const preference = !allowlist && !localAck && !scrollCommand
         ? matchSpokenDeskPreference(userText, this.#readDeskPreferences().scrollSecondsPerRow) : undefined;
-      const scene = !localAck && !scrollCommand && !preference ? matchSpokenHomeScene(userText) : undefined;
-      homeTurn.snapshot = this.#context.getSmartHomeStatus();
+      const scene = !allowlist && !localAck && !scrollCommand && !preference ? matchSpokenHomeScene(userText) : undefined;
       const inventory = homeTurn.snapshot.inventory;
-      const climatePower = !localAck && !scrollCommand && !preference && !scene ? matchSpokenClimatePower(userText) : undefined;
-      const homeQuery = !localAck && !scrollCommand && !preference && !scene && !climatePower
+      const climatePower = !allowlist && !localAck && !scrollCommand && !preference && !scene ? matchSpokenClimatePower(userText) : undefined;
+      const homeQuery = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower
         ? matchPhysicalHomeQuestion(userText, inventory, this.#homeContext) ?? matchHomeInventoryQuestion(userText, inventory)
         : undefined;
-      const spokenVision = !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery
+      const spokenVision = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery
         ? matchSpokenVisionCommand(userText) : undefined;
-      const weather = !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision
+      const weather = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision
         ? matchWeatherQuestion(userText) : undefined;
-      const creds = localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || weather
+      const creds = allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || weather
         ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
@@ -1153,7 +1165,10 @@ export class VoiceEngine {
       }
 
       if (mode === "local_fallback") {
-        if (preference) {
+        if (allowlist) {
+          replyText = allowlist.summary;
+          toolCalls.push({ name: "edit_home_allowlist", ok: allowlist.changed === true, summary: replyText });
+        } else if (preference) {
           const patch = parseDeskPreferencesPatch(preference.patch);
           const result = this.#saveSpokenPreferences(patch, preference.summary);
           toolCalls.push({ name: "set_desk_preferences", ...result });
@@ -1323,6 +1338,7 @@ export class VoiceEngine {
       : voiceToolDefinitions;
     const messages: ChatMessage[] = [{ role: "system", content: this.#buildSystemPrompt() }];
     for (const past of this.#turns.slice(-maxHistoryTurns)) {
+      if (past.toolCalls.some(({ name }) => name === "edit_home_allowlist")) continue;
       messages.push({ role: "user", content: past.userText });
       // Never replay leaked tool-call markup: it teaches the model to keep printing it.
       messages.push({ role: "assistant", content: stripToolCallMarkup(past.replyText).trim() || "好的。" });
