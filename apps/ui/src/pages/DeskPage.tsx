@@ -14,10 +14,10 @@ import {
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
 import { DeskVisionOverlay, DeskVisionPill } from "../components/DeskVisionOverlay";
-import { PixelAvatar } from "../components/PixelAvatar";
+import { DeskRoleAvatar } from "../components/DeskRoleAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
 import { computeDeskPresentation, computeDisplayElapsedSec } from "../lib/client-state";
-import { deskPreferencesFor } from "../lib/desk-voice-presentation";
+import { deskCompanionPose, deskConversationCue, deskPreferencesFor } from "../lib/desk-voice-presentation";
 import {
   formatClock,
   formatDuration,
@@ -113,6 +113,9 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
     : derived.activeCount;
 
   const face = pixelFaceForDesk(effectiveVisual, connected);
+  const activeVoice = connected ? snapshot?.voice : undefined;
+  const pose = deskCompanionPose(effectiveVisual, activeVoice?.state, bubble);
+  const conversationCue = bubble ? deskConversationCue(activeVoice) : undefined;
   const title = stateTitleForDesk(effectiveVisual, freshness.status, state.connectionStatus, focusRun?.state);
   const elapsedSec = computeDisplayElapsedSec(focusRun, freshness, state.connectionStatus, nowMs);
 
@@ -187,6 +190,8 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
 
   const voiceCapsule = resolveDeskVoiceCapsule(snapshot?.voice, connected);
   const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
+  const VoiceCapsuleIcon = voiceCapsule.tone === "speaking" ? Volume2
+    : voiceCapsule.tone === "thinking" ? Sparkles : voiceCapsule.micActive ? Mic : MicOff;
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
   const nextReminder = connected && !ringingReminder ? snapshot?.voice?.nextReminder : null;
   const subtitle = ringingReminder ? null : resolveDeskVoiceSubtitle(snapshot?.voice, connected);
@@ -263,11 +268,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
                   voiceCapsule.pulse ? "animate-pulse" : ""
                 }`}
               />
-              {voiceCapsule.micActive ? (
-                <Mic className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
-              ) : (
-                <MicOff className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
-              )}
+              <VoiceCapsuleIcon aria-hidden="true" className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
               <span>{voiceCapsule.label}</span>
             </span>
             {nextReminder && (
@@ -329,32 +330,42 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
         )}
 
         {/* Main Split Body */}
-        <main className="grid grid-cols-[minmax(0,1.52fr)_minmax(0,1fr)] gap-[2.4cqw] flex-1 min-h-0">
+        <main className="grid grid-cols-[minmax(0,1.52fr)_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-[2.4cqw] flex-1 min-h-0">
           {/* Primary Task Stage */}
-          <section className="flex flex-col justify-between min-w-0 py-[0.4cqw]">
+          <section className="desk-task-stage min-w-0 min-h-0" data-conversation={bubble ? "active" : undefined}>
             <div className="flex items-center gap-[0.95cqw] text-[#c8d3c8] text-[2.15cqw] leading-tight truncate">
               <Folder className="w-[2.3cqw] h-[2.3cqw] shrink-0 text-[#9db0a0]" />
               <span className="truncate">{projectChip}</span>
             </div>
 
-            <div className="flex items-center gap-[2.4cqw] my-auto">
-              {!bubble && <PixelAvatar face={face} className="w-[19cqw] h-[15.8cqw] shrink-0" />}
-              <div className="min-w-0">
-                <h1
-                  className="font-bold tracking-[-0.05em] leading-[1.08] text-[6.6cqw] truncate"
-                  style={{ color: "var(--status)" }}
-                >
-                  {title}
-                </h1>
-                <p className="font-mono-tabular text-[#ced8ce] text-[2.35cqw] mt-[0.9cqw] leading-snug">
-                  {substateText}
-                </p>
+            <div className="desk-companion-row">
+              <div className="desk-companion-stage shrink-0" data-companion-pose={pose}>
+                <DeskRoleAvatar
+                  role={bubble?.role}
+                  binding={bubble ? preferences.roles[bubble.role] : undefined}
+                  pose={pose}
+                  className="desk-companion-figure"
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="desk-task-heading">
+                  <h1
+                    className="desk-task-title font-bold tracking-[-0.05em] leading-[1.08] truncate"
+                    style={{ color: "var(--status)" }}
+                  >
+                    {title}
+                  </h1>
+                  <p className="desk-task-substate font-mono-tabular text-[#ced8ce] leading-snug" title={substateText}>
+                    {substateText}
+                  </p>
+                </div>
+                {bubble && (
+                  <DeskConversationBubble key={bubble.turnId} bubble={bubble} preferences={preferences} cue={conversationCue} />
+                )}
               </div>
             </div>
 
-            {bubble && <DeskConversationBubble key={bubble.turnId} bubble={bubble} preferences={preferences} />}
-
-            <div className="min-w-0 pt-[0.4cqw]">
+            <div className="desk-task-bottom min-w-0">
               <div className="flex items-center gap-[0.95cqw] min-w-0">
                 <div className="font-mono-tabular text-[1.75cqw] text-[#9cae9f] shrink-0">{taskLabel}</div>
                 {focusHasModel && focusRun && (
@@ -366,7 +377,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
                   />
                 )}
               </div>
-              <div className="font-semibold text-[3.05cqw] leading-[1.3] text-[#f1f5ed] mt-[0.4cqw] line-clamp-2 break-words">
+              <div className="desk-task-summary font-semibold text-[#f1f5ed] mt-[0.4cqw] line-clamp-2 break-words" title={taskSummary}>
                 {taskSummary}
               </div>
             </div>

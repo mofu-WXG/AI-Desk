@@ -1,4 +1,4 @@
-import type { DeskPreferences, DeskRole, VoiceSnapshot, VoiceTurnPresentation } from "@ai-desk/shared";
+import type { DeskPreferences, DeskRole, DeskVisualState, VoiceSnapshot, VoiceTurnPresentation } from "@ai-desk/shared";
 import { DEFAULT_DESK_PREFERENCES } from "./desk-preferences.js";
 
 const SPEECH_START_WINDOW_MS = 2_000;
@@ -11,6 +11,26 @@ export interface DeskVoiceBubble {
   arrivedAt: number;
   speech: "pending" | "speaking" | "finished";
   countdownFrom: number;
+}
+
+export type DeskCompanionPose = "idle" | "listening" | "thinking" | "speaking" | "pleased" | "alert";
+
+export function deskCompanionPose(
+  visual: DeskVisualState,
+  state: VoiceSnapshot["state"] | undefined,
+  bubble: DeskVoiceBubble | null,
+): DeskCompanionPose {
+  if (state === "listening" || state === "thinking" || state === "speaking") return state;
+  if (bubble || visual === "completed") return "pleased";
+  if (visual === "alert" || visual === "source_issue") return "alert";
+  return visual === "running" ? "thinking" : "idle";
+}
+
+export function deskConversationCue(voice?: VoiceSnapshot): string | undefined {
+  if (!voice || voice.ringingReminder || voice.micPermission !== "granted" || voice.speechPermission !== "granted") return;
+  if (voice.state === "listening") return "正在听，可以直接说";
+  if (voice.state === "speaking" && voice.reason === "voice_playback_take_turn") return "说「小桌，听我说」接话";
+  if (voice.state === "idle" && voice.wakeWordEnabled) return `说「${voice.wakeWord}」接话`;
 }
 
 export interface ActiveDeskDetail {

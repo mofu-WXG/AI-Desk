@@ -87,6 +87,7 @@ import {
   isDeviceUnconfirmed,
   sortHomeDevicesForDesk,
 } from "../dist-test/src/lib/smart-home.js";
+import { deskCompanionPose, deskConversationCue } from "../dist-test/src/lib/desk-voice-presentation.js";
 import {
   formatReminderCountdown,
   formatReminderTime,
@@ -1566,13 +1567,13 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
   assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "thinking" }), true), {
     tone: "thinking",
     label: "思考中",
-    micActive: true,
+    micActive: false,
     pulse: true,
   });
   assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "speaking" }), true), {
     tone: "speaking",
     label: "播报中",
-    micActive: true,
+    micActive: false,
     pulse: false,
   });
   assert.equal(
@@ -1599,6 +1600,21 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
     "语音未启用",
   );
   assert.equal(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "idle" }), false).label, "语音未启用");
+
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "listening" })), "正在听，可以直接说");
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "speaking" })), undefined);
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "speaking", reason: "voice_playback_take_turn" })),
+    "说「小桌，听我说」接话");
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "listening", speechPermission: "denied" })), undefined);
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "listening", ringingReminder: {} })), undefined);
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "idle", wakeWordEnabled: false })), undefined);
+  assert.equal(deskCompanionPose("alert", "listening", null), "listening");
+  assert.equal(deskCompanionPose("alert", "idle", null), "alert");
+  assert.equal(deskCompanionPose("idle", "idle", null), "idle");
+  assert.equal(deskCompanionPose("source_issue", "idle", { speech: "finished" }), "pleased");
+  assert.equal(deskCompanionPose("source_issue", "idle", null), "alert");
+  assert.equal(deskCompanionPose("completed", "idle", null), "pleased");
+  assert.equal(deskCompanionPose("running", "idle", null), "thinking");
 
   // Desk live subtitle bar resolution
   assert.equal(resolveDeskVoiceSubtitle(makeVoiceSnapshot({ state: "idle" }), true), null);

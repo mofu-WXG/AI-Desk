@@ -57,11 +57,131 @@ body,
 }
 
 .desk-role-avatar {
+  display: block;
   object-fit: contain;
 }
 
-canvas.desk-role-avatar {
-  image-rendering: pixelated;
+.desk-companion-sprite {
+  background-image: url("./assets/desk-companion.png");
+  background-position: 0 0;
+  background-size: 300% 200%;
+  background-repeat: no-repeat;
+}
+
+.desk-companion-sprite[data-companion-pose="listening"] { background-position: 50% 0; }
+.desk-companion-sprite[data-companion-pose="thinking"] { background-position: 100% 0; }
+.desk-companion-sprite[data-companion-pose="speaking"] { background-position: 0 100%; }
+.desk-companion-sprite[data-companion-pose="pleased"] { background-position: 50% 100%; }
+.desk-companion-sprite[data-companion-pose="alert"] { background-position: 100% 100%; }
+.desk-companion-sprite[data-robot-style="resources"] { filter: hue-rotate(22deg); }
+.desk-companion-sprite[data-robot-style="work"] { filter: hue-rotate(55deg); }
+.desk-companion-sprite[data-robot-style="home"] { filter: hue-rotate(-18deg); }
+
+.desk-task-stage {
+  --desk-companion-size: 18.1cqw;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 0.9cqw;
+  padding-block: 0.4cqw;
+}
+
+.desk-companion-row {
+  display: grid;
+  grid-template-columns: var(--desk-companion-size) minmax(0, 1fr);
+  gap: 2.4cqw;
+  align-items: center;
+  align-content: safe center;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: none;
+}
+
+.desk-task-title { font-size: 6.6cqw; }
+
+.desk-task-substate {
+  margin-top: 0.9cqw;
+  font-size: 2.35cqw;
+}
+
+.desk-task-summary {
+  font-size: 3.05cqw;
+  line-height: 1.3;
+}
+
+.desk-task-stage[data-conversation="active"] .desk-task-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 1.05cqw;
+}
+
+.desk-task-stage[data-conversation="active"] .desk-task-title { font-size: 4.9cqw; }
+
+.desk-task-stage[data-conversation="active"] .desk-task-substate {
+  flex: 1 1 0;
+  min-width: 0;
+  margin-top: 0;
+  font-size: 1.9cqw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.desk-task-stage[data-conversation="active"] .desk-task-summary {
+  font-size: 2.35cqw;
+  line-height: 1.22;
+}
+
+.desk-companion-stage {
+  display: grid;
+  width: var(--desk-companion-size);
+  aspect-ratio: 1;
+  place-items: center;
+  background: radial-gradient(ellipse at 50% 55%, #4c9a7942, transparent 66%);
+}
+
+.desk-companion-stage[data-companion-pose="thinking"],
+.desk-companion-stage[data-companion-pose="alert"] {
+  background: radial-gradient(ellipse at 50% 55%, #a3783e3d, transparent 66%);
+}
+
+.desk-companion-figure {
+  width: 100%;
+  height: 100%;
+  transform-origin: 50% 85%;
+  animation: desk-companion-breathe 5s ease-in-out infinite;
+}
+
+.desk-companion-figure[data-companion-pose="listening"] {
+  animation: desk-companion-attend 520ms ease-out both;
+}
+
+.desk-companion-figure[data-companion-pose="thinking"] {
+  animation: desk-companion-breathe 2.4s ease-in-out infinite;
+}
+
+.desk-companion-figure[data-companion-pose="speaking"] {
+  animation: desk-companion-speak 850ms ease-in-out infinite;
+}
+
+.desk-companion-figure[data-companion-pose="pleased"] {
+  animation: desk-companion-attend 600ms ease-out both;
+}
+
+.desk-companion-figure[data-companion-pose="alert"] { animation: none; }
+
+@keyframes desk-companion-breathe {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-0.22cqw); }
+}
+
+@keyframes desk-companion-attend {
+  from { transform: translateY(0.42cqw) scale(0.97); }
+  to { transform: translateY(0) scale(1); }
+}
+
+@keyframes desk-companion-speak {
+  0%, 100% { transform: translateY(0) rotate(0); }
+  50% { transform: translateY(-0.26cqw) rotate(-1.8deg); }
 }
 
 .desk-conversation-bubble {
@@ -155,6 +275,12 @@ canvas.desk-role-avatar {
 }
 
 @container (max-width: 860px) {
+  .desk-task-stage { --desk-companion-size: 16cqw; }
+
+  .desk-task-stage[data-conversation="active"] .desk-task-title { font-size: 4.2cqw; }
+
+  .desk-task-stage[data-conversation="active"] .desk-task-substate { font-size: 1.8cqw; }
+
   .desk-topbar {
     flex-wrap: wrap;
   }

@@ -201,7 +201,7 @@
 
 ### 9.4 拟人音色（Edge Neural TTS）、零延迟唤醒应答与长期记忆系统（V1.1 体验升级）
 
-- 对正文已确定的长回复，Edge 可先合成并播放独立首句，同时合成余文；中止会取消剩余播报，后续音频失败时按剩余文字回退到本机音色。播放前为选定音频输出留出短启动时间。播报删除开头独立的「嗯」，对「重复」「重要」等已知读音用同音字提示合成器，显示和历史保留原文。真实扬声器首音节和收益仍需录音验收。
+- 对正文已确定的长回复，Edge 可先合成并播放独立首句，同时合成余文；中止会取消剩余播报，后续音频失败时按剩余文字回退到本机音色。播放前为选定音频输出留出短启动时间。普通语音回复播报中，可以单独说「小桌，听我说」，等提示进入聆听后继续说。口令在本机识别并过滤自身播报。自动接话八秒内允许无正文的识别任务按原截止时间恢复。播报删除开头独立的「嗯」，对「重复」「重要」等已知读音用同音字提示合成器，显示和历史保留原文。真实扬声器首音节和收益仍需录音验收。
 - **免费神经拟人 TTS 与热连接**：
   - 服务端内置纯 TypeScript `EdgeTtsService`（`Sec-MS-GEC v2` 握手、时钟偏移自动修正、持久化预热 WebSocket 长连接），支持切换 **`zh-CN-XiaoxiaoNeural`（晓晓，默认）** 与 **`zh-CN-YunxiNeural`（云希）**；
   - `POST /api/v1/voice/tts`（回环 + `voiceWriteAccess` 鉴权）输出 `audio/mpeg` 供 `AI Desk.app` 经 `AVAudioPlayer` 播放，异常/断网时端侧无缝回落 macOS `AVSpeechSynthesizer`；
@@ -235,7 +235,7 @@
 - `DeskRole = "resources" | "work" | "home" | "other"`，`DeskRoleVoice = VoiceTtsVoiceId | "macos"`。内置形象以四个角色 ID 命名。默认资源用 macOS 中文声，研发用云希，家居和其他用晓晓。每轮按实际问题或工具确定角色，返回的 `VoiceTurnResponse.roleVoice?` 专供该轮端侧播报。旧客户端仍可沿用全局声音。
 - `VoiceSnapshot.deskPreferences?: DeskPreferences` 包含 `bubbleSeconds`（8，2～120）、`detailSeconds`（20，5～300）、`scrollSecondsPerRow`（2，0.5～10）、`bubbleMotion`（true）和 `roles: Record<DeskRole,{avatar: DeskRole | "custom", voice: DeskRoleVoice, avatarRevision?: string}>`。GET /api/v1/voice 返回快照。POST /api/v1/voice/desk-preferences 接受部分更新，roles 按角色和已提供字段合并。POST /api/v1/voice/avatars/:role 接受 JSON { dataUrl } 的 PNG/WebP 小图，验证后选择自定义形象；GET 同路径返回图片，revision 用作缓存版本。写操作沿用控制台鉴权与限流。
 - `VoiceTurnRecord.presentation?` 为 `{ role: DeskRole, bubbleAnswer: string, detail?: { title: string, rows: Array<{label: string,value: string}>, sampledAt: string | null }, scrollCommand?: "pause" | "resume" | "back" }`。显示与播报采用同一轮结果。家居详情按已确认设备查相关字段，支持紧邻的「它」追问；同名且无法消歧时询问区域。长详情须完整展示，可分段获取。普通设备列表和详情均可纵向滚动，首尾各停两秒，详情至少展示一遍再自动返回。
-- 左侧角色气泡只显示最近一轮，问题一行、回答两行，方案 A 优先保留结论、数值与单位。轻微上浮一次，播报结束后计时，无播报的控制台对话从结果到达计时。新轮替换旧轮。语音和控制台均能调整时长、速度、动画和角色绑定，设置在重启后恢复。
+- 左侧状态标题旁固定展示一个角色。待机、聆听、思考、播报、完成及异常对应不同表情。已上传形象同样占用这个位置。气泡保留最近一轮的问题和回复，接话提示来自原生麦克风状态。问题一行、回答两行，优先保留结论、数值与单位。轻微上浮一次，播报结束后计时，无播报的控制台对话从结果到达计时。新轮替换旧轮。语音和控制台均能调整时长、速度、动画和角色绑定，设置在重启后恢复。
 
 ### 9.8 控制台唤醒词和设备授权（H02-03）
 
