@@ -28,6 +28,8 @@ private final class AudioTapBridge: @unchecked Sendable {
     private var tapEpoch: UInt64 = 0
     private var privacyEpoch: UInt64 = 0
     private var minAcceptedHostTime: UInt64 = 0
+    private var playbackGuardHostTime: UInt64 = 0
+    private var heardAfterPlaybackGuard = false
     private var preRoll = VoicePreRollQueue<BufferedFrame>(maxDuration: VoiceEndpointTimings.preRollMaxSeconds)
 
     func beginEngineTap() -> UInt64 {
@@ -36,6 +38,8 @@ private final class AudioTapBridge: @unchecked Sendable {
         tapEpoch &+= 1
         privacyEpoch &+= 1
         preRoll.clear()
+        playbackGuardHostTime = 0
+        heardAfterPlaybackGuard = false
         lastVoiceActivity = nil
         return tapEpoch
     }
@@ -45,6 +49,8 @@ private final class AudioTapBridge: @unchecked Sendable {
         tapEpoch &+= 1
         privacyEpoch &+= 1
         preRoll.clear()
+        playbackGuardHostTime = 0
+        heardAfterPlaybackGuard = false
         lastVoiceActivity = nil
         lock.unlock()
     }
@@ -58,11 +64,15 @@ private final class AudioTapBridge: @unchecked Sendable {
         if !enabled && clearWhenDisabled {
             privacyEpoch &+= 1
             lastVoiceActivity = nil
+            playbackGuardHostTime = 0
+            heardAfterPlaybackGuard = false
         }
         if acceptFromNow {
             minAcceptedHostTime = mach_absolute_time()
             preRoll.clear()
             lastVoiceActivity = nil
+            playbackGuardHostTime = 0
+            heardAfterPlaybackGuard = false
         }
         preRoll.setEnabled(enabled, clearWhenDisabled: clearWhenDisabled)
         lock.unlock()
@@ -75,8 +85,37 @@ private final class AudioTapBridge: @unchecked Sendable {
             minAcceptedHostTime = mach_absolute_time()
         }
         preRoll.clear()
+        playbackGuardHostTime = 0
+        heardAfterPlaybackGuard = false
         lastVoiceActivity = nil
         lock.unlock()
+    }
+
+    func armPostPlaybackBuffer() {
+        lock.lock()
+        defer { lock.unlock() }
+        privacyEpoch &+= 1
+        let boundary = mach_absolute_time()
+        minAcceptedHostTime = boundary
+        playbackGuardHostTime = boundary + AVAudioTime.hostTime(forSeconds: VoiceFollowUpAudio.echoGuardSeconds)
+        heardAfterPlaybackGuard = false
+        lastVoiceActivity = nil
+        preRoll.clear()
+        preRoll.setEnabled(true)
+    }
+
+    func postPlaybackVoiceDetected() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return heardAfterPlaybackGuard
+    }
+
+    func discardPlaybackTail() {
+        lock.lock()
+        defer { lock.unlock() }
+        minAcceptedHostTime = max(minAcceptedHostTime, playbackGuardHostTime)
+        playbackGuardHostTime = 0
+        heardAfterPlaybackGuard = false
     }
 
     private static let hostTimebase: (numer: UInt64, denom: UInt64) = {
@@ -115,10 +154,14 @@ private final class AudioTapBridge: @unchecked Sendable {
         if clearPreRoll {
             privacyEpoch &+= 1
             preRoll.clear()
+            playbackGuardHostTime = 0
+            heardAfterPlaybackGuard = false
         }
         if acceptFromNow {
             minAcceptedHostTime = mach_absolute_time()
             preRoll.clear()
+            playbackGuardHostTime = 0
+            heardAfterPlaybackGuard = false
         }
         request = newRequest
         lastVoiceActivity = nil
@@ -128,14 +171,16 @@ private final class AudioTapBridge: @unchecked Sendable {
             let nowHostTime = mach_absolute_time()
             let floorHostTime = minAcceptedHostTime
             for frame in preRoll.drain(maxAge: maxAge) {
-                if floorHostTime > 0 && frame.hostTime < floorHostTime {
-                    continue
-                }
                 guard let ageNanos = Self.elapsedNanoseconds(from: frame.hostTime, to: nowHostTime),
                       ageNanos <= maxAgeNanos else {
                     continue
                 }
-                newRequest.append(frame.buffer)
+                let skipped = Self.framesBefore(floorHostTime, buffer: frame.buffer, hostTime: frame.hostTime)
+                if skipped == 0 {
+                    newRequest.append(frame.buffer)
+                } else if let cropped = VoiceFollowUpAudio.copyPCMBuffer(frame.buffer, dropping: skipped) {
+                    newRequest.append(cropped)
+                }
             }
         }
     }
@@ -149,31 +194,43 @@ private final class AudioTapBridge: @unchecked Sendable {
         let capturedPrivacyEpoch = privacyEpoch
         let shouldBuffer = preRoll.isEnabled
         let floorHostTime = minAcceptedHostTime
+        let guardHostTime = playbackGuardHostTime
         lock.unlock()
 
         guard frameTapEpoch == activeTapEpoch else { return }
-        if floorHostTime > 0 && hostTime < floorHostTime {
-            return
+        let skipped = Self.framesBefore(floorHostTime, buffer: buffer, hostTime: hostTime)
+        guard skipped < frameCount else { return }
+        let acceptedHostTime = max(hostTime, floorHostTime)
+        let accepted: AVAudioPCMBuffer
+        if skipped > 0 {
+            guard let cropped = VoiceFollowUpAudio.copyPCMBuffer(buffer, dropping: skipped) else { return }
+            accepted = cropped
+        } else {
+            accepted = buffer
         }
-
-        let duration = buffer.format.sampleRate > 0 ? Double(frameCount) / buffer.format.sampleRate : 0
-        let hasVoiceEnergy = Self.hasSpeechEnergy(in: buffer, frameCount: frameCount)
-        let copied = shouldBuffer ? Self.copyPCMBuffer(buffer) : nil
+        let keptFrames = Int(accepted.frameLength)
+        let duration = accepted.format.sampleRate > 0 ? Double(keptFrames) / accepted.format.sampleRate : 0
+        let guarded = Self.framesBefore(guardHostTime, buffer: buffer, hostTime: hostTime)
+        let hasVoiceEnergy = Self.hasSpeechEnergy(in: accepted, after: max(0, guarded - skipped))
+        let copied = shouldBuffer ? (skipped > 0 ? accepted : VoiceFollowUpAudio.copyPCMBuffer(accepted)) : nil
 
         lock.lock()
         defer { lock.unlock() }
         guard frameTapEpoch == tapEpoch else { return }
-        if minAcceptedHostTime > 0 && hostTime < minAcceptedHostTime {
+        if minAcceptedHostTime > 0 && acceptedHostTime < minAcceptedHostTime {
             return
         }
         if let copied, preRoll.isEnabled, capturedPrivacyEpoch == privacyEpoch {
-            preRoll.append(BufferedFrame(buffer: copied, hostTime: hostTime), duration: duration, capturedAt: .now)
+            preRoll.append(BufferedFrame(buffer: copied, hostTime: acceptedHostTime), duration: duration, capturedAt: .now)
         }
         if hasVoiceEnergy && capturedPrivacyEpoch == privacyEpoch {
             lastVoiceActivity = .now
         }
         if capturedPrivacyEpoch == privacyEpoch {
-            request?.append(buffer)
+            if hasVoiceEnergy && guardHostTime > 0 && guardHostTime == playbackGuardHostTime {
+                heardAfterPlaybackGuard = true
+            }
+            request?.append(accepted)
         }
     }
 
@@ -183,41 +240,27 @@ private final class AudioTapBridge: @unchecked Sendable {
         return lastVoiceActivity.map { $0.duration(to: .now) < duration } ?? false
     }
 
-    private static func hasSpeechEnergy(in buffer: AVAudioPCMBuffer, frameCount: Int) -> Bool {
+    private static func framesBefore(_ boundary: UInt64, buffer: AVAudioPCMBuffer, hostTime: UInt64) -> Int {
+        guard boundary > hostTime else { return 0 }
+        let count = Int(buffer.frameLength)
+        guard let elapsed = elapsedNanoseconds(from: hostTime, to: boundary) else { return count }
+        return VoiceFollowUpAudio.skippedFrames(gapNanoseconds: elapsed, sampleRate: buffer.format.sampleRate, frameCount: count)
+    }
+
+    private static func hasSpeechEnergy(in buffer: AVAudioPCMBuffer, after start: Int = 0) -> Bool {
+        let frameCount = Int(buffer.frameLength)
+        guard start < frameCount else { return false }
         guard let samples = buffer.floatChannelData?[0] else { return false }
         let sampleStride = max(1, buffer.stride)
         var energy: Float = 0
-        for index in stride(from: 0, to: frameCount, by: 4) {
+        for index in stride(from: start, to: frameCount, by: 4) {
             let sample = samples[index * sampleStride]
             energy += sample * sample
         }
-        let count = (frameCount + 3) / 4
+        let count = (frameCount - start + 3) / 4
         return energy / Float(count) >= 0.000_025
     }
 
-    private static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard source.frameLength > 0,
-              let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
-            return nil
-        }
-        copy.frameLength = source.frameLength
-        let srcList = UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList)
-        let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-        guard srcList.count == dstList.count, srcList.count > 0 else { return nil }
-        for index in 0..<srcList.count {
-            let byteCount = Int(srcList[index].mDataByteSize)
-            let dstCapacity = Int(dstList[index].mDataByteSize)
-            guard byteCount > 0,
-                  byteCount <= dstCapacity,
-                  let srcData = srcList[index].mData,
-                  let dstData = dstList[index].mData else {
-                return nil
-            }
-            memcpy(dstData, srcData, byteCount)
-            dstList[index].mDataByteSize = UInt32(byteCount)
-        }
-        return copy
-    }
 }
 
 private enum CoreAudioDeviceProbe {
@@ -1023,7 +1066,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         allowEmbeddedWake: Bool = false,
         wakeAlreadySettled: Bool = false,
         memo: Bool = false,
-        replayPreRoll: Bool = false
+        replayPreRoll: Bool = false,
+        postPlaybackTail: String? = nil
     ) {
         guard !isShutDown else { return }
         stopWakeFeedback()
@@ -1070,7 +1114,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                   startRecognitionSession(
                       replayPreRoll: replayPreRoll,
                       replayMaxAge: hotkeyPreRollAge,
-                      acceptFromNow: !replayPreRoll
+                      acceptFromNow: !replayPreRoll,
+                      postPlaybackTail: postPlaybackTail
                   ) else {
                 stopAudioCapture()
                 state = .unavailable
@@ -1497,7 +1542,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         postSpeechResumeTask?.cancel()
         cancelSpeechPauseTimeout()
         audioTapBridge.setPreRollBuffering(false)
-        if outgoingSpeechText != nil {
+        let speechTail = outgoingSpeechText
+        if speechTail != nil {
             stopAudioCapture(keepEngineWarm: true)
         }
         outgoingSpeechText = nil
@@ -1506,6 +1552,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         let openFollowUp = shouldOpenFollowUpAfterSpeech
         shouldOpenFollowUpAfterSpeech = false
         let guardMilliseconds = echoGuardMilliseconds ?? VoiceEndpointTimings.postSpeechEchoGuardMilliseconds
+        let bufferedTail = openFollowUp && echoGuardMilliseconds == nil && audioEngine?.isRunning == true
+            && audioEngine?.inputNode.outputFormat(forBus: 0).commonFormat == .pcmFormatFloat32
+            && wakeWordEnabled && micPermission == .granted && speechPermission == .granted
+            && !capturePrivacy.suppressesTranscript ? speechTail : nil
+        if bufferedTail != nil {
+            // Keep the playback tail out of new turns, but retain speech that starts
+            // while the guard is running so it can be recognised with the next words.
+            audioTapBridge.armPostPlaybackBuffer()
+        }
 
         postSpeechResumeTask = Task { [weak self] in
             // Short acoustic tail guard while keeping the USB audio engine warm avoids ~300ms HAL cold start.
@@ -1514,19 +1569,22 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             guard self.speechGeneration == generation, self.state == .speaking else { return }
             self.speakingReminderID = nil
             self.reminderChime = nil
-            self.audioTapBridge.setPreRollBuffering(true, acceptFromNow: true)
             let canListen = self.wakeWordEnabled
                 && self.isRecognizerAvailable
                 && self.micPermission == .granted
                 && self.speechPermission == .granted
             if openFollowUp && canListen {
+                let tail = self.audioEngine?.isRunning == true ? bufferedTail : nil
                 self.enterListening(
                     source: .wakeWord,
                     initialRemainder: "",
                     keepExistingSession: false,
-                    followUp: true
+                    followUp: true,
+                    replayPreRoll: tail != nil,
+                    postPlaybackTail: tail
                 )
             } else {
+                self.audioTapBridge.setPreRollBuffering(true, acceptFromNow: true)
                 self.enterStandby(transientReason: self.reason == "voice_playback_stopped" ? self.reason : nil)
             }
         }
@@ -1729,7 +1787,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         playbackCommandsOnly: Bool = false,
         replayPreRoll: Bool = false,
         replayMaxAge: Duration? = nil,
-        acceptFromNow: Bool = false
+        acceptFromNow: Bool = false,
+        postPlaybackTail: String? = nil
     ) -> Bool {
         guard let recognizer = speechRecognizer ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")),
               recognizer.isAvailable,
@@ -1766,15 +1825,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         )
 
         recognitionTask = Self.makeRecognitionTask(
-            recognizer: recognizer, request: request, playbackCommandsOnly: playbackCommandsOnly
-        ) { [weak self] transcript, isFinal, hadError in
+            recognizer: recognizer, request: request, playbackCommandsOnly: playbackCommandsOnly,
+            postPlaybackTail: postPlaybackTail, audioTapBridge: audioTapBridge
+        ) { [weak self] transcript, isFinal, hadError, blockedByPlayback in
             // Keep callback delivery ordered so a later revision can invalidate an earlier partial.
             DispatchQueue.main.async { [weak self] in
                 self?.handleRecognitionCallback(
                     generation: generation,
                     transcript: transcript,
                     isFinal: isFinal,
-                    hadError: hadError
+                    hadError: hadError,
+                    blockedByPlayback: blockedByPlayback
                 )
             }
         }
@@ -1839,7 +1900,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         generation: UInt64,
         transcript: String?,
         isFinal: Bool,
-        hadError: Bool
+        hadError: Bool,
+        blockedByPlayback: Bool
     ) {
         guard !isShutDown, generation == recognitionGeneration else { return }
 
@@ -1920,6 +1982,18 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             }
 
         case .listening:
+            if blockedByPlayback && inFollowUpWindow {
+                applyListeningRevision(nil)
+                if isFinal || hadError {
+                    // If the replay contained only echo, keep listening with audio past
+                    // the guard. Do not restart the follow-up timers or replay the echo.
+                    audioTapBridge.discardPlaybackTail()
+                    if !ensureAudioEngineRunning() || !startRecognitionSession(replayPreRoll: true) {
+                        finishRecognitionUpdate(hadError: hadError)
+                    }
+                }
+                return
+            }
             handleListeningUpdate(transcript: transcript, isFinal: isFinal, hadError: hadError)
 
         case .thinking, .speaking:
@@ -2598,7 +2672,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         recognizer: SFSpeechRecognizer,
         request: SFSpeechAudioBufferRecognitionRequest,
         playbackCommandsOnly: Bool,
-        onUpdate: @escaping @Sendable (String?, Bool, Bool) -> Void
+        postPlaybackTail: String?,
+        audioTapBridge: AudioTapBridge,
+        onUpdate: @escaping @Sendable (String?, Bool, Bool, Bool) -> Void
     ) -> SFSpeechRecognitionTask {
         recognizer.recognitionTask(with: request) { result, error in
             var transcript = result?.bestTranscription.formattedString
@@ -2608,7 +2684,18 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                     segments: segments.map { ($0.substring, $0.timestamp, $0.duration) }
                 )
             }
-            onUpdate(transcript, result?.isFinal ?? false, error != nil)
+            var blockedByPlayback = false
+            if let tail = postPlaybackTail, let text = transcript, !text.isEmpty,
+               let segments = result?.bestTranscription.segments {
+                transcript = audioTapBridge.postPlaybackVoiceDetected() ? VoiceFollowUpAudio.removePlaybackEcho(
+                    from: text,
+                    tail: tail,
+                    segments: segments.map { ($0.substring, $0.substringRange, $0.timestamp, $0.duration) },
+                    guardSeconds: VoiceFollowUpAudio.echoGuardSeconds
+                ) : nil
+                blockedByPlayback = transcript == nil
+            }
+            onUpdate(transcript, result?.isFinal ?? false, error != nil, blockedByPlayback)
         }
     }
 }

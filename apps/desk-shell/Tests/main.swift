@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 var checks = 0
@@ -1010,6 +1011,68 @@ expect(preRoll.drain().isEmpty, "disabling pre-roll during TTS clears and drops 
 preRoll.setEnabled(true)
 preRoll.append("speech-onset", duration: 0.2, capturedAt: preRollBase)
 expect(preRoll.drain() == ["speech-onset"], "re-enabling pre-roll captures fresh user speech onset")
+
+let followUpOverlap = VoiceFollowUpAudio.skippedFrames(gapNanoseconds: 5_000_000, sampleRate: 48_000, frameCount: 1_024)
+expect(followUpOverlap == 240, "cuts only the pre-boundary portion of a 48 kHz microphone buffer")
+expect(VoiceFollowUpAudio.skippedFrames(gapNanoseconds: 180_000_000, sampleRate: 48_000, frameCount: 1_024) == 1_024,
+       "does not retain a buffer entirely before the capture boundary")
+expect(VoiceFollowUpAudio.skippedFrames(gapNanoseconds: 1, sampleRate: 48_000, frameCount: 1_024) == 1,
+       "rounds a fractional sample toward the post-playback window")
+expect(VoiceFollowUpAudio.skippedFrames(gapNanoseconds: 0, sampleRate: 0, frameCount: 1_024) == 1_024,
+       "discards a buffer with an invalid sample format")
+
+for interleaved in [false, true] {
+    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                               channels: 2, interleaved: interleaved)!
+    let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 12)!
+    input.frameLength = 8
+    let inputs = UnsafeMutableAudioBufferListPointer(input.mutableAudioBufferList)
+    for index in inputs.indices {
+        let samples = inputs[index].mData!.assumingMemoryBound(to: Float.self)
+        for sample in 0..<(Int(inputs[index].mDataByteSize) / MemoryLayout<Float>.stride) {
+            samples[sample] = Float(index * 100 + sample)
+        }
+    }
+    let clipped = VoiceFollowUpAudio.copyPCMBuffer(input, dropping: 3)!
+    expect(clipped.frameLength == 5, "keeps exactly five post-boundary PCM frames")
+    let outputs = UnsafeMutableAudioBufferListPointer(clipped.mutableAudioBufferList)
+    let samplesPerFrame = interleaved ? 2 : 1
+    for index in outputs.indices {
+        let samples = outputs[index].mData!.assumingMemoryBound(to: Float.self)
+        let sampleCount = Int(outputs[index].mDataByteSize) / MemoryLayout<Float>.stride
+        let first = index * 100 + 3 * samplesPerFrame
+        expect(Array(UnsafeBufferPointer(start: samples, count: sampleCount)) ==
+            (first..<(first + 5 * samplesPerFrame)).map(Float.init),
+            "copies only post-boundary samples in the original channel layout")
+    }
+    expect(VoiceFollowUpAudio.copyPCMBuffer(input, dropping: 8) == nil, "does not copy an entirely pre-boundary buffer")
+}
+
+let playbackTail = "卧室空调已关闭，下一步还想查哪个？"
+let echoAndFollowUp = "哪个，帮我查客厅温度"
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: echoAndFollowUp, tail: playbackTail, segments: [
+    ("哪个", NSRange(location: 0, length: 2), 0.02, 0.13),
+    ("帮我查客厅温度", NSRange(location: 3, length: 7), 0.15, 1.0),
+], guardSeconds: 0.18) == "帮我查客厅温度", "removes the timed speaker tail without dropping early user words")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "哪个", tail: playbackTail, segments: [
+    ("哪个", NSRange(location: 0, length: 2), 0.02, 0.13),
+], guardSeconds: 0.18) == nil, "does not submit an echo-only revision")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "哪个", tail: playbackTail, segments: [],
+                                           guardSeconds: 0.18) == nil, "holds an exact echo when ASR has no segment timing")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "哪个", tail: playbackTail, segments: [
+    ("哪个", NSRange(location: 0, length: 2), 0.25, 0.16),
+], guardSeconds: 0.18) == "哪个", "accepts a user repeating words after the acoustic guard")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "可以再说一遍吗", tail: "如果可以", segments: [
+    ("可以", NSRange(location: 0, length: 2), 0.07, 0.24),
+], guardSeconds: 0.18) == "可以再说一遍吗", "retains a user word that crosses the acoustic guard")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "帮我查客厅温度", tail: playbackTail, segments: [],
+                                           guardSeconds: 0.18) == "帮我查客厅温度", "keeps distinct early words on untimed ASR revisions")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "关闭客厅的灯", tail: playbackTail, segments: [
+    ("关闭", NSRange(location: 0, length: 2), 0.05, 0.12),
+    ("客厅的灯", NSRange(location: 2, length: 4), 0.20, 0.55),
+], guardSeconds: 0.18) == "关闭客厅的灯", "retains user words that repeat earlier playback content")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "关闭", tail: playbackTail, segments: [],
+                                           guardSeconds: 0.18) == "关闭", "does not treat untimed interior playback words as the tail")
 expect(
     ["感知", "校准坐姿", "除湿", "闹钟"].allSatisfy { VoiceSpeechHints.domainContextualStrings.contains($0) },
     "includes core Chinese domain vocabulary in ASR contextual hints"

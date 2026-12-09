@@ -1,3 +1,4 @@
+import AVFoundation
 import Darwin
 import Foundation
 
@@ -80,6 +81,75 @@ enum VoiceSpeechHints {
         "闹钟", "提醒", "取消闹钟", "停止响铃", "备忘", "记住", "晓晓", "云希",
         "模型用量", "主机指标",
     ]
+}
+
+enum VoiceFollowUpAudio {
+    static let echoGuardSeconds = Double(VoiceEndpointTimings.postSpeechEchoGuardMilliseconds) / 1_000
+
+    static func skippedFrames(gapNanoseconds: UInt64, sampleRate: Double, frameCount: Int) -> Int {
+        guard sampleRate.isFinite, sampleRate > 0, frameCount > 0 else { return frameCount }
+        let frames = (Double(gapNanoseconds) * sampleRate / 1_000_000_000).rounded(.up)
+        return frames >= Double(frameCount) ? frameCount : Int(frames)
+    }
+
+    static func removePlaybackEcho(
+        from transcript: String,
+        tail: String,
+        segments: [(text: String, range: NSRange, start: TimeInterval, duration: TimeInterval)],
+        guardSeconds: TimeInterval
+    ) -> String? {
+        func compact(_ text: String) -> String {
+            text.precomposedStringWithCompatibilityMapping.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let echo = String(compact(tail).suffix(4))
+        let candidate = compact(transcript)
+        guard !echo.isEmpty, !candidate.isEmpty else { return transcript }
+
+        func matchesTail(_ text: String) -> Bool {
+            text.count >= 2 && echo.hasSuffix(text)
+        }
+        var opening = ""
+        var echoEnd: String.Index?
+        for segment in segments {
+            guard segment.start.isFinite, segment.duration > 0, segment.duration.isFinite,
+                  segment.start >= 0, segment.start + segment.duration <= guardSeconds,
+                  let range = Range(segment.range, in: transcript) else { break }
+            opening += compact(segment.text)
+            guard echo.contains(opening) else { break }
+            if matchesTail(opening) { echoEnd = range.upperBound }
+        }
+        if let echoEnd {
+            let remainder = VoiceTextCleaner.clean(String(transcript[echoEnd...]))
+                .trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
+            return remainder.isEmpty ? nil : remainder
+        }
+        // Some partial results have no usable timestamps. Hold an exact echo until ASR
+        // supplies timing or more text, but leave a user's differing opening intact.
+        let hasTimedSpeech = segments.contains { $0.start.isFinite && $0.start >= 0 && $0.duration > 0 && $0.duration.isFinite }
+        return !hasTimedSpeech && matchesTail(candidate) ? nil : transcript
+    }
+
+    static func copyPCMBuffer(_ source: AVAudioPCMBuffer, dropping skipped: Int = 0) -> AVAudioPCMBuffer? {
+        let sourceFrames = Int(source.frameLength)
+        guard skipped >= 0, skipped < sourceFrames else { return nil }
+        let kept = sourceFrames - skipped
+        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: AVAudioFrameCount(kept)) else { return nil }
+        copy.frameLength = AVAudioFrameCount(kept)
+        let sourceBuffers = UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList)
+        let targetBuffers = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        guard sourceBuffers.count == targetBuffers.count, !sourceBuffers.isEmpty else { return nil }
+        for index in sourceBuffers.indices {
+            let sourceBytes = Int(sourceBuffers[index].mDataByteSize)
+            guard sourceBytes > 0, sourceBytes.isMultiple(of: sourceFrames) else { return nil }
+            let bytesPerFrame = sourceBytes / sourceFrames
+            let copiedBytes = kept * bytesPerFrame
+            guard copiedBytes == Int(targetBuffers[index].mDataByteSize),
+                  let sourceData = sourceBuffers[index].mData,
+                  let targetData = targetBuffers[index].mData else { return nil }
+            memcpy(targetData, sourceData.advanced(by: skipped * bytesPerFrame), copiedBytes)
+        }
+        return copy
+    }
 }
 
 struct VoicePreRollQueue<Element> {
