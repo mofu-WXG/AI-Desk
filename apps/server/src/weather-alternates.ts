@@ -1,4 +1,5 @@
 import { cleanDisplayText } from "@ai-desk/shared";
+import { weatherDate } from "./weather-dates.js";
 import type { WeatherForecastDay, WeatherLocation, WeatherReading } from "./voice-weather.js";
 import type { QWeatherCredentials } from "./weather-keychain.js";
 
@@ -6,6 +7,7 @@ const openForecast = "https://api.open-meteo.com/v1/forecast";
 const openAir = "https://air-quality-api.open-meteo.com/v1/air-quality";
 const openSearch = "https://geocoding-api.open-meteo.com/v1/search";
 const localTimeZone = "Asia/Shanghai";
+const openDailyFields = "weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max";
 
 interface Coordinates extends WeatherLocation {
   latitude: number;
@@ -19,7 +21,6 @@ interface WeatherTarget {
 
 type JsonRequest = (url: string, params: Record<string, string>) => Promise<Record<string, unknown> | undefined>;
 
-const chineseDate = new Intl.DateTimeFormat("sv-SE", { timeZone: localTimeZone, dateStyle: "short" });
 const weatherCodes: Record<number, string> = {
   0: "晴", 1: "大致晴朗", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇",
   51: "小毛毛雨", 53: "毛毛雨", 55: "强毛毛雨", 56: "小冻毛毛雨", 57: "冻毛毛雨",
@@ -139,7 +140,7 @@ function forecastDay(date: string | undefined, dayWeather: string | undefined, n
 }
 
 function dates(now: number): [string, string] {
-  return [chineseDate.format(now), chineseDate.format(now + 86_400_000)];
+  return [weatherDate(now), weatherDate(now + 86_400_000)];
 }
 
 function pm25Info(value: unknown): number | undefined {
@@ -152,27 +153,45 @@ function openWeatherCondition(value: unknown): string | undefined {
   return code === undefined ? undefined : weatherCodes[code];
 }
 
+function openCoordinates(location: Coordinates) {
+  return { latitude: String(location.latitude), longitude: String(location.longitude) };
+}
+
+function openForecastDays(data: unknown): WeatherForecastDay[] {
+  const daily = record(data);
+  return items(daily.time).flatMap((date, index) => {
+    if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(date)) return [];
+    const day = forecastDay(date, openWeatherCondition(items(daily.weather_code)[index]), undefined,
+      items(daily.temperature_2m_min)[index], items(daily.temperature_2m_max)[index],
+      items(daily.precipitation_probability_max)[index]);
+    return day ? [day] : [];
+  });
+}
+
+export async function readOpenForecast(location: Coordinates, get: JsonRequest, days: number): Promise<WeatherForecastDay[]> {
+  const data = await get(openForecast, {
+    ...openCoordinates(location), timezone: localTimeZone, forecast_days: String(days),
+    temperature_unit: "celsius", daily: openDailyFields,
+  });
+  return openForecastDays(data?.daily);
+}
+
 export async function readOpenWeather(location: Coordinates, get: JsonRequest, now: number): Promise<WeatherReading | undefined> {
-  const coordinate = { latitude: String(location.latitude), longitude: String(location.longitude) };
+  const coordinate = openCoordinates(location);
   const [data, air] = await Promise.all([
     get(openForecast, {
       ...coordinate, timezone: localTimeZone, forecast_days: "3", temperature_unit: "celsius", wind_speed_unit: "kmh",
       current: "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m",
-      daily: "weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max",
+      daily: openDailyFields,
     }),
     get(openAir, { ...coordinate, current: "pm2_5" }).catch(() => undefined),
   ]);
   const current = record(data?.current);
-  const daily = record(data?.daily);
   const temp = number(current.temperature_2m, -100, 70);
   const condition = openWeatherCondition(current.weather_code);
   if (!condition || temp === undefined) return;
-  const forecastDates = items(daily.time);
-  const [today, tomorrow] = dates(now).map((date) => {
-    const i = forecastDates.indexOf(date);
-    return forecastDay(date, openWeatherCondition(items(daily.weather_code)[i]), undefined,
-      items(daily.temperature_2m_min)[i], items(daily.temperature_2m_max)[i], items(daily.precipitation_probability_max)[i]);
-  });
+  const forecasts = openForecastDays(data?.daily);
+  const [today, tomorrow] = dates(now).map((date) => forecasts.find((day) => day.date === date));
   const humidity = number(current.relative_humidity_2m, 0, 100);
   const windSpeed = number(current.wind_speed_10m, 0, 500);
   const pm25 = pm25Info(record(air?.current).pm2_5);
@@ -182,21 +201,17 @@ export async function readOpenWeather(location: Coordinates, get: JsonRequest, n
     today, tomorrow, pm25 };
 }
 
-export async function readQWeather(
-  location: Coordinates, get: JsonRequest, credentials: QWeatherCredentials, now: number,
-): Promise<WeatherReading | undefined> {
-  const host = `https://${credentials.host}`;
-  const point = `${location.latitude.toFixed(2)}/${location.longitude.toFixed(2)}`;
-  const [current, daily, air] = await Promise.all([
-    get(`${host}/weather/v1/current/${point}`, { lang: "zh" }),
-    get(`${host}/weather/v1/daily/${point}`, { days: "3", lang: "zh" }).catch(() => undefined),
-    get(`${host}/airquality/v1/current/${point}`, { lang: "zh" }).catch(() => undefined),
-  ]);
-  const temperature = record(current?.temperature);
-  const temp = number(temperature.value, -100, 70);
-  const condition = label(record(current?.condition).text);
-  if (!condition || temp === undefined || temperature.unit !== "°C") return;
-  const forecasts = items(daily?.days).flatMap((value) => {
+function qWeatherPoint(location: Coordinates): string {
+  return `${location.latitude.toFixed(2)}/${location.longitude.toFixed(2)}`;
+}
+
+export async function readQForecast(
+  location: Coordinates, get: JsonRequest, credentials: QWeatherCredentials, days: number,
+): Promise<WeatherForecastDay[]> {
+  const daily = await get(`https://${credentials.host}/weather/v1/daily/${qWeatherPoint(location)}`, {
+    days: String(Math.min(10, days)), lang: "zh",
+  });
+  return items(daily?.days).flatMap((value) => {
     const day = record(value);
     const timestamp = day.forecastStartTime;
     const start = typeof timestamp === "string" && /(?:Z|[+-]\d\d:\d\d)$/u.test(timestamp) ? Date.parse(timestamp) : NaN;
@@ -204,11 +219,27 @@ export async function readQWeather(
     const daytime = record(day.daytime);
     const night = record(day.nighttime);
     const probability = number(record(daytime.precipitation).probability, 0, 1);
-    const forecast = forecastDay(chineseDate.format(start), label(record(daytime.condition).text),
+    const forecast = forecastDay(weatherDate(start), label(record(daytime.condition).text),
       label(record(night.condition).text), record(day.temperatureMin).value, record(day.temperatureMax).value,
       probability === undefined ? undefined : probability * 100);
     return forecast ? [forecast] : [];
   });
+}
+
+export async function readQWeather(
+  location: Coordinates, get: JsonRequest, credentials: QWeatherCredentials, now: number,
+): Promise<WeatherReading | undefined> {
+  const host = `https://${credentials.host}`;
+  const point = qWeatherPoint(location);
+  const [current, forecasts, air] = await Promise.all([
+    get(`${host}/weather/v1/current/${point}`, { lang: "zh" }),
+    readQForecast(location, get, credentials, 3).catch(() => []),
+    get(`${host}/airquality/v1/current/${point}`, { lang: "zh" }).catch(() => undefined),
+  ]);
+  const temperature = record(current?.temperature);
+  const temp = number(temperature.value, -100, 70);
+  const condition = label(record(current?.condition).text);
+  if (!condition || temp === undefined || temperature.unit !== "°C") return;
   const [today, tomorrow] = dates(now).map((date) => forecasts.find((day) => day.date === date));
   const chinaIndex = items(air?.indexes).map(record).find((entry) => entry.code === "cn-mee");
   const pm25 = pm25Info(record(items(air?.pollutants).map(record).find((entry) => entry.code === "pm2p5")?.concentration).value);

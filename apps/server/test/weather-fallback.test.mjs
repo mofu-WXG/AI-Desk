@@ -1,11 +1,114 @@
 import { deepEqual, equal, match, ok } from "node:assert/strict";
 import test from "node:test";
-import { lookupWeather, resolveWeatherLocation } from "../dist/voice-weather.js";
+import { lookupWeather, matchWeatherQuestion, resolveWeatherLocation } from "../dist/voice-weather.js";
+import { forecastRange } from "../dist/weather-dates.js";
 import { parseQWeatherCredentials } from "../dist/weather-keychain.js";
 
 const now = Date.parse("2026-12-10T12:00:00Z");
 const credentials = { host: "project.re.qweatherapi.com", apiKey: "synthetic-weather-key" };
 const unavailable = () => new Response(null, { status: 503 });
+
+test("weather expressions keep date ranges out of geocoding and use Beijing calendar dates", () => {
+  deepEqual(matchWeatherQuestion("下个周的天气怎么样"), { when: "下个周" });
+  deepEqual(matchWeatherQuestion("帮我查一下烟台下星期三的天气"), { city: "烟台", when: "下星期三" });
+  deepEqual(matchWeatherQuestion("下周杭州会不会下雨"), { city: "杭州", when: "下周", focus: "rain" });
+  deepEqual(matchWeatherQuestion("烟台下周的天气会不会下雨"), { city: "烟台", when: "下周", focus: "rain" });
+  deepEqual(matchWeatherQuestion("上海未来７天空气质量怎么样"), { city: "上海", when: "未来7天", focus: "air" });
+  deepEqual(matchWeatherQuestion("明天的上海天气"), { city: "上海", when: "明天" });
+  deepEqual(matchWeatherQuestion("查看一下烟台的天气"), { city: "烟台" });
+  equal(matchWeatherQuestion("关掉空调再查下周天气"), undefined);
+
+  const mondayInChina = Date.parse("2026-12-27T16:00:01Z");
+  deepEqual(forecastRange("下礼拜天", mondayInChina).dates, ["2027-01-10"]);
+  deepEqual(forecastRange("未来两天", mondayInChina).dates, ["2026-12-28", "2026-12-29"]);
+  deepEqual(forecastRange("下个周", now).dates,
+    ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19", "2026-12-20"]);
+  deepEqual(forecastRange("周末", now).dates, ["2026-12-12", "2026-12-13"]);
+});
+
+function qForecastResponse(dates) {
+  return Response.json({ days: dates.map((date) => ({
+    forecastStartTime: `${date}T06:00+08:00`, temperatureMin: { value: 4 }, temperatureMax: { value: 11 },
+    daytime: { condition: { text: "阴" }, precipitation: { probability: 0.6 } },
+    nighttime: { condition: { text: "小雨" } },
+  })) });
+}
+
+test("dated rain questions use daily forecasts without current weather or air requests", async () => {
+  const queries = [];
+  const result = await lookupWeather(undefined, {
+    now, when: "明天", focus: "rain", readQWeatherCredentials: async () => credentials,
+    fetch: async (url) => {
+      queries.push(new URL(url));
+      return qForecastResponse(["2026-12-09", "2026-12-11", "2026-12-10"]);
+    },
+  });
+  equal(queries.length, 1);
+  equal(queries[0].pathname, "/weather/v1/daily/31.23/121.47");
+  equal(result.source, "qweather");
+  match(result.summary, /上海明天（12月11日），白天阴，夜间小雨.*降水概率 60%/u);
+  const cloudy = await lookupWeather(undefined, {
+    now, when: "明天", focus: "rain", readQWeatherCredentials: async () => credentials,
+    fetch: async () => Response.json({ days: [{
+      forecastStartTime: "2026-12-11T06:00+08:00", temperatureMin: { value: 4 }, temperatureMax: { value: 11 },
+      daytime: { condition: { text: "阴" }, precipitation: { probability: 0.9 } },
+    }] }),
+  });
+  match(cloudy.summary, /降水概率 90%/u);
+  equal(cloudy.summary.includes("未显示降雨"), false);
+});
+
+test("a weekly query prefers a backup with all requested dates over a partial primary forecast", async () => {
+  const monday = Date.parse("2026-12-07T09:00:00+08:00");
+  const dates = forecastRange("下个周", monday).dates;
+  const queries = [];
+  const result = await lookupWeather("上海", {
+    now: monday, when: "下个周", readQWeatherCredentials: async () => credentials,
+    fetch: async (url) => {
+      const target = new URL(url);
+      queries.push(target);
+      if (target.hostname === credentials.host) return qForecastResponse(dates.slice(0, 3));
+      return Response.json({ daily: { time: dates, weather_code: dates.map(() => 1),
+        temperature_2m_min: dates.map(() => 3), temperature_2m_max: dates.map(() => 9) } });
+    },
+  });
+  deepEqual(queries.map((url) => [url.hostname, url.searchParams.get("days") ?? url.searchParams.get("forecast_days")]),
+    [[credentials.host, "10"], ["api.open-meteo.com", "15"]]);
+  equal(result.source, "open-meteo");
+  deepEqual(result.requestedDates, dates);
+  equal(result.forecasts.length, 7);
+  match(result.summary, /上海下周（12月14日至12月20日）.*数据来自Open-Meteo/u);
+});
+
+test("partial forecasts name missing dates and current weather cannot satisfy an empty date range", async () => {
+  const options = {
+    now, when: "下周", readQWeatherCredentials: async () => credentials,
+    fetch: async (url) => {
+      const target = new URL(url);
+      if (target.hostname === credentials.host) {
+        return qForecastResponse(["2026-12-14", "2026-12-16"]);
+      }
+      return target.hostname === "wis.qq.com"
+        ? Response.json({ status: 200, data: { observe: { weather: "晴", degree: "13" } } })
+        : unavailable();
+    },
+  };
+  const partial = await lookupWeather(undefined, options);
+  equal(partial.ok, true);
+  equal(partial.source, "qweather");
+  deepEqual(partial.forecasts.map(({ date }) => date), ["2026-12-14", "2026-12-16"]);
+  match(partial.summary, /12月15日、12月17日、12月18日、12月19日、12月20日暂无预报/u);
+  const missing = await lookupWeather(undefined, { ...options, when: "明天" });
+  equal(missing.ok, false);
+  match(missing.summary, /暂未取得上海明天的天气预报/u);
+  let fetches = 0;
+  const past = await lookupWeather(undefined, { ...options, when: "昨天", fetch: async () => {
+    fetches += 1;
+    return unavailable();
+  } });
+  equal(past.error, "forecast_period_unavailable");
+  equal(fetches, 0);
+});
 
 test("Tencent is the final weather source when QWeather and Open-Meteo fail", async () => {
   const visited = new Set();

@@ -101,7 +101,7 @@ const systemPrompt = [
   "你是运行在 Mac mini 桌面副屏上的全能中文语音助手「小桌」（AI Desk），既负责本机研发副屏与家居交互，也随时支持通用百科、编程技术、生活常识、翻译、写作与日常多轮聊天。",
   "回答必须口语化、自然、直奔主题，默认控制在 1 到 3 句话（约 40 到 100 字内），适合直接语音播报；除非用户明确要求详细展开，否则不要念冗长列表，也不要使用 Markdown 标题、表格或代码块。",
   "对于通用知识、生活建议、技术问答、创意闲聊等任意问题，请直接发挥你的知识自然作答，绝不要声称「我只能查副屏状态」。",
-  "涉及实时天气、空气质量或穿衣建议时，必须调用 get_weather 工具。传入用户明确指定的城市，否则省略 city 以使用控制台的默认城市。涉及当前日期、星期或时间时调用 get_current_time 工具。",
+  "涉及天气、空气质量或穿衣建议时，必须调用 get_weather 工具。将城市传入 city，时间传入 when，例如明天、下周或未来七天。未指定城市时省略 city，使用控制台的默认城市。只根据工具返回的日期和数据回答。涉及当前日期、星期或时间时调用 get_current_time 工具。",
   "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造数字。",
   "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
@@ -216,11 +216,13 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "get_weather",
-      description: "查询中国主要城市的实时天气、温度、风力、空气质量 AQI 及今明两天预报。用户未指定城市时省略 city，使用控制台设定的默认城市。",
+      description: "查询中国城市的实时天气或指定时段的每日预报。缺少对应日期的预报时会注明。用户未指定城市时省略 city。",
       parameters: {
         type: "object",
         properties: {
           city: { type: "string", description: "可选，中文城市名，例如 上海、北京、深圳、杭州" },
+          when: { type: "string", description: "可选，查询时段，例如 明天、后天、下周、下周三、周末、未来七天" },
+          focus: { type: "string", enum: ["rain", "air"], description: "可选，rain 表示降雨，air 表示空气质量" },
         },
         additionalProperties: false,
       },
@@ -1228,7 +1230,7 @@ export class VoiceEngine {
             replyText = summary.endsWith("。") ? summary : `${summary}。`;
           }
         } else if (weather) {
-          const result = await this.#executeTool("get_weather", weather, toolCalls, () => {});
+          const result = await this.#executeTool("get_weather", { ...weather }, toolCalls, () => {});
           replyText = typeof result.summary === "string" ? result.summary : "天气服务暂时不可用。";
         } else if (!homeTurn.result) {
           // A failed completion after a tool round must not replay a committed mutation.
@@ -1747,11 +1749,14 @@ export class VoiceEngine {
       }
       case "get_weather": {
         const city = typeof args.city === "string" ? args.city.trim() : undefined;
+        const when = typeof args.when === "string" ? args.when.trim().normalize("NFKC") : undefined;
         const weather = await lookupWeather(city || undefined, {
           fetch: this.#fetch,
           defaultLocation: this.#context.getDefaultWeatherLocation?.(),
           readQWeatherCredentials: this.#readQWeatherCredentials,
           now: this.#now(),
+          when,
+          focus: args.focus === "rain" || args.focus === "air" ? args.focus : undefined,
         });
         toolCalls.push({ name: "get_weather", ok: weather.ok, summary: weather.summary });
         return { ...weather };

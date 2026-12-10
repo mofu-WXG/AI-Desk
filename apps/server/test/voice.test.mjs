@@ -796,7 +796,7 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   const bridgeTokenPath = join(fixture.directory, "voice-bridge.token");
   const bridgeToken = ensureVoiceBridgeToken(bridgeTokenPath);
   const requested = [];
-  let now = Date.now();
+  let now = Date.parse("2026-12-10T13:00:00Z");
   const app = await fixture.start({
     adminToken, voiceBridgeTokenPath: bridgeTokenPath,
     now: () => now,
@@ -807,7 +807,8 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
       requested.push(target);
       if (target.pathname === "/city/like") return Response.json({ status: 200, data: { "1": "山东, 济南" } });
       if (target.pathname === "/weather/common") return Response.json({
-        status: 200, data: { observe: { degree: "16", weather: "多云" } },
+        status: 200, data: { observe: { degree: "16", weather: "多云" },
+          forecast_24h: { "4": { time: "2026-12-14", day_weather: "小雨", min_degree: "4", max_degree: "9" } } },
       });
       return new Response("not found", { status: 404 });
     },
@@ -833,12 +834,17 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   match((await ask("会不会下雨")).replyText, /上海当前多云/);
   match((await ask("帮我看一下烟台的天气")).replyText, /烟台当前多云/);
   match((await ask("查看一下烟台的天气")).replyText, /烟台当前多云/);
-  match((await ask("请问山东省烟台市明天的天气")).replyText, /烟台当前多云/);
+  const tomorrow = await ask("请问山东省烟台市明天的天气");
+  equal(tomorrow.turn.toolCalls[0].ok, false);
+  match(tomorrow.replyText, /暂无|暂未取得烟台明天的天气预报/u);
   equal((await change("烟台", { ...headers, authorization: `Bearer ${bridgeToken}` })).statusCode, 401);
   equal((await change("烟台", { ...headers, origin: "http://example.test" })).statusCode, 403);
   equal((await change("虚构城")).statusCode, 422);
   deepEqual((await change("烟台市")).json(), { city: "烟台", province: "山东" });
   match((await ask("天气怎么样")).replyText, /烟台当前多云/);
+  const nextWeek = await ask("下个周的天气怎么样");
+  equal(nextWeek.turn.toolCalls[0].ok, true);
+  match(nextWeek.replyText, /烟台下周（12月14日至12月20日）.*12月14日有雨/u);
   match((await ask("浙江杭州今天的天气")).replyText, /杭州当前多云/);
   const missing = await ask("虚构城的天气");
   equal(missing.turn.toolCalls[0].ok, false);
@@ -847,7 +853,7 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
     u.searchParams.get("province"), u.searchParams.get("city"),
   ]), [
     ["上海", "上海"], ["上海", "上海"], ["上海", "上海"],
-    ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"],
+    ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"],
   ]);
   equal(requested.filter((u) => u.pathname === "/city/like").length, 2);
   const geoSearches = requested.filter((u) => u.hostname === "geocoding-api.open-meteo.com");
