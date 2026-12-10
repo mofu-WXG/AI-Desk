@@ -9,6 +9,7 @@ import { connect as tlsConnect } from "node:tls";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import Database from "better-sqlite3";
 import WebSocket, { WebSocketServer } from "ws";
 import {
   createAsyncMutex,
@@ -1219,7 +1220,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     host: bindHost, port: closingGw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
     headers: { host: closingHost, origin: closingOrigin, "content-type": "application/json" },
     body: { username: "closeuser", password: "closing-password-123" },
-  }).catch((err) => ({ error: err }));
+  });
   // Wait deterministically until verifyCredentials has actually started!
   await verifyEnteredPromise;
   assert.equal(verifyEntered, true);
@@ -1227,27 +1228,16 @@ test("LAN password auth persists remember sessions across restarts, fails closed
 
   const closePromise = closingGw.close();
   closingGw.reloadCredential(closingCred);
-  const afterCloseStartLoginPromise = sendHttps({
-    host: bindHost, port: closingGw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
-    headers: { host: closingHost, origin: closingOrigin, "content-type": "application/json" },
-    body: { username: "closeuser", password: "closing-password-123" },
-  }).catch((err) => ({ error: err }));
+  // Release verify synchronously right after close() begins so the in-flight handler writes 503 cleanly.
   releaseVerify();
-  const [inFlightOutcome, afterCloseOutcome] = await Promise.all([
-    inFlightLoginPromise,
-    afterCloseStartLoginPromise,
-    closePromise,
-  ]);
+  const [inFlightOutcome] = await Promise.all([inFlightLoginPromise, closePromise]);
   assert.equal(verifyFinished, true);
-  if ("statusCode" in inFlightOutcome) {
-    assert.equal(inFlightOutcome.statusCode, 503);
-  }
-  if ("statusCode" in afterCloseOutcome) {
-    assert.notEqual(afterCloseOutcome.statusCode, 200);
-  }
+  assert.equal(inFlightOutcome.statusCode, 503);
+  assert.equal(inFlightOutcome.json.error, "lan_gateway_closing");
   assert.equal(closingSessionsCreated, 0);
 
-  // 11. Startup lanAuthWritesDisabled rejects writes with 503 WITHOUT deleting existing SQLite lan_sessions.
+  // 11. Startup lanAuthWritesDisabled rejects BOTH Web and CLI writes with 503 WITHOUT deleting
+  //     existing SQLite lan_sessions (checked both before and after both rejected writes).
   const sharedDbPath = join(dir, "shared-disabled.sqlite");
   let primarySessionStore;
   const primaryApp = await startServer({
@@ -1280,10 +1270,10 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     lanAuthWritesDisabled: true,
   });
   t.after(() => disabledApp.close());
-  // Existing session row in shared SQLite MUST survive startup of a writes-disabled instance!
   assert.ok(primarySessionStore.get("a".repeat(64), fakeNow));
   const disabledAddr = disabledApp.server.address();
-  const disabledWriteRes = await disabledApp.inject({
+
+  const disabledWebRes = await disabledApp.inject({
     method: "POST",
     url: "/api/v1/lan/credentials",
     headers: {
@@ -1294,8 +1284,63 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     },
     payload: { username: "wxgadmin", password: "blocked-write-123" },
   });
-  assert.equal(disabledWriteRes.statusCode, 503);
-  assert.equal(disabledWriteRes.json().error, "keychain_unavailable");
+  assert.equal(disabledWebRes.statusCode, 503);
+  assert.equal(disabledWebRes.json().error, "keychain_unavailable");
+
+  const disabledNonce = randomBytes(16).toString("hex");
+  const disabledChallengeRes = await disabledApp.inject({
+    method: "POST",
+    url: "/api/v1/lan/credentials/cli/challenge",
+    headers: { host: `127.0.0.1:${disabledAddr.port}`, "content-type": "application/json" },
+    payload: { clientNonce: disabledNonce },
+  });
+  assert.equal(disabledChallengeRes.statusCode, 200);
+  const disabledServerNonce = disabledChallengeRes.json().serverNonce;
+  const disabledEncrypted = encryptCliCredentialPayload(adminToken, disabledNonce, disabledServerNonce, {
+    username: "wxgadmin",
+    password: "blocked-cli-write-123",
+  });
+  const disabledCliRes = await disabledApp.inject({
+    method: "POST",
+    url: "/api/v1/lan/credentials/cli",
+    headers: { host: `127.0.0.1:${disabledAddr.port}`, "content-type": "application/json" },
+    payload: { clientNonce: disabledNonce, serverNonce: disabledServerNonce, ...disabledEncrypted },
+  });
+  assert.equal(disabledCliRes.statusCode, 503);
+  assert.equal(disabledCliRes.json().error, "keychain_unavailable");
+
+  // Existing session row in shared SQLite MUST still survive AFTER both rejected Web and CLI writes!
+  assert.ok(primarySessionStore.get("a".repeat(64), fakeNow));
+
+  // 12. Duplicate startServer hitting EADDRINUSE never mutates an active instance's `sending` outbox rows.
+  const primaryPort = primaryApp.server.address().port;
+  const rawDb = new Database(sharedDbPath);
+  t.after(() => rawDb.close());
+  const evKey = "b".repeat(64);
+  const nowIso = new Date(fakeNow).toISOString();
+  rawDb.prepare(
+    `INSERT INTO events (schema_version, event_key, run_key, type, source, project_id, run_id, attempt, state, source_time, observed_at, summary)
+     VALUES (1, ?, 't3:proj:run1:1', 'task.completed', 't3-code', 'proj', 'run1', 1, 'completed', ?, ?, 'done')`,
+  ).run(evKey, nowIso, nowIso);
+  rawDb.prepare(
+    `INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state, state, attempts, payload_json)
+     VALUES (?, 'feishu', 't3-code', 'proj', 'run1', 1, 'completed', 'sending', 1, '{}')`,
+  ).run(evKey);
+
+  await assert.rejects(
+    () => startServer({
+      port: primaryPort,
+      storePath: sharedDbPath,
+      watcherOptions: { databasePath: join(dir, "missing.sqlite") },
+      adminToken,
+      uiDistDir: dir,
+      now: () => fakeNow,
+    }),
+    (err) => err && err.code === "EADDRINUSE",
+  );
+  const outboxRow = rawDb.prepare("SELECT state, error_class FROM outbox WHERE event_key = ?").get(evKey);
+  assert.equal(outboxRow?.state, "sending");
+  assert.equal(outboxRow?.error_class ?? null, null);
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {

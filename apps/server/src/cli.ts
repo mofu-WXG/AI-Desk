@@ -1,7 +1,9 @@
 import { randomBytes, X509Certificate } from "node:crypto";
-import { createConnection } from "node:net";
+import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import Database from "better-sqlite3";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { readMacAdminToken } from "./admin-keychain.js";
@@ -39,20 +41,61 @@ function readSceneConfig() {
   process.stderr.write("家居场景配置无法载入，工作与睡眠场景暂不可用。\n");
 }
 
-function isLoopbackPortOccupied(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = createConnection({ host: "127.0.0.1", port });
-    const done = (occupied: boolean) => {
-      socket.destroy();
-      resolve(occupied);
-    };
-    socket.setTimeout(500, () => done(true));
-    socket.once("connect", () => done(true));
-    socket.once("error", (err: NodeJS.ErrnoException) => done(err.code !== "ECONNREFUSED"));
-  });
+class StoreProcessLockBusyError extends Error {
+  constructor() {
+    super("store_process_lock_busy");
+  }
+}
+
+function acquireStoreProcessLock(storePath: string): { release(): void } {
+  const lockPath = `${resolve(storePath)}.lock`;
+  const dir = dirname(lockPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dirStat = lstatSync(dir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error("store_lock_invalid_dir");
+  }
+  try {
+    const fileStat = lstatSync(lockPath);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      throw new Error("store_lock_invalid_file");
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  let db: Database.Database | undefined;
+  try {
+    db = new Database(lockPath, { timeout: 0 });
+    db.pragma("busy_timeout = 0");
+    db.pragma("journal_mode = DELETE");
+    db.pragma("locking_mode = EXCLUSIVE");
+    db.exec(
+      "BEGIN IMMEDIATE;"
+      + "CREATE TABLE IF NOT EXISTS store_lock (id INTEGER PRIMARY KEY CHECK (id = 1));"
+      + "INSERT OR REPLACE INTO store_lock (id) VALUES (1);"
+      + "COMMIT;",
+    );
+    chmodSync(lockPath, 0o600);
+  } catch (error) {
+    try { db?.close(); } catch { /* ignore */ }
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED") {
+      throw new StoreProcessLockBusyError();
+    }
+    throw error;
+  }
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      try { db?.close(); } catch { /* ignore */ }
+    },
+  };
 }
 
 let lanAuthWriterLock: LanAuthWriterLock | undefined;
+let storeProcessLock: { release(): void } | undefined;
 try {
   const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
   if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
@@ -73,11 +116,20 @@ try {
   let lanSessionStore: LanSessionStore | undefined;
   let lanListener: ReturnType<typeof monitorLanListener> | undefined;
 
-  // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE opening
-  // desk.sqlite or starting the server. If another instance already holds the lock (busy), abort startup
-  // immediately so we never touch the running instance's SQLite outbox or LAN sessions. On non-busy local
-  // lock setup failures, keep the loopback server running (unless the loopback port is already occupied)
-  // while disabling LAN listener and LAN credential writes without revoking existing sessions.
+  // Acquire exclusive process ownership of desk.sqlite BEFORE opening the database or running
+  // outbox recovery so a duplicate instance (even on a different port or with LAN lock disabled)
+  // can never mark an active instance's `sending` outbox rows as `process_interrupted`.
+  const resolvedStorePath = process.env.AI_DESK_STORE
+    ? resolve(process.env.AI_DESK_STORE)
+    : resolve(homedir(), ".ai-desk", "desk.sqlite");
+  if (process.env.AI_DESK_STORE !== ":memory:") {
+    storeProcessLock = acquireStoreProcessLock(resolvedStorePath);
+  }
+
+  // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE
+  // starting the server. If another instance holds the Keychain lock (busy), abort immediately.
+  // On non-busy local lock setup failures, keep the loopback server running while disabling LAN
+  // listener and LAN credential writes without revoking existing sessions.
   let lanAuthStore: LanAuthCredentialStore = createReadOnlyMacKeychainLanAuthStore();
   try {
     lanAuthWriterLock = await acquireLanAuthWriterLock({
@@ -104,10 +156,6 @@ try {
   } catch (error) {
     if (error instanceof LanAuthWriterLockBusyError) {
       throw error;
-    }
-    const targetPort = port ?? 4170;
-    if (targetPort > 0 && await isLoopbackPortOccupied(targetPort)) {
-      throw new LanAuthWriterLockBusyError();
     }
     lanAuthWritesDisabled = true;
     currentLanCredential = null;
@@ -212,13 +260,15 @@ try {
       })
       .finally(() => {
         void lanAuthWriterLock?.release();
+        storeProcessLock?.release();
       });
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 } catch (error) {
   await lanAuthWriterLock?.release().catch(() => {});
-  if (error instanceof LanAuthWriterLockBusyError) {
+  storeProcessLock?.release();
+  if (error instanceof LanAuthWriterLockBusyError || error instanceof StoreProcessLockBusyError) {
     process.stderr.write("已有另一个 AI Desk 实例正在运行，已中止重复启动\n");
   } else {
     process.stderr.write("AI Desk 启动失败\n");

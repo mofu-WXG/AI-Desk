@@ -235,7 +235,10 @@ function rejectedVoiceTurn(reply: FastifyReply, code: number, reason: string, me
   return reply.code(code).send(response);
 }
 
-export function createServer(options: ServerOptions = {}): FastifyInstance {
+export function createServer(
+  options: ServerOptions = {},
+  internal?: { onBackgroundStarter?: (start: () => Promise<void>) => void },
+): FastifyInstance {
   const now = options.now ?? Date.now;
   const timing = timingOptions(options.timing);
   const storePath = options.storePath ?? defaultStorePath;
@@ -721,7 +724,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     homeRevision++;
   }
 
-  app.addHook("onReady", async () => {
+  let backgroundStarted = false;
+  async function startBackgroundServices(): Promise<void> {
+    if (backgroundStarted) return;
+    backgroundStarted = true;
     const provider = options.metricsProvider;
     if (provider) {
       const update = (snapshot: ReturnType<HostMetricsProvider["getSnapshot"]>) => {
@@ -795,7 +801,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     collector.start();
     await notifier.start();
     void feishuQuery?.start();
-  });
+  }
+
+  if (internal?.onBackgroundStarter) {
+    internal.onBackgroundStarter(startBackgroundServices);
+  } else {
+    app.addHook("onReady", startBackgroundServices);
+  }
 
   app.addHook("onClose", async () => {
     clearInterval(reminderTimer);
@@ -1903,9 +1915,15 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 }
 
 export async function startServer(options: ServerOptions = {}): Promise<FastifyInstance> {
-  const app = createServer(options);
+  let startBackground: (() => Promise<void>) | undefined;
+  const app = createServer(options, {
+    onBackgroundStarter: (fn) => { startBackground = fn; },
+  });
   try {
+    // Bind the loopback TCP port BEFORE running notifier/outbox recovery or background collectors so
+    // an EADDRINUSE collision never mutates an already-running instance's `sending` outbox rows.
     await app.listen({ host: loopback, port: options.port ?? defaultPort });
+    await startBackground?.();
     return app;
   } catch (error) {
     await app.close();
