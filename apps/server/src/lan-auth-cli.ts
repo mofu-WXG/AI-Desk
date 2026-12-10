@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { stderr, stdin, stdout } from "node:process";
+import { readMacAdminToken } from "./admin-keychain.js";
 import {
   createLanUserCredential,
   createMacKeychainLanAuthStore,
@@ -40,6 +42,35 @@ async function readCredentialsFromArgs(args: string[]): Promise<{ username: stri
   throw new Error("usage");
 }
 
+function notifyRunningServerReload(port: number, adminToken: string): Promise<"reloaded" | "not_running" | "rejected"> {
+  return new Promise((resolve) => {
+    const req = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method: "POST",
+        path: "/api/v1/lan/credentials/reload",
+        headers: {
+          host: `127.0.0.1:${port}`,
+          authorization: `Bearer ${adminToken}`,
+          "content-length": "0",
+        },
+        timeout: 2_000,
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode === 200 ? "reloaded" : "rejected");
+      },
+    );
+    req.on("error", () => resolve("not_running"));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve("not_running");
+    });
+    req.end();
+  });
+}
+
 const args = process.argv.slice(2);
 const store = createMacKeychainLanAuthStore();
 
@@ -55,7 +86,18 @@ try {
     const { username, password } = await readCredentialsFromArgs(args);
     const credential = await createLanUserCredential(username, password);
     await store.write(credential);
-    stdout.write(`局域网登录账号已写入 macOS Keychain（${credential.username}）\n`);
+
+    // Notify a running local AI Desk server through the same hot-reload & session-revocation path.
+    const rawPort = process.env.AI_DESK_PORT?.trim();
+    const port = rawPort && /^\d+$/.test(rawPort) ? Number(rawPort) : 4170;
+    const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
+    let reloadNote = "";
+    if (adminToken && port >= 1 && port <= 65_535) {
+      const outcome = await notifyRunningServerReload(port, adminToken);
+      if (outcome === "reloaded") reloadNote = "，已热重载并作废所有旧局域网会话";
+      else if (outcome === "rejected") reloadNote = "（提示：本机服务拒绝热重载，重启服务后生效）";
+    }
+    stdout.write(`局域网登录账号已写入 macOS Keychain（${credential.username}${reloadNote}）\n`);
   }
 } catch (error) {
   const code = error instanceof Error ? error.message : "failed";

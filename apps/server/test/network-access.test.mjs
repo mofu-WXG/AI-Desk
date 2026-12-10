@@ -7,7 +7,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import WebSocket from "ws";
-import { createLanUserCredential } from "../dist/lan-auth.js";
+import { createLanUserCredential, LanAuthStoreError, parseLanUserCredential } from "../dist/lan-auth.js";
 import {
   canonicalizeGatewayUrl,
   isLoopbackOnlyPath,
@@ -743,6 +743,167 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   });
   assert.equal(newLogin.statusCode, 200);
   assert.equal(newLogin.json.username, "wxgadmin2");
+  const newCookie = (newLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+
+  // 5. Same-username password rotation invalidates old cookie via credentialVersion even if SQLite row remains;
+  //    loopback-only /api/v1/lan/credentials/reload is blocked over LAN (403) and hot-reloads over loopback.
+  const lanReloadBlocked = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials/reload",
+    headers: { host: hostHeader, origin, cookie: newCookie, "content-type": "application/json" },
+    body: {},
+  });
+  assert.equal(lanReloadBlocked.statusCode, 403);
+
+  // External CLI writes a new password for the SAME username without clearing SQLite directly.
+  storedCredential = await createLanUserCredential("wxgadmin2", "third-password-789");
+  const cliReloadRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/lan/credentials/reload",
+    headers: {
+      host: `127.0.0.1:${upstreamAddress.port}`,
+      authorization: `Bearer ${adminToken}`,
+    },
+  });
+  assert.equal(cliReloadRes.statusCode, 200);
+  const oldCookieAfterSameUserRotation = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, path: "/api/v1/desk",
+    headers: { host: hostHeader, cookie: newCookie },
+  });
+  assert.equal(oldCookieAfterSameUserRotation.statusCode, 401);
+
+  // 6. Concurrent LAN password changes serialize: first succeeds, second queued request fails closed (401).
+  fakeNow += 61_000;
+  const loginThird = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "wxgadmin2", password: "third-password-789" },
+  });
+  assert.equal(loginThird.statusCode, 200);
+  const thirdCookie = (loginThird.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+
+  const [raceA, raceB] = await Promise.all([
+    sendHttps({
+      host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
+      headers: { host: hostHeader, origin, cookie: thirdCookie, "content-type": "application/json" },
+      body: { username: "wxgadmin2", password: "fourth-password-aaa", currentPassword: "third-password-789" },
+    }),
+    sendHttps({
+      host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
+      headers: { host: hostHeader, origin, cookie: thirdCookie, "content-type": "application/json" },
+      body: { username: "wxgadmin2", password: "fourth-password-bbb", currentPassword: "third-password-789" },
+    }),
+  ]);
+  const statuses = [raceA.statusCode, raceB.statusCode].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [200, 401]);
+
+  // 7. Keychain read failure on LAN credential change returns 503 and never skips currentPassword.
+  fakeNow += 61_000;
+  const failingLogin = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "wxgadmin2", password: raceA.statusCode === 200 ? "fourth-password-aaa" : "fourth-password-bbb" },
+  });
+  assert.equal(failingLogin.statusCode, 200);
+  const failingCookie = (failingLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+
+  const savedRead = lanAuthStore.read;
+  lanAuthStore.read = async () => { throw new LanAuthStoreError("keychain_unavailable"); };
+  try {
+    const keychainErrRes = await sendHttps({
+      host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
+      headers: { host: hostHeader, origin, cookie: failingCookie, "content-type": "application/json" },
+      body: { username: "wxgadmin2", password: "fifth-password-ccc", currentPassword: "fourth-password-aaa" },
+    });
+    assert.equal(keychainErrRes.statusCode, 503);
+  } finally {
+    lanAuthStore.read = savedRead;
+  }
+
+  // 8. Pinned v1 scrypt parameters reject tampered non-default parameters.
+  assert.equal(
+    parseLanUserCredential(JSON.stringify({
+      version: 1,
+      username: "admin",
+      passwordHash: `v1$1024$8$1$${"11".repeat(16)}$${"22".repeat(64)}`,
+      updatedAt: new Date().toISOString(),
+    })),
+    null,
+  );
+});
+
+test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-desk-lan-store-err-"));
+  const adminToken = "lan-store-err-admin-token";
+  writeFileSync(join(dir, "index.html"), "<!doctype html><title>AI Desk</title>");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const app = await startServer({
+    port: 0,
+    storePath: join(dir, "desk.sqlite"),
+    watcherOptions: { databasePath: join(dir, "missing.sqlite") },
+    adminToken,
+    uiDistDir: dir,
+  });
+  t.after(() => app.close());
+  const upstreamAddress = app.server.address();
+  assert.ok(upstreamAddress && typeof upstreamAddress !== "string");
+
+  const realPrivateIp = findLocalPrivateIpv4();
+  const bindHost = realPrivateIp ?? "127.0.0.1";
+  const mdnsHost = "mac-mini.local";
+  const { tlsCert, tlsKey } = createSelfSignedCert(dir, bindHost, mdnsHost);
+  const cred = await createLanUserCredential("admin", "valid-pass-123");
+
+  const brokenStore = {
+    get() { throw new Error("sqlite_ioerr"); },
+    put() { throw new Error("sqlite_ioerr"); },
+    delete() { throw new Error("sqlite_ioerr"); },
+    deleteAll() { throw new Error("sqlite_ioerr"); },
+    pruneExpired() { throw new Error("sqlite_ioerr"); },
+  };
+
+  const gw = await startLanGateway({
+    host: bindHost,
+    port: 0,
+    upstreamPort: upstreamAddress.port,
+    adminToken,
+    userCredential: cred,
+    sessionStore: brokenStore,
+    tlsCert,
+    tlsKey,
+    mdnsHost,
+    sessionSweepIntervalMs: 20,
+    allowLoopbackBindForTest: !realPrivateIp,
+  });
+  t.after(() => gw.close());
+
+  const hostHeader = `${bindHost}:${gw.port}`;
+  const origin = `https://${hostHeader}`;
+  const fakeCookie = "ai_desk_lan_session=abcdefghijklmnopqrstuvwxyz123456";
+
+  // Wait past one background sweep tick to ensure pruneExpired error does not crash process.
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  const sessionRes = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, path: "/api/v1/lan/session",
+    headers: { host: hostHeader, cookie: fakeCookie },
+  });
+  assert.equal(sessionRes.statusCode, 503);
+  assert.equal(sessionRes.json.error, "session_store_unavailable");
+
+  const loginRes = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "admin", password: "valid-pass-123" },
+  });
+  assert.equal(loginRes.statusCode, 503);
+  assert.equal(loginRes.json.error, "session_store_unavailable");
+
+  await expectWsRejected(
+    `wss://${hostHeader}/api/v1/stream?after=0`,
+    { ca: tlsCert, headers: { host: hostHeader, origin, cookie: fakeCookie } },
+    503,
+  );
 });
 
 test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {

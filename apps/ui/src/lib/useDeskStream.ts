@@ -17,10 +17,13 @@ import { deskBubbleDeadline, deskPreferencesFor } from "./desk-voice-presentatio
 
 export interface UseDeskStreamOptions {
   loadInitialTimeline?: boolean;
+  onStreamDisconnected?: () => void;
 }
 
 export function useDeskStream(options: UseDeskStreamOptions = {}) {
-  const { loadInitialTimeline = false } = options;
+  const { loadInitialTimeline = false, onStreamDisconnected } = options;
+  const onDisconnectRef = useRef(onStreamDisconnected);
+  onDisconnectRef.current = onStreamDisconnected;
   const [state, setState] = useState<DeskClientState>(createInitialDeskClientState);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const stateRef = useRef(state);
@@ -180,6 +183,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
           setState((prev) =>
             applyConnectionState(prev, "disconnected", "实时流连接已中断，正在重连", Date.now()),
           );
+          onDisconnectRef.current?.();
           scheduleReconnect(generation, false);
         });
       } catch {
@@ -192,6 +196,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
             Date.now(),
           ),
         );
+        onDisconnectRef.current?.();
         scheduleReconnect(generation, allowSeqReset);
       }
     },

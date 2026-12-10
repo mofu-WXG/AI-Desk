@@ -17,6 +17,12 @@ const dummyPasswordHash =
   `v1$${scryptN}$${scryptR}$${scryptP}$` +
   `${"00".repeat(saltBytes)}$${"00".repeat(scryptKeyLength)}`;
 
+export class LanAuthStoreError extends Error {
+  constructor(readonly reason: "keychain_unavailable" | "invalid_credential") {
+    super(reason);
+  }
+}
+
 export interface LanUserCredential {
   version: 1;
   username: string;
@@ -32,6 +38,7 @@ export interface LanAuthCredentialStore {
 export interface LanSessionRecord {
   sessionHash: string;
   username: string;
+  credentialVersion: string;
   remember: boolean;
   createdAt: number;
   expiresAt: number;
@@ -43,6 +50,12 @@ export interface LanSessionStore {
   delete(sessionHash: string): boolean;
   deleteAll(): string[];
   pruneExpired(nowMs: number): string[];
+}
+
+const sha256Digest = (value: string): Buffer => createHash("sha256").update(value).digest();
+
+export function credentialVersion(credential: LanUserCredential): string {
+  return createHash("sha256").update(`${credential.username}\0${credential.passwordHash}`).digest("hex");
 }
 
 export function normalizeLanUsername(raw: unknown): string | undefined {
@@ -92,13 +105,12 @@ function parseScryptHash(stored: string): {
   const N = Number(rawN);
   const r = Number(rawR);
   const p = Number(rawP);
-  if (!Number.isSafeInteger(N) || N < 1024 || N > 65_536 || (N & (N - 1)) !== 0) return null;
-  if (!Number.isSafeInteger(r) || r < 1 || r > 32) return null;
-  if (!Number.isSafeInteger(p) || p < 1 || p > 8) return null;
-  if (!/^[a-f0-9]{32,64}$/i.test(saltHex) || !/^[a-f0-9]{64,128}$/i.test(hashHex)) return null;
+  // Pin v1 parameters to exact defaults so real and dummy verification paths always have uniform cost.
+  if (N !== scryptN || r !== scryptR || p !== scryptP) return null;
+  if (!/^[a-f0-9]{32}$/i.test(saltHex) || !/^[a-f0-9]{128}$/i.test(hashHex)) return null;
   const salt = Buffer.from(saltHex, "hex");
   const expected = Buffer.from(hashHex, "hex");
-  if (salt.length < 16 || expected.length < 32) return null;
+  if (salt.length !== saltBytes || expected.length !== scryptKeyLength) return null;
   return { N, r, p, salt, expected };
 }
 
@@ -150,8 +162,6 @@ export function parseLanUserCredential(raw: string): LanUserCredential | null {
   }
 }
 
-const sha256Digest = (value: string): Buffer => createHash("sha256").update(value).digest();
-
 export async function verifyLanCredentials(
   credential: LanUserCredential,
   submittedUsername: string,
@@ -171,28 +181,37 @@ export function createMacKeychainLanAuthStore(): LanAuthCredentialStore {
   return {
     async read() {
       if (process.platform !== "darwin") return null;
+      let raw: string | null;
       try {
-        const raw = await runSecurity(
+        raw = await runSecurity(
           ["find-generic-password", "-s", keychainService, "-a", keychainAccount, "-w"],
           undefined,
           true,
         );
-        if (raw === null) return null;
-        return parseLanUserCredential(raw.replace(/\r?\n$/u, ""));
       } catch {
-        return null;
+        throw new LanAuthStoreError("keychain_unavailable");
       }
+      if (raw === null) return null;
+      const parsed = parseLanUserCredential(raw.replace(/\r?\n$/u, ""));
+      if (!parsed) {
+        throw new LanAuthStoreError("invalid_credential");
+      }
+      return parsed;
     },
     async write(credential: LanUserCredential) {
       if (process.platform !== "darwin") {
-        throw new Error("keychain_unavailable");
+        throw new LanAuthStoreError("keychain_unavailable");
       }
       const serialized = JSON.stringify(credential);
       const hex = Buffer.from(serialized, "utf8").toString("hex");
-      await runSecurity(
-        ["-i"],
-        `add-generic-password -U -s ${keychainService} -a ${keychainAccount} -X ${hex}\n`,
-      );
+      try {
+        await runSecurity(
+          ["-i"],
+          `add-generic-password -U -s ${keychainService} -a ${keychainAccount} -X ${hex}\n`,
+        );
+      } catch {
+        throw new LanAuthStoreError("keychain_unavailable");
+      }
     },
   };
 }
@@ -203,10 +222,7 @@ export function createMemoryLanSessionStore(): LanSessionStore {
     get(sessionHash, nowMs) {
       const record = map.get(sessionHash);
       if (!record) return undefined;
-      if (record.expiresAt <= nowMs) {
-        map.delete(sessionHash);
-        return undefined;
-      }
+      if (record.expiresAt <= nowMs) return undefined;
       return record;
     },
     put(record, maxActive, nowMs) {

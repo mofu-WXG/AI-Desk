@@ -17,7 +17,7 @@ import {
   Send,
   Server,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ConsoleHomeScenes } from "../components/ConsoleHomeScenes";
 import { ConsoleMemos } from "../components/ConsoleMemos";
 import { ConsoleNotificationReview } from "../components/ConsoleNotificationReview";
@@ -33,6 +33,7 @@ import {
   logoutLanSession,
   saveLanCredentials,
   sendTestNotification,
+  subscribeLanSessionRecheck,
 } from "../lib/api";
 import type { LanSessionStatus } from "../lib/api";
 import {
@@ -91,6 +92,25 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
+  const recheckInFlightRef = useRef(false);
+
+  const recheckLanSession = useCallback(() => {
+    if (!isLanTls || recheckInFlightRef.current) return;
+    recheckInFlightRef.current = true;
+    void fetchLanSession()
+      .then((session) => {
+        if (!session) return;
+        setLanSession(session);
+        if (!session.authenticated) {
+          setLoginError(null);
+          setLoginNotice("当前局域网会话已过期或已在其他设备重置，请重新登录。");
+          setLanAuthState("required");
+        }
+      })
+      .finally(() => {
+        recheckInFlightRef.current = false;
+      });
+  }, [isLanTls]);
 
   useEffect(() => {
     if (!isLanTls) return;
@@ -102,6 +122,21 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     });
     return () => controller.abort();
   }, [isLanTls]);
+
+  useEffect(() => {
+    if (!isLanTls || lanAuthState !== "authenticated") return;
+    const unsubscribe = subscribeLanSessionRecheck(recheckLanSession);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") recheckLanSession();
+    };
+    window.addEventListener("focus", recheckLanSession);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("focus", recheckLanSession);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isLanTls, lanAuthState, recheckLanSession]);
 
   async function handleLanLogin(event: React.FormEvent) {
     event.preventDefault();
@@ -268,6 +303,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
       logoutError={logoutError}
       onLanLogout={isLanTls ? handleLanLogout : undefined}
       onLanReloginRequired={isLanTls ? handleLanReloginRequired : undefined}
+      onLanSessionRecheck={isLanTls ? recheckLanSession : undefined}
     />
   );
 }
@@ -279,6 +315,7 @@ function ConsoleDashboard({
   logoutError,
   onLanLogout,
   onLanReloginRequired,
+  onLanSessionRecheck,
 }: {
   onNavigate: (path: string) => void;
   isLanTls: boolean;
@@ -286,9 +323,11 @@ function ConsoleDashboard({
   logoutError: string | null;
   onLanLogout?: () => Promise<boolean>;
   onLanReloginRequired?: (username: string) => void;
+  onLanSessionRecheck?: () => void;
 }) {
   const { state, nowMs, refreshSnapshot, loadOlderEvents } = useDeskStream({
     loadInitialTimeline: true,
+    onStreamDisconnected: onLanSessionRecheck,
   });
   const [storedAdminToken, setStoredAdminToken] = useState<string>(() =>
     isLanTls ? "" : readStoredToken(),

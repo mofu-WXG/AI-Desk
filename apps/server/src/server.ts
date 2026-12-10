@@ -31,10 +31,11 @@ import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
 import {
-  createLanUserCredential, createMacKeychainLanAuthStore, normalizeLanUsername, validateLanPassword, verifyLanPassword,
+  createLanUserCredential, createMacKeychainLanAuthStore, credentialVersion,
+  LanAuthStoreError, normalizeLanUsername, validateLanPassword, verifyLanPassword,
 } from "./lan-auth.js";
 import type { LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
-import { lanGatewayInternalHeader } from "./lan-gateway.js";
+import { lanGatewayInternalHeader, lanGatewaySessionHashHeader } from "./lan-gateway.js";
 import { MemoDrafts, isMemoCommand, memoCleanupIntervalMs, memoPath, memoRequestLimit, parseMemoInput, voiceMemoPath } from "./memos.js";
 import type { MemoDirectories } from "./memos.js";
 import { FeishuNotifier } from "./notifier.js";
@@ -118,7 +119,7 @@ export interface ServerOptions {
   memoDirectories?: MemoDirectories;
   lanAuthStore?: LanAuthCredentialStore;
   lanGatewaySecret?: string;
-  onLanCredentialChanged?: (credential: LanUserCredential) => void;
+  onLanCredentialChanged?: (credential: LanUserCredential | null) => void;
   onLanSessionStoreReady?: (sessionStore: LanSessionStore) => void;
 }
 
@@ -245,6 +246,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const lanGatewaySecretDigest = options.lanGatewaySecret ? tokenDigest(options.lanGatewaySecret) : undefined;
   let lanCredWriteWindowStart = -Infinity;
   let lanCredWriteCount = 0;
+  let lanCredChain: Promise<void> = Promise.resolve();
+  function runSerializedLanAuth<T>(task: () => Promise<T>): Promise<T> {
+    const run = lanCredChain.then(task, task);
+    lanCredChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
   const collector = new SourceCollector(store, watcher, timing.heartbeatMs, now);
   const notifier = new FeishuNotifier(store, {
     credentialProvider: options.feishuCredentialProvider ?? createMacKeychainFeishuCredentialProvider(),
@@ -1591,13 +1598,50 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       const denied = writeAccess(request, true);
       reply.header("Cache-Control", "no-store");
       if (denied) return reply.code(denied).send({ ok: false, error: denied === 403 ? "origin_rejected" : "session_required" });
-      const current = await lanAuthStore.read();
-      return {
-        ok: true,
-        configured: Boolean(current),
-        username: current?.username ?? null,
-        updatedAt: current?.updatedAt ?? null,
-      };
+      try {
+        const current = await lanAuthStore.read();
+        return {
+          ok: true,
+          configured: Boolean(current),
+          username: current?.username ?? null,
+          updatedAt: current?.updatedAt ?? null,
+        };
+      } catch (error) {
+        const reason = error instanceof LanAuthStoreError ? error.reason : "keychain_unavailable";
+        return reply.code(503).send({ ok: false, error: reason });
+      }
+    });
+
+    routes.post("/api/v1/lan/credentials/reload", async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      // Loopback-only CLI reload endpoint (no browser Origin, requires admin Bearer token).
+      if (request.headers.origin !== undefined || !localOrigin(request)) {
+        return reply.code(403).send({ ok: false, error: "origin_rejected" });
+      }
+      const digest = bearerDigest(request);
+      if (!adminDigest || !digest || !timingSafeEqual(adminDigest, digest)) {
+        return reply.code(401).send({ ok: false, error: "session_required" });
+      }
+      return runSerializedLanAuth(async () => {
+        let latest: LanUserCredential | null;
+        try {
+          latest = await lanAuthStore.read();
+        } catch (error) {
+          const reason = error instanceof LanAuthStoreError ? error.reason : "keychain_unavailable";
+          return reply.code(503).send({ ok: false, error: reason });
+        }
+        options.onLanCredentialChanged?.(latest);
+        try {
+          lanSessionStore.deleteAll();
+        } catch {
+          // credentialVersion rotation already invalidates all prior sessions.
+        }
+        return {
+          ok: true,
+          configured: Boolean(latest),
+          username: latest?.username ?? null,
+        };
+      });
     });
 
     routes.post<{ Body: { username?: unknown; password?: unknown; currentPassword?: unknown } }>(
@@ -1636,30 +1680,61 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           && lanHeaderValue
           && timingSafeEqual(lanGatewaySecretDigest, tokenDigest(lanHeaderValue)),
         );
-        const existing = await lanAuthStore.read();
-        if (isLanRequest && existing) {
-          const currentPassword = typeof body?.currentPassword === "string" ? body.currentPassword : "";
-          const matched = await verifyLanPassword(currentPassword, existing.passwordHash);
-          if (!matched) {
-            return reply.code(401).send({ ok: false, error: "invalid_current_password" });
-          }
-        }
+        const rawSessionHash = request.headers[lanGatewaySessionHashHeader];
+        const sessionHash = typeof rawSessionHash === "string" ? rawSessionHash : "";
 
-        let next: LanUserCredential;
-        try {
-          next = await createLanUserCredential(username, password, now);
-          await lanAuthStore.write(next);
-        } catch {
-          return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
-        }
-        lanSessionStore.deleteAll();
-        options.onLanCredentialChanged?.(next);
-        return {
-          ok: true,
-          username: next.username,
-          updatedAt: next.updatedAt,
-          reloginRequired: isLanRequest,
-        };
+        return runSerializedLanAuth(async () => {
+          let existing: LanUserCredential | null;
+          try {
+            existing = await lanAuthStore.read();
+          } catch (error) {
+            const reason = error instanceof LanAuthStoreError ? error.reason : "keychain_unavailable";
+            return reply.code(503).send({ ok: false, error: reason });
+          }
+
+          if (isLanRequest) {
+            // A LAN caller must NEVER bypass currentPassword validation when credential lookup is empty.
+            if (!existing) {
+              return reply.code(503).send({ ok: false, error: "lan_auth_not_configured" });
+            }
+            // Re-verify caller's session under the mutex so a concurrent rotation blocks a queued second write.
+            let activeSession;
+            try {
+              activeSession = sessionHash ? lanSessionStore.get(sessionHash, now()) : undefined;
+            } catch {
+              return reply.code(503).send({ ok: false, error: "session_store_unavailable" });
+            }
+            const expectedVersion = credentialVersion(existing);
+            if (!activeSession || activeSession.credentialVersion !== expectedVersion) {
+              return reply.code(401).send({ ok: false, error: "session_required" });
+            }
+            const currentPassword = typeof body?.currentPassword === "string" ? body.currentPassword : "";
+            const matched = await verifyLanPassword(currentPassword, existing.passwordHash);
+            if (!matched) {
+              return reply.code(401).send({ ok: false, error: "invalid_current_password" });
+            }
+          }
+
+          let next: LanUserCredential;
+          try {
+            next = await createLanUserCredential(username, password, now);
+            await lanAuthStore.write(next);
+          } catch {
+            return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+          }
+          options.onLanCredentialChanged?.(next);
+          try {
+            lanSessionStore.deleteAll();
+          } catch {
+            // Even if SQLite cleanup fails, credentialVersion mismatch immediately invalidates old cookies.
+          }
+          return {
+            ok: true,
+            username: next.username,
+            updatedAt: next.updatedAt,
+            reloginRequired: isLanRequest,
+          };
+        });
       },
     );
 

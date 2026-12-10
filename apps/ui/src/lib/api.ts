@@ -96,9 +96,27 @@ export interface ApiErrorResult {
   diagnosticId?: string;
 }
 
+const lanSessionRecheckListeners = new Set<() => void>();
+
+export function subscribeLanSessionRecheck(listener: () => void): () => void {
+  lanSessionRecheckListeners.add(listener);
+  return () => {
+    lanSessionRecheckListeners.delete(listener);
+  };
+}
+
+export function notifyLanSessionRecheck(): void {
+  for (const listener of lanSessionRecheckListeners) {
+    listener();
+  }
+}
+
 export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotResponse> {
   const res = await fetch("/api/v1/desk", { cache: "no-store", signal });
-  if (!res.ok) throw new Error(`desk_http_${res.status}`);
+  if (!res.ok) {
+    if (res.status === 401) notifyLanSessionRecheck();
+    throw new Error(`desk_http_${res.status}`);
+  }
   const snapshot = (await res.json()) as DeskSnapshotResponse;
   if (snapshot.home !== undefined) {
     const home = parseSmartHomeSnapshot(snapshot.home);
@@ -125,13 +143,19 @@ export async function fetchEvents(
 ): Promise<EventsPageResponse> {
   const params = new URLSearchParams({ after: String(after), limit: String(limit) });
   const res = await fetch(`/api/v1/events?${params.toString()}`, { cache: "no-store", signal });
-  if (!res.ok) throw new Error(`events_http_${res.status}`);
+  if (!res.ok) {
+    if (res.status === 401) notifyLanSessionRecheck();
+    throw new Error(`events_http_${res.status}`);
+  }
   return (await res.json()) as EventsPageResponse;
 }
 
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   const res = await fetch("/api/v1/health", { cache: "no-store", signal });
-  if (!res.ok) throw new Error(`health_http_${res.status}`);
+  if (!res.ok) {
+    if (res.status === 401) notifyLanSessionRecheck();
+    throw new Error(`health_http_${res.status}`);
+  }
   return (await res.json()) as HealthResponse;
 }
 
@@ -2396,7 +2420,11 @@ export async function saveLanCredentials(
       return { ok: false, message: "修改过于频繁，请稍后再试" };
     }
     if (res.status === 401) {
-      return { ok: false, message: "需要有效的本机管理员会话" };
+      notifyLanSessionRecheck();
+      return {
+        ok: false,
+        message: body.error === "lan_session_required" ? "当前局域网会话已失效，请重新登录" : "需要有效的本机管理员会话",
+      };
     }
     return { ok: false, message: `保存失败（HTTP ${res.status}）` };
   } catch {

@@ -172,6 +172,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS lan_sessions (
     session_hash TEXT PRIMARY KEY,
     username TEXT NOT NULL,
+    credential_version TEXT NOT NULL DEFAULT '',
     remember INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
@@ -1649,6 +1650,7 @@ export class DeskStore {
       for (const [table, columns] of [
         ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at", "uncertain_at"]],
         ["vision_calibrations", ["seat_json", "head_forward_json"]],
+        ["lan_sessions", ["credential_version"]],
       ] as const) {
         const existing = new Set(
           (this.#db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()).map((col) => col.name),
@@ -1950,11 +1952,13 @@ export class DeskStore {
         const row = this.#db.prepare<[string], {
           sessionHash: string;
           username: string;
+          credentialVersion: string | null;
           remember: number;
           createdAt: number;
           expiresAt: number;
         }>(`
-          SELECT session_hash AS sessionHash, username, remember, created_at AS createdAt, expires_at AS expiresAt
+          SELECT session_hash AS sessionHash, username, credential_version AS credentialVersion,
+            remember, created_at AS createdAt, expires_at AS expiresAt
           FROM lan_sessions WHERE session_hash = ?
         `).get(sessionHash);
         if (!row) return undefined;
@@ -1962,6 +1966,7 @@ export class DeskStore {
         return {
           sessionHash: row.sessionHash,
           username: row.username,
+          credentialVersion: row.credentialVersion ?? "",
           remember: row.remember !== 0,
           createdAt: row.createdAt,
           expiresAt: row.expiresAt,
@@ -1988,11 +1993,12 @@ export class DeskStore {
           }
         }
         this.#db.prepare(`
-          INSERT OR REPLACE INTO lan_sessions (session_hash, username, remember, created_at, expires_at)
-          VALUES (@sessionHash, @username, @remember, @createdAt, @expiresAt)
+          INSERT OR REPLACE INTO lan_sessions (session_hash, username, credential_version, remember, created_at, expires_at)
+          VALUES (@sessionHash, @username, @credentialVersion, @remember, @createdAt, @expiresAt)
         `).run({
           sessionHash: record.sessionHash,
           username: record.username,
+          credentialVersion: record.credentialVersion,
           remember: record.remember ? 1 : 0,
           createdAt: record.createdAt,
           expiresAt: record.expiresAt,

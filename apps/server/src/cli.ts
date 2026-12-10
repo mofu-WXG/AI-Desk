@@ -45,7 +45,12 @@ try {
   }
   const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
   const lanAuthStore = createMacKeychainLanAuthStore();
-  let currentLanCredential: LanUserCredential | null = await lanAuthStore.read();
+  let currentLanCredential: LanUserCredential | null = null;
+  try {
+    currentLanCredential = await lanAuthStore.read();
+  } catch {
+    currentLanCredential = null;
+  }
   const lanGatewaySecret = randomBytes(32).toString("hex");
   let lanSessionStore: LanSessionStore | undefined;
   let lanListener: ReturnType<typeof monitorLanListener> | undefined;
