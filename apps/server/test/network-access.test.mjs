@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { fileURLToPath } from "node:url";
@@ -1354,6 +1354,69 @@ test("LAN gateway contains session store SQLite failures with 503 instead of cra
   await closedOnMessage;
   assert.equal(receivedAfterExpiry, 0);
 
+  // Upstream->client frame after expiry also terminates immediately BEFORE 60s sweep and forwards ZERO frames!
+  let upstreamExpiryNow = Date.now();
+  const gwUpstreamExpiry = await startLanGateway({
+    host: bindHost,
+    port: 0,
+    upstreamPort: upstreamAddress.port,
+    adminToken,
+    userCredential: cred,
+    sessionStore: flakyStore,
+    tlsCert,
+    tlsKey,
+    mdnsHost,
+    now: () => upstreamExpiryNow,
+    sessionTtlMs: 2_000,
+    sessionSweepIntervalMs: 60_000,
+    allowLoopbackBindForTest: !realPrivateIp,
+  });
+  t.after(() => gwUpstreamExpiry.close());
+  const upHost = `${bindHost}:${gwUpstreamExpiry.port}`;
+  const upOrigin = `https://${upHost}`;
+  const upLogin = await sendHttps({
+    host: bindHost, port: gwUpstreamExpiry.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: upHost, origin: upOrigin, "content-type": "application/json" },
+    body: { username: "admin", password: "valid-pass-123", remember: false },
+  });
+  assert.equal(upLogin.statusCode, 200);
+  const upCookie = (upLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+
+  const upWs = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`wss://${upHost}/api/v1/stream?after=0`, {
+      ca: tlsCert,
+      headers: { host: upHost, origin: upOrigin, cookie: upCookie },
+    });
+    ws.once("message", () => resolve(ws));
+    ws.once("error", reject);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  let upstreamFramesAfterExpiry = 0;
+  upWs.on("message", () => { upstreamFramesAfterExpiry += 1; });
+  const closedOnUpstreamFrame = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("expected expired WS to close on upstream broadcast before 60s sweep")), 2_000);
+    upWs.once("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  upstreamExpiryNow += 3_000;
+  // Trigger an upstream health/snapshot WS broadcast (periodic health or voice state) by sending a loopback event.
+  const triggerRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/voice/settings",
+    headers: {
+      host: `127.0.0.1:${upstreamAddress.port}`,
+      origin: `http://127.0.0.1:${upstreamAddress.port}`,
+      authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
+    },
+    payload: { ttsVoice: "zh-CN-XiaoxiaoNeural" },
+  });
+  assert.equal(triggerRes.statusCode, 200);
+  await closedOnUpstreamFrame;
+  assert.equal(upstreamFramesAfterExpiry, 0);
+
   // Active WS also terminates via background sweep when idle even though pruneExpired() throws.
   const liveWs = await new Promise((resolve, reject) => {
     const ws = new WebSocket(`wss://${flakyHost}/api/v1/stream?after=0`, {
@@ -1594,6 +1657,77 @@ test("lan-auth-cli protects credentials with AEAD encryption against local MITM,
     () => acquireLanAuthWriterLock({ lockDir: symlinkFileDir, timeoutMs: 100 }),
     (err) => err instanceof LanAuthWriterLockError,
   );
+
+  // Group/world-writable or non-private lock directory (0777 / 0755) must be rejected.
+  const worldWritableDir = join(realDir, "world-writable-lock-dir");
+  mkdirSync(worldWritableDir, { mode: 0o700 });
+  chmodSync(worldWritableDir, 0o777);
+  await assert.rejects(
+    () => acquireLanAuthWriterLock({ lockDir: worldWritableDir, timeoutMs: 100 }),
+    (err) => err instanceof LanAuthWriterLockError,
+  );
+  chmodSync(worldWritableDir, 0o755);
+  await assert.rejects(
+    () => acquireLanAuthWriterLock({ lockDir: worldWritableDir, timeoutMs: 100 }),
+    (err) => err instanceof LanAuthWriterLockError,
+  );
+
+  // Helper write timeout, UNCERTAIN reply, mismatched seq, and stdin errors immediately poison channel.
+  const spawnFakeHelper = (script) => () => spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "ignore"] });
+
+  const timeoutLock = await acquireLanAuthWriterLock({
+    writeTimeoutMs: 80,
+    spawnHelper: spawnFakeHelper(`
+      process.stdout.write("LOCKED\\n");
+      process.stdin.resume();
+      setTimeout(() => process.exit(0), 2000);
+    `),
+  });
+  await assert.rejects(
+    () => timeoutLock.writeKeychainHex("aabb"),
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_uncertain",
+  );
+  await assert.rejects(
+    () => timeoutLock.writeKeychainHex("ccdd"),
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_channel_poisoned",
+  );
+  await timeoutLock.release();
+
+  const uncertainLock = await acquireLanAuthWriterLock({
+    writeTimeoutMs: 500,
+    spawnHelper: spawnFakeHelper(`
+      process.stdout.write("LOCKED\\n");
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("data", () => process.stdout.write("UNCERTAIN 1\\n"));
+    `),
+  });
+  await assert.rejects(
+    () => uncertainLock.writeKeychainHex("aabb"),
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_uncertain",
+  );
+  await assert.rejects(
+    () => uncertainLock.writeKeychainHex("ccdd"),
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_channel_poisoned",
+  );
+  await uncertainLock.release();
+
+  const desyncLock = await acquireLanAuthWriterLock({
+    writeTimeoutMs: 500,
+    spawnHelper: spawnFakeHelper(`
+      process.stdout.write("LOCKED\\n");
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("data", () => process.stdout.write("OK 999\\n"));
+    `),
+  });
+  await assert.rejects(
+    () => desyncLock.writeKeychainHex("aabb"),
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_uncertain",
+  );
+  await assert.rejects(
+    () => desyncLock.writeKeychainHex("ccdd"),
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_channel_poisoned",
+  );
+  await desyncLock.release();
 });
 
 test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {
@@ -1645,5 +1779,41 @@ test("LAN listener retries a bind failure, rebinds after DHCP changes, and stops
     ]);
   } finally {
     await listener.close();
+  }
+
+  // Credential updates and session revocations triggered WHILE start(host) is in flight MUST be
+  // applied to the newly resolved gateway before publishing it.
+  let releaseStart;
+  let startEntered;
+  const startEnteredPromise = new Promise((resolve) => { startEntered = resolve; });
+  const startGate = new Promise((resolve) => { releaseStart = resolve; });
+  const applied = [];
+  const delayedListener = monitorLanListener({
+    address: () => "192.168.0.21",
+    async start(bind) {
+      startEntered();
+      await startGate;
+      return {
+        host: bind,
+        reloadCredential(cred) { applied.push(`reload:${cred === null ? "null" : cred.username}`); },
+        revokeAllSessions() { applied.push("revoke"); },
+        async close() {},
+      };
+    },
+    reportUnavailable() {},
+    intervalMs: 1_000,
+  });
+  try {
+    await startEnteredPromise;
+    delayedListener.reloadCredential(null);
+    delayedListener.revokeAllSessions();
+    assert.deepEqual(applied, []);
+    releaseStart();
+    for (let i = 0; i < 50 && applied.length < 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(applied, ["reload:null", "revoke"]);
+  } finally {
+    await delayedListener.close();
   }
 });

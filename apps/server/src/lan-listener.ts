@@ -18,6 +18,10 @@ export function monitorLanListener({
   let pending: Promise<void>;
   let stopped = false;
   let unavailable = false;
+  let hasCredentialOverride = false;
+  let latestCredential: LanUserCredential | null = null;
+  let credentialEpoch = 0;
+  let revokeEpoch = 0;
 
   function reportFailure() {
     if (!unavailable) reportUnavailable();
@@ -32,7 +36,24 @@ export function monitorLanListener({
         gateway = undefined;
         await previous.close();
       }
-      if (!gateway && host && !stopped) gateway = await start(host);
+      if (!gateway && host && !stopped) {
+        const startCredEpoch = credentialEpoch;
+        const startRevokeEpoch = revokeEpoch;
+        const next = await start(host);
+        if (stopped) {
+          await next.close();
+          return;
+        }
+        // Apply any credential rotation, circuit-breaker nullification, or session revocation
+        // that occurred while start(host) was in flight BEFORE publishing the gateway.
+        if (hasCredentialOverride && credentialEpoch !== startCredEpoch) {
+          next.reloadCredential(latestCredential);
+        }
+        if (revokeEpoch !== startRevokeEpoch) {
+          next.revokeAllSessions();
+        }
+        gateway = next;
+      }
       if (!gateway) reportFailure();
       else unavailable = false;
     } catch {
@@ -48,9 +69,13 @@ export function monitorLanListener({
   pending = refresh();
   return {
     reloadCredential(credential) {
+      hasCredentialOverride = true;
+      latestCredential = credential;
+      credentialEpoch += 1;
       gateway?.reloadCredential(credential);
     },
     revokeAllSessions() {
+      revokeEpoch += 1;
       gateway?.revokeAllSessions();
     },
     async close() {

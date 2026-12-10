@@ -1145,8 +1145,16 @@ expect(VoicePlaybackCommand.match("你好小管家闭嘴") == nil, "custom wake 
 let consoleWakeRequest = try VoiceAPIRequestBuilder.buildConsoleWakeWordsRequest(origin: defaults.origin)
 expect(consoleWakeRequest.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/wake-words", "syncs wake settings from loopback")
 
-// Voice diagnostic logging tests (zero-text telemetry, 0600 regular file, file & directory symlink refusal, rotation fail-closed)
-let diagDir = FileManager.default.temporaryDirectory.appendingPathComponent("voice-diag-test-\(UUID().uuidString)", isDirectory: true)
+// Voice diagnostic logging tests (zero-text telemetry, 0600 regular file, full-path & relative symlink refusal, rotation fail-closed)
+let resolvedTmpBase: String = {
+    let raw = FileManager.default.temporaryDirectory.path
+    if let resolved = realpath(raw, nil) {
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+    return raw
+}()
+let diagDir = URL(fileURLWithPath: resolvedTmpBase, isDirectory: true).appendingPathComponent("voice-diag-test-\(UUID().uuidString)", isDirectory: true)
 try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: diagDir) }
 let diagLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["sub", "logs"], fileName: "voice-diag.jsonl", maxBytes: 4_096)
@@ -1179,6 +1187,17 @@ dirSymlinkLogger.log(event: "asr_cb", fields: ["state": "idle"])
 dirSymlinkLogger.flushForTesting()
 expect(!FileManager.default.fileExists(atPath: externalDir.appendingPathComponent("voice-diag.jsonl").path),
        "refuses to traverse directory symlinks when logging diagnostics")
+
+// Refuse symlink ancestor inside baseDirectory itself
+let baseAncestorTarget = diagDir.appendingPathComponent("real-base/child", isDirectory: true)
+try FileManager.default.createDirectory(at: baseAncestorTarget, withIntermediateDirectories: true)
+let baseAncestorLink = diagDir.appendingPathComponent("link-base", isDirectory: true)
+try FileManager.default.createSymbolicLink(at: baseAncestorLink, withDestinationURL: diagDir.appendingPathComponent("real-base", isDirectory: true))
+let baseSymlinkLogger = VoiceDiagnosticLogger(baseDirectory: baseAncestorLink.appendingPathComponent("child", isDirectory: true), relativeDirectories: ["logs"], fileName: "voice-diag.jsonl", maxBytes: 4_096)
+baseSymlinkLogger.log(event: "asr_cb", fields: ["state": "idle"])
+baseSymlinkLogger.flushForTesting()
+expect(!FileManager.default.fileExists(atPath: baseAncestorTarget.appendingPathComponent("logs/voice-diag.jsonl").path),
+       "refuses symlinked ancestor directories inside baseDirectory")
 
 // Rotation failure stops appending so file stays bounded
 let rotDir = diagDir.appendingPathComponent("rot", isDirectory: true)

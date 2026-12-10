@@ -24,6 +24,12 @@ enum {
     max_line_chars = max_hex_chars + 64,
 };
 
+enum write_outcome {
+    write_ok = 0,
+    write_failed_pre_fork = 1,
+    write_uncertain = 2,
+};
+
 static const char *const lock_subdir = ".ai-desk";
 static const char *const lock_filename = "com.ai-desk.lan-auth.admin.lock";
 static const char *const keychain_service = "com.ai-desk.lan-auth";
@@ -43,16 +49,51 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-/* Walk every path component with O_NOFOLLOW from / so symlinks cannot redirect the lock file. */
-static int open_owned_dir(const char *path) {
+static bool safe_ancestor_stat(const struct stat *info, uid_t uid) {
+    if (!S_ISDIR(info->st_mode)) return false;
+    if (info->st_uid != 0 && info->st_uid != uid) return false;
+    if ((info->st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        /* Only permit group/world-writable directories when root-owned with sticky bit (e.g. /private/tmp). */
+        if (info->st_uid != 0 || (info->st_mode & S_ISVTX) == 0) return false;
+    }
+    return true;
+}
+
+static bool safe_target_dir_stat(const struct stat *info, uid_t uid, bool require_private) {
+    if (!S_ISDIR(info->st_mode) || info->st_uid != uid) return false;
+    if ((info->st_mode & (S_IWGRP | S_IWOTH)) != 0) return false;
+    if (require_private && (info->st_mode & 0077) != 0) return false;
+    return true;
+}
+
+/* Walk every path component with O_NOFOLLOW from / validating ancestor ownership/permissions and target directory safety. */
+static int open_owned_dir(const char *path, bool require_private) {
     if (path == NULL || path[0] != '/') return -1;
     char *segments = strdup(path + 1);
     if (segments == NULL) return -1;
+    const uid_t uid = geteuid();
     const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     int fd = open("/", flags);
     char *cursor = segments;
     while (fd >= 0) {
-        if (*cursor == '\0') break;
+        struct stat info;
+        if (fstat(fd, &info) != 0) {
+            close(fd);
+            fd = -1;
+            break;
+        }
+        if (*cursor == '\0') {
+            if (!safe_target_dir_stat(&info, uid, require_private)) {
+                close(fd);
+                fd = -1;
+            }
+            break;
+        }
+        if (!safe_ancestor_stat(&info, uid)) {
+            close(fd);
+            fd = -1;
+            break;
+        }
         char *slash = strchr(cursor, '/');
         if (slash != NULL) *slash = '\0';
         if (*cursor == '\0' || strcmp(cursor, ".") == 0 || strcmp(cursor, "..") == 0) {
@@ -66,12 +107,6 @@ static int open_owned_dir(const char *path) {
         cursor = slash == NULL ? cursor + strlen(cursor) : slash + 1;
     }
     free(segments);
-    if (fd < 0) return -1;
-    struct stat info;
-    if (fstat(fd, &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != geteuid()) {
-        close(fd);
-        return -1;
-    }
     return fd;
 }
 
@@ -81,7 +116,7 @@ static int open_system_lock_dir(void) {
     struct passwd *pw = getpwuid(uid);
     if (pw == NULL || pw->pw_dir == NULL || pw->pw_dir[0] != '/') return -1;
 
-    int home_fd = open_owned_dir(pw->pw_dir);
+    int home_fd = open_owned_dir(pw->pw_dir, false);
     if (home_fd < 0) return -1;
 
     if (mkdirat(home_fd, lock_subdir, 0700) != 0 && errno != EEXIST) {
@@ -94,7 +129,7 @@ static int open_system_lock_dir(void) {
     if (dir_fd < 0) return -1;
 
     struct stat info;
-    if (fstat(dir_fd, &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != uid) {
+    if (fstat(dir_fd, &info) != 0 || !safe_target_dir_stat(&info, uid, true)) {
         close(dir_fd);
         return -1;
     }
@@ -135,23 +170,26 @@ static bool is_valid_hex(const char *s, size_t len) {
 /*
  * Spawns /usr/bin/security -i while deliberately inheriting lock_fd (FD_CLOEXEC == 0).
  * Because BSD flock(2) locks are bound to the open file description and inherited across
- * fork/exec, the kernel keeps LOCK_EX held until BOTH this supervisor and /usr/bin/security exit
- * — even if the parent Node process or this supervisor receives SIGKILL mid-write.
+ * fork/exec, the kernel keeps LOCK_EX held until BOTH this supervisor and /usr/bin/security exit.
+ *
+ * Once fork() succeeds and the command is sent to /usr/bin/security, any non-zero exit,
+ * signal termination, or waitpid failure reports write_uncertain so the server immediately
+ * trips its LAN auth circuit breaker instead of risking split-brain credentials.
  */
-static bool write_keychain_hex(const char *hex, size_t hex_len) {
+static enum write_outcome write_keychain_hex(const char *hex, size_t hex_len) {
     int in_pipe[2];
-    if (pipe(in_pipe) != 0) return false;
+    if (pipe(in_pipe) != 0) return write_failed_pre_fork;
     if (fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
         close(in_pipe[0]);
         close(in_pipe[1]);
-        return false;
+        return write_failed_pre_fork;
     }
 
     pid_t pid = fork();
     if (pid < 0) {
         close(in_pipe[0]);
         close(in_pipe[1]);
-        return false;
+        return write_failed_pre_fork;
     }
     if (pid == 0) {
         if (dup2(in_pipe[0], STDIN_FILENO) < 0) _exit(126);
@@ -186,9 +224,16 @@ static bool write_keychain_hex(const char *hex, size_t hex_len) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno == EINTR) continue;
-        return false;
+        return write_uncertain;
     }
-    return wrote && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (wrote && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return write_ok;
+    }
+    /* Exit codes 126/127 come strictly from our child pre-exec failure before /usr/bin/security ran. */
+    if (WIFEXITED(status) && (WEXITSTATUS(status) == 126 || WEXITSTATUS(status) == 127)) {
+        return write_failed_pre_fork;
+    }
+    return write_uncertain;
 }
 
 static bool parse_timeout(const char *raw, long *out) {
@@ -231,7 +276,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
-    int dir_fd = use_system_home ? open_system_lock_dir() : open_owned_dir(explicit_dir);
+    int dir_fd = use_system_home ? open_system_lock_dir() : open_owned_dir(explicit_dir, true);
     if (dir_fd < 0) return exit_error;
 
     int lock_fd = openat(dir_fd, lock_filename, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
@@ -304,9 +349,14 @@ int main(int argc, char **argv) {
                     char seq_copy[20];
                     memcpy(seq_copy, seq_start, seq_len);
                     seq_copy[seq_len] = '\0';
-                    bool ok = write_keychain_hex(hex_start, hex_len);
+                    enum write_outcome outcome = write_keychain_hex(hex_start, hex_len);
                     memset(line, 0, sizeof(line));
-                    fprintf(stdout, "%s %s\n", ok ? "OK" : "ERR", seq_copy);
+                    const char *tag = outcome == write_ok
+                        ? "OK"
+                        : outcome == write_failed_pre_fork
+                            ? "ERR"
+                            : "UNCERTAIN";
+                    fprintf(stdout, "%s %s\n", tag, seq_copy);
                     fflush(stdout);
                     continue;
                 }

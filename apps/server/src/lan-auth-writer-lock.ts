@@ -3,7 +3,7 @@ import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-const helperPath = fileURLToPath(new URL("./lan-auth-lock", import.meta.url));
+const defaultHelperPath = fileURLToPath(new URL("./lan-auth-lock", import.meta.url));
 const hexPattern = /^(?:[0-9a-f]{2})+$/u;
 
 export class LanAuthWriterLockBusyError extends Error {
@@ -29,20 +29,20 @@ export interface LanAuthWriterLock {
  *
  * Production callers omit `lockDir`: the C helper resolves the user's home directory
  * directly from `getpwuid(geteuid())` (immune to `$HOME` tampering) and walks every
- * directory component with `O_NOFOLLOW` without calling `realpathSync()`.
+ * directory component with `O_NOFOLLOW` verifying owner and permissions.
  *
- * All Keychain writes run as children of this supervisor and inherit the flock file
- * descriptor so the kernel keeps LOCK_EX held until `/usr/bin/security` exits. If a
- * write times out or loses protocol sync, the channel is permanently poisoned so no
- * delayed `OK` can ever match a subsequent write.
+ * Any timeout, stdin stream error, post-fork child error (`UNCERTAIN`), or protocol
+ * mismatch immediately poisons the channel and trips `writer_uncertain` while leaving
+ * the supervisor's flock held until any in-flight `/usr/bin/security` exits.
  */
 export async function acquireLanAuthWriterLock(options: {
   lockDir?: string;
   timeoutMs?: number;
   writeTimeoutMs?: number;
+  spawnHelper?: (args: string[]) => ChildProcessByStdio<Writable, Readable, null>;
 } = {}): Promise<LanAuthWriterLock> {
   const timeoutMs = Math.max(0, Math.min(15_000, Math.floor(options.timeoutMs ?? 2_000)));
-  const writeTimeoutMs = Math.max(100, Math.min(30_000, Math.floor(options.writeTimeoutMs ?? 10_000)));
+  const writeTimeoutMs = Math.max(50, Math.min(30_000, Math.floor(options.writeTimeoutMs ?? 10_000)));
 
   const args = options.lockDir !== undefined
     ? ["--dir", options.lockDir, String(timeoutMs)]
@@ -50,9 +50,11 @@ export async function acquireLanAuthWriterLock(options: {
 
   let child: ChildProcessByStdio<Writable, Readable, null>;
   try {
-    child = spawn(helperPath, args, {
-      stdio: ["pipe", "pipe", "ignore"],
-    });
+    child = options.spawnHelper
+      ? options.spawnHelper(args)
+      : spawn(defaultHelperPath, args, {
+          stdio: ["pipe", "pipe", "ignore"],
+        });
   } catch {
     throw new LanAuthWriterLockError("lock_helper_spawn_failed");
   }
@@ -64,6 +66,7 @@ export async function acquireLanAuthWriterLock(options: {
   }> = [];
   let closed = false;
   let closeCode: number | null = null;
+  let poisoned = false;
   let exitResolver: (() => void) | undefined;
   const exited = new Promise<void>((resolve) => {
     exitResolver = resolve;
@@ -72,6 +75,19 @@ export async function acquireLanAuthWriterLock(options: {
   const failPending = (err: Error) => {
     while (pendingLineWaiters.length > 0) {
       pendingLineWaiters.shift()?.reject(err);
+    }
+  };
+
+  const poisonChannel = () => {
+    poisoned = true;
+    // Close stdin so the supervisor exits cleanly AFTER any in-flight /usr/bin/security finishes,
+    // keeping the BSD flock held until the child write actually terminates.
+    if (!closed) {
+      try {
+        child.stdin.end();
+      } catch {
+        // Ignore secondary stream error.
+      }
     }
   };
 
@@ -87,10 +103,13 @@ export async function acquireLanAuthWriterLock(options: {
     }
   });
   child.stdin.on("error", () => {
-    // Handled via child close/pending waiter rejection.
+    // Immediately fail any in-flight write as uncertain instead of waiting for timeout or child exit.
+    poisonChannel();
+    failPending(new LanAuthWriterLockError("writer_uncertain"));
   });
   child.on("error", () => {
     closed = true;
+    poisoned = true;
     failPending(new LanAuthWriterLockError("lock_helper_error"));
     exitResolver?.();
   });
@@ -154,21 +173,7 @@ export async function acquireLanAuthWriterLock(options: {
 
   let writeChain: Promise<void> = Promise.resolve();
   let released = false;
-  let poisoned = false;
   let seqCounter = 0;
-
-  const poisonChannel = () => {
-    poisoned = true;
-    // Close stdin so the supervisor exits cleanly AFTER any in-flight /usr/bin/security finishes,
-    // keeping the BSD flock held until the child write actually terminates.
-    if (!closed) {
-      try {
-        child.stdin.end();
-      } catch {
-        // Ignore secondary stream error.
-      }
-    }
-  };
 
   return {
     writeKeychainHex(hex: string): Promise<void> {
@@ -195,7 +200,7 @@ export async function acquireLanAuthWriterLock(options: {
         try {
           reply = await replyPromise;
         } catch {
-          // Timeout or broken pipe after sending WRITE: outcome of /usr/bin/security is uncertain.
+          // Timeout, stdin error, or broken pipe after sending WRITE: outcome is uncertain.
           poisonChannel();
           throw new LanAuthWriterLockError("writer_uncertain");
         }
@@ -205,7 +210,7 @@ export async function acquireLanAuthWriterLock(options: {
         if (reply === `ERR ${seq}`) {
           throw new LanAuthWriterLockError("keychain_write_failed");
         }
-        // Any mismatched seq or malformed line indicates protocol desync -> poison channel.
+        // UNCERTAIN <seq>, mismatched seq, or malformed line -> permanently poison channel.
         poisonChannel();
         throw new LanAuthWriterLockError("writer_uncertain");
       };

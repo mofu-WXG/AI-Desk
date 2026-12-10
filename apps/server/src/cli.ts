@@ -52,6 +52,7 @@ try {
   lanAuthWriterLock = await acquireLanAuthWriterLock();
   const lanAuthStore = createMacKeychainLanAuthStore(lanAuthWriterLock);
   let currentLanCredential: LanUserCredential | null = null;
+  let lanCredentialEpoch = 0;
   try {
     currentLanCredential = await lanAuthStore.read();
   } catch {
@@ -87,6 +88,7 @@ try {
     },
     onLanCredentialChanged: (credential) => {
       currentLanCredential = credential;
+      lanCredentialEpoch += 1;
       lanListener?.reloadCredential(credential);
       lanListener?.revokeAllSessions();
     },
@@ -112,6 +114,7 @@ try {
               && !new X509Certificate(tlsCert).checkHost(lanConfig.mdnsHost, { subject: "never", wildcards: false })) {
               throw new Error("invalid_lan_tls_hostname");
             }
+            const startEpoch = lanCredentialEpoch;
             const gateway = await startLanGateway({
               host,
               port: lanConfig.port,
@@ -125,6 +128,10 @@ try {
               tlsKey: readFileSync(lanConfig.tlsKeyPath),
               mdnsHost: lanConfig.mdnsHost,
             });
+            if (lanCredentialEpoch !== startEpoch) {
+              gateway.reloadCredential(currentLanCredential);
+              gateway.revokeAllSessions();
+            }
             const hostname = lanConfig.mdnsHost ?? gateway.host;
             process.stdout.write(`AI Desk 局域网加密控制台已在 https://${hostname}:${gateway.port}/console 监听\n`);
             return gateway;

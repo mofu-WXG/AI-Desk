@@ -100,6 +100,7 @@ export type LanSessionEvent = "recheck" | "expired";
 
 const lanSessionRecheckListeners = new Set<(event: LanSessionEvent) => void>();
 let lanSessionConfirmedExpired = false;
+let lanAuthEpoch = 0;
 
 export function markLanSessionConfirmedExpired(): void {
   lanSessionConfirmedExpired = true;
@@ -128,8 +129,9 @@ export function notifyLanSessionRecheck(event: LanSessionEvent = "recheck"): voi
 }
 
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const requestEpoch = lanAuthEpoch;
   const res = await fetch(input, init);
-  if (res.status === 401) {
+  if (res.status === 401 && requestEpoch === lanAuthEpoch) {
     let event: LanSessionEvent = "recheck";
     try {
       const body = (await res.clone().json()) as { error?: unknown } | null;
@@ -139,7 +141,9 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
     } catch {
       // Non-JSON 401 falls back to explicit session recheck.
     }
-    notifyLanSessionRecheck(event);
+    if (requestEpoch === lanAuthEpoch) {
+      notifyLanSessionRecheck(event);
+    }
   }
   return res;
 }
@@ -2365,6 +2369,7 @@ export async function loginLanSession(credentials: {
       }),
     });
     if (res.ok) {
+      lanAuthEpoch += 1;
       lanSessionConfirmedExpired = false;
       const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       return {

@@ -66,23 +66,55 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
         queue.sync {}
     }
 
-    /// Walks and validates every directory level using descriptor-relative openat/mkdirat
-    /// with O_NOFOLLOW + fstat(S_IFDIR, uid == getuid()) to prevent intermediate symlink TOCTOU.
+    private static func isSafeAncestorDir(_ st: stat, uid: uid_t) -> Bool {
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        guard st.st_uid == 0 || st.st_uid == uid else { return false }
+        if (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 {
+            return st.st_uid == 0 && (st.st_mode & S_ISVTX) != 0
+        }
+        return true
+    }
+
+    /// Walks and validates EVERY directory level starting from `/` using descriptor-relative
+    /// openat/mkdirat with O_NOFOLLOW + fstat ownership/permission checks to prevent symlink TOCTOU.
     private static func openSafeDirectoryFD(baseDirectory: URL, relativeDirectories: [String]) -> Int32? {
         guard baseDirectory.isFileURL else { return nil }
         let basePath = baseDirectory.path
-        guard !basePath.isEmpty, !basePath.contains("\0") else { return nil }
+        guard basePath.hasPrefix("/"), !basePath.contains("\0") else { return nil }
+
+        let baseComponents = basePath.split(separator: "/").map(String.init)
+        guard !baseComponents.isEmpty else { return nil }
 
         let uid = getuid()
-        var currentFD = open(basePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        var currentFD = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard currentFD >= 0 else { return nil }
 
-        var st = stat()
-        guard fstat(currentFD, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFDIR,
-              st.st_uid == uid else {
+        for (index, component) in baseComponents.enumerated() {
+            guard !component.isEmpty,
+                  !component.contains("\0"),
+                  component != ".",
+                  component != ".." else {
+                close(currentFD)
+                return nil
+            }
+            var parentStat = stat()
+            guard fstat(currentFD, &parentStat) == 0, isSafeAncestorDir(parentStat, uid: uid) else {
+                close(currentFD)
+                return nil
+            }
+            let nextFD = openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             close(currentFD)
-            return nil
+            guard nextFD >= 0 else { return nil }
+            var nextStat = stat()
+            let isBaseLeaf = index == baseComponents.count - 1
+            guard fstat(nextFD, &nextStat) == 0,
+                  (isBaseLeaf
+                    ? ((nextStat.st_mode & S_IFMT) == S_IFDIR && nextStat.st_uid == uid && (nextStat.st_mode & (S_IWGRP | S_IWOTH)) == 0)
+                    : isSafeAncestorDir(nextStat, uid: uid)) else {
+                close(nextFD)
+                return nil
+            }
+            currentFD = nextFD
         }
 
         for component in relativeDirectories {
@@ -105,7 +137,8 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
             var nextStat = stat()
             guard fstat(nextFD, &nextStat) == 0,
                   (nextStat.st_mode & S_IFMT) == S_IFDIR,
-                  nextStat.st_uid == uid else {
+                  nextStat.st_uid == uid,
+                  (nextStat.st_mode & (S_IWGRP | S_IWOTH)) == 0 else {
                 close(nextFD)
                 return nil
             }
