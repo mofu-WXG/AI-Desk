@@ -91,8 +91,10 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const recheckInFlightRef = useRef(false);
   const recheckPendingRef = useRef(false);
+  const sessionCheckGenerationRef = useRef(0);
 
   const markLanSessionExpired = useCallback(() => {
+    sessionCheckGenerationRef.current += 1;
     recheckPendingRef.current = false;
     setLoginError(null);
     setLoginNotice("当前局域网会话已过期或已在其他设备重置，请重新登录。");
@@ -107,9 +109,10 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     }
     recheckInFlightRef.current = true;
     recheckPendingRef.current = false;
+    const gen = sessionCheckGenerationRef.current;
     void fetchLanSession()
       .then((session) => {
-        if (!session) return;
+        if (gen !== sessionCheckGenerationRef.current || !session) return;
         setLanSession(session);
         if (!session.authenticated) {
           markLanSessionExpired();
@@ -117,7 +120,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
       })
       .finally(() => {
         recheckInFlightRef.current = false;
-        if (recheckPendingRef.current) {
+        if (gen === sessionCheckGenerationRef.current && recheckPendingRef.current) {
           recheckPendingRef.current = false;
           recheckLanSession();
         }
@@ -138,8 +141,9 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   useEffect(() => {
     if (!isLanTls) return;
     const controller = new AbortController();
+    const gen = sessionCheckGenerationRef.current;
     void fetchLanSession(controller.signal).then((session) => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || gen !== sessionCheckGenerationRef.current) return;
       if (session) {
         setLanSession(session);
         setLanAuthState(session.authenticated ? "authenticated" : "required");
@@ -179,6 +183,8 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
         remember: rememberLogin,
       });
       if (result.ok) {
+        sessionCheckGenerationRef.current += 1;
+        recheckPendingRef.current = false;
         setLoginPassword("");
         setLanSession(result.session);
         setLanAuthState("authenticated");
@@ -194,6 +200,8 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     setLogoutError(null);
     const ok = await logoutLanSession();
     if (ok) {
+      sessionCheckGenerationRef.current += 1;
+      recheckPendingRef.current = false;
       setLanSession((prev) => (prev ? { ...prev, authenticated: false, username: undefined, expiresAt: undefined } : null));
       setLanAuthState("required");
       return true;

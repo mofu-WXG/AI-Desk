@@ -1,5 +1,6 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { runSecurity } from "./keychain.js";
+import { LanAuthWriterLockError } from "./lan-auth-writer-lock.js";
 import type { LanAuthWriterLock } from "./lan-auth-writer-lock.js";
 
 const keychainService = "com.ai-desk.lan-auth";
@@ -19,7 +20,7 @@ const dummyPasswordHash =
   `${"00".repeat(saltBytes)}$${"00".repeat(scryptKeyLength)}`;
 
 export class LanAuthStoreError extends Error {
-  constructor(readonly reason: "keychain_unavailable" | "invalid_credential") {
+  constructor(readonly reason: "keychain_unavailable" | "invalid_credential" | "keychain_write_uncertain") {
     super(reason);
   }
 }
@@ -230,7 +231,13 @@ export function createMacKeychainLanAuthStore(writerLock: LanAuthWriterLock): La
       const hex = Buffer.from(serialized, "utf8").toString("hex");
       try {
         await writerLock.writeKeychainHex(hex);
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof LanAuthWriterLockError
+          && (error.reason === "writer_uncertain" || error.reason === "writer_channel_poisoned")
+        ) {
+          throw new LanAuthStoreError("keychain_write_uncertain");
+        }
         throw new LanAuthStoreError("keychain_unavailable");
       }
     },

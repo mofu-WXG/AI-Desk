@@ -101,6 +101,10 @@ export type LanSessionEvent = "recheck" | "expired";
 const lanSessionRecheckListeners = new Set<(event: LanSessionEvent) => void>();
 let lanSessionConfirmedExpired = false;
 
+export function markLanSessionConfirmedExpired(): void {
+  lanSessionConfirmedExpired = true;
+}
+
 export function consumeLanSessionConfirmedExpired(): boolean {
   const expired = lanSessionConfirmedExpired;
   lanSessionConfirmedExpired = false;

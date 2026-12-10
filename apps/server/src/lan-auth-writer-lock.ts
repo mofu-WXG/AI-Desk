@@ -1,9 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
-import { mkdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const helperPath = fileURLToPath(new URL("./lan-auth-lock", import.meta.url));
@@ -28,31 +25,32 @@ export interface LanAuthWriterLock {
 
 /**
  * Acquires the single-writer BSD flock(2) lock bound strictly to the Keychain entry
- * `com.ai-desk.lan-auth` / `admin` (`<lockDir>/com.ai-desk.lan-auth.admin.lock`).
+ * `com.ai-desk.lan-auth` / `admin`.
  *
- * Production callers MUST NOT override `lockDir` via environment variables; by default
- * it is fixed to `~/.ai-desk`. All Keychain writes run as children of this supervisor
- * and inherit the flock file descriptor so the kernel keeps LOCK_EX held until
- * `/usr/bin/security` finishes even if the Node process receives SIGKILL mid-write.
+ * Production callers omit `lockDir`: the C helper resolves the user's home directory
+ * directly from `getpwuid(geteuid())` (immune to `$HOME` tampering) and walks every
+ * directory component with `O_NOFOLLOW` without calling `realpathSync()`.
+ *
+ * All Keychain writes run as children of this supervisor and inherit the flock file
+ * descriptor so the kernel keeps LOCK_EX held until `/usr/bin/security` exits. If a
+ * write times out or loses protocol sync, the channel is permanently poisoned so no
+ * delayed `OK` can ever match a subsequent write.
  */
 export async function acquireLanAuthWriterLock(options: {
   lockDir?: string;
   timeoutMs?: number;
+  writeTimeoutMs?: number;
 } = {}): Promise<LanAuthWriterLock> {
-  const rawDir = options.lockDir ?? join(homedir(), ".ai-desk");
   const timeoutMs = Math.max(0, Math.min(15_000, Math.floor(options.timeoutMs ?? 2_000)));
+  const writeTimeoutMs = Math.max(100, Math.min(30_000, Math.floor(options.writeTimeoutMs ?? 10_000)));
 
-  let canonicalDir: string;
-  try {
-    mkdirSync(rawDir, { recursive: true, mode: 0o700 });
-    canonicalDir = realpathSync(rawDir);
-  } catch {
-    throw new LanAuthWriterLockError("lock_dir_unavailable");
-  }
+  const args = options.lockDir !== undefined
+    ? ["--dir", options.lockDir, String(timeoutMs)]
+    : ["--system", String(timeoutMs)];
 
   let child: ChildProcessByStdio<Writable, Readable, null>;
   try {
-    child = spawn(helperPath, [canonicalDir, String(timeoutMs)], {
+    child = spawn(helperPath, args, {
       stdio: ["pipe", "pipe", "ignore"],
     });
   } catch {
@@ -156,6 +154,21 @@ export async function acquireLanAuthWriterLock(options: {
 
   let writeChain: Promise<void> = Promise.resolve();
   let released = false;
+  let poisoned = false;
+  let seqCounter = 0;
+
+  const poisonChannel = () => {
+    poisoned = true;
+    // Close stdin so the supervisor exits cleanly AFTER any in-flight /usr/bin/security finishes,
+    // keeping the BSD flock held until the child write actually terminates.
+    if (!closed) {
+      try {
+        child.stdin.end();
+      } catch {
+        // Ignore secondary stream error.
+      }
+    }
+  };
 
   return {
     writeKeychainHex(hex: string): Promise<void> {
@@ -163,15 +176,38 @@ export async function acquireLanAuthWriterLock(options: {
         return Promise.reject(new LanAuthWriterLockError("invalid_hex_payload"));
       }
       const run = async () => {
+        if (poisoned) {
+          throw new LanAuthWriterLockError("writer_channel_poisoned");
+        }
         if (released || closed) {
           throw new LanAuthWriterLockError("lock_not_held");
         }
-        const replyPromise = readNextLine(10_000);
-        child.stdin.write(`WRITE ${hex}\n`, "utf8");
-        const reply = await replyPromise;
-        if (reply !== "OK") {
+        seqCounter += 1;
+        const seq = String(seqCounter);
+        const replyPromise = readNextLine(writeTimeoutMs);
+        try {
+          child.stdin.write(`WRITE ${seq} ${hex}\n`, "utf8");
+        } catch {
+          poisonChannel();
+          throw new LanAuthWriterLockError("writer_uncertain");
+        }
+        let reply: string;
+        try {
+          reply = await replyPromise;
+        } catch {
+          // Timeout or broken pipe after sending WRITE: outcome of /usr/bin/security is uncertain.
+          poisonChannel();
+          throw new LanAuthWriterLockError("writer_uncertain");
+        }
+        if (reply === `OK ${seq}`) {
+          return;
+        }
+        if (reply === `ERR ${seq}`) {
           throw new LanAuthWriterLockError("keychain_write_failed");
         }
+        // Any mismatched seq or malformed line indicates protocol desync -> poison channel.
+        poisonChannel();
+        throw new LanAuthWriterLockError("writer_uncertain");
       };
       const result = writeChain.then(run, run);
       writeChain = result.then(() => undefined, () => undefined);
@@ -181,7 +217,11 @@ export async function acquireLanAuthWriterLock(options: {
       if (released) return;
       released = true;
       if (!closed) {
-        child.stdin.end();
+        try {
+          child.stdin.end();
+        } catch {
+          // Ignore secondary stream error.
+        }
       }
       await exited;
     },

@@ -842,6 +842,10 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       };
 
       upstreamWs.on("message", (data, isBinary) => {
+        if (pair.expiresAt <= now()) {
+          cleanup();
+          return;
+        }
         if (clientWs.readyState !== WebSocket.OPEN) return;
         if (clientWs.bufferedAmount >= maxWsBufferedBytes) {
           cleanup();
@@ -854,6 +858,10 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         }
       });
       clientWs.on("message", (data, isBinary) => {
+        if (pair.expiresAt <= now()) {
+          cleanup();
+          return;
+        }
         if (upstreamWs.readyState !== WebSocket.OPEN) return;
         if (upstreamWs.bufferedAmount >= maxWsBufferedBytes) {
           cleanup();

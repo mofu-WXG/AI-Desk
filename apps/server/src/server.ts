@@ -250,8 +250,19 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const lanGatewaySecretDigest = options.lanGatewaySecret ? tokenDigest(options.lanGatewaySecret) : undefined;
   let lanCredWriteWindowStart = -Infinity;
   let lanCredWriteCount = 0;
+  let lanAuthWriteUncertain = false;
   const runSerializedLanAuth = createAsyncMutex();
   const runLanAuthCommit = options.lanAuthCommitMutex ?? createAsyncMutex();
+  function pauseLanAuthAfterUncertainWrite(): void {
+    lanAuthWriteUncertain = true;
+    // Fail-closed: immediately clear gateway credential, revoke active sessions, and close all LAN WebSockets.
+    options.onLanCredentialChanged?.(null);
+    try {
+      lanSessionStore.deleteAll();
+    } catch {
+      // Gateway credential clearing already rejects all active sessions and new logins.
+    }
+  }
   const cliChallengeTtlMs = 15_000;
   const maxPendingCliChallenges = 16;
   const pendingCliChallenges = new Map<string, { clientNonce: string; expiresAt: number }>();
@@ -1704,6 +1715,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
         // Shares the exact same serialized mutex and commit barrier as Web credential updates and logout.
         return runSerializedLanAuth(async () => {
+          if (lanAuthWriteUncertain) {
+            return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+          }
           let next: LanUserCredential;
           try {
             next = await createLanUserCredential(username, password, now);
@@ -1711,10 +1725,17 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
             return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
           }
           return runLanAuthCommit(async () => {
+            if (lanAuthWriteUncertain) {
+              return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+            }
             try {
               await lanAuthStore.write(next);
-            } catch {
-              return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+            } catch (error) {
+              if (error instanceof LanAuthStoreError && error.reason === "keychain_unavailable") {
+                return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+              }
+              pauseLanAuthAfterUncertainWrite();
+              return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
             }
             options.onLanCredentialChanged?.(next);
             try {
@@ -1772,6 +1793,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         const sessionHash = typeof rawSessionHash === "string" ? rawSessionHash : "";
 
         return runSerializedLanAuth(async () => {
+          if (lanAuthWriteUncertain) {
+            return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+          }
           let existing: LanUserCredential | null;
           try {
             existing = await lanAuthStore.read();
@@ -1812,6 +1836,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           }
 
           return runLanAuthCommit(async () => {
+            if (lanAuthWriteUncertain) {
+              return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+            }
             if (isLanRequest) {
               // Final session check inside commit barrier: aborts before Keychain write if session was logged out or expired during scrypt.
               let stillValid;
@@ -1826,8 +1853,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
             }
             try {
               await lanAuthStore.write(next);
-            } catch {
-              return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+            } catch (error) {
+              if (error instanceof LanAuthStoreError && error.reason === "keychain_unavailable") {
+                return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+              }
+              pauseLanAuthAfterUncertainWrite();
+              return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
             }
             options.onLanCredentialChanged?.(next);
             try {

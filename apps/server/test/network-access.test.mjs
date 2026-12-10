@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { fileURLToPath } from "node:url";
@@ -607,7 +607,23 @@ test("LAN password auth persists remember sessions across restarts, fails closed
 
   const rawCommitMutex = createAsyncMutex();
   let inCommitBarrierCount = 0;
-  const lanAuthCommitMutex = (task) => rawCommitMutex(async () => {
+  let beforeServerCommitHook = null;
+  const serverCommitMutex = async (task) => {
+    const hook = beforeServerCommitHook;
+    if (hook) {
+      beforeServerCommitHook = null;
+      await hook();
+    }
+    return rawCommitMutex(async () => {
+      inCommitBarrierCount += 1;
+      try {
+        return await task();
+      } finally {
+        inCommitBarrierCount -= 1;
+      }
+    });
+  };
+  const gatewayCommitMutex = (task) => rawCommitMutex(async () => {
     inCommitBarrierCount += 1;
     try {
       return await task();
@@ -624,7 +640,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     now: () => fakeNow,
     lanAuthStore,
     lanGatewaySecret,
-    lanAuthCommitMutex,
+    lanAuthCommitMutex: serverCommitMutex,
     onLanSessionStoreReady: (store) => { sessionStore = store; },
     onLanCredentialChanged: (next) => {
       activeGateway?.reloadCredential(next);
@@ -649,7 +665,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
       userCredential: storedCredential,
       sessionStore,
       lanGatewaySecret,
-      runWithAuthCommitLock: lanAuthCommitMutex,
+      runWithAuthCommitLock: gatewayCommitMutex,
       tlsCert,
       tlsKey,
       mdnsHost,
@@ -965,11 +981,15 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     if (logoutReadDone && !logoutFirstInnerCheckPassed && inCommitBarrierCount === 0) {
       assert.ok(result, "initial in-mutex session check must pass before logout race begins");
       logoutFirstInnerCheckPassed = true;
-      // Trigger real HTTP logout while verifyLanPassword + createLanUserCredential scrypt are running.
+      // Deterministic synchronization: wait for logout to complete BEFORE server enters commit barrier.
       logoutPromise = sendHttps({
         host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/logout",
         headers: { host: hostHeader, origin, cookie: cookieBeforeLogoutRace },
       });
+      beforeServerCommitHook = async () => {
+        const res = await logoutPromise;
+        assert.equal(res.statusCode, 200);
+      };
     } else if (logoutFirstInnerCheckPassed && inCommitBarrierCount > 0 && result === undefined) {
       logoutCommitCheckRejected = true;
     }
@@ -1122,6 +1142,38 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     })),
     null,
   );
+
+  // 9. Uncertain Keychain write immediately pauses LAN auth, invalidates old sessions, and blocks further mutations.
+  fakeNow += 61_000;
+  const savedWriteUncertain = lanAuthStore.write;
+  lanAuthStore.write = async () => { throw new LanAuthStoreError("keychain_write_uncertain"); };
+  try {
+    const uncertainRes = await sendHttps({
+      host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
+      headers: { host: hostHeader, origin, cookie: failingCookie, "content-type": "application/json" },
+      body: { username: "wxgadmin2", password: "uncertain-write-password-999", currentPassword: finalWinnerPassword },
+    });
+    assert.equal(uncertainRes.statusCode, 503);
+    assert.equal(uncertainRes.json.error, "keychain_write_uncertain");
+  } finally {
+    lanAuthStore.write = savedWriteUncertain;
+  }
+  // Old cookie must be immediately rejected (401) and old-password login must fail closed (503).
+  const deskAfterUncertain = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, path: "/api/v1/desk",
+    headers: { host: hostHeader, cookie: failingCookie },
+  });
+  assert.equal(deskAfterUncertain.statusCode, 401);
+  const loginAfterUncertain = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "wxgadmin2", password: finalWinnerPassword },
+  });
+  assert.equal(loginAfterUncertain.statusCode, 503);
+  // Subsequent CLI credential mutations stay fail-closed (503 keychain_write_uncertain) until recovery.
+  const cliAfterUncertain = await performCliUpdate("wxgadmin2", "blocked-after-uncertain-123");
+  assert.equal(cliAfterUncertain.updateRes.statusCode, 503);
+  assert.equal(cliAfterUncertain.updateRes.json().error, "keychain_write_uncertain");
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {
@@ -1250,7 +1302,59 @@ test("LAN gateway contains session store SQLite failures with 503 instead of cra
   assert.equal(failedLogout.json.error, "session_store_unavailable");
   assert.equal(failedLogout.headers["set-cookie"], undefined);
 
-  // Active WS still terminates when session expires even though pruneExpired() throws.
+  // Active WS still terminates immediately on the first message after expiry WITHOUT waiting for the sweep timer.
+  let noSweepNow = Date.now();
+  const gwNoSweep = await startLanGateway({
+    host: bindHost,
+    port: 0,
+    upstreamPort: upstreamAddress.port,
+    adminToken,
+    userCredential: cred,
+    sessionStore: flakyStore,
+    tlsCert,
+    tlsKey,
+    mdnsHost,
+    now: () => noSweepNow,
+    sessionTtlMs: 2_000,
+    sessionSweepIntervalMs: 60_000,
+    allowLoopbackBindForTest: !realPrivateIp,
+  });
+  t.after(() => gwNoSweep.close());
+  const noSweepHost = `${bindHost}:${gwNoSweep.port}`;
+  const noSweepOrigin = `https://${noSweepHost}`;
+  const noSweepLogin = await sendHttps({
+    host: bindHost, port: gwNoSweep.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: noSweepHost, origin: noSweepOrigin, "content-type": "application/json" },
+    body: { username: "admin", password: "valid-pass-123", remember: false },
+  });
+  assert.equal(noSweepLogin.statusCode, 200);
+  const noSweepCookie = (noSweepLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+
+  const immediateWs = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`wss://${noSweepHost}/api/v1/stream?after=0`, {
+      ca: tlsCert,
+      headers: { host: noSweepHost, origin: noSweepOrigin, cookie: noSweepCookie },
+    });
+    ws.once("message", () => resolve(ws));
+    ws.once("error", reject);
+  });
+  // Drain initial connect burst before advancing noSweepNow past expiry.
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  let receivedAfterExpiry = 0;
+  immediateWs.on("message", () => { receivedAfterExpiry += 1; });
+  const closedOnMessage = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("expected expired WS to close immediately on message before 60s sweep")), 2_000);
+    immediateWs.once("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  noSweepNow += 3_000;
+  immediateWs.send("ping");
+  await closedOnMessage;
+  assert.equal(receivedAfterExpiry, 0);
+
+  // Active WS also terminates via background sweep when idle even though pruneExpired() throws.
   const liveWs = await new Promise((resolve, reject) => {
     const ws = new WebSocket(`wss://${flakyHost}/api/v1/stream?after=0`, {
       ca: tlsCert,
@@ -1457,7 +1561,9 @@ test("lan-auth-cli protects credentials with AEAD encryption against local MITM,
     (err) => err instanceof LanAuthStoreError && err.reason === "keychain_unavailable",
   );
 
-  const lockDir = join(dir, "writer-lock-dir");
+  const realDir = realpathSync(dir);
+  const lockDir = join(realDir, "writer-lock-dir");
+  mkdirSync(lockDir, { mode: 0o700 });
   const lock1 = await acquireLanAuthWriterLock({ lockDir, timeoutMs: 200 });
   try {
     await assert.rejects(
@@ -1470,14 +1576,22 @@ test("lan-auth-cli protects credentials with AEAD encryption against local MITM,
   const lock2 = await acquireLanAuthWriterLock({ lockDir, timeoutMs: 200 });
   await lock2.release();
 
-  const symlinkDir = join(dir, "symlink-lock-dir");
-  const targetFile = join(dir, "outside-target");
-  writeFileSync(targetFile, "untouched", "utf8");
-  const { mkdirSync } = await import("node:fs");
-  mkdirSync(symlinkDir, { mode: 0o700 });
-  symlinkSync(targetFile, join(symlinkDir, "com.ai-desk.lan-auth.admin.lock"));
+  // Symlinked lock directory itself must be rejected (no realpathSync bypass before O_NOFOLLOW).
+  const symlinkedLockDir = join(realDir, "symlinked-lock-dir");
+  symlinkSync(lockDir, symlinkedLockDir);
   await assert.rejects(
-    () => acquireLanAuthWriterLock({ lockDir: symlinkDir, timeoutMs: 100 }),
+    () => acquireLanAuthWriterLock({ lockDir: symlinkedLockDir, timeoutMs: 100 }),
+    (err) => err instanceof LanAuthWriterLockError,
+  );
+
+  // Symlinked lock file inside a real directory must also be rejected.
+  const symlinkFileDir = join(realDir, "symlink-file-dir");
+  const targetFile = join(realDir, "outside-target");
+  writeFileSync(targetFile, "untouched", "utf8");
+  mkdirSync(symlinkFileDir, { mode: 0o700 });
+  symlinkSync(targetFile, join(symlinkFileDir, "com.ai-desk.lan-auth.admin.lock"));
+  await assert.rejects(
+    () => acquireLanAuthWriterLock({ lockDir: symlinkFileDir, timeoutMs: 100 }),
     (err) => err instanceof LanAuthWriterLockError,
   );
 });

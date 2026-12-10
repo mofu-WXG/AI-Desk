@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,9 +21,10 @@ enum {
     exit_error = 1,
     exit_busy = 2,
     max_hex_chars = 4096,
-    max_line_chars = max_hex_chars + 32,
+    max_line_chars = max_hex_chars + 64,
 };
 
+static const char *const lock_subdir = ".ai-desk";
 static const char *const lock_filename = "com.ai-desk.lan-auth.admin.lock";
 static const char *const keychain_service = "com.ai-desk.lan-auth";
 static const char *const keychain_account = "admin";
@@ -73,6 +75,32 @@ static int open_owned_dir(const char *path) {
     return fd;
 }
 
+/* Resolve the system account home directory via getpwuid(geteuid()) — completely immune to $HOME. */
+static int open_system_lock_dir(void) {
+    uid_t uid = geteuid();
+    struct passwd *pw = getpwuid(uid);
+    if (pw == NULL || pw->pw_dir == NULL || pw->pw_dir[0] != '/') return -1;
+
+    int home_fd = open_owned_dir(pw->pw_dir);
+    if (home_fd < 0) return -1;
+
+    if (mkdirat(home_fd, lock_subdir, 0700) != 0 && errno != EEXIST) {
+        close(home_fd);
+        return -1;
+    }
+
+    int dir_fd = openat(home_fd, lock_subdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(home_fd);
+    if (dir_fd < 0) return -1;
+
+    struct stat info;
+    if (fstat(dir_fd, &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != uid) {
+        close(dir_fd);
+        return -1;
+    }
+    return dir_fd;
+}
+
 static bool write_all(int fd, const char *buf, size_t len) {
     size_t offset = 0;
     while (offset < len) {
@@ -82,6 +110,14 @@ static bool write_all(int fd, const char *buf, size_t len) {
             return false;
         }
         offset += (size_t)n;
+    }
+    return true;
+}
+
+static bool is_valid_seq(const char *s, size_t len) {
+    if (len == 0 || len > 16) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
     }
     return true;
 }
@@ -155,18 +191,37 @@ static bool write_keychain_hex(const char *hex, size_t hex_len) {
     return wrote && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+static bool parse_timeout(const char *raw, long *out) {
+    char *end = NULL;
+    errno = 0;
+    long parsed = strtol(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || parsed < 0 || parsed > 15000) {
+        return false;
+    }
+    *out = parsed;
+    return true;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2 || argc > 3) return exit_error;
+    if (argc < 2 || argc > 4) return exit_error;
 
     long timeout_ms = 2000;
-    if (argc == 3) {
-        char *end = NULL;
-        errno = 0;
-        long parsed = strtol(argv[2], &end, 10);
-        if (errno != 0 || end == argv[2] || *end != '\0' || parsed < 0 || parsed > 15000) {
+    bool use_system_home = false;
+    const char *explicit_dir = NULL;
+
+    if (strcmp(argv[1], "--system") == 0) {
+        use_system_home = true;
+        if (argc == 3) {
+            if (!parse_timeout(argv[2], &timeout_ms)) return exit_error;
+        } else if (argc != 2) {
             return exit_error;
         }
-        timeout_ms = parsed;
+    } else if (strcmp(argv[1], "--dir") == 0) {
+        if (argc < 3 || argc > 4) return exit_error;
+        explicit_dir = argv[2];
+        if (argc == 4 && !parse_timeout(argv[3], &timeout_ms)) return exit_error;
+    } else {
+        return exit_error;
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -176,7 +231,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
-    int dir_fd = open_owned_dir(argv[1]);
+    int dir_fd = use_system_home ? open_system_lock_dir() : open_owned_dir(explicit_dir);
     if (dir_fd < 0) return exit_error;
 
     int lock_fd = openat(dir_fd, lock_filename, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
@@ -232,22 +287,34 @@ int main(int argc, char **argv) {
         if (len == 0 || line[len - 1] != '\n') {
             int ch;
             while ((ch = fgetc(stdin)) != '\n' && ch != EOF) {}
-            fputs("ERR\n", stdout);
+            fputs("ERR 0\n", stdout);
             fflush(stdout);
             continue;
         }
         line[len - 1] = '\0';
         len -= 1;
-        if (len > 6 && strncmp(line, "WRITE ", 6) == 0 && is_valid_hex(line + 6, len - 6)) {
-            bool ok = write_keychain_hex(line + 6, len - 6);
-            memset(line, 0, sizeof(line));
-            fputs(ok ? "OK\n" : "ERR\n", stdout);
-            fflush(stdout);
-        } else {
-            memset(line, 0, sizeof(line));
-            fputs("ERR\n", stdout);
-            fflush(stdout);
+        if (len > 8 && strncmp(line, "WRITE ", 6) == 0) {
+            char *seq_start = line + 6;
+            char *space = strchr(seq_start, ' ');
+            if (space != NULL) {
+                size_t seq_len = (size_t)(space - seq_start);
+                char *hex_start = space + 1;
+                size_t hex_len = strlen(hex_start);
+                if (is_valid_seq(seq_start, seq_len) && is_valid_hex(hex_start, hex_len)) {
+                    char seq_copy[20];
+                    memcpy(seq_copy, seq_start, seq_len);
+                    seq_copy[seq_len] = '\0';
+                    bool ok = write_keychain_hex(hex_start, hex_len);
+                    memset(line, 0, sizeof(line));
+                    fprintf(stdout, "%s %s\n", ok ? "OK" : "ERR", seq_copy);
+                    fflush(stdout);
+                    continue;
+                }
+            }
         }
+        memset(line, 0, sizeof(line));
+        fputs("ERR 0\n", stdout);
+        fflush(stdout);
     }
 
     close(lock_fd);

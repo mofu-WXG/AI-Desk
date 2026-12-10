@@ -12,7 +12,7 @@ import {
   Sparkles,
   Volume2,
 } from "lucide-react";
-import { fetchLanSession, isLanTlsOrigin, subscribeLanSessionRecheck } from "../lib/api";
+import { fetchLanSession, isLanTlsOrigin, markLanSessionConfirmedExpired, subscribeLanSessionRecheck } from "../lib/api";
 import type { LanSessionEvent } from "../lib/api";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
@@ -105,8 +105,11 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
     };
   }, []);
 
-  const redirectToConsoleLogin = useCallback(() => {
+  const redirectToConsoleLogin = useCallback((confirmedExpired = true) => {
     recheckPendingRef.current = false;
+    if (confirmedExpired) {
+      markLanSessionConfirmedExpired();
+    }
     if (mountedRef.current) {
       onNavigate("/console");
     }
