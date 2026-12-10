@@ -1174,6 +1174,58 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   const cliAfterUncertain = await performCliUpdate("wxgadmin2", "blocked-after-uncertain-123");
   assert.equal(cliAfterUncertain.updateRes.statusCode, 503);
   assert.equal(cliAfterUncertain.updateRes.json().error, "keychain_write_uncertain");
+
+  // 10. Closing gateway synchronously stops authentication (both in-flight and new logins during close()).
+  const closingCred = await createLanUserCredential("closeuser", "closing-password-123");
+  let closingSessionsCreated = 0;
+  const closingSessionStore = {
+    get() { return undefined; },
+    put() { closingSessionsCreated += 1; return []; },
+    delete() { return false; },
+    deleteAll() { return []; },
+    pruneExpired() { return []; },
+  };
+  const closingGw = await startLanGateway({
+    host: bindHost,
+    port: 0,
+    upstreamPort: upstreamAddress.port,
+    adminToken,
+    userCredential: closingCred,
+    sessionStore: closingSessionStore,
+    tlsCert,
+    tlsKey,
+    mdnsHost,
+    allowLoopbackBindForTest: !realPrivateIp,
+  });
+  const closingHost = `${bindHost}:${closingGw.port}`;
+  const closingOrigin = `https://${closingHost}`;
+  // Start an in-flight login and immediately invoke close() while scrypt is running,
+  // plus attempt a new login and reloadCredential() right after close() begins.
+  const inFlightLoginPromise = sendHttps({
+    host: bindHost, port: closingGw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: closingHost, origin: closingOrigin, "content-type": "application/json" },
+    body: { username: "closeuser", password: "closing-password-123" },
+  }).catch((err) => ({ error: err }));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const closePromise = closingGw.close();
+  closingGw.reloadCredential(closingCred);
+  const afterCloseStartLoginPromise = sendHttps({
+    host: bindHost, port: closingGw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: closingHost, origin: closingOrigin, "content-type": "application/json" },
+    body: { username: "closeuser", password: "closing-password-123" },
+  }).catch((err) => ({ error: err }));
+  const [inFlightOutcome, afterCloseOutcome] = await Promise.all([
+    inFlightLoginPromise,
+    afterCloseStartLoginPromise,
+    closePromise,
+  ]);
+  if ("statusCode" in inFlightOutcome) {
+    assert.notEqual(inFlightOutcome.statusCode, 200);
+  }
+  if ("statusCode" in afterCloseOutcome) {
+    assert.notEqual(afterCloseOutcome.statusCode, 200);
+  }
+  assert.equal(closingSessionsCreated, 0);
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {

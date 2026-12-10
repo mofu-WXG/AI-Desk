@@ -331,6 +331,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
 
   let currentCredential: LanUserCredential | null = options.userCredential;
   let currentCredentialVersion: string | null = currentCredential ? credentialVersion(currentCredential) : null;
+  let closing = false;
   const sessionStore: LanSessionStore = options.sessionStore ?? createMemoryLanSessionStore();
   const lanGatewaySecret = options.lanGatewaySecret;
   const loginBuckets = new Map<string, PeerRateBucket>();
@@ -590,6 +591,10 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         const password = typeof payload.password === "string" ? payload.password : "";
         const remember = payload.remember !== false;
         const verified = await verifyLanCredentials(credentialSnapshot, username, password);
+        if (closing) {
+          sendJson(res, 503, { ok: false, error: "lan_gateway_closing" });
+          return;
+        }
         if (!verified || currentCredential !== credentialSnapshot || currentCredentialVersion !== versionSnapshot) {
           sendJson(res, 401, { ok: false, error: "invalid_credentials" });
           return;
@@ -904,6 +909,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     host: boundHost,
     port: boundPort,
     reloadCredential(credential: LanUserCredential | null) {
+      if (closing) return;
       currentCredential = credential;
       currentCredentialVersion = credential ? credentialVersion(credential) : null;
     },
@@ -916,6 +922,10 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       }
     },
     async close() {
+      // Synchronously stop all new and in-flight authentication BEFORE awaiting async socket teardown.
+      closing = true;
+      currentCredential = null;
+      currentCredentialVersion = null;
       clearInterval(sessionSweepTimer);
       terminateAllSockets();
       await new Promise<void>((resolve) => {

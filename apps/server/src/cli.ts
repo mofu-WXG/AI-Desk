@@ -6,9 +6,13 @@ import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { readMacAdminToken } from "./admin-keychain.js";
 import { readFeishuQueryPolicy } from "./feishu-query/policy.js";
 import { parseHomeSceneConfig } from "./home-scenes.js";
-import { createAsyncMutex, createMacKeychainLanAuthStore } from "./lan-auth.js";
-import type { LanSessionStore, LanUserCredential } from "./lan-auth.js";
-import { acquireLanAuthWriterLock, LanAuthWriterLockBusyError } from "./lan-auth-writer-lock.js";
+import {
+  createAsyncMutex,
+  createMacKeychainLanAuthStore,
+  createReadOnlyMacKeychainLanAuthStore,
+} from "./lan-auth.js";
+import type { LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import { acquireLanAuthWriterLock } from "./lan-auth-writer-lock.js";
 import type { LanAuthWriterLock } from "./lan-auth-writer-lock.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
@@ -55,28 +59,35 @@ try {
   let lanListener: ReturnType<typeof monitorLanListener> | undefined;
 
   // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE reading
-  // or starting any server instance (regardless of AI_DESK_PORT). If the lock helper exits unexpectedly
-  // even while idle, immediately trip the LAN circuit breaker so stale cached credentials can never be used.
-  lanAuthWriterLock = await acquireLanAuthWriterLock({
-    onLockLost: () => {
-      lanWriterLockLost = true;
-      currentLanCredential = null;
-      lanCredentialEpoch += 1;
-      lanListener?.reloadCredential(null);
-      lanListener?.revokeAllSessions();
-      tripServerLanAuthBreaker?.();
-    },
-  });
-  const lanAuthStore = createMacKeychainLanAuthStore(lanAuthWriterLock);
-  if (!lanWriterLockLost) {
-    try {
-      const loaded = await lanAuthStore.read();
-      if (!lanWriterLockLost) {
-        currentLanCredential = loaded;
+  // or starting LAN listener. If lock initialization fails, keep the loopback server running while
+  // disabling LAN listener and all LAN credential writes (fail-closed per SPEC §7.5).
+  let lanAuthStore: LanAuthCredentialStore = createReadOnlyMacKeychainLanAuthStore();
+  try {
+    lanAuthWriterLock = await acquireLanAuthWriterLock({
+      onLockLost: () => {
+        lanWriterLockLost = true;
+        currentLanCredential = null;
+        lanCredentialEpoch += 1;
+        lanListener?.reloadCredential(null);
+        lanListener?.revokeAllSessions();
+        tripServerLanAuthBreaker?.();
+      },
+    });
+    lanAuthStore = createMacKeychainLanAuthStore(lanAuthWriterLock);
+    if (!lanWriterLockLost) {
+      try {
+        const loaded = await lanAuthStore.read();
+        if (!lanWriterLockLost) {
+          currentLanCredential = loaded;
+        }
+      } catch {
+        currentLanCredential = null;
       }
-    } catch {
-      currentLanCredential = null;
     }
+  } catch {
+    lanWriterLockLost = true;
+    currentLanCredential = null;
+    process.stderr.write("AI Desk 局域网凭据锁不可用，已停用局域网控制台与凭据写入，本机服务继续运行。\n");
   }
   const lanGatewaySecret = randomBytes(32).toString("hex");
   const lanAuthCommitMutex = createAsyncMutex();
@@ -128,7 +139,7 @@ try {
     const reportUnavailable = () => process.stderr.write("AI Desk 局域网控制台暂不可用，本机服务继续运行。\n");
     try {
       const lanConfig = parseLanGatewayEnv(process.env);
-      if (lanConfig) {
+      if (lanConfig && lanAuthWriterLock && !lanWriterLockLost) {
         lanListener = monitorLanListener({
           address: () => resolveLanBindAddress(lanConfig),
           reportUnavailable,
@@ -180,12 +191,8 @@ try {
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-} catch (error) {
+} catch {
   await lanAuthWriterLock?.release().catch(() => {});
-  if (error instanceof LanAuthWriterLockBusyError) {
-    process.stderr.write("已有另一个 AI Desk 实例持有局域网凭据锁，已中止启动\n");
-  } else {
-    process.stderr.write("AI Desk 启动失败\n");
-  }
+  process.stderr.write("AI Desk 启动失败\n");
   process.exitCode = 1;
 }
