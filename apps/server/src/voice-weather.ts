@@ -89,7 +89,7 @@ async function resolveTencentCity(city: string, fetchImpl: typeof fetch, signal:
   }
 }
 
-async function fallbackCredentials(read?: ReadQWeatherCredentials) {
+async function loadWeatherCredentials(read?: ReadQWeatherCredentials) {
   try {
     return parseQWeatherCredentials(await read?.());
   } catch {
@@ -105,17 +105,7 @@ export async function resolveWeatherLocation(
   const local = localWeatherLocation(city);
   if (local) return local;
   let reachable = false;
-  try {
-    const location = await resolveTencentCity(city, fetchImpl, AbortSignal.timeout(weatherTimeoutMs));
-    reachable = true;
-    if (location) return location;
-  } catch {}
-  try {
-    const location = await openWeatherLocation({ city }, weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs)));
-    reachable = true;
-    if (location) return { city: location.city, province: location.province };
-  } catch {}
-  const credentials = await fallbackCredentials(readQWeatherCredentials);
+  const credentials = await loadWeatherCredentials(readQWeatherCredentials);
   if (credentials) {
     try {
       const get = weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs), credentials.apiKey);
@@ -124,6 +114,16 @@ export async function resolveWeatherLocation(
       if (location) return { city: location.city, province: location.province };
     } catch {}
   }
+  try {
+    const location = await openWeatherLocation({ city }, weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs)));
+    reachable = true;
+    if (location) return { city: location.city, province: location.province };
+  } catch {}
+  try {
+    const location = await resolveTencentCity(city, fetchImpl, AbortSignal.timeout(weatherTimeoutMs));
+    reachable = true;
+    if (location) return location;
+  } catch {}
   if (!reachable) throw new Error("weather_city_lookup_failed");
 }
 
@@ -255,34 +255,12 @@ export async function lookupWeather(
   const city = requestedCity ? cleanWeatherCity(requestedCity) : undefined;
   if (requestedCity && !city) return notFound();
   let location = city ? localWeatherLocation(city) : options.defaultLocation ?? defaultWeatherLocation;
-  let tencentCityMissing = false;
-  let primaryError: WeatherErrorResult = { ok: false, error: "weather_unreachable", summary: "暂未取得天气数据，请稍后再试。" };
-  try {
-    const signal = AbortSignal.timeout(weatherTimeoutMs);
-    location ??= await resolveTencentCity(city!, fetchImpl, signal);
-    if (location) {
-      const reading = await readTencentWeather(location, fetchImpl, signal);
-      if (!("ok" in reading)) return weatherResult("tencent", location, reading);
-      primaryError = reading;
-    } else tencentCityMissing = true;
-  } catch {}
-
   const target = location ?? { city: city! };
-  try {
-    const get = weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs));
-    const located = await openWeatherLocation(target, get);
-    if (located) {
-      location ??= located;
-      const reading = await readOpenWeather(located, get, now);
-      if (reading) return weatherResult("open-meteo", located, reading);
-    }
-  } catch {}
-
-  const credentials = await fallbackCredentials(options.readQWeatherCredentials);
+  const credentials = await loadWeatherCredentials(options.readQWeatherCredentials);
   if (credentials) {
     try {
       const get = weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs), credentials.apiKey);
-      const located = await qWeatherLocation(location ?? target, get, credentials);
+      const located = await qWeatherLocation(target, get, credentials);
       if (located) {
         location ??= located;
         const reading = await readQWeather(located, get, credentials, now);
@@ -290,5 +268,24 @@ export async function lookupWeather(
       }
     } catch {}
   }
-  return !location && tencentCityMissing ? notFound() : primaryError;
+
+  try {
+    const get = weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs));
+    const located = await openWeatherLocation(location ?? target, get);
+    if (located) {
+      location ??= located;
+      const reading = await readOpenWeather(located, get, now);
+      if (reading) return weatherResult("open-meteo", located, reading);
+    }
+  } catch {}
+
+  try {
+    const signal = AbortSignal.timeout(weatherTimeoutMs);
+    location ??= await resolveTencentCity(city!, fetchImpl, signal);
+    if (!location) return notFound();
+    const reading = await readTencentWeather(location, fetchImpl, signal);
+    return "ok" in reading ? reading : weatherResult("tencent", location, reading);
+  } catch {
+    return { ok: false, error: "weather_unreachable", summary: "暂未取得天气数据，请稍后再试。" };
+  }
 }

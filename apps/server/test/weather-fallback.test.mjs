@@ -7,31 +7,41 @@ const now = Date.parse("2026-12-10T12:00:00Z");
 const credentials = { host: "project.re.qweatherapi.com", apiKey: "synthetic-weather-key" };
 const unavailable = () => new Response(null, { status: 503 });
 
-test("healthy Tencent weather skips backups and Keychain access", async () => {
-  let credentialReads = 0;
+test("Tencent is the final weather source when QWeather and Open-Meteo fail", async () => {
+  const visited = new Set();
   const result = await lookupWeather("上海", {
-    fetch: async (url) => {
-      equal(new URL(url).hostname, "wis.qq.com");
+    fetch: async (url, options) => {
+      const host = new URL(url).hostname;
+      visited.add(host);
+      if (host === credentials.host) {
+        deepEqual(options.headers, { "X-QW-Api-Key": credentials.apiKey });
+        return unavailable();
+      }
+      equal(options.headers, undefined);
+      if (host !== "wis.qq.com") return unavailable();
       return Response.json({ status: 200, data: { observe: { weather: "晴", degree: "13" } } });
     },
-    readQWeatherCredentials: async () => { credentialReads += 1; return credentials; },
+    readQWeatherCredentials: async () => credentials,
   });
+  deepEqual([...visited], [credentials.host, "api.open-meteo.com", "air-quality-api.open-meteo.com", "wis.qq.com"]);
   equal(result.source, "tencent");
-  equal(credentialReads, 0);
   match(result.summary, /上海当前晴/);
 });
 
-test("Open-Meteo serves the saved city after Tencent fails and speaks PM2.5 with its unit", async () => {
-  const seen = [];
+test("Open-Meteo is the first backup after QWeather fails and speaks PM2.5 with its unit", async () => {
+  const seen = new Set();
   let credentialReads = 0;
   const result = await lookupWeather(undefined, {
     now, defaultLocation: { city: "烟台", province: "山东" },
     readQWeatherCredentials: async () => { credentialReads += 1; return credentials; },
     fetch: async (url, options) => {
       const target = new URL(url);
-      seen.push(target.hostname);
+      seen.add(target.hostname);
+      if (target.hostname === credentials.host) {
+        deepEqual(options.headers, { "X-QW-Api-Key": credentials.apiKey });
+        return unavailable();
+      }
       equal(options.headers, undefined);
-      if (target.hostname === "wis.qq.com") throw new Error("simulated TLS failure");
       equal(target.searchParams.get("latitude"), "37.4638");
       if (target.hostname === "air-quality-api.open-meteo.com") return Response.json({
         current: { pm2_5: 12.4, us_aqi: 71 },
@@ -45,16 +55,16 @@ test("Open-Meteo serves the saved city after Tencent fails and speaks PM2.5 with
       });
     },
   });
-  deepEqual(seen, ["wis.qq.com", "api.open-meteo.com", "air-quality-api.open-meteo.com"]);
+  deepEqual([...seen], [credentials.host, "api.open-meteo.com", "air-quality-api.open-meteo.com"]);
   equal(result.source, "open-meteo");
-  equal(credentialReads, 0);
+  equal(credentialReads, 1);
   equal(result.aqi, null);
   equal(result.tomorrow.date, "2026-12-11");
   equal(result.tomorrow.rainProbability, 72);
   match(result.summary, /烟台当前晴.*PM2\.5.*明天小雨.*数据来自 Open-Meteo/);
 });
 
-test("QWeather matches its own locations and receives credentials only in the header after both sources fail", async () => {
+test("healthy QWeather resolves the right city and returns without contacting backup providers", async () => {
   const seen = [];
   const signals = new Set();
   const result = await lookupWeather("杭州", {
@@ -94,8 +104,7 @@ test("QWeather matches its own locations and receives credentials only in the he
       return Response.json({ indexes: [{ code: "cn-mee", aqi: 60, category: "良" }] });
     },
   });
-  equal(seen[0], "wis.qq.com");
-  ok(seen.slice(1, 3).every((host) => host === "geocoding-api.open-meteo.com"));
+  deepEqual([...new Set(seen)], [credentials.host]);
   equal(result.source, "qweather");
   equal(result.province, "浙江");
   equal(result.wind, "风力 3 级");
@@ -104,6 +113,19 @@ test("QWeather matches its own locations and receives credentials only in the he
   equal(result.tomorrow.rainProbability, 80);
   equal(signals.size, 1);
   match(result.summary, /杭州当前多云.*空气质量良.*明天小雨.*数据来自和风天气/);
+});
+
+test("city settings check the primary geocoder before consulting the backups", async () => {
+  const seen = [];
+  const result = await resolveWeatherLocation("示例城", async (url, options) => {
+    const target = new URL(url);
+    seen.push(target.hostname);
+    equal(target.pathname, "/geo/v2/city/lookup");
+    deepEqual(options.headers, { "X-QW-Api-Key": credentials.apiKey });
+    return Response.json({ code: "200", location: [{ name: "示例城", adm1: "浙江", lat: "30", lon: "120" }] });
+  }, async () => credentials);
+  deepEqual(seen, [credentials.host]);
+  deepEqual(result, { city: "示例城", province: "浙江" });
 });
 
 test("Open-Meteo can resolve the Hong Kong or Macao region when it omits admin1", async () => {

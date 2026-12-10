@@ -800,6 +800,7 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   const app = await fixture.start({
     adminToken, voiceBridgeTokenPath: bridgeTokenPath,
     now: () => now,
+    readQWeatherCredentials: async () => null,
     voiceLlmCredentialProvider: { async read() { throw new Error("simple weather should stay local"); } },
     voiceFetch: async (url) => {
       const target = new URL(url);
@@ -849,8 +850,8 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
     ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"],
   ]);
   equal(requested.filter((u) => u.pathname === "/city/like").length, 2);
-  const backupSearches = requested.filter((u) => u.hostname === "geocoding-api.open-meteo.com");
-  ok(backupSearches.length > 0 && backupSearches.every((u) => u.searchParams.get("name")?.startsWith("虚构城")));
+  const geoSearches = requested.filter((u) => u.hostname === "geocoding-api.open-meteo.com");
+  ok(geoSearches.some((u) => u.searchParams.get("name")?.startsWith("虚构城")));
   const saved = fixture.reader().prepare("SELECT value FROM voice_settings WHERE key = 'default_weather_location'").get();
   deepEqual(JSON.parse(saved.value), { city: "烟台", province: "山东" });
 });
