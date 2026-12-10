@@ -3,19 +3,20 @@ const shanghaiDate = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai
 const weekdays = "一二三四五六日";
 const weekWords = "(?:周|星期|礼拜)";
 const weekdayWord = "[一二三四五六日天]";
-const weekPrefix = "(?:下(?:一?个)?|这(?:个)?|本)";
+const weekPrefix = "(?:[下这](?:一?个|一)?|本)";
 const weekDate = weekWords + weekdayWord;
-const future = "(?:未来|接下来)的?([一二两三四五六七八九十0-9]{1,3})(天|" + weekWords + ")";
+const future = "(?:未来|接下来)的?([一二两三四五六七八九十0-9]{1,3})(天|个?" + weekWords + ")";
 const todayAndTomorrow = "今明(?:两天|2天|天)?";
+const weekPart = `(?:周末|末|${weekdayWord})`;
 const futurePeriod = new RegExp(`^${future}$`, "u");
-const namedWeek = new RegExp(`^${weekPrefix}${weekWords}(周末|末|${weekdayWord})?$`, "u");
+const namedWeek = new RegExp(`^${weekPrefix}${weekWords}(${weekPart})?$`, "u");
 const bareWeekday = new RegExp(`^${weekWords}(${weekdayWord})$`, "u");
 
 export const weatherTimePattern = [
   future,
-  "下下" + weekWords + `(?:周末|末|${weekdayWord})?`,
-  weekPrefix + weekWords + `(?:周末|末|${weekdayWord})?`,
-  "上(?:个)?" + weekWords + `(?:${weekdayWord})?`, weekDate, "周末", todayAndTomorrow,
+  "下下" + weekWords + weekPart + "?",
+  weekPrefix + weekWords + weekPart + "?",
+  "上(?:个)?" + weekWords + weekPart + "?", weekDate, "周末", todayAndTomorrow,
   "(?:下|上|本|这)(?:一?个)?月",
   "大后天", "后天", "明天", "今天", "现在", "当前", "最近", "实时",
   "大前天", "前天", "昨天",

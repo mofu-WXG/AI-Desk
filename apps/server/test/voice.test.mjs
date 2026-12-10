@@ -842,10 +842,10 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   equal((await change("虚构城")).statusCode, 422);
   deepEqual((await change("烟台市")).json(), { city: "烟台", province: "山东" });
   match((await ask("天气怎么样")).replyText, /烟台当前多云/);
-  const nextWeek = await ask("下个周的天气怎么样");
+  const nextWeek = await ask("帮我查下下周天气");
   equal(nextWeek.turn.toolCalls[0].ok, true);
   match(nextWeek.replyText, /烟台下周（12月14日至12月20日）.*12月14日有雨/u);
-  const nextSevenDays = await ask("上海的未来一周的天气怎么样");
+  const nextSevenDays = await ask("上海的未来一个星期的天气怎么样");
   equal(nextSevenDays.turn.toolCalls[0].ok, true);
   match(nextSevenDays.replyText, /上海未来 7 天（12月10日至12月16日）/u);
   match((await ask("浙江杭州今天的天气")).replyText, /杭州当前多云/);
@@ -866,7 +866,7 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   deepEqual(JSON.parse(saved.value), { city: "烟台", province: "山东" });
 });
 
-test("compound weather questions still reach the normal model turn", async (t) => {
+test("compound weather questions and ambiguous location or time phrases reach the normal model turn", async (t) => {
   const fixture = setup(t);
   const adminToken = "synthetic-admin-weather";
   const calls = [];
@@ -886,6 +886,7 @@ test("compound weather questions still reach the normal model turn", async (t) =
   const cases = [
     "关掉窗帘天气怎么样", "把空调调到26度天气怎么样", "锁定副屏看看上海天气",
     "半小时后叫我天气怎么样", "上海有哪些区域今天下雨", "客厅的空气质量",
+    "上海下周三下午的天气怎么样", "小区明天会下雨吗", "未来几天的天气怎么样",
   ];
   for (const text of cases) {
     const res = await app.inject({

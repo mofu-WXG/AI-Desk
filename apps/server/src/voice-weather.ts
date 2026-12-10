@@ -140,6 +140,10 @@ export async function resolveWeatherLocation(
 
 const leadingWeatherTime = new RegExp(`^(${weatherTimePattern})\\s*的?\\s*`, "u");
 const trailingWeatherTime = new RegExp(`(${weatherTimePattern})$`, "u");
+const embeddedWeatherTime = new RegExp(`(?:${weatherTimePattern})`, "u");
+// The 下 in 查下上海 is a filler. Keep it when it starts a time, as in 查下周.
+const weatherRequestPrefix = /^(?:请问|请帮我|帮我|给我|告诉我|你觉得|我想知道|我想|请)?\s*(?:(?:查看|查询|看看|查查)(?:一下)?|(?:查|看)(?:一下|下(?!(?:一?个|一)?(?:周|星期|礼拜|月)))?)?\s*/u;
+const ambiguousPlace = /^(?:去|到|在|回)|^(?:县城|城区|市区|古城)$|未来|接下来|几天|早晚|早上|上午|中午|下午|傍晚|晚上|夜里|夜间|凌晨|半夜|今早|今晚|明早|明晚|上班|下班|出门/u;
 
 export interface WeatherQuestion {
   city?: string;
@@ -150,8 +154,7 @@ export interface WeatherQuestion {
 export function matchWeatherQuestion(text: string): WeatherQuestion | undefined {
   const trimmed = text.normalize("NFKC").trim().replace(/[。！？!?]+$/u, "");
   if (actionOrCompound.test(trimmed) || /叫我|等我|备忘|记一下|设个提醒|提醒我|报个时|哪些区域|哪些地方|哪些城市/u.test(trimmed)) return;
-  const question = trimmed
-    .replace(/^(?:请问|请帮我|帮我|给我|告诉我|你觉得|我想知道|我想|请)?\s*(?:(?:查看|查询|看看|查查|查|看)(?:一下)?)?\s*/u, "");
+  const question = trimmed.replace(weatherRequestPrefix, "");
   const match = /^(.*?)\s*(天气(?:预报)?|气温|空气质量|AQI)(?:会?(?:怎么样|怎样|如何)|多少(?:度)?|冷不冷|热不热|好不好|是什么|预报|情况)?(?:啊|吧|呢|吗)?$/iu.exec(question);
   const rain = !match && /^(.*?)\s*(?:的?天气\s*)?(?:(?:会不会|有没有|会|有|要|在)?下雨|(?:有没有|有)雨|(?:要不要|用不用|需要)带伞)(?:吗|么|吧|呢)?$/u.exec(question);
   const candidate = match?.[1] ?? (rain ? rain[1] : undefined);
@@ -169,10 +172,11 @@ export function matchWeatherQuestion(text: string): WeatherQuestion | undefined 
   if (/天气|气温|空气质量|下雨|室内|家里|家中|客厅|卧室|书房|厨房|卫生间|阳台|空调|窗帘|传感器|开灯|关灯|继续|会影响|为什么|什么是|怎么查|换城市/u.test(prefix)) return;
   const city = cleanWeatherCity(prefix);
   if (!city) return;
-  // An unrecognized prefix is not automatically a city. Accept a named city in
-  // the local directory or a short, explicitly delimited place for lookup.
-  const explicitPlace = /[市城区县镇]$/u.test(prefix) || (!when && /的$/u.test(candidate.trim()));
-  if (localWeatherLocation(city) || (explicitPlace && /^[\p{Script=Han}·]{2,8}$/u.test(city))) {
+  if (localWeatherLocation(city)) return { city, ...query };
+  // Only try an unknown city when the user marks it as such. 的 connects
+  // times and other phrases just as readily as it connects city names.
+  if (/[市城]$/u.test(prefix) && /^[\p{Script=Han}·]{2,8}$/u.test(city)
+      && !ambiguousPlace.test(prefix) && !embeddedWeatherTime.test(prefix)) {
     return { city, ...query };
   }
 }
@@ -289,8 +293,7 @@ function forecastResult(
   const rainDays = forecasts.filter((day) => /雨/u.test(day.dayWeather + day.nightWeather));
   const probabilities = forecasts.flatMap(({ date, rainProbability }) =>
     rainProbability === undefined ? [] : [{ date, value: rainProbability }]);
-  const highestProbability = probabilities.reduce<typeof probabilities[number] | undefined>(
-    (highest, day) => !highest || day.value > highest.value ? day : highest, undefined);
+  const highestProbability = probabilities.length ? Math.max(...probabilities.map((day) => day.value)) : undefined;
   const parts: string[] = [];
   if (forecasts.length < dates.length) {
     const published = new Set(forecasts.map((day) => day.date));
@@ -311,14 +314,18 @@ function forecastResult(
     parts.push(`这 ${dates.length} 天都有雨`);
   } else if (dates.length > 1 && rainDays.length) {
     parts.push(`${rainDays.map((day) => weatherDateLabel(day.date)).join("、")}有雨`);
-  } else if (dates.length > 1 && focus === "rain" && !highestProbability?.value) {
+  } else if (dates.length > 1 && focus === "rain" && !highestProbability) {
     parts.push("已有预报未显示降雨");
   }
-  if (highestProbability && dates.length === 1) {
-    parts.push(`全天最高降水概率 ${highestProbability.value}%`);
-  } else if (highestProbability && focus === "rain") {
-    const peak = highestProbability.value > 0 ? `${weatherDateLabel(highestProbability.date)}的` : "";
-    parts.push(`${peak}降水概率最高，为 ${highestProbability.value}%`);
+  if (highestProbability !== undefined && dates.length === 1) {
+    parts.push(`全天最高降水概率 ${highestProbability}%`);
+  } else if (highestProbability !== undefined && focus === "rain") {
+    if (highestProbability === 0 || probabilities.every((day) => day.value === highestProbability)) {
+      parts.push(`最高降水概率 ${highestProbability}%`);
+    } else {
+      const peak = probabilities.filter((day) => day.value === highestProbability).map((day) => weatherDateLabel(day.date));
+      parts.push(`${peak.join("、")}的降水概率最高，为 ${highestProbability}%`);
+    }
   }
   const sourceName = source === "qweather" ? "和风天气" : source === "open-meteo" ? " Open-Meteo" : "腾讯天气";
   return { city: location.city, province: location.province, ok: true, source, forecasts,

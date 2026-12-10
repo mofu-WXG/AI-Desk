@@ -21,7 +21,7 @@ test("weather expressions keep date ranges out of geocoding and use Beijing cale
   deepEqual(matchWeatherQuestion("上海未来 ２ 周的天气"), { city: "上海", when: "未来2周" });
   deepEqual(matchWeatherQuestion("你觉得明天会下雨吗"), { when: "明天", focus: "rain" });
   deepEqual(matchWeatherQuestion("明天出门要不要带伞"), { when: "明天", focus: "rain" });
-  deepEqual(matchWeatherQuestion("下周示例城县的天气"), { city: "示例城县", when: "下周" });
+  deepEqual(matchWeatherQuestion("下周示例城的天气"), { city: "示例城", when: "下周" });
   deepEqual(matchWeatherQuestion("周三的天气怎么样"), { when: "周三" });
   deepEqual(matchWeatherQuestion("今明两天的天气"), { when: "今明两天" });
   deepEqual(matchWeatherQuestion("下个月的天气"), { when: "下个月" });
@@ -43,6 +43,45 @@ test("weather expressions keep date ranges out of geocoding and use Beijing cale
   equal(forecastRange("未来两周", now).dates.length, 14);
   equal(forecastRange("下个月", now), undefined);
   equal(forecastRange("未来三周", now), undefined);
+});
+
+test("colloquial week and lookup phrases resolve without sending ambiguous fragments to geocoding", () => {
+  for (const [question, when, city, focus] of [
+    ["未来一个星期的天气怎么样", "未来一个星期"],
+    ["未来两个星期的天气怎么样", "未来两个星期"],
+    ["接下来一个星期的天气", "接下来一个星期"],
+    ["未来一个礼拜的天气怎么样", "未来一个礼拜"],
+    ["下一周的天气怎么样", "下一周"],
+    ["这一周的天气怎么样", "这一周"],
+    ["上周末的天气", "上周末"],
+    ["帮我查下下周天气", "下周"],
+    ["帮我看下下周的天气", "下周"],
+    ["帮我查下下周上海的天气", "下周", "上海"],
+    ["查下下周会不会下雨", "下周", undefined, "rain"],
+    ["看下下周三天气", "下周三"],
+    ["查下周天气", "下周"],
+    ["查下一周天气", "下一周"],
+    ["帮我查下上海的天气", undefined, "上海"],
+    ["帮我看下烟台的天气", undefined, "烟台"],
+  ]) {
+    const expected = { ...(city && { city }), ...(when && { when }), ...(focus && { focus }) };
+    deepEqual(matchWeatherQuestion(question), expected, question);
+  }
+  for (const question of [
+    "未来几天的天气怎么样", "这几天的天气怎么样", "早晚的天气怎么样", "早晚的气温怎么样",
+    "上班的天气怎么样", "下班的天气怎么样", "出门的天气怎么样", "今晚的天气怎么样",
+    "明早的天气怎么样", "晚上的天气怎么样", "下午的天气怎么样", "上海明天晚上的天气怎么样",
+    "上海明天早上的天气怎么样", "上海下周三下午的天气怎么样", "上海早晚的气温怎么样",
+    "北京下班的天气怎么样", "小区明天会下雨吗", "园区下周会不会下雨", "办公区明天天气怎么样",
+    "明天去上海市天气怎么样", "县城的天气", "春节的天气",
+  ]) {
+    equal(matchWeatherQuestion(question), undefined, question);
+  }
+  deepEqual(forecastRange("未来一个星期", now).dates, forecastRange("未来7天", now).dates);
+  equal(forecastRange("未来两个星期", now).dates.length, 14);
+  deepEqual(forecastRange("下一周", now).dates, forecastRange("下周", now).dates);
+  deepEqual(forecastRange("这一周", now).dates, forecastRange("本周", now).dates);
+  equal(forecastRange("上周末", now), undefined);
 });
 
 function qForecastResponse(dates) {
@@ -87,16 +126,18 @@ test("dated rain questions use daily forecasts without current weather or air re
 });
 
 test("rain-only range reports the peak probability date without claiming rain on other days", async () => {
-  const forecasts = (rainProbability) => async () => Response.json({
-    daily: { time: ["2026-12-10", "2026-12-11"], weather_code: [0, 3],
-      temperature_2m_min: [4, 5], temperature_2m_max: [10, 12], precipitation_probability_max: [0, rainProbability] },
+  const forecasts = (precipitation_probability_max) => async () => Response.json({
+    daily: { time: ["2026-12-10", "2026-12-11", "2026-12-12"], weather_code: [0, 3, 3],
+      temperature_2m_min: [4, 5, 6], temperature_2m_max: [10, 12, 13], precipitation_probability_max },
   });
-  const options = { now, when: "未来 2 天的", focus: "rain" };
-  const dry = await lookupWeather(undefined, { ...options, fetch: forecasts(0) });
+  const options = { now, when: "未来 3 天的", focus: "rain" };
+  const dry = await lookupWeather(undefined, { ...options, fetch: forecasts([0, 0, 0]) });
   match(dry.summary, /未显示降雨.*0%/u);
-  const uncertain = await lookupWeather(undefined, { ...options, fetch: forecasts(80) });
+  const uncertain = await lookupWeather(undefined, { ...options, fetch: forecasts([0, 80, 0]) });
   match(uncertain.summary, /12月11日的降水概率最高，为 80%/u);
   equal(uncertain.summary.includes("未显示降雨"), false);
+  const tied = await lookupWeather(undefined, { ...options, fetch: forecasts([80, 80, 0]) });
+  match(tied.summary, /12月10日、12月11日的降水概率最高，为 80%/u);
 });
 
 test("a weekly query prefers a backup with all requested dates over a partial primary forecast", async () => {
