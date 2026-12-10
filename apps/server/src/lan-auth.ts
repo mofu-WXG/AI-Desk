@@ -44,6 +44,17 @@ export interface LanSessionRecord {
   expiresAt: number;
 }
 
+export type AsyncMutexRunner = <T>(task: () => Promise<T>) => Promise<T>;
+
+export function createAsyncMutex(): AsyncMutexRunner {
+  let chain: Promise<void> = Promise.resolve();
+  return function runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    const run = chain.then(task, task);
+    chain = run.then(() => undefined, () => undefined);
+    return run;
+  };
+}
+
 export interface LanSessionStore {
   get(sessionHash: string, nowMs: number): LanSessionRecord | undefined;
   put(record: LanSessionRecord, maxActive: number, nowMs: number): string[];

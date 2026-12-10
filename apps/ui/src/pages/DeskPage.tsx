@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   Volume2,
 } from "lucide-react";
+import { fetchLanSession, isLanTlsOrigin, subscribeLanSessionRecheck } from "../lib/api";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
 import { DeskVisionOverlay, DeskVisionPill } from "../components/DeskVisionOverlay";
@@ -86,7 +88,105 @@ interface DeskPageProps {
 }
 
 export function DeskPage({ onNavigate }: DeskPageProps) {
-  const { state, nowMs, controlDeskDetail } = useDeskStream();
+  const isLanTls = isLanTlsOrigin();
+  const [lanAuthState, setLanAuthState] = useState<"checking" | "authenticated">(
+    isLanTls ? "checking" : "authenticated",
+  );
+  const mountedRef = useRef(true);
+  const recheckInFlightRef = useRef(false);
+  const recheckPendingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      recheckPendingRef.current = false;
+    };
+  }, []);
+
+  const redirectToConsoleLogin = useCallback(() => {
+    recheckPendingRef.current = false;
+    if (mountedRef.current) {
+      onNavigate("/console");
+    }
+  }, [onNavigate]);
+
+  const recheckLanSession = useCallback(() => {
+    if (!isLanTls || !mountedRef.current) return;
+    if (recheckInFlightRef.current) {
+      recheckPendingRef.current = true;
+      return;
+    }
+    recheckInFlightRef.current = true;
+    recheckPendingRef.current = false;
+    void fetchLanSession()
+      .then((session) => {
+        if (!mountedRef.current || !session) return;
+        if (!session.authenticated) {
+          redirectToConsoleLogin();
+        }
+      })
+      .finally(() => {
+        recheckInFlightRef.current = false;
+        if (mountedRef.current && recheckPendingRef.current) {
+          recheckPendingRef.current = false;
+          recheckLanSession();
+        }
+      });
+  }, [isLanTls, redirectToConsoleLogin]);
+
+  useEffect(() => {
+    if (!isLanTls) return;
+    const controller = new AbortController();
+    void fetchLanSession(controller.signal).then((session) => {
+      if (controller.signal.aborted) return;
+      if (session?.authenticated) {
+        setLanAuthState("authenticated");
+      } else {
+        redirectToConsoleLogin();
+      }
+    });
+    return () => controller.abort();
+  }, [isLanTls, redirectToConsoleLogin]);
+
+  useEffect(() => {
+    if (!isLanTls || lanAuthState !== "authenticated") return;
+    const unsubscribe = subscribeLanSessionRecheck(recheckLanSession);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") recheckLanSession();
+    };
+    window.addEventListener("focus", recheckLanSession);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("focus", recheckLanSession);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isLanTls, lanAuthState, recheckLanSession]);
+
+  if (lanAuthState === "checking") {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0d100f] text-sm text-[#95a49b]">
+        正在验证局域网会话…
+      </div>
+    );
+  }
+
+  return (
+    <DeskScreen
+      onNavigate={onNavigate}
+      onStreamDisconnected={isLanTls ? recheckLanSession : undefined}
+    />
+  );
+}
+
+interface DeskScreenProps {
+  onNavigate: (path: string) => void;
+  onStreamDisconnected?: () => void;
+}
+
+function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
+  const { state, nowMs, controlDeskDetail } = useDeskStream({ onStreamDisconnected });
   const snapshot = state.snapshot;
   const connected = state.connectionStatus === "live";
   const preferences = deskPreferencesFor(snapshot?.voice);

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -10,6 +11,14 @@ import {
   normalizeLanUsername,
   validateLanPassword,
 } from "./lan-auth.js";
+import {
+  computeCliClientProof,
+  computeCliConfirmProof,
+  computeCliServerProof,
+  isValidCliNonce,
+  verifyCliMac,
+} from "./lan-auth-cli-protocol.js";
+import { acquireLanAuthProcessLock, LanAuthLockBusyError, LanAuthLockError } from "./lan-auth-lock.js";
 
 const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -111,27 +120,31 @@ function isLocalServerRunning(port: number): Promise<boolean> {
   });
 }
 
-function updateViaRunningServer(
+function postLoopbackJson(
   port: number,
-  adminToken: string,
-  username: string,
-  password: string,
-): Promise<{ kind: "updated"; username: string; updatedAt: string } | { kind: "unreachable" } | { kind: "failed"; code: string }> {
+  path: string,
+  payload: unknown,
+  timeoutMs = 5_000,
+): Promise<
+  | { kind: "ok"; statusCode: number; json: Record<string, unknown> | null }
+  | { kind: "unreachable" }
+  | { kind: "timeout" }
+  | { kind: "connection_error" }
+> {
   return new Promise((resolve) => {
-    const body = JSON.stringify({ username, password });
+    const body = JSON.stringify(payload);
     const req = httpRequest(
       {
         hostname: "127.0.0.1",
         port,
         method: "POST",
-        path: "/api/v1/lan/credentials/cli",
+        path,
         headers: {
           host: `127.0.0.1:${port}`,
-          authorization: `Bearer ${adminToken}`,
           "content-type": "application/json",
           "content-length": String(Buffer.byteLength(body)),
         },
-        timeout: 5_000,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -146,36 +159,23 @@ function updateViaRunningServer(
           chunks.push(chunk);
         });
         res.on("end", () => {
-          if (res.statusCode !== 200) {
-            resolve({ kind: "failed", code: `server_http_${res.statusCode ?? 0}` });
-            return;
-          }
+          const statusCode = res.statusCode ?? 0;
           if (overflow) {
-            resolve({ kind: "failed", code: "invalid_server_response" });
+            resolve({ kind: "ok", statusCode, json: null });
             return;
           }
           let parsed: unknown;
           try {
             parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           } catch {
-            resolve({ kind: "failed", code: "invalid_server_response" });
+            resolve({ kind: "ok", statusCode, json: null });
             return;
           }
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            resolve({ kind: "failed", code: "invalid_server_response" });
+            resolve({ kind: "ok", statusCode, json: null });
             return;
           }
-          const rec = parsed as { ok?: unknown; username?: unknown; updatedAt?: unknown };
-          if (
-            rec.ok !== true
-            || rec.username !== username
-            || typeof rec.updatedAt !== "string"
-            || rec.updatedAt.trim().length === 0
-          ) {
-            resolve({ kind: "failed", code: "invalid_server_response" });
-            return;
-          }
-          resolve({ kind: "updated", username: rec.username, updatedAt: rec.updatedAt });
+          resolve({ kind: "ok", statusCode, json: parsed as Record<string, unknown> });
         });
       },
     );
@@ -183,15 +183,70 @@ function updateViaRunningServer(
       if (err.code === "ECONNREFUSED") {
         resolve({ kind: "unreachable" });
       } else {
-        resolve({ kind: "failed", code: "connection_error" });
+        resolve({ kind: "connection_error" });
       }
     });
     req.on("timeout", () => {
       req.destroy();
-      resolve({ kind: "failed", code: "server_timeout" });
+      resolve({ kind: "timeout" });
     });
     req.end(body);
   });
+}
+
+async function updateViaRunningServer(
+  port: number,
+  adminToken: string,
+  username: string,
+  password: string,
+): Promise<{ kind: "updated"; username: string; updatedAt: string } | { kind: "unreachable" } | { kind: "failed"; code: string }> {
+  // Step 1: Authenticate the local peer BEFORE sending any password or admin token.
+  const clientNonce = randomBytes(16).toString("hex");
+  const challengeRes = await postLoopbackJson(port, "/api/v1/lan/credentials/cli/challenge", { clientNonce });
+  if (challengeRes.kind === "unreachable") return { kind: "unreachable" };
+  if (challengeRes.kind === "timeout") return { kind: "failed", code: "server_timeout" };
+  if (challengeRes.kind === "connection_error") return { kind: "failed", code: "connection_error" };
+
+  if (challengeRes.statusCode !== 200 || !challengeRes.json) {
+    return { kind: "failed", code: "untrusted_server" };
+  }
+  const serverNonce = challengeRes.json.serverNonce;
+  const serverProof = challengeRes.json.serverProof;
+  if (
+    challengeRes.json.ok !== true
+    || !isValidCliNonce(serverNonce)
+    || !verifyCliMac(computeCliServerProof(adminToken, clientNonce, serverNonce), serverProof)
+  ) {
+    return { kind: "failed", code: "untrusted_server" };
+  }
+
+  // Step 2: Send credential update with HMAC client proof (adminToken is never transmitted in plaintext).
+  const clientProof = computeCliClientProof(adminToken, clientNonce, serverNonce, username, password);
+  const updateRes = await postLoopbackJson(port, "/api/v1/lan/credentials/cli", {
+    username,
+    password,
+    clientNonce,
+    serverNonce,
+    clientProof,
+  });
+  if (updateRes.kind === "unreachable") return { kind: "unreachable" };
+  if (updateRes.kind === "timeout") return { kind: "failed", code: "server_timeout" };
+  if (updateRes.kind === "connection_error") return { kind: "failed", code: "connection_error" };
+  if (updateRes.statusCode !== 200) {
+    return { kind: "failed", code: `server_http_${updateRes.statusCode}` };
+  }
+  const rec = updateRes.json;
+  if (
+    !rec
+    || rec.ok !== true
+    || rec.username !== username
+    || typeof rec.updatedAt !== "string"
+    || rec.updatedAt.trim().length === 0
+    || !verifyCliMac(computeCliConfirmProof(adminToken, clientNonce, serverNonce, rec.username, rec.updatedAt), rec.confirmProof)
+  ) {
+    return { kind: "failed", code: "invalid_server_response" };
+  }
+  return { kind: "updated", username: rec.username, updatedAt: rec.updatedAt };
 }
 
 const errorMessages: Record<string, string> = {
@@ -203,10 +258,12 @@ const errorMessages: Record<string, string> = {
   invalid_port: "AI_DESK_PORT 端口配置无效",
   missing_admin_token: "未读取到本机管理员令牌，无法向运行中的服务同步改密",
   server_unreachable: "无法连接本机 AI Desk 服务（若服务监听自定义端口请设置 AI_DESK_PORT；若服务确已停止请显式传入 --offline）",
-  server_running_refuse_offline: "检测到本机 AI Desk 服务正在运行，禁止使用 --offline 绕过服务端队列",
-  invalid_server_response: "本机服务未返回有效的改密确认响应，未确认旧会话已撤销",
+  server_running_refuse_offline: "检测到本机 AI Desk 服务正在运行或已有离线改密正在执行，禁止使用 --offline 绕过服务端队列",
+  untrusted_server: "目标端口未通过本机 AI Desk 身份校验，已中止且未发送任何凭据",
+  invalid_server_response: "本机服务未返回有效的签名确认响应，未确认旧会话已撤销",
   server_timeout: "等待本机服务确认改密超时",
   connection_error: "连接本机服务时发生网络错误",
+  lock_unavailable: "无法获取本机认证互斥锁，已中止离线写入",
 };
 
 const store = createMacKeychainLanAuthStore();
@@ -228,12 +285,28 @@ try {
     }
 
     if (command.offline) {
-      if (await isLocalServerRunning(port)) {
-        throw new CliError("server_running_refuse_offline");
+      let lock;
+      try {
+        lock = acquireLanAuthProcessLock({ timeoutMs: 0 });
+      } catch (error) {
+        if (error instanceof LanAuthLockBusyError) {
+          throw new CliError("server_running_refuse_offline");
+        }
+        if (error instanceof LanAuthLockError) {
+          throw new CliError("lock_unavailable");
+        }
+        throw new CliError("lock_unavailable");
       }
-      const credential = await createLanUserCredential(command.username, command.password);
-      await store.write(credential);
-      stdout.write(`局域网登录账号已离线写入 macOS Keychain（${credential.username}，服务启动后生效）\n`);
+      try {
+        if (await isLocalServerRunning(port)) {
+          throw new CliError("server_running_refuse_offline");
+        }
+        const credential = await createLanUserCredential(command.username, command.password);
+        await store.write(credential);
+        stdout.write(`局域网登录账号已离线写入 macOS Keychain（${credential.username}，服务启动后生效）\n`);
+      } finally {
+        lock.release();
+      }
     } else {
       const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
       if (!adminToken) {

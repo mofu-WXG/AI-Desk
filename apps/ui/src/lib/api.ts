@@ -2446,3 +2446,11 @@ export async function logoutLanSession(): Promise<boolean> {
     return false;
   }
 }
+
+export function isLanTlsOrigin(): boolean {
+  return (
+    window.location.protocol === "https:"
+    && window.location.hostname !== "127.0.0.1"
+    && window.location.hostname !== "localhost"
+  );
+}

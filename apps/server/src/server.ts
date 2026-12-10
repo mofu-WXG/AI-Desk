@@ -31,10 +31,13 @@ import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
 import {
-  createLanUserCredential, createMacKeychainLanAuthStore, credentialVersion,
+  createAsyncMutex, createLanUserCredential, createMacKeychainLanAuthStore, credentialVersion,
   LanAuthStoreError, normalizeLanUsername, validateLanPassword, verifyLanPassword,
 } from "./lan-auth.js";
-import type { LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import type { AsyncMutexRunner, LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import {
+  computeCliClientProof, computeCliConfirmProof, computeCliServerProof, isValidCliNonce, verifyCliMac,
+} from "./lan-auth-cli-protocol.js";
 import { lanGatewayInternalHeader, lanGatewaySessionHashHeader } from "./lan-gateway.js";
 import { MemoDrafts, isMemoCommand, memoCleanupIntervalMs, memoPath, memoRequestLimit, parseMemoInput, voiceMemoPath } from "./memos.js";
 import type { MemoDirectories } from "./memos.js";
@@ -119,6 +122,7 @@ export interface ServerOptions {
   memoDirectories?: MemoDirectories;
   lanAuthStore?: LanAuthCredentialStore;
   lanGatewaySecret?: string;
+  lanAuthCommitMutex?: AsyncMutexRunner;
   onLanCredentialChanged?: (credential: LanUserCredential | null) => void;
   onLanSessionStoreReady?: (sessionStore: LanSessionStore) => void;
 }
@@ -246,12 +250,11 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   const lanGatewaySecretDigest = options.lanGatewaySecret ? tokenDigest(options.lanGatewaySecret) : undefined;
   let lanCredWriteWindowStart = -Infinity;
   let lanCredWriteCount = 0;
-  let lanCredChain: Promise<void> = Promise.resolve();
-  function runSerializedLanAuth<T>(task: () => Promise<T>): Promise<T> {
-    const run = lanCredChain.then(task, task);
-    lanCredChain = run.then(() => undefined, () => undefined);
-    return run;
-  }
+  const runSerializedLanAuth = createAsyncMutex();
+  const runLanAuthCommit = options.lanAuthCommitMutex ?? createAsyncMutex();
+  const cliChallengeTtlMs = 15_000;
+  const maxPendingCliChallenges = 16;
+  const pendingCliChallenges = new Map<string, { clientNonce: string; expiresAt: number }>();
   const collector = new SourceCollector(store, watcher, timing.heartbeatMs, now);
   const notifier = new FeishuNotifier(store, {
     credentialProvider: options.feishuCredentialProvider ?? createMacKeychainFeishuCredentialProvider(),
@@ -1612,46 +1615,117 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
     });
 
-    routes.post<{ Body: { username?: unknown; password?: unknown } }>(
-      "/api/v1/lan/credentials/cli",
+    routes.post<{ Body: { clientNonce?: unknown } }>(
+      "/api/v1/lan/credentials/cli/challenge",
       async (request, reply) => {
         reply.header("Cache-Control", "no-store");
-        // Strictly loopback-only CLI mutation endpoint (no browser Origin, requires admin Bearer token).
+        // Strictly loopback-only mutual auth handshake: proves server holds adminToken BEFORE CLI sends credentials.
         if (request.headers.origin !== undefined || !localOrigin(request)) {
           return reply.code(403).send({ ok: false, error: "origin_rejected" });
         }
-        const digest = bearerDigest(request);
-        if (!adminDigest || !digest || !timingSafeEqual(adminDigest, digest)) {
+        const adminToken = options.adminToken;
+        if (!adminToken) {
           return reply.code(401).send({ ok: false, error: "session_required" });
         }
         const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
           ? request.body
           : undefined;
+        if (!isValidCliNonce(body?.clientNonce)) {
+          return reply.code(400).send({ ok: false, error: "invalid_challenge" });
+        }
+        const issuedAt = now();
+        for (const [key, entry] of pendingCliChallenges) {
+          if (entry.expiresAt <= issuedAt) pendingCliChallenges.delete(key);
+        }
+        while (pendingCliChallenges.size >= maxPendingCliChallenges) {
+          const oldest = pendingCliChallenges.keys().next().value;
+          if (!oldest) break;
+          pendingCliChallenges.delete(oldest);
+        }
+        const serverNonce = randomBytes(16).toString("hex");
+        pendingCliChallenges.set(serverNonce, {
+          clientNonce: body.clientNonce,
+          expiresAt: issuedAt + cliChallengeTtlMs,
+        });
+        return {
+          ok: true,
+          serverNonce,
+          serverProof: computeCliServerProof(adminToken, body.clientNonce, serverNonce),
+        };
+      },
+    );
+
+    routes.post<{
+      Body: {
+        username?: unknown;
+        password?: unknown;
+        clientNonce?: unknown;
+        serverNonce?: unknown;
+        clientProof?: unknown;
+      };
+    }>(
+      "/api/v1/lan/credentials/cli",
+      async (request, reply) => {
+        reply.header("Cache-Control", "no-store");
+        // Strictly loopback-only CLI mutation endpoint authenticated via single-use HMAC challenge-response.
+        if (request.headers.origin !== undefined || !localOrigin(request)) {
+          return reply.code(403).send({ ok: false, error: "origin_rejected" });
+        }
+        const adminToken = options.adminToken;
+        if (!adminToken) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
+        const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+          ? request.body
+          : undefined;
+        const clientNonce = body?.clientNonce;
+        const serverNonce = body?.serverNonce;
+        if (!isValidCliNonce(clientNonce) || !isValidCliNonce(serverNonce)) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
+        const pending = pendingCliChallenges.get(serverNonce);
+        // Always consume single-use challenge immediately before further checks.
+        pendingCliChallenges.delete(serverNonce);
+        if (!pending || pending.expiresAt <= now() || pending.clientNonce !== clientNonce) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
         const username = normalizeLanUsername(body?.username);
         if (!username) return reply.code(400).send({ ok: false, error: "invalid_username" });
         const password = validateLanPassword(body?.password);
         if (!password) return reply.code(400).send({ ok: false, error: "invalid_password" });
 
-        // Shares the exact same serialized mutex as Web credential updates to prevent concurrent overwrites.
+        const expectedClientProof = computeCliClientProof(adminToken, clientNonce, serverNonce, username, password);
+        if (!verifyCliMac(expectedClientProof, body?.clientProof)) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
+
+        // Shares the exact same serialized mutex and commit barrier as Web credential updates and logout.
         return runSerializedLanAuth(async () => {
           let next: LanUserCredential;
           try {
             next = await createLanUserCredential(username, password, now);
-            await lanAuthStore.write(next);
           } catch {
             return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
           }
-          options.onLanCredentialChanged?.(next);
-          try {
-            lanSessionStore.deleteAll();
-          } catch {
-            // credentialVersion rotation already invalidates all prior sessions.
-          }
-          return {
-            ok: true,
-            username: next.username,
-            updatedAt: next.updatedAt,
-          };
+          return runLanAuthCommit(async () => {
+            try {
+              await lanAuthStore.write(next);
+            } catch {
+              return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+            }
+            options.onLanCredentialChanged?.(next);
+            try {
+              lanSessionStore.deleteAll();
+            } catch {
+              // credentialVersion rotation already invalidates all prior sessions.
+            }
+            return {
+              ok: true,
+              username: next.username,
+              updatedAt: next.updatedAt,
+              confirmProof: computeCliConfirmProof(adminToken, clientNonce, serverNonce, next.username, next.updatedAt),
+            };
+          });
         });
       },
     );
@@ -1704,6 +1778,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
             return reply.code(503).send({ ok: false, error: reason });
           }
 
+          let expectedVersion: string | undefined;
           if (isLanRequest) {
             // A LAN caller must NEVER bypass currentPassword validation when credential lookup is empty.
             if (!existing) {
@@ -1716,7 +1791,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
             } catch {
               return reply.code(503).send({ ok: false, error: "session_store_unavailable" });
             }
-            const expectedVersion = credentialVersion(existing);
+            expectedVersion = credentialVersion(existing);
             if (!activeSession || activeSession.credentialVersion !== expectedVersion) {
               return reply.code(401).send({ ok: false, error: "session_required" });
             }
@@ -1730,22 +1805,41 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           let next: LanUserCredential;
           try {
             next = await createLanUserCredential(username, password, now);
-            await lanAuthStore.write(next);
           } catch {
             return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
           }
-          options.onLanCredentialChanged?.(next);
-          try {
-            lanSessionStore.deleteAll();
-          } catch {
-            // Even if SQLite cleanup fails, credentialVersion mismatch immediately invalidates old cookies.
-          }
-          return {
-            ok: true,
-            username: next.username,
-            updatedAt: next.updatedAt,
-            reloginRequired: isLanRequest,
-          };
+
+          return runLanAuthCommit(async () => {
+            if (isLanRequest) {
+              // Final session check inside commit barrier: aborts before Keychain write if session was logged out or expired during scrypt.
+              let stillValid;
+              try {
+                stillValid = sessionHash ? lanSessionStore.get(sessionHash, now()) : undefined;
+              } catch {
+                return reply.code(503).send({ ok: false, error: "session_store_unavailable" });
+              }
+              if (!stillValid || !expectedVersion || stillValid.credentialVersion !== expectedVersion) {
+                return reply.code(401).send({ ok: false, error: "session_required" });
+              }
+            }
+            try {
+              await lanAuthStore.write(next);
+            } catch {
+              return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+            }
+            options.onLanCredentialChanged?.(next);
+            try {
+              lanSessionStore.deleteAll();
+            } catch {
+              // Even if SQLite cleanup fails, credentialVersion mismatch immediately invalidates old cookies.
+            }
+            return {
+              ok: true,
+              username: next.username,
+              updatedAt: next.updatedAt,
+              reloginRequired: isLanRequest,
+            };
+          });
         });
       },
     );

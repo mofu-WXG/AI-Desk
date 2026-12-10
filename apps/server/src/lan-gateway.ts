@@ -10,7 +10,7 @@ import {
   credentialVersion,
   verifyLanCredentials,
 } from "./lan-auth.js";
-import type { LanSessionRecord, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import type { AsyncMutexRunner, LanSessionRecord, LanSessionStore, LanUserCredential } from "./lan-auth.js";
 import {
   defaultLanPort,
   isLoopbackIp,
@@ -43,6 +43,7 @@ const loopbackOnlyPaths = [
   "/api/v1/voice/home-receipts",
   "/api/v1/memos/voice",
   "/api/v1/lan/credentials/cli",
+  "/api/v1/lan/credentials/cli/challenge",
 ] as const;
 
 const publicStaticExactPaths = new Set([
@@ -92,6 +93,7 @@ export interface LanGatewayOptions {
   rememberSessionTtlMs?: number;
   sessionSweepIntervalMs?: number;
   allowLoopbackBindForTest?: boolean;
+  runWithAuthCommitLock?: AsyncMutexRunner;
 }
 
 export interface LanGatewayHandle {
@@ -632,25 +634,28 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         sendJson(res, 403, { ok: false, error: "origin_rejected" });
         return;
       }
-      const lookup = lookupValidSession(req);
-      if (!lookup.ok) {
-        sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
-        return;
-      }
-      if (lookup.session) {
-        if (!revokeSession(lookup.session.sessionHash)) {
+      const runCommit = options.runWithAuthCommitLock ?? (async <T>(fn: () => Promise<T>) => fn());
+      await runCommit(async () => {
+        const lookup = lookupValidSession(req);
+        if (!lookup.ok) {
           sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
           return;
         }
-      }
-      sendJson(
-        res,
-        200,
-        { ok: true, authenticated: false },
-        {
-          "Set-Cookie": `${sessionCookieName}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`,
-        },
-      );
+        if (lookup.session) {
+          if (!revokeSession(lookup.session.sessionHash)) {
+            sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
+            return;
+          }
+        }
+        sendJson(
+          res,
+          200,
+          { ok: true, authenticated: false },
+          {
+            "Set-Cookie": `${sessionCookieName}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`,
+          },
+        );
+      });
       return;
     }
 

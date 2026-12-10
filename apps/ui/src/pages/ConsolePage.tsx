@@ -29,6 +29,7 @@ import {
   acknowledgeRun,
   fetchLanCredentialsStatus,
   fetchLanSession,
+  isLanTlsOrigin,
   loginLanSession,
   logoutLanSession,
   saveLanCredentials,
@@ -62,14 +63,6 @@ interface ConsolePageProps {
 
 const SESSION_TOKEN_KEY = "ai_desk_admin_session_token";
 const LAN_COOKIE_TOKEN_SENTINEL = "lan-cookie-session";
-
-function isLanTlsOrigin(): boolean {
-  return (
-    window.location.protocol === "https:"
-    && window.location.hostname !== "127.0.0.1"
-    && window.location.hostname !== "localhost"
-  );
-}
 
 function readStoredToken(): string {
   try {
