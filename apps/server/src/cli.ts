@@ -46,11 +46,7 @@ try {
   const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
   const lanAuthStore = createMacKeychainLanAuthStore();
   let currentLanCredential: LanUserCredential | null = null;
-  try {
-    currentLanCredential = await lanAuthStore.read();
-  } catch {
-    currentLanCredential = null;
-  }
+  let lanCredentialInitialized = false;
   const lanGatewaySecret = randomBytes(32).toString("hex");
   let lanSessionStore: LanSessionStore | undefined;
   let lanListener: ReturnType<typeof monitorLanListener> | undefined;
@@ -79,6 +75,7 @@ try {
     },
     onLanCredentialChanged: (credential) => {
       currentLanCredential = credential;
+      lanCredentialInitialized = true;
       lanListener?.reloadCredential(credential);
       lanListener?.revokeAllSessions();
     },
@@ -91,6 +88,22 @@ try {
   const address = app.server.address();
   if (address && typeof address !== "string") {
     process.stdout.write(`AI Desk 已在 http://127.0.0.1:${address.port} 监听\n`);
+    // Read Keychain credential only after loopback server is already listening so an offline CLI
+    // cannot race startup; never overwrite a live mutation that arrived through the loopback API.
+    if (!lanCredentialInitialized) {
+      try {
+        const loaded = await lanAuthStore.read();
+        if (!lanCredentialInitialized) {
+          currentLanCredential = loaded;
+          lanCredentialInitialized = true;
+        }
+      } catch {
+        if (!lanCredentialInitialized) {
+          currentLanCredential = null;
+          lanCredentialInitialized = true;
+        }
+      }
+    }
     const reportUnavailable = () => process.stderr.write("AI Desk 局域网控制台暂不可用，本机服务继续运行。\n");
     try {
       const lanConfig = parseLanGatewayEnv(process.env);

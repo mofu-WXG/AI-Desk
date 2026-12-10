@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { fileURLToPath } from "node:url";
 import { connect as tlsConnect } from "node:tls";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -782,7 +784,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   });
   assert.equal(oldCookieAfterSameUserRotation.statusCode, 401);
 
-  // 6. Concurrent LAN Web + CLI password changes share the same mutex: one succeeds, the other fails or sees updated state without clobbering.
+  // 6. Concurrent LAN Web + CLI password changes share the same mutex (no interleaved overwrite).
   fakeNow += 61_000;
   const loginThird = await sendHttps({
     host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
@@ -792,7 +794,8 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.equal(loginThird.statusCode, 200);
   const thirdCookie = (loginThird.headers["set-cookie"]?.[0] ?? "").split(";")[0];
 
-  const [raceA, raceB] = await Promise.all([
+  // First verify two concurrent Web mutations: one succeeds (200), second fails closed (401).
+  const [webA, webB] = await Promise.all([
     sendHttps({
       host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
       headers: { host: hostHeader, origin, cookie: thirdCookie, "content-type": "application/json" },
@@ -804,15 +807,48 @@ test("LAN password auth persists remember sessions across restarts, fails closed
       body: { username: "wxgadmin2", password: "fourth-password-bbb", currentPassword: "third-password-789" },
     }),
   ]);
-  const statuses = [raceA.statusCode, raceB.statusCode].sort((a, b) => a - b);
-  assert.deepEqual(statuses, [200, 401]);
+  assert.deepEqual([webA.statusCode, webB.statusCode].sort((a, b) => a - b), [200, 401]);
+  const afterWebPassword = webA.statusCode === 200 ? "fourth-password-aaa" : "fourth-password-bbb";
+
+  // Now verify true CLI + Web concurrent cross-mutation:
+  // If CLI runs first, Web is invalidated (401) and CLI's password wins; if Web runs first, CLI runs after it (200) and CLI's password still wins cleanly.
+  fakeNow += 61_000;
+  const loginFourth = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "wxgadmin2", password: afterWebPassword },
+  });
+  assert.equal(loginFourth.statusCode, 200);
+  const fourthCookie = (loginFourth.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+
+  const [crossCli, crossWeb] = await Promise.all([
+    app.inject({
+      method: "POST",
+      url: "/api/v1/lan/credentials/cli",
+      headers: {
+        host: `127.0.0.1:${upstreamAddress.port}`,
+        authorization: `Bearer ${adminToken}`,
+        "content-type": "application/json",
+      },
+      payload: { username: "wxgadmin2", password: "cli-winner-password-999" },
+    }),
+    sendHttps({
+      host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
+      headers: { host: hostHeader, origin, cookie: fourthCookie, "content-type": "application/json" },
+      body: { username: "wxgadmin2", password: "web-contender-password-888", currentPassword: afterWebPassword },
+    }),
+  ]);
+  assert.equal(crossCli.statusCode, 200);
+  assert.ok(crossWeb.statusCode === 200 || crossWeb.statusCode === 401);
+  // In both serialized orderings, CLI's password must never be clobbered by a stale Web write!
+  const expectedWinnerPassword = "cli-winner-password-999";
 
   // 7. Keychain read failure on LAN credential change returns 503 and never skips currentPassword.
   fakeNow += 61_000;
   const failingLogin = await sendHttps({
     host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
     headers: { host: hostHeader, origin, "content-type": "application/json" },
-    body: { username: "wxgadmin2", password: raceA.statusCode === 200 ? "fourth-password-aaa" : "fourth-password-bbb" },
+    body: { username: "wxgadmin2", password: expectedWinnerPassword },
   });
   assert.equal(failingLogin.statusCode, 200);
   const failingCookie = (failingLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
@@ -823,7 +859,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     const keychainErrRes = await sendHttps({
       host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
       headers: { host: hostHeader, origin, cookie: failingCookie, "content-type": "application/json" },
-      body: { username: "wxgadmin2", password: "fifth-password-ccc", currentPassword: "fourth-password-aaa" },
+      body: { username: "wxgadmin2", password: "fifth-password-ccc", currentPassword: expectedWinnerPassword },
     });
     assert.equal(keychainErrRes.statusCode, 503);
   } finally {
@@ -986,6 +1022,62 @@ test("LAN gateway contains session store SQLite failures with 503 instead of cra
   });
   fakeNow += 3_000;
   await wsClosed;
+});
+
+test("lan-auth-cli never leaks passwords on malformed stdin, rejects unverified 200 responses, and refuses implicit offline bypass", async (t) => {
+  const cliScript = fileURLToPath(new URL("../dist/lan-auth-cli.js", import.meta.url));
+  const sentinelSecret = "SENTINEL_PASSWORD_NEVER_ECHO_999";
+
+  const runCli = (args, { input, env }) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliScript, ...args], { env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+    if (input !== undefined) child.stdin.end(input);
+    else child.stdin.end();
+  });
+
+  // 1. Malformed JSON on stdin must never echo submitted password into stderr.
+  const malformed = await runCli(["--set-stdin"], {
+    input: `{"username":"admin","password":"${sentinelSecret}"`,
+    env: { ...process.env, AI_DESK_ADMIN_TOKEN: "test-token", AI_DESK_PORT: "1" },
+  });
+  assert.notEqual(malformed.status, 0);
+  assert.equal(malformed.stderr.includes(sentinelSecret), false);
+  assert.equal(malformed.stdout.includes(sentinelSecret), false);
+
+  // 2. Bogus HTTP 200 plain-text server must NOT be accepted as a valid reload/revocation confirmation.
+  const bogusServer = createHttpServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("ok");
+  });
+  await new Promise((resolve) => bogusServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => bogusServer.close(resolve)));
+  const bogusAddr = bogusServer.address();
+  assert.ok(bogusAddr && typeof bogusAddr !== "string");
+
+  const bogusRun = await runCli(["--set-stdin"], {
+    input: JSON.stringify({ username: "admin", password: "valid-password-123" }),
+    env: { ...process.env, AI_DESK_ADMIN_TOKEN: "test-token", AI_DESK_PORT: String(bogusAddr.port) },
+  });
+  assert.notEqual(bogusRun.status, 0);
+  assert.match(bogusRun.stderr, /未返回有效的改密确认/);
+
+  // 3. Unreachable port without --offline must fail closed instead of silently bypassing server queue.
+  const closedServer = createHttpServer();
+  await new Promise((resolve) => closedServer.listen(0, "127.0.0.1", resolve));
+  const closedPort = closedServer.address().port;
+  await new Promise((resolve) => closedServer.close(resolve));
+
+  const unreachableRun = await runCli(["--set-stdin"], {
+    input: JSON.stringify({ username: "admin", password: "valid-password-123" }),
+    env: { ...process.env, AI_DESK_ADMIN_TOKEN: "test-token", AI_DESK_PORT: String(closedPort) },
+  });
+  assert.notEqual(unreachableRun.status, 0);
+  assert.match(unreachableRun.stderr, /无法连接本机 AI Desk 服务/);
 });
 
 test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {

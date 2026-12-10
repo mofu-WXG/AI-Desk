@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { DeskRole, DeskRolePreferences } from "@ai-desk/shared";
+import { notifyLanSessionRecheck } from "../lib/api";
 import { DESK_ROLE_LABELS, deskAvatarPath } from "../lib/desk-preferences";
 import type { DeskCompanionPose } from "../lib/desk-voice-presentation";
 
@@ -26,7 +27,10 @@ function CustomAvatar({
       alt={`${DESK_ROLE_LABELS[role]}角色形象`}
       className={`desk-role-avatar desk-companion-custom ${className}`}
       data-companion-pose={pose}
-      onError={() => setFailed(true)}
+      onError={() => {
+        setFailed(true);
+        notifyLanSessionRecheck();
+      }}
     />
   );
 }
