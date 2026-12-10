@@ -90,9 +90,10 @@ interface DeskPageProps {
 
 export function DeskPage({ onNavigate }: DeskPageProps) {
   const isLanTls = isLanTlsOrigin();
-  const [lanAuthState, setLanAuthState] = useState<"checking" | "authenticated">(
+  const [lanAuthState, setLanAuthState] = useState<"checking" | "unavailable" | "authenticated">(
     isLanTls ? "checking" : "authenticated",
   );
+  const [retryNonce, setRetryNonce] = useState(0);
   const mountedRef = useRef(true);
   const recheckInFlightRef = useRef(false);
   const recheckPendingRef = useRef(false);
@@ -142,16 +143,20 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
   useEffect(() => {
     if (!isLanTls) return;
     const controller = new AbortController();
+    setLanAuthState("checking");
     void fetchLanSession(controller.signal).then((session) => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !mountedRef.current) return;
       if (session?.authenticated) {
         setLanAuthState("authenticated");
+      } else if (session) {
+        redirectToConsoleLogin(true);
       } else {
-        redirectToConsoleLogin();
+        // 503 or transient network failure: stay fail-closed with retry instead of falsely claiming expiry.
+        setLanAuthState("unavailable");
       }
     });
     return () => controller.abort();
-  }, [isLanTls, redirectToConsoleLogin]);
+  }, [isLanTls, retryNonce, redirectToConsoleLogin]);
 
   const handleLanSessionEvent = useCallback(
     (event: LanSessionEvent) => {
@@ -184,6 +189,30 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#0d100f] text-sm text-[#95a49b]">
         正在验证局域网会话…
+      </div>
+    );
+  }
+
+  if (lanAuthState === "unavailable") {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#0d100f] px-6 text-center text-sm text-[#d4e1d9]">
+        <p>暂时无法确认局域网会话状态（服务可能正在重启或暂时不可用）。</p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRetryNonce((n) => n + 1)}
+            className="rounded-lg border border-[#3c6964] bg-[#192b2a] px-3.5 py-1.5 text-xs font-medium text-[#b9f3ea] hover:bg-[#223938]"
+          >
+            重试验证
+          </button>
+          <button
+            type="button"
+            onClick={() => redirectToConsoleLogin(false)}
+            className="rounded-lg border border-[#3a453f] bg-[#171d1a] px-3.5 py-1.5 text-xs font-medium text-[#c5d4cb] hover:bg-[#202925]"
+          >
+            前往控制台
+          </button>
+        </div>
       </div>
     );
   }

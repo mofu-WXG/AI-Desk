@@ -1341,6 +1341,110 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   const outboxRow = rawDb.prepare("SELECT state, error_class FROM outbox WHERE event_key = ?").get(evKey);
   assert.equal(outboxRow?.state, "sending");
   assert.equal(outboxRow?.error_class ?? null, null);
+
+  // 13. Cross-process store lock enforces canonical DB ownership across different ports,
+  //     trailing whitespace, symlinked parent directories, and symlinked DB files without mutating outbox
+  //     (and never touches the live user ~/.ai-desk lock).
+  const storeLockModuleUrl = new URL("../dist/store-lock.js", import.meta.url).href;
+  const serverModuleUrl = new URL("../dist/server.js", import.meta.url).href;
+  const cliStoreDir = join(realpathSync(dir), "cli-store");
+  mkdirSync(cliStoreDir, { mode: 0o700 });
+  const cliStorePath = join(cliStoreDir, "desk.sqlite");
+  const cliSymlinkDir = join(realpathSync(dir), "cli-store-dir-link");
+  symlinkSync(cliStoreDir, cliSymlinkDir);
+  const cliSymlinkFile = join(cliStoreDir, "desk-link.sqlite");
+
+  const holderScript = `
+    import { acquireStoreProcessLock } from ${JSON.stringify(storeLockModuleUrl)};
+    import { startServer } from ${JSON.stringify(serverModuleUrl)};
+    const lock = acquireStoreProcessLock(process.env.TEST_STORE);
+    const app = await startServer({
+      port: 0,
+      storePath: lock.canonicalStorePath,
+      watcherOptions: { databasePath: ${JSON.stringify(join(dir, "missing.sqlite"))} },
+      adminToken: ${JSON.stringify(adminToken)},
+      uiDistDir: ${JSON.stringify(dir)},
+    });
+    process.stdout.write("READY:" + app.server.address().port + "\\n");
+    process.once("SIGTERM", async () => {
+      await app.close();
+      lock.release();
+      process.exit(0);
+    });
+  `;
+  const contenderScript = `
+    import { acquireStoreProcessLock } from ${JSON.stringify(storeLockModuleUrl)};
+    import { startServer } from ${JSON.stringify(serverModuleUrl)};
+    const lock = acquireStoreProcessLock(process.env.TEST_STORE);
+    try {
+      const app = await startServer({
+        port: 0,
+        storePath: lock.canonicalStorePath,
+        watcherOptions: { databasePath: ${JSON.stringify(join(dir, "missing.sqlite"))} },
+        adminToken: ${JSON.stringify(adminToken)},
+        uiDistDir: ${JSON.stringify(dir)},
+      });
+      await app.close();
+    } finally {
+      lock.release();
+    }
+  `;
+
+  const proc1 = spawn(process.execPath, ["--input-type=module", "-e", holderScript], {
+    env: { ...process.env, TEST_STORE: cliStorePath },
+  });
+  let proc1Err = "";
+  proc1.stderr.on("data", (d) => { proc1Err += d.toString("utf8"); });
+  await new Promise((resolve, reject) => {
+    let out = "";
+    proc1.stdout.on("data", (d) => {
+      out += d.toString("utf8");
+      if (out.includes("READY:")) resolve();
+    });
+    proc1.once("error", reject);
+    proc1.once("close", (code) => reject(new Error(`holder exited early code=${code} err=${proc1Err}`)));
+  });
+  t.after(async () => {
+    if (proc1.exitCode === null) {
+      const closed = new Promise((resolve) => proc1.once("close", resolve));
+      proc1.kill("SIGTERM");
+      await closed;
+    }
+  });
+  symlinkSync(cliStorePath, cliSymlinkFile);
+
+  const cliDb = new Database(cliStorePath);
+  t.after(() => cliDb.close());
+  const cliEvKey = "c".repeat(64);
+  cliDb.prepare(
+    `INSERT INTO events (schema_version, event_key, run_key, type, source, project_id, run_id, attempt, state, source_time, observed_at, summary)
+     VALUES (1, ?, 't3:proj:cli1:1', 'task.completed', 't3-code', 'proj', 'cli1', 1, 'completed', ?, ?, 'done')`,
+  ).run(cliEvKey, nowIso, nowIso);
+  cliDb.prepare(
+    `INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state, state, attempts, payload_json)
+     VALUES (?, 'feishu', 't3-code', 'proj', 'cli1', 1, 'completed', 'sending', 1, '{}')`,
+  ).run(cliEvKey);
+
+  // Duplicate process on a different port via trailing whitespace, symlinked parent dir, and symlinked DB file.
+  for (const variantStore of [
+    `${cliStorePath}   `,
+    join(cliSymlinkDir, "desk.sqlite"),
+    cliSymlinkFile,
+  ]) {
+    const dup = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", contenderScript], {
+        env: { ...process.env, TEST_STORE: variantStore },
+      });
+      let stderr = "";
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      child.once("error", reject);
+      child.once("close", (code) => resolve({ code, stderr }));
+    });
+    assert.notEqual(dup.code, 0, `expected duplicate process to fail for ${variantStore}`);
+  }
+  const cliOutboxRow = cliDb.prepare("SELECT state, error_class FROM outbox WHERE event_key = ?").get(cliEvKey);
+  assert.equal(cliOutboxRow?.state, "sending");
+  assert.equal(cliOutboxRow?.error_class ?? null, null);
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {

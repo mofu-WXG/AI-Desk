@@ -1,9 +1,8 @@
 import { randomBytes, X509Certificate } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import Database from "better-sqlite3";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { readMacAdminToken } from "./admin-keychain.js";
@@ -23,6 +22,8 @@ import { startLanGateway } from "./lan-gateway.js";
 import { monitorLanListener } from "./lan-listener.js";
 import { parseLanGatewayEnv, resolveLanBindAddress } from "./network-access.js";
 import { startServer } from "./server.js";
+import { acquireStoreProcessLock, StoreProcessLockBusyError } from "./store-lock.js";
+import type { StoreProcessLock } from "./store-lock.js";
 import { defaultVoiceBridgeTokenPath } from "./voice-bridge.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { defaultTtsCacheDir, EdgeTtsService } from "./voice-tts.js";
@@ -41,61 +42,8 @@ function readSceneConfig() {
   process.stderr.write("家居场景配置无法载入，工作与睡眠场景暂不可用。\n");
 }
 
-class StoreProcessLockBusyError extends Error {
-  constructor() {
-    super("store_process_lock_busy");
-  }
-}
-
-function acquireStoreProcessLock(storePath: string): { release(): void } {
-  const lockPath = `${resolve(storePath)}.lock`;
-  const dir = dirname(lockPath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const dirStat = lstatSync(dir);
-  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-    throw new Error("store_lock_invalid_dir");
-  }
-  try {
-    const fileStat = lstatSync(lockPath);
-    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
-      throw new Error("store_lock_invalid_file");
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-  let db: Database.Database | undefined;
-  try {
-    db = new Database(lockPath, { timeout: 0 });
-    db.pragma("busy_timeout = 0");
-    db.pragma("journal_mode = DELETE");
-    db.pragma("locking_mode = EXCLUSIVE");
-    db.exec(
-      "BEGIN IMMEDIATE;"
-      + "CREATE TABLE IF NOT EXISTS store_lock (id INTEGER PRIMARY KEY CHECK (id = 1));"
-      + "INSERT OR REPLACE INTO store_lock (id) VALUES (1);"
-      + "COMMIT;",
-    );
-    chmodSync(lockPath, 0o600);
-  } catch (error) {
-    try { db?.close(); } catch { /* ignore */ }
-    const code = (error as { code?: unknown } | null)?.code;
-    if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED") {
-      throw new StoreProcessLockBusyError();
-    }
-    throw error;
-  }
-  let released = false;
-  return {
-    release() {
-      if (released) return;
-      released = true;
-      try { db?.close(); } catch { /* ignore */ }
-    },
-  };
-}
-
 let lanAuthWriterLock: LanAuthWriterLock | undefined;
-let storeProcessLock: { release(): void } | undefined;
+let storeProcessLock: StoreProcessLock | undefined;
 try {
   const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
   if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
@@ -117,13 +65,16 @@ try {
   let lanListener: ReturnType<typeof monitorLanListener> | undefined;
 
   // Acquire exclusive process ownership of desk.sqlite BEFORE opening the database or running
-  // outbox recovery so a duplicate instance (even on a different port or with LAN lock disabled)
-  // can never mark an active instance's `sending` outbox rows as `process_interrupted`.
-  const resolvedStorePath = process.env.AI_DESK_STORE
-    ? resolve(process.env.AI_DESK_STORE)
-    : resolve(homedir(), ".ai-desk", "desk.sqlite");
-  if (process.env.AI_DESK_STORE !== ":memory:") {
-    storeProcessLock = acquireStoreProcessLock(resolvedStorePath);
+  // outbox recovery. Both the lock and startServer() receive the exact same canonical path
+  // (trimmed, realpath parent directory, non-symlink file) so two processes can never open the
+  // same SQLite file under different lock names.
+  const rawStoreEnv = process.env.AI_DESK_STORE?.trim();
+  let effectiveStorePath: string | undefined = rawStoreEnv || undefined;
+  if (rawStoreEnv !== ":memory:") {
+    const targetStorePath = rawStoreEnv || resolve(homedir(), ".ai-desk", "desk.sqlite");
+    const locked = acquireStoreProcessLock(targetStorePath);
+    storeProcessLock = locked;
+    effectiveStorePath = locked.canonicalStorePath;
   }
 
   // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE
@@ -168,7 +119,7 @@ try {
       ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
       : undefined,
     port,
-    storePath: process.env.AI_DESK_STORE,
+    storePath: effectiveStorePath,
     watcherOptions: { databasePath: process.env.AI_DESK_SOURCE_DB },
     metricsProvider: createMacHostMetricsProvider(),
     modelUsageProvider: createT3ModelUsageProvider(),
