@@ -36,7 +36,7 @@ import {
   sendTestNotification,
   subscribeLanSessionRecheck,
 } from "../lib/api";
-import type { LanSessionStatus } from "../lib/api";
+import type { LanSessionEvent, LanSessionStatus } from "../lib/api";
 import {
   eventTypeLabel,
   formatCompactTokens,
@@ -88,6 +88,13 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const recheckInFlightRef = useRef(false);
   const recheckPendingRef = useRef(false);
 
+  const markLanSessionExpired = useCallback(() => {
+    recheckPendingRef.current = false;
+    setLoginError(null);
+    setLoginNotice("当前局域网会话已过期或已在其他设备重置，请重新登录。");
+    setLanAuthState("required");
+  }, []);
+
   const recheckLanSession = useCallback(() => {
     if (!isLanTls) return;
     if (recheckInFlightRef.current) {
@@ -101,10 +108,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
         if (!session) return;
         setLanSession(session);
         if (!session.authenticated) {
-          recheckPendingRef.current = false;
-          setLoginError(null);
-          setLoginNotice("当前局域网会话已过期或已在其他设备重置，请重新登录。");
-          setLanAuthState("required");
+          markLanSessionExpired();
         }
       })
       .finally(() => {
@@ -114,7 +118,18 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           recheckLanSession();
         }
       });
-  }, [isLanTls]);
+  }, [isLanTls, markLanSessionExpired]);
+
+  const handleLanSessionEvent = useCallback(
+    (event: LanSessionEvent) => {
+      if (event === "expired") {
+        markLanSessionExpired();
+        return;
+      }
+      recheckLanSession();
+    },
+    [markLanSessionExpired, recheckLanSession],
+  );
 
   useEffect(() => {
     if (!isLanTls) return;
@@ -129,7 +144,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 
   useEffect(() => {
     if (!isLanTls || lanAuthState !== "authenticated") return;
-    const unsubscribe = subscribeLanSessionRecheck(recheckLanSession);
+    const unsubscribe = subscribeLanSessionRecheck(handleLanSessionEvent);
     const onVisibility = () => {
       if (document.visibilityState === "visible") recheckLanSession();
     };
@@ -140,7 +155,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
       window.removeEventListener("focus", recheckLanSession);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [isLanTls, lanAuthState, recheckLanSession]);
+  }, [isLanTls, lanAuthState, handleLanSessionEvent, recheckLanSession]);
 
   async function handleLanLogin(event: React.FormEvent) {
     event.preventDefault();

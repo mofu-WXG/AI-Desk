@@ -36,7 +36,7 @@ import {
 } from "./lan-auth.js";
 import type { AsyncMutexRunner, LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
 import {
-  computeCliClientProof, computeCliConfirmProof, computeCliServerProof, isValidCliNonce, verifyCliMac,
+  computeCliConfirmProof, computeCliServerProof, decryptCliCredentialPayload, isValidCliNonce,
 } from "./lan-auth-cli-protocol.js";
 import { lanGatewayInternalHeader, lanGatewaySessionHashHeader } from "./lan-gateway.js";
 import { MemoDrafts, isMemoCommand, memoCleanupIntervalMs, memoPath, memoRequestLimit, parseMemoInput, voiceMemoPath } from "./memos.js";
@@ -1657,17 +1657,17 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.post<{
       Body: {
-        username?: unknown;
-        password?: unknown;
         clientNonce?: unknown;
         serverNonce?: unknown;
-        clientProof?: unknown;
+        iv?: unknown;
+        ciphertext?: unknown;
+        authTag?: unknown;
       };
     }>(
       "/api/v1/lan/credentials/cli",
       async (request, reply) => {
         reply.header("Cache-Control", "no-store");
-        // Strictly loopback-only CLI mutation endpoint authenticated via single-use HMAC challenge-response.
+        // Strictly loopback-only CLI mutation endpoint protected by HKDF + AES-256-GCM AEAD bound to single-use nonces.
         if (request.headers.origin !== undefined || !localOrigin(request)) {
           return reply.code(403).send({ ok: false, error: "origin_rejected" });
         }
@@ -1684,20 +1684,23 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
           return reply.code(401).send({ ok: false, error: "session_required" });
         }
         const pending = pendingCliChallenges.get(serverNonce);
-        // Always consume single-use challenge immediately before further checks.
+        // Always consume single-use challenge immediately before decryption/validation.
         pendingCliChallenges.delete(serverNonce);
         if (!pending || pending.expiresAt <= now() || pending.clientNonce !== clientNonce) {
           return reply.code(401).send({ ok: false, error: "session_required" });
         }
-        const username = normalizeLanUsername(body?.username);
-        if (!username) return reply.code(400).send({ ok: false, error: "invalid_username" });
-        const password = validateLanPassword(body?.password);
-        if (!password) return reply.code(400).send({ ok: false, error: "invalid_password" });
-
-        const expectedClientProof = computeCliClientProof(adminToken, clientNonce, serverNonce, username, password);
-        if (!verifyCliMac(expectedClientProof, body?.clientProof)) {
+        const decrypted = decryptCliCredentialPayload(adminToken, clientNonce, serverNonce, {
+          iv: body?.iv,
+          ciphertext: body?.ciphertext,
+          authTag: body?.authTag,
+        });
+        if (!decrypted) {
           return reply.code(401).send({ ok: false, error: "session_required" });
         }
+        const username = normalizeLanUsername(decrypted.username);
+        if (!username) return reply.code(400).send({ ok: false, error: "invalid_username" });
+        const password = validateLanPassword(decrypted.password);
+        if (!password) return reply.code(400).send({ ok: false, error: "invalid_password" });
 
         // Shares the exact same serialized mutex and commit barrier as Web credential updates and logout.
         return runSerializedLanAuth(async () => {

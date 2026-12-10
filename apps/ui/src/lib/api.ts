@@ -96,31 +96,43 @@ export interface ApiErrorResult {
   diagnosticId?: string;
 }
 
-const lanSessionRecheckListeners = new Set<() => void>();
+export type LanSessionEvent = "recheck" | "expired";
 
-export function subscribeLanSessionRecheck(listener: () => void): () => void {
+const lanSessionRecheckListeners = new Set<(event: LanSessionEvent) => void>();
+
+export function subscribeLanSessionRecheck(listener: (event: LanSessionEvent) => void): () => void {
   lanSessionRecheckListeners.add(listener);
   return () => {
     lanSessionRecheckListeners.delete(listener);
   };
 }
 
-export function notifyLanSessionRecheck(): void {
+export function notifyLanSessionRecheck(event: LanSessionEvent = "recheck"): void {
   for (const listener of lanSessionRecheckListeners) {
-    listener();
+    listener(event);
   }
 }
 
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const res = await fetch(input, init);
-  if (res.status === 401) notifyLanSessionRecheck();
+  if (res.status === 401) {
+    let event: LanSessionEvent = "recheck";
+    try {
+      const body = (await res.clone().json()) as { error?: unknown } | null;
+      if (body && body.error === "lan_session_required") {
+        event = "expired";
+      }
+    } catch {
+      // Non-JSON 401 falls back to explicit session recheck.
+    }
+    notifyLanSessionRecheck(event);
+  }
   return res;
 }
 
 export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotResponse> {
   const res = await apiFetch("/api/v1/desk", { cache: "no-store", signal });
   if (!res.ok) {
-    if (res.status === 401) notifyLanSessionRecheck();
     throw new Error(`desk_http_${res.status}`);
   }
   const snapshot = (await res.json()) as DeskSnapshotResponse;
@@ -2426,7 +2438,6 @@ export async function saveLanCredentials(
       return { ok: false, message: "修改过于频繁，请稍后再试" };
     }
     if (res.status === 401) {
-      notifyLanSessionRecheck();
       return {
         ok: false,
         message: body.error === "lan_session_required" ? "当前局域网会话已失效，请重新登录" : "需要有效的本机管理员会话",

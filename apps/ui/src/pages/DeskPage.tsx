@@ -13,6 +13,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { fetchLanSession, isLanTlsOrigin, subscribeLanSessionRecheck } from "../lib/api";
+import type { LanSessionEvent } from "../lib/api";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
 import { DeskVisionOverlay, DeskVisionPill } from "../components/DeskVisionOverlay";
@@ -149,9 +150,21 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
     return () => controller.abort();
   }, [isLanTls, redirectToConsoleLogin]);
 
+  const handleLanSessionEvent = useCallback(
+    (event: LanSessionEvent) => {
+      if (event === "expired") {
+        // Explicit gateway 401 lan_session_required: immediately leave /desk and stop reconnects without a second round-trip.
+        redirectToConsoleLogin();
+        return;
+      }
+      recheckLanSession();
+    },
+    [redirectToConsoleLogin, recheckLanSession],
+  );
+
   useEffect(() => {
     if (!isLanTls || lanAuthState !== "authenticated") return;
-    const unsubscribe = subscribeLanSessionRecheck(recheckLanSession);
+    const unsubscribe = subscribeLanSessionRecheck(handleLanSessionEvent);
     const onVisibility = () => {
       if (document.visibilityState === "visible") recheckLanSession();
     };
@@ -162,7 +175,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
       window.removeEventListener("focus", recheckLanSession);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [isLanTls, lanAuthState, recheckLanSession]);
+  }, [isLanTls, lanAuthState, handleLanSessionEvent, recheckLanSession]);
 
   if (lanAuthState === "checking") {
     return (

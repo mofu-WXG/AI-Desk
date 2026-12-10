@@ -12,12 +12,11 @@ import { test } from "node:test";
 import WebSocket from "ws";
 import { createAsyncMutex, createLanUserCredential, LanAuthStoreError, parseLanUserCredential } from "../dist/lan-auth.js";
 import {
-  computeCliClientProof,
   computeCliConfirmProof,
   computeCliServerProof,
+  encryptCliCredentialPayload,
   verifyCliMac,
 } from "../dist/lan-auth-cli-protocol.js";
-import { acquireLanAuthProcessLock } from "../dist/lan-auth-lock.js";
 import {
   canonicalizeGatewayUrl,
   isLoopbackOnlyPath,
@@ -788,14 +787,14 @@ test("LAN password auth persists remember sessions across restarts, fails closed
       verifyCliMac(computeCliServerProof(adminToken, clientNonce, challengeBody.serverNonce), challengeBody.serverProof),
       true,
     );
-    const clientProof = computeCliClientProof(adminToken, clientNonce, challengeBody.serverNonce, username, password);
+    const encrypted = encryptCliCredentialPayload(adminToken, clientNonce, challengeBody.serverNonce, { username, password });
     const updateRes = await app.inject({
       method: "POST",
       url: "/api/v1/lan/credentials/cli",
       headers: { host: `127.0.0.1:${upstreamAddress.port}`, "content-type": "application/json" },
-      payload: { username, password, clientNonce, serverNonce: challengeBody.serverNonce, clientProof },
+      payload: { clientNonce, serverNonce: challengeBody.serverNonce, ...encrypted },
     });
-    return { clientNonce, serverNonce: challengeBody.serverNonce, clientProof, updateRes };
+    return { clientNonce, serverNonce: challengeBody.serverNonce, encrypted, updateRes };
   };
 
   // Verify credentialVersion mismatch alone rejects oldCookie even if the old SQLite row is NOT deleted.
@@ -825,11 +824,9 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     url: "/api/v1/lan/credentials/cli",
     headers: { host: `127.0.0.1:${upstreamAddress.port}`, "content-type": "application/json" },
     payload: {
-      username: "wxgadmin2",
-      password: "third-password-789",
       clientNonce: cliFirst.clientNonce,
       serverNonce: cliFirst.serverNonce,
-      clientProof: cliFirst.clientProof,
+      ...cliFirst.encrypted,
     },
   });
   assert.equal(cliReplay.statusCode, 401);
@@ -926,48 +923,55 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.equal(cliOrderB.updateRes.statusCode, 200);
   const expectedWinnerPassword = "cli-second-password-444";
 
-  // 6b. P1-1: Web credential change aborts (401) with zero Keychain write if session logs out or expires before commit;
-  //     and logout waits cleanly on an already-started Keychain commit.
+  // 6b. P1-1: Web credential change aborts (401) with zero Keychain write if session logs out or expires
+  //     STRICTLY AFTER the initial in-mutex session check passes (during scrypt, before commit barrier).
   fakeNow += 61_000;
   const cookieBeforeLogoutRace = await loginAndGetCookie(expectedWinnerPassword);
-  let releaseReadForLogout;
-  let readForLogoutEntered;
-  const readForLogoutEnteredPromise = new Promise((resolve) => { readForLogoutEntered = resolve; });
-  const readForLogoutGate = new Promise((resolve) => { releaseReadForLogout = resolve; });
+  const origSessionGet = sessionStore.get.bind(sessionStore);
   let unexpectedWriteCount = 0;
-  lanAuthStore.read = async () => {
-    lanAuthStore.read = origRead;
-    readForLogoutEntered();
-    await readForLogoutGate;
-    return origRead();
+  let logoutRaceCalls = 0;
+  let logoutTriggered = false;
+  let logoutPromise;
+  let preCommitSawMissingAfterLogout = false;
+  sessionStore.get = (hash, ts) => {
+    const result = origSessionGet(hash, ts);
+    logoutRaceCalls += 1;
+    // Call 1 = gateway lookupValidSession for /credentials;
+    // Call 2 = initial session check inside runSerializedLanAuth (must PASS!).
+    if (logoutRaceCalls === 2) {
+      assert.ok(result, "initial in-mutex session check must pass before logout race begins");
+      logoutTriggered = true;
+      // Trigger real HTTP logout while verifyLanPassword/createLanUserCredential scrypt is executing.
+      logoutPromise = sendHttps({
+        host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/logout",
+        headers: { host: hostHeader, origin, cookie: cookieBeforeLogoutRace },
+      });
+    } else if (logoutTriggered && result === undefined) {
+      preCommitSawMissingAfterLogout = true;
+    }
+    return result;
   };
   lanAuthStore.write = async (next) => {
     unexpectedWriteCount += 1;
     return origWrite(next);
   };
   try {
-    const webDuringLogoutPromise = sendHttps({
+    const webAfterLogoutRes = await sendHttps({
       host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
       headers: { host: hostHeader, origin, cookie: cookieBeforeLogoutRace, "content-type": "application/json" },
       body: { username: "wxgadmin2", password: "aborted-after-logout-555", currentPassword: expectedWinnerPassword },
     });
-    await readForLogoutEnteredPromise;
-    // Logout succeeds BEFORE commit begins; Web change must abort with 401 and NEVER write Keychain.
-    const logoutRaceRes = await sendHttps({
-      host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/logout",
-      headers: { host: hostHeader, origin, cookie: cookieBeforeLogoutRace },
-    });
+    const logoutRaceRes = await logoutPromise;
     assert.equal(logoutRaceRes.statusCode, 200);
-    releaseReadForLogout();
-    const webAfterLogoutRes = await webDuringLogoutPromise;
     assert.equal(webAfterLogoutRes.statusCode, 401);
+    assert.equal(preCommitSawMissingAfterLogout, true);
     assert.equal(unexpectedWriteCount, 0);
   } finally {
-    lanAuthStore.read = origRead;
+    sessionStore.get = origSessionGet;
     lanAuthStore.write = origWrite;
   }
 
-  // Also verify session expiring during scrypt aborts BEFORE Keychain write (401, 0 writes).
+  // Also verify session expiring strictly AFTER the initial in-mutex session check passes aborts BEFORE Keychain write.
   fakeNow += 61_000;
   const shortLogin = await sendHttps({
     host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
@@ -977,35 +981,36 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.equal(shortLogin.statusCode, 200);
   const shortCookie = (shortLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
   let expiryWriteCount = 0;
-  let releaseExpiryRead;
-  let expiryReadEntered;
-  const expiryReadEnteredPromise = new Promise((resolve) => { expiryReadEntered = resolve; });
-  const expiryReadGate = new Promise((resolve) => { releaseExpiryRead = resolve; });
-  lanAuthStore.read = async () => {
-    lanAuthStore.read = origRead;
-    expiryReadEntered();
-    await expiryReadGate;
-    return origRead();
+  let expiryGetCalls = 0;
+  let preCommitSawExpired = false;
+  sessionStore.get = (hash, ts) => {
+    const result = origSessionGet(hash, ts);
+    expiryGetCalls += 1;
+    if (expiryGetCalls === 2) {
+      assert.ok(result, "initial in-mutex session check must pass before expiry occurs during scrypt");
+      // Advance clock past the 12h non-remember TTL strictly after Call 2 returns valid session.
+      fakeNow += 13 * 60 * 60 * 1_000;
+    } else if (expiryGetCalls === 3 && result === undefined) {
+      preCommitSawExpired = true;
+    }
+    return result;
   };
   lanAuthStore.write = async (next) => {
     expiryWriteCount += 1;
     return origWrite(next);
   };
   try {
-    const webDuringExpiryPromise = sendHttps({
+    const webAfterExpiryRes = await sendHttps({
       host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
       headers: { host: hostHeader, origin, cookie: shortCookie, "content-type": "application/json" },
       body: { username: "wxgadmin2", password: "aborted-after-expiry-666", currentPassword: expectedWinnerPassword },
     });
-    await expiryReadEnteredPromise;
-    // Advance clock past the 12h non-remember session TTL before commit barrier runs.
-    fakeNow += 13 * 60 * 60 * 1_000;
-    releaseExpiryRead();
-    const webAfterExpiryRes = await webDuringExpiryPromise;
+    assert.equal(expiryGetCalls, 3);
+    assert.equal(preCommitSawExpired, true);
     assert.equal(webAfterExpiryRes.statusCode, 401);
     assert.equal(expiryWriteCount, 0);
   } finally {
-    lanAuthStore.read = origRead;
+    sessionStore.get = origSessionGet;
     lanAuthStore.write = origWrite;
   }
 
@@ -1232,9 +1237,8 @@ test("LAN gateway contains session store SQLite failures with 503 instead of cra
   await wsClosed;
 });
 
-test("lan-auth-cli authenticates peer before sending secrets, enforces cross-process offline lock, and never echoes passwords", async (t) => {
+test("lan-auth-cli protects credentials with AEAD encryption against local MITM, rejects --offline, and never echoes passwords", async (t) => {
   const cliScript = fileURLToPath(new URL("../dist/lan-auth-cli.js", import.meta.url));
-  const lockModuleUrl = new URL("../dist/lan-auth-lock.js", import.meta.url).href;
   const dir = mkdtempSync(join(tmpdir(), "ai-desk-lan-cli-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sentinelSecret = "SENTINEL_PASSWORD_NEVER_ECHO_999";
@@ -1261,7 +1265,15 @@ test("lan-auth-cli authenticates peer before sending secrets, enforces cross-pro
   assert.equal(malformed.stderr.includes(sentinelSecret), false);
   assert.equal(malformed.stdout.includes(sentinelSecret), false);
 
-  // 2. Rogue local listener returning forged JSON 200 receives ONLY the challenge nonce (ZERO adminToken, ZERO password).
+  // 2. --offline is rejected (single-writer architecture: only the running server writes Keychain).
+  const offlineRejected = await runCli(["--offline", "--set-stdin"], {
+    input: JSON.stringify({ username: "admin", password: "offline-rejected-123" }),
+    env: { ...process.env, AI_DESK_ADMIN_TOKEN: adminToken, AI_DESK_PORT: "1" },
+  });
+  assert.notEqual(offlineRejected.status, 0);
+  assert.match(offlineRejected.stderr, /用法/);
+
+  // 3. Rogue local listener returning forged JSON 200 receives ONLY the challenge nonce (ZERO secrets).
   const observedRequests = [];
   const rogueServer = createHttpServer((req, res) => {
     const chunks = [];
@@ -1294,7 +1306,7 @@ test("lan-auth-cli authenticates peer before sending secrets, enforces cross-pro
   assert.equal(observedRequests[0].body.includes(adminToken), false);
   assert.equal(observedRequests[0].body.includes("admin"), false);
 
-  // 3. Unreachable port without --offline must fail closed instead of silently bypassing server queue.
+  // 4. Unreachable port fails closed instead of writing Keychain behind any running server.
   const closedServer = createHttpServer();
   await new Promise((resolve) => closedServer.listen(0, "127.0.0.1", resolve));
   const closedPort = closedServer.address().port;
@@ -1307,7 +1319,8 @@ test("lan-auth-cli authenticates peer before sending secrets, enforces cross-pro
   assert.notEqual(unreachableRun.status, 0);
   assert.match(unreachableRun.stderr, /无法连接本机 AI Desk 服务/);
 
-  // 4. End-to-end online CLI subprocess succeeds via 2-step HMAC challenge-response against a real server.
+  // 5. Local MITM forwarding real serverProof still NEVER sees plaintext password/username/adminToken,
+  //    and tampering with AEAD ciphertext is rejected with 401.
   let cliStored = null;
   const liveApp = await startServer({
     port: 0,
@@ -1324,79 +1337,66 @@ test("lan-auth-cli authenticates peer before sending secrets, enforces cross-pro
   const liveAddr = liveApp.server.address();
   assert.ok(liveAddr && typeof liveAddr !== "string");
 
+  let tamperStep2 = true;
+  const mitmCaptured = [];
+  const mitmProxy = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      mitmCaptured.push({
+        url: req.url,
+        authorization: req.headers.authorization ?? null,
+        body: rawBody,
+      });
+      let forwardedBody = rawBody;
+      if (tamperStep2 && req.url === "/api/v1/lan/credentials/cli") {
+        const obj = JSON.parse(rawBody);
+        const flipped = obj.ciphertext[0] === "a" ? "b" : "a";
+        obj.ciphertext = flipped + obj.ciphertext.slice(1);
+        forwardedBody = JSON.stringify(obj);
+      }
+      const upstream = await liveApp.inject({
+        method: req.method,
+        url: req.url,
+        headers: {
+          host: `127.0.0.1:${liveAddr.port}`,
+          "content-type": "application/json",
+        },
+        payload: forwardedBody,
+      });
+      res.writeHead(upstream.statusCode, { "Content-Type": "application/json" });
+      res.end(upstream.body);
+    });
+  });
+  await new Promise((resolve) => mitmProxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => mitmProxy.close(resolve)));
+  const mitmAddr = mitmProxy.address();
+  assert.ok(mitmAddr && typeof mitmAddr !== "string");
+
+  // Tampered ciphertext rejected by AEAD authTag -> CLI exits non-zero, Keychain untouched, zero plaintext seen by MITM.
+  const tamperedRun = await runCli(["--set-stdin"], {
+    input: JSON.stringify({ username: "mitmuser", password: sentinelSecret }),
+    env: { ...process.env, AI_DESK_ADMIN_TOKEN: adminToken, AI_DESK_PORT: String(mitmAddr.port) },
+  });
+  assert.notEqual(tamperedRun.status, 0);
+  assert.equal(cliStored, null);
+  assert.equal(mitmCaptured.length, 2);
+  for (const reqInfo of mitmCaptured) {
+    assert.equal(reqInfo.authorization, null);
+    assert.equal(reqInfo.body.includes(sentinelSecret), false);
+    assert.equal(reqInfo.body.includes("mitmuser"), false);
+    assert.equal(reqInfo.body.includes(adminToken), false);
+  }
+
+  // Untampered end-to-end AEAD request succeeds cleanly and updates credential.
+  tamperStep2 = false;
   const okCliRun = await runCli(["--set-stdin"], {
     input: JSON.stringify({ username: "cliuser", password: "cli-e2e-password-123" }),
     env: { ...process.env, AI_DESK_ADMIN_TOKEN: adminToken, AI_DESK_PORT: String(liveAddr.port) },
   });
   assert.equal(okCliRun.status, 0, okCliRun.stderr);
   assert.equal(cliStored?.username, "cliuser");
-
-  // 5. Cross-process lock refuses --offline even when the server listens on a different/custom port (closedPort is idle).
-  const sharedLockPath = join(dir, "lan-auth.lock.sqlite");
-  const serverHolder = acquireLanAuthProcessLock({ lockPath: sharedLockPath, timeoutMs: 0 });
-  try {
-    const blockedOffline = await runCli(["--offline", "--set-stdin"], {
-      input: JSON.stringify({ username: "admin", password: "offline-blocked-123" }),
-      env: {
-        ...process.env,
-        AI_DESK_PORT: String(closedPort),
-        AI_DESK_LAN_AUTH_LOCK_PATH: sharedLockPath,
-      },
-    });
-    assert.notEqual(blockedOffline.status, 0);
-    assert.match(blockedOffline.stderr, /禁止使用 --offline/);
-  } finally {
-    serverHolder.release();
-  }
-
-  // 6. Overlap between offline write and server startup: server startup blocks on shared lock and reads the NEW credential.
-  const stateFile = join(dir, "simulated-keychain.txt");
-  writeFileSync(stateFile, "OLD_CREDENTIAL", "utf8");
-  const offlineWriterCode = `
-    import { writeFileSync } from "node:fs";
-    import { acquireLanAuthProcessLock } from ${JSON.stringify(lockModuleUrl)};
-    const lock = acquireLanAuthProcessLock({ lockPath: ${JSON.stringify(sharedLockPath)}, timeoutMs: 0 });
-    console.log("LOCKED");
-    await new Promise((r) => setTimeout(r, 250));
-    writeFileSync(${JSON.stringify(stateFile)}, "NEW_CREDENTIAL", "utf8");
-    lock.release();
-    console.log("RELEASED");
-  `;
-  const serverStartupCode = `
-    import { readFileSync } from "node:fs";
-    import { acquireLanAuthProcessLock } from ${JSON.stringify(lockModuleUrl)};
-    const lock = acquireLanAuthProcessLock({ lockPath: ${JSON.stringify(sharedLockPath)}, timeoutMs: 5000 });
-    const value = readFileSync(${JSON.stringify(stateFile)}, "utf8");
-    lock.release();
-    console.log("READ:" + value);
-  `;
-  const offlineChild = spawn(process.execPath, ["--input-type=module", "-e", offlineWriterCode]);
-  let offlineStderr = "";
-  offlineChild.stderr.on("data", (d) => { offlineStderr += d.toString("utf8"); });
-  const offlineClosed = new Promise((resolve, reject) => {
-    offlineChild.once("error", reject);
-    offlineChild.once("close", (code) => resolve(code));
-  });
-  await new Promise((resolve, reject) => {
-    offlineChild.stdout.on("data", (d) => {
-      if (d.toString("utf8").includes("LOCKED")) resolve();
-    });
-    offlineChild.once("error", reject);
-    offlineChild.once("close", (code) => reject(new Error(`offlineChild exited before LOCKED (code=${code}): ${offlineStderr}`)));
-  });
-  const startupResult = await new Promise((resolve, reject) => {
-    const startupChild = spawn(process.execPath, ["--input-type=module", "-e", serverStartupCode]);
-    let out = "";
-    let err = "";
-    startupChild.stdout.on("data", (d) => { out += d.toString("utf8"); });
-    startupChild.stderr.on("data", (d) => { err += d.toString("utf8"); });
-    startupChild.on("error", reject);
-    startupChild.on("close", (code) => resolve({ code, out, err }));
-  });
-  const offlineCode = await offlineClosed;
-  assert.equal(offlineCode, 0, offlineStderr);
-  assert.equal(startupResult.code, 0, startupResult.err);
-  assert.equal(startupResult.out.trim(), "READ:NEW_CREDENTIAL");
 });
 
 test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {

@@ -8,8 +8,6 @@ import { readFeishuQueryPolicy } from "./feishu-query/policy.js";
 import { parseHomeSceneConfig } from "./home-scenes.js";
 import { createAsyncMutex, createMacKeychainLanAuthStore } from "./lan-auth.js";
 import type { LanSessionStore, LanUserCredential } from "./lan-auth.js";
-import { acquireLanAuthProcessLock } from "./lan-auth-lock.js";
-import type { LanAuthProcessLock } from "./lan-auth-lock.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startLanGateway } from "./lan-gateway.js";
@@ -34,7 +32,6 @@ function readSceneConfig() {
   process.stderr.write("家居场景配置无法载入，工作与睡眠场景暂不可用。\n");
 }
 
-let lanAuthLock: LanAuthProcessLock | undefined;
 try {
   const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
   if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
@@ -47,9 +44,7 @@ try {
     process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
   }
   const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
-  // Acquire the cross-process LAN auth lock before reading Keychain and hold it for the server's
-  // entire lifetime so an offline CLI cannot race startup or mutate Keychain behind a running gateway.
-  lanAuthLock = acquireLanAuthProcessLock({ timeoutMs: 10_000 });
+  // Single-writer architecture: only the running AI Desk server mutates com.ai-desk.lan-auth.
   const lanAuthStore = createMacKeychainLanAuthStore();
   let currentLanCredential: LanUserCredential | null = null;
   try {
@@ -136,21 +131,16 @@ try {
     }
   }
   const shutdown = () => {
-    Promise.allSettled([lanListener?.close(), app.close()])
-      .then((results) => {
-        if (results.some((result) => result.status === "rejected")) {
-          process.stderr.write("AI Desk 关闭失败\n");
-          process.exitCode = 1;
-        }
-      })
-      .finally(() => {
-        lanAuthLock?.release();
-      });
+    Promise.allSettled([lanListener?.close(), app.close()]).then((results) => {
+      if (results.some((result) => result.status === "rejected")) {
+        process.stderr.write("AI Desk 关闭失败\n");
+        process.exitCode = 1;
+      }
+    });
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 } catch {
-  lanAuthLock?.release();
   process.stderr.write("AI Desk 启动失败\n");
   process.exitCode = 1;
 }
