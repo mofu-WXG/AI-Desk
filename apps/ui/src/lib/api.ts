@@ -111,8 +111,14 @@ export function notifyLanSessionRecheck(): void {
   }
 }
 
+export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input, init);
+  if (res.status === 401) notifyLanSessionRecheck();
+  return res;
+}
+
 export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotResponse> {
-  const res = await fetch("/api/v1/desk", { cache: "no-store", signal });
+  const res = await apiFetch("/api/v1/desk", { cache: "no-store", signal });
   if (!res.ok) {
     if (res.status === 401) notifyLanSessionRecheck();
     throw new Error(`desk_http_${res.status}`);
@@ -142,7 +148,7 @@ export async function fetchEvents(
   signal?: AbortSignal,
 ): Promise<EventsPageResponse> {
   const params = new URLSearchParams({ after: String(after), limit: String(limit) });
-  const res = await fetch(`/api/v1/events?${params.toString()}`, { cache: "no-store", signal });
+  const res = await apiFetch(`/api/v1/events?${params.toString()}`, { cache: "no-store", signal });
   if (!res.ok) {
     if (res.status === 401) notifyLanSessionRecheck();
     throw new Error(`events_http_${res.status}`);
@@ -151,7 +157,7 @@ export async function fetchEvents(
 }
 
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
-  const res = await fetch("/api/v1/health", { cache: "no-store", signal });
+  const res = await apiFetch("/api/v1/health", { cache: "no-store", signal });
   if (!res.ok) {
     if (res.status === 401) notifyLanSessionRecheck();
     throw new Error(`health_http_${res.status}`);
@@ -163,7 +169,7 @@ export async function acknowledgeRun(
   runKeyValue: string,
   adminToken: string,
 ): Promise<{ ok: true } | ApiErrorResult> {
-  const res = await fetch("/api/v1/runs/ack", {
+  const res = await apiFetch("/api/v1/runs/ack", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -181,7 +187,7 @@ export async function acknowledgeRun(
 export async function sendTestNotification(
   adminToken: string,
 ): Promise<({ ok: true } & NotifyTestResponse) | ApiErrorResult> {
-  const res = await fetch("/api/v1/notify/test", {
+  const res = await apiFetch("/api/v1/notify/test", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -242,7 +248,7 @@ function isUncertainNotification(value: unknown): value is UncertainNotification
 }
 
 export async function fetchUncertainNotifications(adminToken: string): Promise<UncertainNotificationList> {
-  const res = await fetch("/api/v1/notify/uncertain", {
+  const res = await apiFetch("/api/v1/notify/uncertain", {
     cache: "no-store",
     headers: { Authorization: `Bearer ${adminToken}` },
   });
@@ -256,7 +262,7 @@ export async function fetchUncertainNotifications(adminToken: string): Promise<U
 }
 
 export async function reviewUncertainNotification(eventKey: string, adminToken: string): Promise<void> {
-  const res = await fetch("/api/v1/notify/uncertain/review", {
+  const res = await apiFetch("/api/v1/notify/uncertain/review", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
     body: JSON.stringify({ eventKey }),
@@ -269,7 +275,7 @@ export async function reviewUncertainNotification(eventKey: string, adminToken: 
 }
 
 export async function fetchHomeSceneAvailability(signal: AbortSignal): Promise<Record<HomeSceneId, boolean>> {
-  const res = await fetch("/api/v1/home/scenes", { cache: "no-store", signal });
+  const res = await apiFetch("/api/v1/home/scenes", { cache: "no-store", signal });
   const result = res.ok && await res.json();
   if (typeof result?.work !== "boolean" || typeof result?.sleep !== "boolean") {
     throw new Error("无法读取场景配置");
@@ -278,7 +284,7 @@ export async function fetchHomeSceneAvailability(signal: AbortSignal): Promise<R
 }
 
 export async function runHomeScene(scene: HomeSceneId, adminToken: string): Promise<HomeSceneResult> {
-  const res = await fetch("/api/v1/home/scenes/run", {
+  const res = await apiFetch("/api/v1/home/scenes/run", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
     body: JSON.stringify({ scene }),
@@ -487,7 +493,7 @@ export async function executeHomeAction(
   const requestedAtFallback = new Date().toISOString();
   let res: Response;
   try {
-    res = await fetch("/api/v1/home/action", {
+    res = await apiFetch("/api/v1/home/action", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -805,7 +811,7 @@ function parseVoiceSnapshot(value: unknown): VoiceSnapshot | undefined {
 }
 
 export async function fetchVoiceSnapshot(signal?: AbortSignal): Promise<VoiceSnapshot> {
-  const response = await fetch("/api/v1/voice", { cache: "no-store", signal });
+  const response = await apiFetch("/api/v1/voice", { cache: "no-store", signal });
   if (!response.ok) throw new Error(`voice_http_${response.status}`);
   const voice = parseVoiceSnapshot(await response.json());
   if (!voice) throw new Error("voice_invalid_response");
@@ -818,7 +824,7 @@ async function postDeskVoiceSetting(
   adminToken: string,
 ): Promise<{ ok: true } | ApiErrorResult> {
   try {
-    const response = await fetch(path, {
+    const response = await apiFetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify(payload),
@@ -847,7 +853,7 @@ export function uploadDeskAvatar(role: DeskRole, dataUrl: string, adminToken: st
 }
 
 export async function fetchVoiceAudition(voice: VoiceTtsVoiceId, text: string, adminToken: string, signal: AbortSignal) {
-  const response = await fetch("/api/v1/voice/tts", {
+  const response = await apiFetch("/api/v1/voice/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
     body: JSON.stringify({ text, voice }),
@@ -903,7 +909,7 @@ type VoiceReminderMutationResult =
   | VoiceReminderError;
 
 export async function fetchVoiceReminders(signal?: AbortSignal): Promise<VoiceReminderListResponse> {
-  const res = await fetch(VOICE_REMINDERS_PATH, { cache: "no-store", signal });
+  const res = await apiFetch(VOICE_REMINDERS_PATH, { cache: "no-store", signal });
   if (!res.ok) throw new Error(`voice_reminders_http_${res.status}`);
   const json: unknown = await res.json();
   if (typeof json !== "object" || json === null || Array.isArray(json)) {
@@ -973,7 +979,7 @@ async function mutateVoiceReminder(
 ): Promise<VoiceReminderMutationResult> {
   let res: Response;
   try {
-    res = await fetch(`${VOICE_REMINDERS_PATH}${path}`, {
+    res = await apiFetch(`${VOICE_REMINDERS_PATH}${path}`, {
       method,
       headers: {
         ...(payload !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -1094,7 +1100,7 @@ export async function sendVoiceTurn(
 ): Promise<VoiceTurnResponse> {
   let res: Response;
   try {
-    res = await fetch("/api/v1/voice/turn", {
+    res = await apiFetch("/api/v1/voice/turn", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1160,7 +1166,7 @@ export async function clearVoiceHistory(
 ): Promise<{ ok: boolean; message: string; reason?: string }> {
   let res: Response;
   try {
-    res = await fetch("/api/v1/voice/clear", {
+    res = await apiFetch("/api/v1/voice/clear", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1271,7 +1277,7 @@ function fallbackVoiceSettingsMessage(status: number, retryAfterSec?: number): s
 }
 
 export async function fetchVoiceMemories(signal?: AbortSignal): Promise<VoiceMemoryRecord[]> {
-  const res = await fetch("/api/v1/voice/memories", { cache: "no-store", signal });
+  const res = await apiFetch("/api/v1/voice/memories", { cache: "no-store", signal });
   if (!res.ok) throw new Error(`voice_memories_http_${res.status}`);
   const json: unknown = await res.json();
   if (Array.isArray(json)) {
@@ -1295,7 +1301,7 @@ export async function createVoiceMemory(
 ): Promise<VoiceMemoryCreateResult> {
   let res: Response;
   try {
-    res = await fetch("/api/v1/voice/memories", {
+    res = await apiFetch("/api/v1/voice/memories", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1367,7 +1373,7 @@ export async function deleteVoiceMemory(
 
   let res: Response;
   try {
-    res = await fetch(`/api/v1/voice/memories/${encodeURIComponent(trimmedId)}`, {
+    res = await apiFetch(`/api/v1/voice/memories/${encodeURIComponent(trimmedId)}`, {
       method: "DELETE",
       headers: {
         ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
@@ -1419,7 +1425,7 @@ export async function updateVoiceSettings(
 ): Promise<VoiceSettingsUpdateResult> {
   let res: Response;
   try {
-    res = await fetch("/api/v1/voice/settings", {
+    res = await apiFetch("/api/v1/voice/settings", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1989,7 +1995,7 @@ function fallbackVisionWriteMessage(status: number, retryAfterSec?: number): str
 }
 
 export async function fetchVision(signal?: AbortSignal): Promise<VisionSnapshot> {
-  const response = await fetch("/api/v1/vision", { cache: "no-store", signal });
+  const response = await apiFetch("/api/v1/vision", { cache: "no-store", signal });
   if (!response.ok) throw new Error(`vision_http_${response.status}`);
   const vision = parseVisionSnapshot(await response.json());
   if (!vision) throw new Error("vision_invalid_response");
@@ -2004,7 +2010,7 @@ async function postVision(
 ): Promise<VisionWriteResult> {
   let response: Response;
   try {
-    response = await fetch(path, {
+    response = await apiFetch(path, {
       method,
       headers: {
         ...(method === "DELETE" ? {} : { "Content-Type": "application/json" }),
@@ -2114,7 +2120,7 @@ const invalidVisionSignId: VisionWriteResult = {
 };
 
 export async function fetchVisionSigns(signal?: AbortSignal): Promise<VisionCustomSignPhrase[]> {
-  const response = await fetch("/api/v1/vision/signs", { cache: "no-store", signal });
+  const response = await apiFetch("/api/v1/vision/signs", { cache: "no-store", signal });
   if (!response.ok) throw new Error(`vision_http_${response.status}`);
   let body: unknown;
   try {
@@ -2149,7 +2155,7 @@ export async function createVisionSign(
 ): Promise<VisionSignCreateResult> {
   let response: Response;
   try {
-    response = await fetch("/api/v1/vision/signs", {
+    response = await apiFetch("/api/v1/vision/signs", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -2368,7 +2374,7 @@ export async function fetchLanCredentialsStatus(
 ): Promise<LanCredentialStatus | null> {
   if (!adminToken.trim()) return null;
   try {
-    const res = await fetch("/api/v1/lan/credentials", {
+    const res = await apiFetch("/api/v1/lan/credentials", {
       cache: "no-store",
       headers: { Authorization: `Bearer ${adminToken.trim()}` },
       signal,
@@ -2391,7 +2397,7 @@ export async function saveLanCredentials(
   adminToken: string,
 ): Promise<{ ok: true; username: string; reloginRequired: boolean } | { ok: false; message: string }> {
   try {
-    const res = await fetch("/api/v1/lan/credentials", {
+    const res = await apiFetch("/api/v1/lan/credentials", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

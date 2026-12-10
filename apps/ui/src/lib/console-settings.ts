@@ -1,4 +1,5 @@
 import type { HomeAllowlistEntry } from "@ai-desk/shared";
+import { apiFetch } from "./api.js";
 
 const settingsErrors: Record<string, string> = {
   session_required: "请先输入正确的管理员会话令牌。",
@@ -23,7 +24,7 @@ export async function requestConsoleSettings<T>(
   const headers = new Headers();
   if (options.token) headers.set("Authorization", `Bearer ${options.token.trim()}`);
   if (options.body !== undefined) headers.set("Content-Type", "application/json");
-  const response = await fetch(path, {
+  const response = await apiFetch(path, {
     method: options.body === undefined ? "GET" : "POST",
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),

@@ -42,32 +42,85 @@ async function readCredentialsFromArgs(args: string[]): Promise<{ username: stri
   throw new Error("usage");
 }
 
-function notifyRunningServerReload(port: number, adminToken: string): Promise<"reloaded" | "not_running" | "rejected"> {
+function isLocalServerRunning(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const req = httpRequest(
       {
         hostname: "127.0.0.1",
         port,
-        method: "POST",
-        path: "/api/v1/lan/credentials/reload",
-        headers: {
-          host: `127.0.0.1:${port}`,
-          authorization: `Bearer ${adminToken}`,
-          "content-length": "0",
-        },
-        timeout: 2_000,
+        method: "GET",
+        path: "/api/v1/health",
+        headers: { host: `127.0.0.1:${port}` },
+        timeout: 1_500,
       },
       (res) => {
         res.resume();
-        resolve(res.statusCode === 200 ? "reloaded" : "rejected");
+        resolve(true);
       },
     );
-    req.on("error", () => resolve("not_running"));
+    req.on("error", (err: NodeJS.ErrnoException) => {
+      resolve(err.code !== "ECONNREFUSED");
+    });
     req.on("timeout", () => {
       req.destroy();
-      resolve("not_running");
+      resolve(true);
     });
     req.end();
+  });
+}
+
+function updateViaRunningServer(
+  port: number,
+  adminToken: string,
+  username: string,
+  password: string,
+): Promise<{ kind: "updated"; username: string } | { kind: "offline" } | { kind: "failed"; code: string }> {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({ username, password });
+    const req = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method: "POST",
+        path: "/api/v1/lan/credentials/cli",
+        headers: {
+          host: `127.0.0.1:${port}`,
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(body)),
+        },
+        timeout: 5_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          if (res.statusCode === 200) {
+            try {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { username?: string };
+              resolve({ kind: "updated", username: parsed.username ?? username });
+              return;
+            } catch {
+              resolve({ kind: "updated", username });
+              return;
+            }
+          }
+          resolve({ kind: "failed", code: `server_http_${res.statusCode ?? 0}` });
+        });
+      },
+    );
+    req.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ECONNREFUSED") {
+        resolve({ kind: "offline" });
+      } else {
+        resolve({ kind: "failed", code: err.code ?? "connection_error" });
+      }
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ kind: "failed", code: "server_timeout" });
+    });
+    req.end(body);
   });
 }
 
@@ -84,20 +137,32 @@ try {
     }) + "\n");
   } else {
     const { username, password } = await readCredentialsFromArgs(args);
-    const credential = await createLanUserCredential(username, password);
-    await store.write(credential);
-
-    // Notify a running local AI Desk server through the same hot-reload & session-revocation path.
     const rawPort = process.env.AI_DESK_PORT?.trim();
     const port = rawPort && /^\d+$/.test(rawPort) ? Number(rawPort) : 4170;
-    const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
-    let reloadNote = "";
-    if (adminToken && port >= 1 && port <= 65_535) {
-      const outcome = await notifyRunningServerReload(port, adminToken);
-      if (outcome === "reloaded") reloadNote = "，已热重载并作废所有旧局域网会话";
-      else if (outcome === "rejected") reloadNote = "（提示：本机服务拒绝热重载，重启服务后生效）";
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) {
+      throw new Error("invalid_port");
     }
-    stdout.write(`局域网登录账号已写入 macOS Keychain（${credential.username}${reloadNote}）\n`);
+
+    const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
+    if (adminToken) {
+      const remote = await updateViaRunningServer(port, adminToken, username, password);
+      if (remote.kind === "updated") {
+        stdout.write(`局域网登录账号已更新并热重载（${remote.username}），所有旧会话已作废\n`);
+      } else if (remote.kind === "offline") {
+        const credential = await createLanUserCredential(username, password);
+        await store.write(credential);
+        stdout.write(`局域网登录账号已离线写入 macOS Keychain（${credential.username}，服务启动后生效）\n`);
+      } else {
+        throw new Error(remote.code);
+      }
+    } else if (await isLocalServerRunning(port)) {
+      // Refuse to write Keychain out-of-band while the server is running without an admin token to coordinate revocation.
+      throw new Error("missing_admin_token_while_running");
+    } else {
+      const credential = await createLanUserCredential(username, password);
+      await store.write(credential);
+      stdout.write(`局域网登录账号已离线写入 macOS Keychain（${credential.username}，服务启动后生效）\n`);
+    }
   }
 } catch (error) {
   const code = error instanceof Error ? error.message : "failed";
@@ -107,8 +172,10 @@ try {
     stderr.write("用户名需为 2-32 位字母、数字或 . _ @ -\n");
   } else if (code === "invalid_password") {
     stderr.write("密码需为 8-128 位且不含控制字符\n");
+  } else if (code === "missing_admin_token_while_running") {
+    stderr.write("本机 AI Desk 服务正在运行但未读取到管理员令牌，拒绝离线写入以免旧会话未撤销\n");
   } else {
-    stderr.write("局域网登录账号操作失败\n");
+    stderr.write(`局域网登录账号操作失败（${code}）\n`);
   }
   process.exitCode = 1;
 }

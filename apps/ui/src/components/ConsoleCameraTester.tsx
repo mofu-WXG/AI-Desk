@@ -13,7 +13,7 @@ import {
   Video,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { startVisionPreview, stopVisionPreview } from "../lib/api";
+import { apiFetch, startVisionPreview, stopVisionPreview } from "../lib/api";
 import {
   analyzeRgbaFrame,
   buildVideoOnlyConstraints,
@@ -241,7 +241,7 @@ export function ConsoleCameraTester({
         const controller = new AbortController();
         hostAbortRef.current = controller;
         try {
-          const response = await fetch("/api/v1/vision/preview-frame", {
+          const response = await apiFetch("/api/v1/vision/preview-frame", {
             cache: "no-store",
             signal: controller.signal,
             headers: { Authorization: `Bearer ${token}` },

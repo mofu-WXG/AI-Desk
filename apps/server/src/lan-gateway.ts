@@ -35,14 +35,14 @@ const maxProxyBodyBytes = 4 * 1024 * 1024;
 const maxClientWsPayloadBytes = 4_096;
 const maxWsBufferedBytes = 1_048_576;
 
-// Internal native Swift bridge & CLI reload endpoints are strictly loopback-only and never reachable via LAN.
+// Internal native Swift bridge & CLI credential endpoints are strictly loopback-only and never reachable via LAN.
 const loopbackOnlyPaths = [
   "/api/v1/vision/state",
   "/api/v1/vision/preview-ingest",
   "/api/v1/voice/state",
   "/api/v1/voice/home-receipts",
   "/api/v1/memos/voice",
-  "/api/v1/lan/credentials/reload",
+  "/api/v1/lan/credentials/cli",
 ] as const;
 
 const publicStaticExactPaths = new Set([
@@ -338,7 +338,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     noServer: true,
     maxPayload: maxClientWsPayloadBytes,
   });
-  const activeWsPairs = new Set<{ sessionHash: string; client: WebSocket; upstream: WebSocket }>();
+  const activeWsPairs = new Set<{ sessionHash: string; expiresAt: number; client: WebSocket; upstream: WebSocket }>();
 
   function terminateSessionSockets(sessionHash: string) {
     for (const pair of activeWsPairs) {
@@ -358,16 +358,25 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
   }
 
   // Single revocation path used by logout, expiry sweeps, and capacity eviction.
-  function revokeSession(sessionHash: string) {
+  function revokeSession(sessionHash: string): boolean {
     terminateSessionSockets(sessionHash);
     try {
       sessionStore.delete(sessionHash);
+      return true;
     } catch {
-      // Keep local server alive; active WebSockets for this session are already terminated.
+      return false;
     }
   }
 
   function pruneSessions(ts: number) {
+    // Always terminate expired WebSockets locally even if the SQLite store throws.
+    for (const pair of activeWsPairs) {
+      if (pair.expiresAt <= ts) {
+        activeWsPairs.delete(pair);
+        pair.client.terminate();
+        pair.upstream.terminate();
+      }
+    }
     try {
       for (const expiredHash of sessionStore.pruneExpired(ts)) {
         terminateSessionSockets(expiredHash);
@@ -629,7 +638,10 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         return;
       }
       if (lookup.session) {
-        revokeSession(lookup.session.sessionHash);
+        if (!revokeSession(lookup.session.sessionHash)) {
+          sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
+          return;
+        }
       }
       sendJson(
         res,
@@ -811,7 +823,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         clientWs.terminate();
         return;
       }
-      const pair = { sessionHash: session.sessionHash, client: clientWs, upstream: upstreamWs };
+      const pair = { sessionHash: session.sessionHash, expiresAt: session.expiresAt, client: clientWs, upstream: upstreamWs };
       activeWsPairs.add(pair);
 
       const cleanup = () => {

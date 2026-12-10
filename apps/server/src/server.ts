@@ -1612,37 +1612,49 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
     });
 
-    routes.post("/api/v1/lan/credentials/reload", async (request, reply) => {
-      reply.header("Cache-Control", "no-store");
-      // Loopback-only CLI reload endpoint (no browser Origin, requires admin Bearer token).
-      if (request.headers.origin !== undefined || !localOrigin(request)) {
-        return reply.code(403).send({ ok: false, error: "origin_rejected" });
-      }
-      const digest = bearerDigest(request);
-      if (!adminDigest || !digest || !timingSafeEqual(adminDigest, digest)) {
-        return reply.code(401).send({ ok: false, error: "session_required" });
-      }
-      return runSerializedLanAuth(async () => {
-        let latest: LanUserCredential | null;
-        try {
-          latest = await lanAuthStore.read();
-        } catch (error) {
-          const reason = error instanceof LanAuthStoreError ? error.reason : "keychain_unavailable";
-          return reply.code(503).send({ ok: false, error: reason });
+    routes.post<{ Body: { username?: unknown; password?: unknown } }>(
+      "/api/v1/lan/credentials/cli",
+      async (request, reply) => {
+        reply.header("Cache-Control", "no-store");
+        // Strictly loopback-only CLI mutation endpoint (no browser Origin, requires admin Bearer token).
+        if (request.headers.origin !== undefined || !localOrigin(request)) {
+          return reply.code(403).send({ ok: false, error: "origin_rejected" });
         }
-        options.onLanCredentialChanged?.(latest);
-        try {
-          lanSessionStore.deleteAll();
-        } catch {
-          // credentialVersion rotation already invalidates all prior sessions.
+        const digest = bearerDigest(request);
+        if (!adminDigest || !digest || !timingSafeEqual(adminDigest, digest)) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
         }
-        return {
-          ok: true,
-          configured: Boolean(latest),
-          username: latest?.username ?? null,
-        };
-      });
-    });
+        const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+          ? request.body
+          : undefined;
+        const username = normalizeLanUsername(body?.username);
+        if (!username) return reply.code(400).send({ ok: false, error: "invalid_username" });
+        const password = validateLanPassword(body?.password);
+        if (!password) return reply.code(400).send({ ok: false, error: "invalid_password" });
+
+        // Shares the exact same serialized mutex as Web credential updates to prevent concurrent overwrites.
+        return runSerializedLanAuth(async () => {
+          let next: LanUserCredential;
+          try {
+            next = await createLanUserCredential(username, password, now);
+            await lanAuthStore.write(next);
+          } catch {
+            return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+          }
+          options.onLanCredentialChanged?.(next);
+          try {
+            lanSessionStore.deleteAll();
+          } catch {
+            // credentialVersion rotation already invalidates all prior sessions.
+          }
+          return {
+            ok: true,
+            username: next.username,
+            updatedAt: next.updatedAt,
+          };
+        });
+      },
+    );
 
     routes.post<{ Body: { username?: unknown; password?: unknown; currentPassword?: unknown } }>(
       "/api/v1/lan/credentials",

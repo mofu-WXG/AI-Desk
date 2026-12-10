@@ -745,33 +745,44 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.equal(newLogin.json.username, "wxgadmin2");
   const newCookie = (newLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
 
-  // 5. Same-username password rotation invalidates old cookie via credentialVersion even if SQLite row remains;
-  //    loopback-only /api/v1/lan/credentials/reload is blocked over LAN (403) and hot-reloads over loopback.
-  const lanReloadBlocked = await sendHttps({
-    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials/reload",
+  // 5. Same-username password rotation invalidates old cookie purely via credentialVersion even when the old SQLite row remains;
+  //    loopback-only /api/v1/lan/credentials/cli is blocked over LAN (403) and shares the serialized mutex over loopback.
+  const lanCliBlocked = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials/cli",
     headers: { host: hostHeader, origin, cookie: newCookie, "content-type": "application/json" },
-    body: {},
+    body: { username: "wxgadmin2", password: "blocked-password-000" },
   });
-  assert.equal(lanReloadBlocked.statusCode, 403);
+  assert.equal(lanCliBlocked.statusCode, 403);
 
-  // External CLI writes a new password for the SAME username without clearing SQLite directly.
-  storedCredential = await createLanUserCredential("wxgadmin2", "third-password-789");
-  const cliReloadRes = await app.inject({
+  // Verify credentialVersion mismatch alone rejects oldCookie even if the old SQLite row is NOT deleted.
+  const rotatedWithoutDelete = await createLanUserCredential("wxgadmin2", "temp-version-check-789");
+  gw.reloadCredential(rotatedWithoutDelete);
+  const oldCookieDespiteRowPresent = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, path: "/api/v1/desk",
+    headers: { host: hostHeader, cookie: newCookie },
+  });
+  assert.equal(oldCookieDespiteRowPresent.statusCode, 401);
+  // Restore prior credential before testing the real CLI loopback endpoint.
+  gw.reloadCredential(storedCredential);
+
+  const cliUpdateRes = await app.inject({
     method: "POST",
-    url: "/api/v1/lan/credentials/reload",
+    url: "/api/v1/lan/credentials/cli",
     headers: {
       host: `127.0.0.1:${upstreamAddress.port}`,
       authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
     },
+    payload: { username: "wxgadmin2", password: "third-password-789" },
   });
-  assert.equal(cliReloadRes.statusCode, 200);
+  assert.equal(cliUpdateRes.statusCode, 200);
   const oldCookieAfterSameUserRotation = await sendHttps({
     host: bindHost, port: gw.port, ca: tlsCert, path: "/api/v1/desk",
     headers: { host: hostHeader, cookie: newCookie },
   });
   assert.equal(oldCookieAfterSameUserRotation.statusCode, 401);
 
-  // 6. Concurrent LAN password changes serialize: first succeeds, second queued request fails closed (401).
+  // 6. Concurrent LAN Web + CLI password changes share the same mutex: one succeeds, the other fails or sees updated state without clobbering.
   fakeNow += 61_000;
   const loginThird = await sendHttps({
     host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
@@ -904,6 +915,77 @@ test("LAN gateway contains session store SQLite failures with 503 instead of cra
     { ca: tlsCert, headers: { host: hostHeader, origin, cookie: fakeCookie } },
     503,
   );
+
+  // Also test logout returning 503 when delete() throws, and expired active WS still closing when pruneExpired() throws.
+  let fakeNow = Date.now();
+  const records = new Map();
+  const flakyStore = {
+    get(hash, ts) {
+      const r = records.get(hash);
+      return r && r.expiresAt > ts ? r : undefined;
+    },
+    put(record) {
+      records.set(record.sessionHash, record);
+      return [];
+    },
+    delete() { throw new Error("sqlite_readonly"); },
+    deleteAll() { throw new Error("sqlite_readonly"); },
+    pruneExpired() { throw new Error("sqlite_ioerr"); },
+  };
+  const gwFlaky = await startLanGateway({
+    host: bindHost,
+    port: 0,
+    upstreamPort: upstreamAddress.port,
+    adminToken,
+    userCredential: cred,
+    sessionStore: flakyStore,
+    tlsCert,
+    tlsKey,
+    mdnsHost,
+    now: () => fakeNow,
+    sessionTtlMs: 2_000,
+    sessionSweepIntervalMs: 20,
+    allowLoopbackBindForTest: !realPrivateIp,
+  });
+  t.after(() => gwFlaky.close());
+  const flakyHost = `${bindHost}:${gwFlaky.port}`;
+  const flakyOrigin = `https://${flakyHost}`;
+
+  const okFlakyLogin = await sendHttps({
+    host: bindHost, port: gwFlaky.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: flakyHost, origin: flakyOrigin, "content-type": "application/json" },
+    body: { username: "admin", password: "valid-pass-123", remember: false },
+  });
+  assert.equal(okFlakyLogin.statusCode, 200);
+  const flakyCookie = (okFlakyLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+
+  // Logout fails closed with 503 when delete() throws and does NOT claim 200.
+  const failedLogout = await sendHttps({
+    host: bindHost, port: gwFlaky.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/logout",
+    headers: { host: flakyHost, origin: flakyOrigin, cookie: flakyCookie },
+  });
+  assert.equal(failedLogout.statusCode, 503);
+  assert.equal(failedLogout.json.error, "session_store_unavailable");
+  assert.equal(failedLogout.headers["set-cookie"], undefined);
+
+  // Active WS still terminates when session expires even though pruneExpired() throws.
+  const liveWs = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`wss://${flakyHost}/api/v1/stream?after=0`, {
+      ca: tlsCert,
+      headers: { host: flakyHost, origin: flakyOrigin, cookie: flakyCookie },
+    });
+    ws.once("message", () => resolve(ws));
+    ws.once("error", reject);
+  });
+  const wsClosed = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("expected expired WS to close despite pruneExpired throwing")), 2_000);
+    liveWs.once("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  fakeNow += 3_000;
+  await wsClosed;
 });
 
 test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {

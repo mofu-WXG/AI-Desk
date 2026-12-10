@@ -93,15 +93,22 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const recheckInFlightRef = useRef(false);
+  const recheckPendingRef = useRef(false);
 
   const recheckLanSession = useCallback(() => {
-    if (!isLanTls || recheckInFlightRef.current) return;
+    if (!isLanTls) return;
+    if (recheckInFlightRef.current) {
+      recheckPendingRef.current = true;
+      return;
+    }
     recheckInFlightRef.current = true;
+    recheckPendingRef.current = false;
     void fetchLanSession()
       .then((session) => {
         if (!session) return;
         setLanSession(session);
         if (!session.authenticated) {
+          recheckPendingRef.current = false;
           setLoginError(null);
           setLoginNotice("当前局域网会话已过期或已在其他设备重置，请重新登录。");
           setLanAuthState("required");
@@ -109,6 +116,10 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
       })
       .finally(() => {
         recheckInFlightRef.current = false;
+        if (recheckPendingRef.current) {
+          recheckPendingRef.current = false;
+          recheckLanSession();
+        }
       });
   }, [isLanTls]);
 
