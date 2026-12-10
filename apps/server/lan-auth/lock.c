@@ -185,14 +185,37 @@ static enum write_outcome write_keychain_hex(const char *hex, size_t hex_len) {
         return write_failed_pre_fork;
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
+    /* Dedicated CLOEXEC pipe: kernel closes err_pipe[1] with 0 bytes on successful execve,
+     * while any pre-exec failure writes 1 byte so we never guess from security's exit code. */
+    int err_pipe[2];
+    if (pipe(err_pipe) != 0) {
         close(in_pipe[0]);
         close(in_pipe[1]);
         return write_failed_pre_fork;
     }
+    if (fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        return write_failed_pre_fork;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        return write_failed_pre_fork;
+    }
     if (pid == 0) {
-        if (dup2(in_pipe[0], STDIN_FILENO) < 0) _exit(126);
+        close(err_pipe[0]);
+        if (dup2(in_pipe[0], STDIN_FILENO) < 0) {
+            char marker = 'D';
+            (void)write(err_pipe[1], &marker, 1);
+            _exit(126);
+        }
         close(in_pipe[0]);
         close(in_pipe[1]);
         int devnull = open("/dev/null", O_WRONLY);
@@ -203,10 +226,13 @@ static enum write_outcome write_keychain_hex(const char *hex, size_t hex_len) {
         }
         char *argv[] = { (char *)security_bin, (char *)"-i", NULL };
         execve(security_bin, argv, environ);
+        char marker = 'E';
+        (void)write(err_pipe[1], &marker, 1);
         _exit(127);
     }
 
     close(in_pipe[0]);
+    close(err_pipe[1]);
     char cmd[max_hex_chars + 160];
     int cmd_len = snprintf(
         cmd,
@@ -221,17 +247,21 @@ static enum write_outcome write_keychain_hex(const char *hex, size_t hex_len) {
     memset(cmd, 0, sizeof(cmd));
     close(in_pipe[1]);
 
+    char exec_err_marker = 0;
+    ssize_t exec_err_read = 0;
+    while ((exec_err_read = read(err_pipe[0], &exec_err_marker, 1)) < 0 && errno == EINTR) {}
+    close(err_pipe[0]);
+
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno == EINTR) continue;
-        return write_uncertain;
+        return exec_err_read > 0 ? write_failed_pre_fork : write_uncertain;
+    }
+    if (exec_err_read > 0) {
+        return write_failed_pre_fork;
     }
     if (wrote && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         return write_ok;
-    }
-    /* Exit codes 126/127 come strictly from our child pre-exec failure before /usr/bin/security ran. */
-    if (WIFEXITED(status) && (WEXITSTATUS(status) == 126 || WEXITSTATUS(status) == 127)) {
-        return write_failed_pre_fork;
     }
     return write_uncertain;
 }

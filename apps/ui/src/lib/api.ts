@@ -180,7 +180,6 @@ export async function fetchEvents(
   const params = new URLSearchParams({ after: String(after), limit: String(limit) });
   const res = await apiFetch(`/api/v1/events?${params.toString()}`, { cache: "no-store", signal });
   if (!res.ok) {
-    if (res.status === 401) notifyLanSessionRecheck();
     throw new Error(`events_http_${res.status}`);
   }
   return (await res.json()) as EventsPageResponse;
@@ -189,7 +188,6 @@ export async function fetchEvents(
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   const res = await apiFetch("/api/v1/health", { cache: "no-store", signal });
   if (!res.ok) {
-    if (res.status === 401) notifyLanSessionRecheck();
     throw new Error(`health_http_${res.status}`);
   }
   return (await res.json()) as HealthResponse;

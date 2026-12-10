@@ -125,6 +125,7 @@ export interface ServerOptions {
   lanAuthCommitMutex?: AsyncMutexRunner;
   onLanCredentialChanged?: (credential: LanUserCredential | null) => void;
   onLanSessionStoreReady?: (sessionStore: LanSessionStore) => void;
+  onLanAuthBreakerReady?: (tripBreaker: () => void) => void;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -263,6 +264,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       // Gateway credential clearing already rejects all active sessions and new logins.
     }
   }
+  options.onLanAuthBreakerReady?.(pauseLanAuthAfterUncertainWrite);
   const cliChallengeTtlMs = 15_000;
   const maxPendingCliChallenges = 16;
   const pendingCliChallenges = new Map<string, { clientNonce: string; expiresAt: number }>();

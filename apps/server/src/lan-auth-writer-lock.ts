@@ -39,6 +39,7 @@ export async function acquireLanAuthWriterLock(options: {
   lockDir?: string;
   timeoutMs?: number;
   writeTimeoutMs?: number;
+  onLockLost?: () => void;
   spawnHelper?: (args: string[]) => ChildProcessByStdio<Writable, Readable, null>;
 } = {}): Promise<LanAuthWriterLock> {
   const timeoutMs = Math.max(0, Math.min(15_000, Math.floor(options.timeoutMs ?? 2_000)));
@@ -67,10 +68,20 @@ export async function acquireLanAuthWriterLock(options: {
   let closed = false;
   let closeCode: number | null = null;
   let poisoned = false;
+  let lockAcquired = false;
+  let released = false;
+  let lockLostFired = false;
   let exitResolver: (() => void) | undefined;
   const exited = new Promise<void>((resolve) => {
     exitResolver = resolve;
   });
+
+  const notifyLockLostIfUnexpected = () => {
+    if (!lockAcquired || released || lockLostFired) return;
+    lockLostFired = true;
+    poisoned = true;
+    options.onLockLost?.();
+  };
 
   const failPending = (err: Error) => {
     while (pendingLineWaiters.length > 0) {
@@ -111,6 +122,7 @@ export async function acquireLanAuthWriterLock(options: {
     closed = true;
     poisoned = true;
     failPending(new LanAuthWriterLockError("lock_helper_error"));
+    notifyLockLostIfUnexpected();
     exitResolver?.();
   });
   child.on("close", (code) => {
@@ -121,6 +133,7 @@ export async function acquireLanAuthWriterLock(options: {
         ? new LanAuthWriterLockBusyError()
         : new LanAuthWriterLockError("lock_helper_closed"),
     );
+    notifyLockLostIfUnexpected();
     exitResolver?.();
   });
 
@@ -163,6 +176,7 @@ export async function acquireLanAuthWriterLock(options: {
     if (ready !== "LOCKED") {
       throw new LanAuthWriterLockError("lock_unexpected_handshake");
     }
+    lockAcquired = true;
   } catch (error) {
     if (!closed) {
       child.kill("SIGTERM");
@@ -172,7 +186,6 @@ export async function acquireLanAuthWriterLock(options: {
   }
 
   let writeChain: Promise<void> = Promise.resolve();
-  let released = false;
   let seqCounter = 0;
 
   return {

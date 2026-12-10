@@ -47,21 +47,39 @@ try {
     process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
   }
   const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
-  // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE reading
-  // or starting any server instance (regardless of AI_DESK_PORT) and route all Keychain writes through it.
-  lanAuthWriterLock = await acquireLanAuthWriterLock();
-  const lanAuthStore = createMacKeychainLanAuthStore(lanAuthWriterLock);
   let currentLanCredential: LanUserCredential | null = null;
   let lanCredentialEpoch = 0;
-  try {
-    currentLanCredential = await lanAuthStore.read();
-  } catch {
-    currentLanCredential = null;
+  let lanWriterLockLost = false;
+  let tripServerLanAuthBreaker: (() => void) | undefined;
+  let lanSessionStore: LanSessionStore | undefined;
+  let lanListener: ReturnType<typeof monitorLanListener> | undefined;
+
+  // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE reading
+  // or starting any server instance (regardless of AI_DESK_PORT). If the lock helper exits unexpectedly
+  // even while idle, immediately trip the LAN circuit breaker so stale cached credentials can never be used.
+  lanAuthWriterLock = await acquireLanAuthWriterLock({
+    onLockLost: () => {
+      lanWriterLockLost = true;
+      currentLanCredential = null;
+      lanCredentialEpoch += 1;
+      lanListener?.reloadCredential(null);
+      lanListener?.revokeAllSessions();
+      tripServerLanAuthBreaker?.();
+    },
+  });
+  const lanAuthStore = createMacKeychainLanAuthStore(lanAuthWriterLock);
+  if (!lanWriterLockLost) {
+    try {
+      const loaded = await lanAuthStore.read();
+      if (!lanWriterLockLost) {
+        currentLanCredential = loaded;
+      }
+    } catch {
+      currentLanCredential = null;
+    }
   }
   const lanGatewaySecret = randomBytes(32).toString("hex");
   const lanAuthCommitMutex = createAsyncMutex();
-  let lanSessionStore: LanSessionStore | undefined;
-  let lanListener: ReturnType<typeof monitorLanListener> | undefined;
   const app = await startServer({
     memoDirectories: AI_DESK_MEMO_VAULT && AI_DESK_MEMO_DIR && AI_DESK_MEMO_STAGING
       ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
@@ -85,6 +103,12 @@ try {
     lanAuthCommitMutex,
     onLanSessionStoreReady: (store) => {
       lanSessionStore = store;
+    },
+    onLanAuthBreakerReady: (tripBreaker) => {
+      tripServerLanAuthBreaker = tripBreaker;
+      if (lanWriterLockLost) {
+        tripBreaker();
+      }
     },
     onLanCredentialChanged: (credential) => {
       currentLanCredential = credential;

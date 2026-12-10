@@ -21,7 +21,9 @@ export function monitorLanListener({
   let hasCredentialOverride = false;
   let latestCredential: LanUserCredential | null = null;
   let credentialEpoch = 0;
+  let appliedCredentialEpoch = 0;
   let revokeEpoch = 0;
+  let appliedRevokeEpoch = 0;
 
   function reportFailure() {
     if (!unavailable) reportUnavailable();
@@ -37,20 +39,20 @@ export function monitorLanListener({
         await previous.close();
       }
       if (!gateway && host && !stopped) {
-        const startCredEpoch = credentialEpoch;
-        const startRevokeEpoch = revokeEpoch;
         const next = await start(host);
         if (stopped) {
           await next.close();
           return;
         }
-        // Apply any credential rotation, circuit-breaker nullification, or session revocation
-        // that occurred while start(host) was in flight BEFORE publishing the gateway.
-        if (hasCredentialOverride && credentialEpoch !== startCredEpoch) {
+        // Apply any credential update, circuit-breaker nullification, or session revocation that
+        // arrived while no live gateway was published (including during previous.close() or start(host)).
+        if (hasCredentialOverride && appliedCredentialEpoch < credentialEpoch) {
           next.reloadCredential(latestCredential);
+          appliedCredentialEpoch = credentialEpoch;
         }
-        if (revokeEpoch !== startRevokeEpoch) {
+        if (appliedRevokeEpoch < revokeEpoch) {
           next.revokeAllSessions();
+          appliedRevokeEpoch = revokeEpoch;
         }
         gateway = next;
       }
@@ -72,11 +74,17 @@ export function monitorLanListener({
       hasCredentialOverride = true;
       latestCredential = credential;
       credentialEpoch += 1;
-      gateway?.reloadCredential(credential);
+      if (gateway) {
+        gateway.reloadCredential(credential);
+        appliedCredentialEpoch = credentialEpoch;
+      }
     },
     revokeAllSessions() {
       revokeEpoch += 1;
-      gateway?.revokeAllSessions();
+      if (gateway) {
+        gateway.revokeAllSessions();
+        appliedRevokeEpoch = revokeEpoch;
+      }
     },
     async close() {
       stopped = true;

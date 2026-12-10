@@ -9,7 +9,7 @@ import { connect as tlsConnect } from "node:tls";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import WebSocket from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import {
   createAsyncMutex,
   createLanUserCredential,
@@ -1302,12 +1302,26 @@ test("LAN gateway contains session store SQLite failures with 503 instead of cra
   assert.equal(failedLogout.json.error, "session_store_unavailable");
   assert.equal(failedLogout.headers["set-cookie"], undefined);
 
-  // Active WS still terminates immediately on the first message after expiry WITHOUT waiting for the sweep timer.
+  // Active WS still terminates immediately on the first client->upstream message after expiry WITHOUT
+  // waiting for the sweep timer, and the upstream WS server receives ZERO forwarded frames after expiry.
+  let upstreamReceivedAfterExpiry = 0;
+  let expiredPhase = false;
+  const captureUpstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  captureUpstream.on("connection", (ws) => {
+    ws.send(JSON.stringify({ kind: "hello" }));
+    ws.on("message", () => {
+      if (expiredPhase) upstreamReceivedAfterExpiry += 1;
+    });
+  });
+  await new Promise((resolve) => captureUpstream.once("listening", resolve));
+  t.after(() => new Promise((resolve) => captureUpstream.close(resolve)));
+  const capturePort = captureUpstream.address().port;
+
   let noSweepNow = Date.now();
   const gwNoSweep = await startLanGateway({
     host: bindHost,
     port: 0,
-    upstreamPort: upstreamAddress.port,
+    upstreamPort: capturePort,
     adminToken,
     userCredential: cred,
     sessionStore: flakyStore,
@@ -1338,8 +1352,7 @@ test("LAN gateway contains session store SQLite failures with 503 instead of cra
     ws.once("message", () => resolve(ws));
     ws.once("error", reject);
   });
-  // Drain initial connect burst before advancing noSweepNow past expiry.
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await new Promise((resolve) => setTimeout(resolve, 20));
   let receivedAfterExpiry = 0;
   immediateWs.on("message", () => { receivedAfterExpiry += 1; });
   const closedOnMessage = new Promise((resolve, reject) => {
@@ -1349,10 +1362,13 @@ test("LAN gateway contains session store SQLite failures with 503 instead of cra
       resolve();
     });
   });
+  expiredPhase = true;
   noSweepNow += 3_000;
-  immediateWs.send("ping");
+  immediateWs.send("ping-after-expiry");
   await closedOnMessage;
+  await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(receivedAfterExpiry, 0);
+  assert.equal(upstreamReceivedAfterExpiry, 0);
 
   // Upstream->client frame after expiry also terminates immediately BEFORE 60s sweep and forwards ZERO frames!
   let upstreamExpiryNow = Date.now();
@@ -1728,6 +1744,56 @@ test("lan-auth-cli protects credentials with AEAD encryption against local MITM,
     (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_channel_poisoned",
   );
   await desyncLock.release();
+
+  // Async stdin error immediately fails in-flight write as writer_uncertain (well before 5s writeTimeoutMs).
+  let stdinErrorChild;
+  const stdinErrLock = await acquireLanAuthWriterLock({
+    writeTimeoutMs: 5_000,
+    spawnHelper: () => {
+      stdinErrorChild = spawn(process.execPath, ["-e", `
+        process.stdout.write("LOCKED\\n");
+        process.stdin.resume();
+        setTimeout(() => process.exit(0), 3000);
+      `], { stdio: ["pipe", "pipe", "ignore"] });
+      return stdinErrorChild;
+    },
+  });
+  const startedAt = Date.now();
+  const inFlightWrite = stdinErrLock.writeKeychainHex("aabb");
+  setTimeout(() => { stdinErrorChild.stdin.emit("error", new Error("EPIPE")); }, 20);
+  await assert.rejects(
+    () => inFlightWrite,
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_uncertain",
+  );
+  assert.ok(Date.now() - startedAt < 1_000, "stdin error must fail immediately without waiting for writeTimeoutMs");
+  await assert.rejects(
+    () => stdinErrLock.writeKeychainHex("ccdd"),
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_channel_poisoned",
+  );
+  await stdinErrLock.release();
+
+  // Idle helper unexpected exit immediately triggers onLockLost so server trips LAN circuit breaker.
+  let idleLockLostFired = false;
+  let idleChild;
+  const idleLock = await acquireLanAuthWriterLock({
+    onLockLost: () => { idleLockLostFired = true; },
+    spawnHelper: () => {
+      idleChild = spawn(process.execPath, ["-e", `
+        process.stdout.write("LOCKED\\n");
+        setTimeout(() => process.exit(1), 60);
+      `], { stdio: ["pipe", "pipe", "ignore"] });
+      return idleChild;
+    },
+  });
+  for (let i = 0; i < 50 && !idleLockLostFired; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(idleLockLostFired, true);
+  await assert.rejects(
+    () => idleLock.writeKeychainHex("aabb"),
+    (err) => err instanceof LanAuthWriterLockError && err.reason === "writer_channel_poisoned",
+  );
+  await idleLock.release();
 });
 
 test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {
@@ -1815,5 +1881,52 @@ test("LAN listener retries a bind failure, rebinds after DHCP changes, and stops
     assert.deepEqual(applied, ["reload:null", "revoke"]);
   } finally {
     await delayedListener.close();
+  }
+
+  // Revocation triggered WHILE previous.close() is pending during a DHCP rebind MUST also be applied
+  // to the newly bound gateway.
+  let rebindHost = "192.168.0.21";
+  let prevCloseEntered = false;
+  let releasePrevClose;
+  const prevCloseGate = new Promise((resolve) => { releasePrevClose = resolve; });
+  const rebindEvents = [];
+  const rebindListener = monitorLanListener({
+    address: () => rebindHost,
+    async start(bind) {
+      rebindEvents.push(`start:${bind}`);
+      return {
+        host: bind,
+        reloadCredential(cred) { rebindEvents.push(`reload:${bind}:${cred === null ? "null" : cred.username}`); },
+        revokeAllSessions() { rebindEvents.push(`revoke:${bind}`); },
+        async close() {
+          if (bind === "192.168.0.21") {
+            prevCloseEntered = true;
+            await prevCloseGate;
+          }
+        },
+      };
+    },
+    reportUnavailable() {},
+    intervalMs: 15,
+  });
+  try {
+    for (let i = 0; i < 50 && !rebindEvents.includes("start:192.168.0.21"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    rebindHost = "192.168.0.22";
+    for (let i = 0; i < 50 && !prevCloseEntered; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(prevCloseEntered, true);
+    rebindListener.revokeAllSessions();
+    releasePrevClose();
+    for (let i = 0; i < 50 && !rebindEvents.includes("revoke:192.168.0.22"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(rebindEvents.includes("start:192.168.0.22"));
+    assert.ok(rebindEvents.includes("revoke:192.168.0.22"));
+  } finally {
+    releasePrevClose?.();
+    await rebindListener.close();
   }
 });
