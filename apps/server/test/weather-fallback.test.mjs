@@ -37,6 +37,7 @@ test("Open-Meteo serves the saved city after Tencent fails and speaks PM2.5 with
         current: { pm2_5: 12.4, us_aqi: 71 },
       });
       equal(target.hostname, "api.open-meteo.com");
+      equal(target.searchParams.get("forecast_days"), "3");
       return Response.json({
         current: { weather_code: 0, temperature_2m: 9 },
         daily: { time: ["2026-12-09", "2026-12-10", "2026-12-11"], weather_code: [3, 0, 61],
@@ -55,8 +56,9 @@ test("Open-Meteo serves the saved city after Tencent fails and speaks PM2.5 with
 
 test("QWeather matches its own locations and receives credentials only in the header after both sources fail", async () => {
   const seen = [];
+  const signals = new Set();
   const result = await lookupWeather("杭州", {
-    now, readQWeatherCredentials: async () => credentials,
+    now: Date.parse("2026-12-10T00:02:00+08:00"), readQWeatherCredentials: async () => credentials,
     fetch: async (url, options) => {
       const target = new URL(url);
       seen.push(target.hostname);
@@ -67,20 +69,28 @@ test("QWeather matches its own locations and receives credentials only in the he
         return unavailable();
       }
       deepEqual(options.headers, { "X-QW-Api-Key": credentials.apiKey });
+      signals.add(options.signal);
       if (target.pathname === "/geo/v2/city/lookup") return Response.json({
         code: "200",
         location: [{ name: "杭州", adm1: "四川", lat: "30", lon: "102" },
-          { name: "杭州市", adm1: "浙江省", lat: "30.29", lon: "120.16" }],
+          { name: "杭州市", adm1: "浙江省", lat: "30.29467", lon: "120.16323" }],
       });
       ok(target.pathname.endsWith("/30.29/120.16"));
       if (target.pathname.includes("weather/v1/current")) return Response.json({
         temperature: { value: 19, unit: "°C" }, condition: { text: "多云" }, humidity: 0.58,
+        wind: { direction: { degree: 226 }, speed: { value: 4.74, unit: "m/s" }, scale: 3 },
       });
-      if (target.pathname.includes("weather/v1/daily")) return Response.json({
-        days: [{ forecastStartTime: "2026-12-11T00:00:00+08:00",
-          temperatureMin: { value: 12 }, temperatureMax: { value: 17 },
-          daytime: { condition: { text: "小雨" }, precipitation: { probability: 0.8 } } }],
-      });
+      if (target.pathname.includes("weather/v1/daily")) {
+        equal(target.searchParams.get("days"), "3");
+        equal(target.searchParams.has("localTime"), false);
+        return Response.json({
+          days: ["2026-12-08T16:00:00Z", "2026-12-09T16:00:00Z", "2026-12-10T16:00:00Z"].map((forecastStartTime) => ({
+            forecastStartTime,
+            temperatureMin: { value: 12 }, temperatureMax: { value: 17 },
+            daytime: { condition: { text: "小雨" }, precipitation: { probability: 0.8 } },
+          })),
+        });
+      }
       return Response.json({ indexes: [{ code: "cn-mee", aqi: 60, category: "良" }] });
     },
   });
@@ -88,8 +98,30 @@ test("QWeather matches its own locations and receives credentials only in the he
   ok(seen.slice(1, 3).every((host) => host === "geocoding-api.open-meteo.com"));
   equal(result.source, "qweather");
   equal(result.province, "浙江");
+  equal(result.wind, "风力 3 级");
+  equal(result.today.date, "2026-12-10");
+  equal(result.tomorrow.date, "2026-12-11");
   equal(result.tomorrow.rainProbability, 80);
+  equal(signals.size, 1);
   match(result.summary, /杭州当前多云.*空气质量良.*明天小雨.*数据来自和风天气/);
+});
+
+test("Open-Meteo can resolve the Hong Kong or Macao region when it omits admin1", async () => {
+  for (const [city, code] of [["香港", "HK"], ["澳门", "MO"]]) {
+    const result = await lookupWeather(city, {
+      now, fetch: async (url) => {
+        const target = new URL(url);
+        if (target.hostname === "wis.qq.com") return unavailable();
+        if (target.hostname === "geocoding-api.open-meteo.com") {
+          equal(target.searchParams.get("countryCode"), code);
+          return Response.json({ results: [{ name: city, country_code: code, latitude: 22.3, longitude: 114.2 }] });
+        }
+        return Response.json({ current: { weather_code: 1, temperature_2m: 19 } });
+      },
+    });
+    equal(result.source, "open-meteo");
+    equal(result.province, city);
+  }
 });
 
 test("an unavailable or unconfigured backup reports failure and a mismatching locality is not substituted", async () => {

@@ -1,9 +1,11 @@
 import { hasQWeatherCredentials, setQWeatherCredentials } from "./weather-keychain.js";
 
 try {
-  if (process.argv[2] === "--status") {
+  const args = process.argv.slice(2);
+  if (args[0] === "--") args.shift();
+  if (args.length === 1 && args[0] === "--status") {
     console.log(JSON.stringify({ configured: await hasQWeatherCredentials() }));
-  } else if (process.argv[2] === "--set") {
+  } else if (args.length === 1 && args[0] === "--set") {
     let input = "";
     process.stdin.setEncoding("utf8");
     for await (const part of process.stdin) {

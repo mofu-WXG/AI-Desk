@@ -102,8 +102,9 @@ export async function openWeatherLocation(target: WeatherTarget, get: JsonReques
   if (results.every((result) => result.status === "rejected")) throw new Error("weather_geocoding_failed");
   return uniquePlace(results.flatMap((result) => result.status === "fulfilled"
     ? items(result.value?.results).flatMap((entry) => {
-      const { name, admin1, latitude, longitude } = record(entry);
-      const located = coordinates(target, name, admin1, latitude, longitude);
+      const { name, admin1, country_code: country, latitude, longitude } = record(entry);
+      const province = admin1 ?? (country === "HK" ? "香港" : country === "MO" ? "澳门" : undefined);
+      const located = coordinates(target, name, province, latitude, longitude);
       return located ? [located] : [];
     }) : []));
 }
@@ -155,7 +156,7 @@ export async function readOpenWeather(location: Coordinates, get: JsonRequest, n
   const coordinate = { latitude: String(location.latitude), longitude: String(location.longitude) };
   const [data, air] = await Promise.all([
     get(openForecast, {
-      ...coordinate, timezone: localTimeZone, forecast_days: "2", temperature_unit: "celsius", wind_speed_unit: "kmh",
+      ...coordinate, timezone: localTimeZone, forecast_days: "3", temperature_unit: "celsius", wind_speed_unit: "kmh",
       current: "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m",
       daily: "weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max",
     }),
@@ -175,7 +176,8 @@ export async function readOpenWeather(location: Coordinates, get: JsonRequest, n
   const humidity = number(current.relative_humidity_2m, 0, 100);
   const windSpeed = number(current.wind_speed_10m, 0, 500);
   const pm25 = pm25Info(record(air?.current).pm2_5);
-  return { temperatureC: String(Math.round(temp)), weather: condition, humidityPercent: humidity?.toString() ?? null,
+  return { temperatureC: String(Math.round(temp)), weather: condition,
+    humidityPercent: humidity === undefined ? null : String(Math.round(humidity)),
     wind: windSpeed === undefined ? null : `风速 ${Math.round(windSpeed)} 公里每小时`, aqi: null, aqiName: null,
     today, tomorrow, pm25 };
 }
@@ -184,10 +186,10 @@ export async function readQWeather(
   location: Coordinates, get: JsonRequest, credentials: QWeatherCredentials, now: number,
 ): Promise<WeatherReading | undefined> {
   const host = `https://${credentials.host}`;
-  const point = `${location.latitude}/${location.longitude}`;
+  const point = `${location.latitude.toFixed(2)}/${location.longitude.toFixed(2)}`;
   const [current, daily, air] = await Promise.all([
     get(`${host}/weather/v1/current/${point}`, { lang: "zh" }),
-    get(`${host}/weather/v1/daily/${point}`, { days: "2", localTime: "true", lang: "zh" }).catch(() => undefined),
+    get(`${host}/weather/v1/daily/${point}`, { days: "3", lang: "zh" }).catch(() => undefined),
     get(`${host}/airquality/v1/current/${point}`, { lang: "zh" }).catch(() => undefined),
   ]);
   const temperature = record(current?.temperature);
@@ -196,7 +198,8 @@ export async function readQWeather(
   if (!condition || temp === undefined || temperature.unit !== "°C") return;
   const forecasts = items(daily?.days).flatMap((value) => {
     const day = record(value);
-    const start = typeof day.forecastStartTime === "string" ? Date.parse(day.forecastStartTime) : NaN;
+    const timestamp = day.forecastStartTime;
+    const start = typeof timestamp === "string" && /(?:Z|[+-]\d\d:\d\d)$/u.test(timestamp) ? Date.parse(timestamp) : NaN;
     if (!Number.isFinite(start)) return [];
     const daytime = record(day.daytime);
     const night = record(day.nighttime);
@@ -210,9 +213,10 @@ export async function readQWeather(
   const chinaIndex = items(air?.indexes).map(record).find((entry) => entry.code === "cn-mee");
   const pm25 = pm25Info(record(items(air?.pollutants).map(record).find((entry) => entry.code === "pm2p5")?.concentration).value);
   const humidity = number(current?.humidity, 0, 1);
-  const windLevel = number(record(record(current?.wind).speed).scale, 0, 18);
+  const windLevel = number(record(current?.wind).scale, 0, 18);
+  const aqi = number(chinaIndex?.aqi, 0, 500);
   return { temperatureC: String(Math.round(temp)), weather: condition,
     humidityPercent: humidity === undefined ? null : String(Math.round(humidity * 100)),
-    wind: windLevel === undefined ? null : `风力 ${windLevel} 级`, aqi: number(chinaIndex?.aqi, 0, 500) ?? null,
+    wind: windLevel === undefined ? null : `风力 ${windLevel} 级`, aqi: aqi === undefined ? null : Math.round(aqi),
     aqiName: label(chinaIndex?.category) ?? null, pm25, today, tomorrow };
 }

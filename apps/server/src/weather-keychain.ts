@@ -39,5 +39,6 @@ export async function setQWeatherCredentials(text: string): Promise<void> {
 }
 
 export async function hasQWeatherCredentials(): Promise<boolean> {
+  if (process.platform !== "darwin") return false;
   return (await runSecurity(["find-generic-password", ...item], undefined, true)) !== null;
 }
