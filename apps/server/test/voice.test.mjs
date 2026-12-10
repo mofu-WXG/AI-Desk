@@ -870,8 +870,10 @@ test("compound weather questions and ambiguous location or time phrases reach th
   const fixture = setup(t);
   const adminToken = "synthetic-admin-weather";
   const calls = [];
+  let now = Date.now();
   const app = await fixture.start({
     adminToken,
+    now: () => now,
     voiceLlmCredentialProvider: {
       async read() {
         return { apiKey: "sk-synthetic-weather", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
@@ -889,6 +891,7 @@ test("compound weather questions and ambiguous location or time phrases reach th
     "上海下周三下午的天气怎么样", "小区明天会下雨吗", "未来几天的天气怎么样",
   ];
   for (const text of cases) {
+    now += 10_001;
     const res = await app.inject({
       method: "POST", url: "/api/v1/voice/turn", headers, payload: { text, source: "console" },
     });
