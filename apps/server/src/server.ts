@@ -50,6 +50,8 @@ import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import type { VoiceTtsService, WakeAudioIndex } from "./voice-tts.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
 import { cleanWeatherCity, resolveWeatherLocation } from "./voice-weather.js";
+import { readQWeatherCredentials } from "./weather-keychain.js";
+import type { ReadQWeatherCredentials } from "./weather-keychain.js";
 
 const loopback = "127.0.0.1";
 const defaultPort = 4170;
@@ -101,6 +103,7 @@ export interface ServerOptions {
   voiceEnabled?: boolean;
   voiceBridgeTokenPath?: string;
   voiceLlmCredentialProvider?: VoiceLlmCredentialProvider;
+  readQWeatherCredentials?: ReadQWeatherCredentials;
   voiceFetch?: typeof fetch;
   voiceTimeoutMs?: number;
   voiceTtsService?: VoiceTtsService;
@@ -366,10 +369,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     isForbidden: (entityId) => restrictedHomeIds.has(entityId),
   });
 
+  const qWeatherCredentials = options.readQWeatherCredentials ?? (options.voiceEnabled ? readQWeatherCredentials : undefined);
   const voiceEngine = new VoiceEngine({
     credentialProvider: options.voiceLlmCredentialProvider
       ?? (options.voiceEnabled ? createMacKeychainVoiceLlmCredentialProvider() : undefined),
     fetch: options.voiceFetch,
+    readQWeatherCredentials: qWeatherCredentials,
     timeoutMs: options.voiceTimeoutMs,
     now,
     extraSecrets: voiceSecrets,
@@ -928,7 +933,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       if (!city) return reply.code(400).send({ reason: "invalid_weather_city" });
       let location;
       try {
-        location = await resolveWeatherLocation(city, options.voiceFetch);
+        location = await resolveWeatherLocation(city, options.voiceFetch, qWeatherCredentials);
       } catch {
         return reply.code(503).send({ reason: "weather_city_lookup_failed" });
       }

@@ -1,6 +1,9 @@
 import { cleanDisplayText } from "@ai-desk/shared";
 import { actionOrCompound } from "./voice-home.js";
 import { weatherCities } from "./weather-cities.js";
+import { openWeatherLocation, qWeatherLocation, readOpenWeather, readQWeather, weatherRequest } from "./weather-alternates.js";
+import { parseQWeatherCredentials } from "./weather-keychain.js";
+import type { ReadQWeatherCredentials } from "./weather-keychain.js";
 
 export interface WeatherForecastDay {
   date: string;
@@ -9,12 +12,10 @@ export interface WeatherForecastDay {
   minTempC: string;
   maxTempC: string;
   aqiName?: string;
+  rainProbability?: number;
 }
 
-export interface WeatherResult {
-  ok: true;
-  city: string;
-  province: string;
+export interface WeatherReading {
   temperatureC: string;
   weather: string;
   humidityPercent: string | null;
@@ -23,6 +24,12 @@ export interface WeatherResult {
   aqiName: string | null;
   today?: WeatherForecastDay;
   tomorrow?: WeatherForecastDay;
+  pm25?: number;
+}
+
+export interface WeatherResult extends WeatherReading, WeatherLocation {
+  ok: true;
+  source: "tencent" | "open-meteo" | "qweather";
   summary: string;
 }
 
@@ -66,17 +73,10 @@ export function parseWeatherLocation(raw: unknown): WeatherLocation | undefined 
   if (cleanProvince && cleanCity) return { province: cleanProvince, city: cleanCity };
 }
 
-export async function resolveWeatherLocation(
-  requestedCity: string, fetchImpl: typeof fetch = fetch,
-): Promise<WeatherLocation | undefined> {
-  const city = cleanWeatherCity(requestedCity);
-  if (!city) return;
-  const local = localWeatherLocation(city);
-  if (local) return local;
-
+async function resolveTencentCity(city: string, fetchImpl: typeof fetch, signal: AbortSignal): Promise<WeatherLocation | undefined> {
   const query = new URLSearchParams({ source: "pc", city });
   const response = await fetchImpl(`https://wis.qq.com/city/like?${query}`, {
-    redirect: "error", signal: AbortSignal.timeout(weatherTimeoutMs),
+    redirect: "error", signal,
   });
   if (!response.ok) throw new Error("weather_city_lookup_failed");
   const json = await response.json() as { status?: number; data?: Record<string, unknown> };
@@ -87,6 +87,44 @@ export async function resolveWeatherLocation(
     const location = !county && parseWeatherLocation({ province, city: name });
     if (location && (location.city === city || `${location.province}${location.city}` === city)) return location;
   }
+}
+
+async function fallbackCredentials(read?: ReadQWeatherCredentials) {
+  try {
+    return parseQWeatherCredentials(await read?.());
+  } catch {
+    return undefined;
+  }
+}
+
+export async function resolveWeatherLocation(
+  requestedCity: string, fetchImpl: typeof fetch = fetch, readQWeatherCredentials?: ReadQWeatherCredentials,
+): Promise<WeatherLocation | undefined> {
+  const city = cleanWeatherCity(requestedCity);
+  if (!city) return;
+  const local = localWeatherLocation(city);
+  if (local) return local;
+  let reachable = false;
+  try {
+    const location = await resolveTencentCity(city, fetchImpl, AbortSignal.timeout(weatherTimeoutMs));
+    reachable = true;
+    if (location) return location;
+  } catch {}
+  try {
+    const location = await openWeatherLocation({ city }, weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs)));
+    reachable = true;
+    if (location) return { city: location.city, province: location.province };
+  } catch {}
+  const credentials = await fallbackCredentials(readQWeatherCredentials);
+  if (credentials) {
+    try {
+      const get = weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs), credentials.apiKey);
+      const location = await qWeatherLocation({ city }, get, credentials);
+      reachable = true;
+      if (location) return { city: location.city, province: location.province };
+    } catch {}
+  }
+  if (!reachable) throw new Error("weather_city_lookup_failed");
 }
 
 export function matchWeatherQuestion(text: string): { city?: string } | undefined {
@@ -131,89 +169,126 @@ function parseForecastDay(raw: unknown): WeatherForecastDay | undefined {
   };
 }
 
+async function readTencentWeather(location: WeatherLocation, fetchImpl: typeof fetch, signal: AbortSignal): Promise<WeatherReading | WeatherErrorResult> {
+  const query = new URLSearchParams({
+    source: "pc",
+    weather_type: "observe|forecast_24h|air",
+    province: location.province,
+    city: location.city,
+  });
+  const res = await fetchImpl(`https://wis.qq.com/weather/common?${query.toString()}`, {
+    method: "GET",
+    redirect: "error",
+    signal,
+  });
+  if (!res.ok) {
+    return { ok: false, error: "weather_http_error", summary: "天气服务暂时不可用，请稍后再试。" };
+  }
+
+  const json = (await res.json()) as {
+    status?: number;
+    data?: {
+      observe?: Record<string, unknown>;
+      air?: Record<string, unknown>;
+      forecast_24h?: Record<string, unknown>;
+    };
+  };
+  const observe = json.data?.observe;
+  const temperatureC = cleanDisplayText(observe?.degree, 8);
+  const weather = cleanDisplayText(observe?.weather, 24);
+  if (json.status !== 200 || !temperatureC || !weather) {
+    return { ok: false, error: "weather_invalid_response", summary: "暂未获取到有效的天气数据。" };
+  }
+
+  const humidityPercent = cleanDisplayText(observe?.humidity, 8) ?? null;
+  const windDir = cleanDisplayText(observe?.wind_direction_name, 16);
+  const windPower = cleanDisplayText(observe?.wind_power, 12);
+  const wind = windDir ? `${windDir}${windPower ? ` ${windPower}级` : ""}` : null;
+
+  const airRaw = json.data?.air;
+  const aqiNum = typeof airRaw?.aqi === "number" && Number.isFinite(airRaw.aqi) ? Math.round(airRaw.aqi) : null;
+  const aqiName = cleanDisplayText(airRaw?.aqi_name, 16) ?? null;
+
+  const forecastMap = json.data?.forecast_24h;
+  const today = parseForecastDay(forecastMap?.["1"]);
+  const tomorrow = parseForecastDay(forecastMap?.["2"]);
+
+  return {
+    temperatureC,
+    weather,
+    humidityPercent,
+    wind,
+    aqi: aqiNum,
+    aqiName,
+    ...(today ? { today } : {}),
+    ...(tomorrow ? { tomorrow } : {}),
+  };
+}
+
+function weatherResult(source: WeatherResult["source"], location: WeatherLocation, reading: WeatherReading): WeatherResult {
+  const { temperatureC, weather, today, tomorrow, aqiName, aqi, wind, pm25 } = reading;
+  const forecast = (day: WeatherForecastDay, when: "今天" | "明天") =>
+    `${when}${day.dayWeather}${when === "今天" ? "，" : " "}${day.minTempC} 到 ${day.maxTempC} 度`
+    + (day.rainProbability !== undefined ? `，降水概率 ${day.rainProbability}%` : "");
+  const parts = [
+    `${location.city}当前${weather}，气温 ${temperatureC} 度`,
+    today ? forecast(today, "今天") : null,
+    aqiName ? `空气质量${aqiName}${aqi !== null ? `（AQI ${aqi}）` : ""}` : null,
+    !aqiName && pm25 !== undefined ? `PM2.5 为每立方米 ${pm25} 微克` : null,
+    wind,
+    tomorrow ? forecast(tomorrow, "明天") : null,
+    source === "open-meteo" ? "数据来自 Open-Meteo" : source === "qweather" ? "数据来自和风天气" : null,
+  ].filter((item): item is string => Boolean(item));
+  return { ...reading, city: location.city, province: location.province, ok: true, source, summary: `${parts.join("，")}。` };
+}
+
 export async function lookupWeather(
   requestedCity: string | undefined,
-  options: { fetch?: typeof fetch; defaultLocation?: WeatherLocation } = {},
+  options: { fetch?: typeof fetch; defaultLocation?: WeatherLocation; readQWeatherCredentials?: ReadQWeatherCredentials; now?: number } = {},
 ): Promise<WeatherLookupResult> {
   const fetchImpl = options.fetch ?? fetch;
-
+  const now = options.now ?? Date.now();
+  const notFound = (): WeatherErrorResult => ({
+    ok: false, error: "city_not_found",
+    summary: `未找到「${cleanDisplayText(requestedCity, 20) ?? "该城市"}」的天气信息。`,
+  });
+  const city = requestedCity ? cleanWeatherCity(requestedCity) : undefined;
+  if (requestedCity && !city) return notFound();
+  let location = city ? localWeatherLocation(city) : options.defaultLocation ?? defaultWeatherLocation;
+  let onlyMissing = false;
+  let primaryError: WeatherErrorResult = { ok: false, error: "weather_unreachable", summary: "暂未取得天气数据，请稍后再试。" };
   try {
-    const location = requestedCity ? await resolveWeatherLocation(requestedCity, fetchImpl)
-      : options.defaultLocation ?? defaultWeatherLocation;
-    if (!location) {
-      return {
-        ok: false,
-        error: "city_not_found",
-        summary: requestedCity ? `未找到「${cleanDisplayText(requestedCity, 20) ?? "该城市"}」的天气信息。` : "未找到对应城市的天气信息。",
-      };
-    }
+    const signal = AbortSignal.timeout(weatherTimeoutMs);
+    location ??= await resolveTencentCity(city!, fetchImpl, signal);
+    if (location) {
+      const reading = await readTencentWeather(location, fetchImpl, signal);
+      if (!("ok" in reading)) return weatherResult("tencent", location, reading);
+      primaryError = reading;
+    } else onlyMissing = true;
+  } catch {}
 
-    const query = new URLSearchParams({
-      source: "pc",
-      weather_type: "observe|forecast_24h|air",
-      province: location.province,
-      city: location.city,
-    });
-    const res = await fetchImpl(`https://wis.qq.com/weather/common?${query.toString()}`, {
-      method: "GET",
-      redirect: "error",
-      signal: AbortSignal.timeout(weatherTimeoutMs),
-    });
-    if (!res.ok) {
-      return { ok: false, error: "weather_http_error", summary: "天气服务暂时不可用，请稍后再试。" };
-    }
+  const target = location ?? { city: city! };
+  try {
+    const get = weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs));
+    const located = await openWeatherLocation(target, get);
+    if (located) {
+      location ??= located;
+      const reading = await readOpenWeather(located, get, now);
+      if (reading) return weatherResult("open-meteo", located, reading);
+    } else onlyMissing = true;
+  } catch {}
 
-    const json = (await res.json()) as {
-      status?: number;
-      data?: {
-        observe?: Record<string, unknown>;
-        air?: Record<string, unknown>;
-        forecast_24h?: Record<string, unknown>;
-      };
-    };
-    const observe = json.data?.observe;
-    const temperatureC = cleanDisplayText(observe?.degree, 8);
-    const weather = cleanDisplayText(observe?.weather, 24);
-    if (json.status !== 200 || !temperatureC || !weather) {
-      return { ok: false, error: "weather_invalid_response", summary: "暂未获取到有效的天气数据。" };
-    }
-
-    const humidityPercent = cleanDisplayText(observe?.humidity, 8) ?? null;
-    const windDir = cleanDisplayText(observe?.wind_direction_name, 16);
-    const windPower = cleanDisplayText(observe?.wind_power, 12);
-    const wind = windDir ? `${windDir}${windPower ? ` ${windPower}级` : ""}` : null;
-
-    const airRaw = json.data?.air;
-    const aqiNum = typeof airRaw?.aqi === "number" && Number.isFinite(airRaw.aqi) ? Math.round(airRaw.aqi) : null;
-    const aqiName = cleanDisplayText(airRaw?.aqi_name, 16) ?? null;
-
-    const forecastMap = json.data?.forecast_24h;
-    const today = parseForecastDay(forecastMap?.["1"]);
-    const tomorrow = parseForecastDay(forecastMap?.["2"]);
-
-    const parts = [
-      `${location.city}当前${weather}，气温 ${temperatureC} 度`,
-      today ? `今天${today.dayWeather}，${today.minTempC} 到 ${today.maxTempC} 度` : null,
-      aqiName ? `空气质量${aqiName}${aqiNum !== null ? `（AQI ${aqiNum}）` : ""}` : null,
-      wind ? `${wind}` : null,
-      tomorrow ? `明天${tomorrow.dayWeather} ${tomorrow.minTempC} 到 ${tomorrow.maxTempC} 度` : null,
-    ].filter((item): item is string => Boolean(item));
-
-    return {
-      ok: true,
-      city: location.city,
-      province: location.province,
-      temperatureC,
-      weather,
-      humidityPercent,
-      wind,
-      aqi: aqiNum,
-      aqiName,
-      ...(today ? { today } : {}),
-      ...(tomorrow ? { tomorrow } : {}),
-      summary: `${parts.join("，")}。`,
-    };
-  } catch {
-    return { ok: false, error: "weather_unreachable", summary: "天气查询暂时超时或网络不可达，请稍后再试。" };
+  const credentials = await fallbackCredentials(options.readQWeatherCredentials);
+  if (credentials) {
+    try {
+      const get = weatherRequest(fetchImpl, AbortSignal.timeout(weatherTimeoutMs), credentials.apiKey);
+      const located = await qWeatherLocation(location ?? target, get, credentials);
+      if (located) {
+        location ??= located;
+        const reading = await readQWeather(located, get, credentials, now);
+        if (reading) return weatherResult("qweather", located, reading);
+      } else onlyMissing = true;
+    } catch {}
   }
+  return !location && onlyMissing ? notFound() : primaryError;
 }

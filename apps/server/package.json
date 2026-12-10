@@ -16,6 +16,7 @@
     "start": "node dist/cli.js",
     "ha:keychain": "node dist/ha-keychain-cli.js",
     "voice:keychain": "node dist/voice-keychain-cli.js",
+    "weather:keychain": "node dist/weather-keychain-cli.js",
     "feishu-query:keychain": "node dist/feishu-query/keychain-cli.js"
   },
   "dependencies": {

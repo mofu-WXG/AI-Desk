@@ -849,7 +849,8 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
     ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"],
   ]);
   equal(requested.filter((u) => u.pathname === "/city/like").length, 2);
-  ok(requested.every((u) => u.hostname === "wis.qq.com"));
+  const backupSearches = requested.filter((u) => u.hostname === "geocoding-api.open-meteo.com");
+  ok(backupSearches.length > 0 && backupSearches.every((u) => u.searchParams.get("name")?.startsWith("虚构城")));
   const saved = fixture.reader().prepare("SELECT value FROM voice_settings WHERE key = 'default_weather_location'").get();
   deepEqual(JSON.parse(saved.value), { city: "烟台", province: "山东" });
 });

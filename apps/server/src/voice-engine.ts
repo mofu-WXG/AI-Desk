@@ -64,6 +64,7 @@ import { matchSpokenDeskPreference, parseDeskPreferencesPatch } from "./voice-pr
 import { matchDeskScrollCommand, summarizeVoiceBubble, turnRole } from "./voice-presentation.js";
 import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, parseLocalReminder } from "./voice-reminders.js";
 import { lookupWeather, matchWeatherQuestion } from "./voice-weather.js";
+import type { ReadQWeatherCredentials } from "./weather-keychain.js";
 import type { WeatherLocation } from "./voice-weather.js";
 
 const maxHistoryTurns = 20;
@@ -477,6 +478,7 @@ export interface VoiceEngineContext {
 export interface VoiceEngineOptions {
   context: VoiceEngineContext;
   credentialProvider?: VoiceLlmCredentialProvider;
+  readQWeatherCredentials?: ReadQWeatherCredentials;
   fetch?: typeof fetch;
   now?: () => number;
   timeoutMs?: number;
@@ -901,6 +903,7 @@ export class VoiceEngine {
   readonly #events = new EventEmitter<{ update: [VoiceSnapshot, boolean] }>();
   readonly #context: VoiceEngineContext;
   readonly #credentialProvider?: VoiceLlmCredentialProvider;
+  readonly #readQWeatherCredentials?: ReadQWeatherCredentials;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
   readonly #timeoutMs: number;
@@ -930,6 +933,7 @@ export class VoiceEngine {
     this.#context = options.context;
     this.#homeAllowlist = new VoiceHomeAllowlist(options.context.homeAllowlist);
     this.#credentialProvider = options.credentialProvider;
+    this.#readQWeatherCredentials = options.readQWeatherCredentials;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? Date.now;
     this.#timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
@@ -1746,6 +1750,8 @@ export class VoiceEngine {
         const weather = await lookupWeather(city || undefined, {
           fetch: this.#fetch,
           defaultLocation: this.#context.getDefaultWeatherLocation?.(),
+          readQWeatherCredentials: this.#readQWeatherCredentials,
+          now: this.#now(),
         });
         toolCalls.push({ name: "get_weather", ok: weather.ok, summary: weather.summary });
         return { ...weather };
