@@ -51,7 +51,7 @@ function makeEngine(fetchImpl, { homeAction = async () => homeActionResult(), ho
     context: {
       getDeskStatus: deskStatus,
       getSmartHomeStatus: () => home,
-      executeSmartHomeAction: (input) => homeAction(input),
+      executeSmartHomeAction: (input, onConfirmed) => homeAction(input, onConfirmed),
     },
     credentialProvider: {
       async read() {
@@ -140,6 +140,75 @@ test("formatSpeechText removes provider tool-call markup before speaking", () =>
   equal(formatSpeechText("<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"get_desk_status\"></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"), "已处理完成。");
 });
 
+test("a spoken home command without a control call cannot claim it was sent", async () => {
+  const commands = [
+    "打开客厅空调制暖26度",
+    "打开客厅空调到制暖26度",
+    "重新打开客厅空调制冷26度",
+    "打开制暖模式26度",
+    "客厅空调制热二十六度",
+    "先打开客厅空调，再告诉我温度多少度",
+    "把窗帘拉到60%",
+    "关客厅的灯",
+    "关闭遮阳主帘",
+    "把它调到26度",
+  ];
+  let writes = 0;
+  let modelTurns = 0;
+  const engine = makeEngine(async () => {
+    modelTurns += 1;
+    return chatResponse({ content: "客厅空调：已发送制暖 26 度指令，设备状态尚未确认。" });
+  }, {
+    home: homeSnapshot([{ ...climateDevice(), alias: "遮阳主帘", category: "cover" }]),
+    homeAction: async () => { writes += 1; return homeActionResult(); },
+  });
+  for (const text of commands) {
+    const result = await engine.handleTurn({ text, source: "wake_word" });
+    equal(result.turn.mode, "llm", text);
+    equal(result.turn.toolCalls.length, 0, text);
+    equal(result.replyText, "这次没有下发家居控制指令。", text);
+    equal(result.speechText, result.replyText, text);
+    equal(result.turn.presentation.bubbleAnswer, result.replyText, text);
+    equal(result.turn.presentation.role, "home", text);
+  }
+  equal(modelTurns, commands.length);
+  equal(writes, 0);
+});
+
+test("a home status lookup does not count as control or erase the unsent message", async () => {
+  let requests = 0;
+  const engine = makeEngine(async () => {
+    requests += 1;
+    return chatResponse(requests === 1 ? {
+      content: null,
+      tool_calls: [{
+        id: "status-only", type: "function",
+        function: { name: "get_smart_home_status", arguments: '{"scope":"controllable","domain":"climate"}' },
+      }],
+    } : { content: "已经打开制热 26 度。" });
+  }, { home: { ...homeSnapshot([climateDevice()]), sampledAt: new Date().toISOString() } });
+  const result = await engine.handleTurn({ text: "打开客厅空调到制暖26度", source: "console" });
+  equal(result.turn.toolCalls.length, 1);
+  equal(result.turn.toolCalls[0].name, "get_smart_home_status");
+  match(result.replyText, /^这次没有下发家居控制指令。/);
+  ok(!result.replyText.includes("已经打开制热"));
+});
+
+test("air conditioner instructions and status questions keep their respective read paths", async () => {
+  const content = "可以在遥控器上选择制热模式。";
+  const engine = makeEngine(async () => chatResponse({ content }));
+  for (const text of [
+    "怎么打开客厅空调", "翻译：打开客厅空调到制暖26度", "客厅空调制热26度省电吗",
+    "客厅空调可以调到多少度", "明早八点提醒我打开客厅空调",
+  ]) {
+    const result = await engine.handleTurn({ text, source: "console" });
+    equal(result.replyText, content, text);
+  }
+  const status = await engine.handleTurn({ text: "客厅空调现在什么模式", source: "console" });
+  equal(status.turn.toolCalls[0].name, "get_smart_home_status");
+  ok(!status.replyText.includes("没有下发"));
+});
+
 test("control replies report only tool facts and never infer an AC mode", async () => {
   let step = 0;
   const engine = makeEngine(async () => {
@@ -163,6 +232,48 @@ test("control replies report only tool facts and never infer an AC mode", async 
   match(result.replyText, /自动模式/);
   match(result.replyText, /室温 21 度/);
   match(result.replyText, /目标 23 度/);
+});
+
+test("native voice returns a short dispatch receipt and confirms only after HA readback", async () => {
+  let onConfirmed;
+  let modelTurns = 0;
+  const engine = makeEngine(async () => {
+    modelTurns += 1;
+    return chatResponse(modelTurns === 1 ? {
+      content: null,
+      tool_calls: [{
+        id: "temperature-request", type: "function",
+        function: {
+          name: "control_smart_home",
+          arguments: '{"entityId":"climate.ac","action":"set_temperature","temperature":26}',
+        },
+      }],
+    } : { content: "客厅空调已经设为制热 26 度。" });
+  }, {
+    homeAction: async (_request, callback) => {
+      onConfirmed = callback;
+      return homeActionResult({ outcome: "accepted_unconfirmed", confirmedAt: null, message: "已发送，设备状态未确认" });
+    },
+  });
+  const result = await engine.handleTurn({ text: "客厅空调设成26度", source: "wake_word", homeReceipts: true }, true);
+  equal(result.replyText, "客厅空调已下发。");
+  equal(result.speechText, result.replyText);
+  equal(result.homeReceiptIds.length, 1);
+  const [id] = result.homeReceiptIds;
+  equal(engine.getHomeReceipt(id).status, "pending");
+  onConfirmed(climateDevice({ targetTemperature: 26 }));
+  equal(engine.getHomeReceipt(id).status, "confirmed");
+  equal(engine.getHomeReceipt(id).text, "客厅空调已设为26度。");
+});
+
+test("no native receipt id is issued when a model claims control without running a tool", async () => {
+  const engine = makeEngine(async () => chatResponse({ content: "已发送制暖 26 度指令。" }));
+  const result = await engine.handleTurn({
+    text: "打开客厅空调制暖26度", source: "wake_word", homeReceipts: true,
+  }, true);
+  equal(result.replyText, "未下发。");
+  equal(result.homeReceiptIds, undefined);
+  equal(result.turn.toolCalls.length, 0);
 });
 
 test("unconfirmed control replies never claim the device already changed", async () => {

@@ -284,7 +284,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   }>().setMaxListeners(0);
   let lastKnownSeq = 0;
 
-  async function executeHomeAction(input: unknown, ownsSceneLock = false): Promise<{
+  async function executeHomeAction(
+    input: unknown, ownsSceneLock = false, onConfirmed?: Parameters<SmartHomeProvider["executeAction"]>[1],
+  ): Promise<{
     result: HomeActionResponse;
     invalid?: boolean;
     auditFailed?: boolean;
@@ -304,7 +306,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       try {
         const provider = homeProvider;
         const executed = ownsSceneLock ? await provider.executeAction(action)
-          : await homeScenes.runExclusive(() => provider.executeAction(action));
+          : await homeScenes.runExclusive(() => provider.executeAction(action, onConfirmed));
         result = executed ? safeHomeActionResponse({ ...executed, entityId: action.entityId })
           : rejectHomeAction(fallback, "home_busy");
       } catch {
@@ -399,8 +401,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       getModelUsage: () => modelUsage,
       getSmartHomeStatus: () => home,
       refreshPendingHomeDevice: (entityId) => homeProvider?.refreshPendingDevice?.(entityId),
-      executeSmartHomeAction: async (input) => {
-        const { result, auditFailed } = await executeHomeAction(input);
+      executeSmartHomeAction: async (input, onConfirmed) => {
+        const { result, auditFailed } = await executeHomeAction(input, false, onConfirmed);
         if (auditFailed) {
           return {
             ...result,
@@ -1396,6 +1398,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       return { ok: true, ...result };
     });
 
+    routes.get<{ Params: { id: string } }>("/api/v1/voice/home-receipts/:id", (request, reply) => {
+      const denied = bridgeTokenAccess(request);
+      if (denied) return reply.code(denied).send({ error: "session_required" });
+      return reply.header("Cache-Control", "no-store").send(voiceEngine.getHomeReceipt(request.params.id));
+    });
+
     routes.post<{ Body: unknown }>(voiceTurnPath, {
       onRequest: async (request, reply) => {
         const denied = voiceWriteAccess(request);
@@ -1437,7 +1445,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
       voiceTurnCount++;
       const native = triggerSource !== "console" && bridgeTokenAccess(request) === undefined;
-      const result = await voiceEngine.handleTurn({ text, source: triggerSource }, native);
+      const result = await voiceEngine.handleTurn({ text, source: triggerSource, homeReceipts: body?.homeReceipts === true }, native);
       if (!result.ok) {
         const statusCode = result.reason === "voice_busy" ? 409 : 400;
         return reply.code(statusCode).send(result);
@@ -1462,6 +1470,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         replyText: result.replyText,
         speechText: result.speechText,
         ...(result.roleVoice ? { roleVoice: result.roleVoice } : {}),
+        ...(result.homeReceiptIds ? { homeReceiptIds: result.homeReceiptIds } : {}),
         ...(safeCommand ? { panelCommand: safeCommand } : {}),
         ...(result.visionCommand ? { visionCommand: result.visionCommand } : {}),
       };

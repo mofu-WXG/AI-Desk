@@ -307,7 +307,7 @@ export interface SmartHomeProvider {
   stop(): void;
   getSnapshot(): SmartHomeSnapshot;
   onUpdate(listener: (snapshot: SmartHomeSnapshot) => void): () => void;
-  executeAction(request: HomeActionRequest): Promise<HomeActionResponse>;
+  executeAction(request: HomeActionRequest, onConfirmed?: (device: SmartHomeDevice) => void): Promise<HomeActionResponse>;
   refreshPendingDevice?(entityId: string): Promise<void>;
   getAllowlist?(): Promise<HomeAllowlistResult>;
   editAllowlist?(change: HomeAllowlistChange): Promise<HomeAllowlistResult>;
@@ -525,6 +525,7 @@ export interface VoiceStateUpdateRequest {
 export interface VoiceTurnRequest {
   text: string;
   source: VoiceTriggerSource;
+  homeReceipts?: boolean;
 }
 
 export interface VoiceTurnResponse {
@@ -535,6 +536,7 @@ export interface VoiceTurnResponse {
   panelCommand?: DeskPanelCommandEvent;
   visionCommand?: VisionCommandEvent;
   roleVoice?: DeskRoleVoice;
+  homeReceiptIds?: string[];
   reason?: string;
 }
 

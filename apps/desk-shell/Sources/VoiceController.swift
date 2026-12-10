@@ -415,6 +415,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var reminderAckGeneration: UInt64 = 0
     private var gestureDismissedReminderUntil: [String: Date] = [:]
     private var reminderPollTask: Task<Void, Never>?
+    private var pendingHomeReceipts: [UUID: (deadline: ContinuousClock.Instant, voice: VoiceTurnPlaybackVoice)] = [:]
+    private var readyHomeReceipts: [(text: String, voice: VoiceTurnPlaybackVoice, deadline: ContinuousClock.Instant)] = []
     private var reminderAckTask: Task<Void, Never>?
 
     private var rolloverTask: Task<Void, Never>?
@@ -1064,6 +1066,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             scheduleStateReport()
         }
         drainPendingVisionPromptIfReady()
+        if state == .idle || state == .muted {
+            _ = speakNextHomeReceipt(openFollowUp: false)
+        }
     }
 
     private func enterListening(
@@ -1355,6 +1360,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             let textToSpeak = preferredSpeech.isEmpty ? fallbackReply : preferredSpeech
 
             if !textToSpeak.isEmpty {
+                for id in response.homeReceiptIds ?? [] {
+                    if let receiptID = UUID(uuidString: id) {
+                        pendingHomeReceipts[receiptID] = (.now.advanced(by: .seconds(90)), response.playbackVoice)
+                    }
+                }
                 beginSpeaking(textToSpeak, voice: response.playbackVoice)
             } else {
                 finishTurnWithoutPlayback(reason: response.reason)
@@ -1594,6 +1604,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             self.speakingReminderID = nil
             self.reminderChime = nil
             self.refreshSystemStatus()
+            if self.speakNextHomeReceipt(openFollowUp: openFollowUp) { return }
             if openFollowUp && self.canListenForFollowUp {
                 let tail = self.audioEngine?.isRunning == true ? bufferedTail : nil
                 self.enterListening(
@@ -2427,6 +2438,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         statePostTask = nil
         reminderPollTask = nil
         reminderAckTask = nil
+        pendingHomeReceipts.removeAll()
+        readyHomeReceipts.removeAll()
         pendingStatePayloads.removeAll()
     }
 
@@ -2440,6 +2453,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             while !Task.isCancelled {
                 guard self != nil else { return }
                 let nextPoll = clock.now.advanced(by: .seconds(1))
+                async let receipts: Void? = self?.pollHomeReceipts()
                 if clock.now >= nextWakeWordsPoll {
                     nextWakeWordsPoll = clock.now.advanced(by: .seconds(3))
                     self?.syncVoiceSettings()
@@ -2449,9 +2463,42 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 } else {
                     await self?.pollReminders()
                 }
+                _ = await receipts
                 try? await clock.sleep(until: nextPoll)
             }
         }
+    }
+
+    private func pollHomeReceipts() async {
+        pendingHomeReceipts = pendingHomeReceipts.filter { $0.value.deadline > .now }
+        guard !pendingHomeReceipts.isEmpty, let token = VoiceBridgeToken.load(from: tokenURL) else { return }
+        for (id, pending) in pendingHomeReceipts {
+            guard let request = try? VoiceAPIRequestBuilder.buildHomeReceiptRequest(origin: origin, id: id, token: token),
+                  let (data, response) = try? await session.data(for: request),
+                  !Task.isCancelled, !isShutDown, pendingHomeReceipts[id] != nil,
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let result = try? JSONDecoder().decode(VoiceHomeReceiptResponse.self, from: data) else { continue }
+            if result.status == "pending" { continue }
+            pendingHomeReceipts[id] = nil
+            let text = VoiceTextCleaner.clean(result.text ?? "", maxLength: 100)
+            if result.status == "confirmed", !text.isEmpty {
+                readyHomeReceipts.append((text, pending.voice, pending.deadline))
+            }
+        }
+        if state == .idle || state == .muted {
+            _ = speakNextHomeReceipt(openFollowUp: false)
+        }
+    }
+
+    private func speakNextHomeReceipt(openFollowUp: Bool) -> Bool {
+        readyHomeReceipts.removeAll { $0.deadline <= .now }
+        guard !isShutDown, wakeWordEnabled || activeTriggerSource == .hotkey,
+              !gestureAnnouncementsMuted, !hasRingingReminder, !capturePrivacy.suppressesTranscript,
+              let receipt = readyHomeReceipts.first else { return false }
+        readyHomeReceipts.removeFirst()
+        shouldOpenFollowUpAfterSpeech = openFollowUp
+        beginSpeaking(receipt.text, voice: receipt.voice)
+        return true
     }
 
     private func pollConsoleWakeWords() async {
@@ -2611,7 +2658,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             let request = try VoiceAPIRequestBuilder.turnRequest(
                 origin: origin,
                 token: token,
-                payload: VoiceTurnRequest(text: text, source: source)
+                payload: VoiceTurnRequest(text: text, source: source, homeReceipts: true)
             )
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {

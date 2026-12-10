@@ -31,6 +31,7 @@ const loopbackOnlyPaths = [
   "/api/v1/vision/state",
   "/api/v1/vision/preview-ingest",
   "/api/v1/voice/state",
+  "/api/v1/voice/home-receipts",
   "/api/v1/memos/voice",
 ] as const;
 

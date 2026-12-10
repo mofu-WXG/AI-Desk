@@ -57,6 +57,7 @@ const metadataRetryMs = 5_000;
 interface PendingConfirmation {
   request: HomeActionRequest;
   deadline: number;
+  onConfirmed?: (device: SmartHomeDevice) => void;
 }
 
 interface MetadataCache<T> {
@@ -215,7 +216,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     return () => this.#events.off("update", listener);
   }
 
-  async executeAction(request: HomeActionRequest): Promise<HomeActionResponse> {
+  async executeAction(request: HomeActionRequest, onConfirmed?: (device: SmartHomeDevice) => void): Promise<HomeActionResponse> {
     const response = newHomeActionResponse(request.entityId, this.#time());
     if (this.#isForbidden(request.entityId)) return rejectHomeAction(response, "forbidden_l4_device", "L4");
     const session = this.#session;
@@ -276,7 +277,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
       }
 
       response.haAcceptedAt = this.#time();
-      if (currentEntry.readback === "confirmed") {
+      if (currentEntry.readback === "confirmed" && !onConfirmed) {
         const confirmed = await this.#confirm(checked, currentEntry, session, connection, statePath);
         if (confirmed) {
           return {
@@ -290,7 +291,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
         // Slow cloud integrations may confirm after the synchronous readback window;
         // keep tracking the request so a later poll can clear the pending badge.
         if (currentEntry.readback === "confirmed") {
-          this.#pending.set(checked.entityId, { request: checked, deadline: performance.now() + pendingConfirmMs });
+          this.#pending.set(checked.entityId, { request: checked, deadline: performance.now() + pendingConfirmMs, onConfirmed });
         }
         const observed = this.#devices.get(checked.entityId);
         if (observed) {
@@ -303,6 +304,13 @@ class HomeAssistantProvider implements SmartHomeProvider {
     } finally {
       session.actionPending = false;
       this.#schedule(session);
+      if (onConfirmed && this.#pending.get(checked.entityId)?.onConfirmed === onConfirmed) {
+        setTimeout(() => {
+          if (this.#pending.get(checked.entityId)?.onConfirmed === onConfirmed) {
+            void this.refreshPendingDevice(checked.entityId);
+          }
+        }, 250).unref();
+      }
     }
   }
 
@@ -435,14 +443,15 @@ class HomeAssistantProvider implements SmartHomeProvider {
     if (this.#devices.get(entity.entityId)?.unconfirmed) device.unconfirmed = true;
     const pending = this.#pending.get(entity.entityId);
     if (pending) {
-      if (matchesHomeAction(pending.request, device)) {
-        this.#pending.delete(entity.entityId);
-        delete device.unconfirmed;
-      } else if (performance.now() >= pending.deadline) {
+      if (performance.now() >= pending.deadline) {
         // Stop showing a stale pending badge once tracking expires; the snapshot
         // then reflects the latest observed HA state.
         this.#pending.delete(entity.entityId);
         delete device.unconfirmed;
+      } else if (matchesHomeAction(pending.request, device)) {
+        this.#pending.delete(entity.entityId);
+        delete device.unconfirmed;
+        pending.onConfirmed?.(device);
       }
     }
     this.#devices.set(entity.entityId, device);

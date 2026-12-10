@@ -1,5 +1,6 @@
 import { deepEqual, equal, match, ok } from "node:assert/strict";
 import { readFile, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import { createHomeAssistantProvider, emptyHomeSnapshot } from "@ai-desk/ha-client";
 import WebSocket from "ws";
@@ -17,6 +18,48 @@ const response = (app, payload, requestHeaders = headers) => app.inject({
   method: "POST", url: `${homePath}/action`, payload, headers: requestHeaders,
 });
 const componentStatuses = ["healthy", "stale", "offline", "degraded", "unknown"];
+
+test("the native turn exposes dispatch before only the authenticated receipt can confirm the device", async (t) => {
+  const fixture = setup(t);
+  let switched = false;
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [{ ...entity("climate.living", "客厅空调", "climate"), room: "客厅" }],
+    states: [state("climate.living", "off")],
+    handle({ method, path, devices, send }) {
+      if (method === "POST" && path === "/api/services/climate/turn_on") {
+        send([]);
+        return true;
+      }
+      if (switched && method === "GET" && path === "/api/states/climate.living") {
+        devices.get("climate.living").state = "auto";
+      }
+    },
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, pollMs: 60_000,
+  });
+  const voiceBridgeTokenPath = join(fixture.directory, "voice-bridge.token");
+  const app = await fixture.start({ adminToken: token, homeProvider, voiceBridgeTokenPath });
+  const bridgeToken = (await readFile(voiceBridgeTokenPath, "utf8")).trim();
+  const nativeHeaders = { authorization: `Bearer ${bridgeToken}` };
+  await until(() => json(app, homePath), ({ onlineCount }) => onlineCount === 1);
+  const turn = await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers: nativeHeaders,
+    payload: { source: "wake_word", text: "打开客厅空调", homeReceipts: true },
+  });
+  equal(turn.statusCode, 200);
+  const payload = turn.json();
+  equal(payload.replyText, "客厅空调已下发。");
+  const [id] = payload.homeReceiptIds;
+  const url = `/api/v1/voice/home-receipts/${id}`;
+  const get = (requestHeaders) => app.inject({ method: "GET", url, headers: requestHeaders });
+  equal((await get(headers)).statusCode, 401);
+  equal((await get(nativeHeaders)).json().status, "pending");
+  switched = true;
+  await homeProvider.refreshPendingDevice("climate.living");
+  deepEqual((await get(nativeHeaders)).json(), { status: "confirmed", text: "客厅空调已开启。" });
+  deepEqual(ha.posts().map(({ path }) => path), ["/api/services/climate/turn_on"]);
+});
 
 test("spoken AC power uses the allowlist and actual HA outcomes without the LLM", async (t) => {
   const fixture = setup(t);

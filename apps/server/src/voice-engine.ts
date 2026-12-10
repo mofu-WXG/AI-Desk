@@ -18,6 +18,7 @@ import type {
   HomeSceneResult,
   HostMetricsSnapshot,
   ModelUsageSnapshot,
+  SmartHomeDevice,
   SmartHomeSnapshot,
   VoiceLifecycleState,
   VoiceLlmStatus,
@@ -43,8 +44,8 @@ import { homeActionReasonMessage, matchSpokenHomeScene } from "./home-scenes.js"
 import { isSensitiveReminderContent, redactReminderUtterance, safeVoiceTurn } from "./safe-data.js";
 import type { DeskStore } from "./store.js";
 import {
-  describeHomeEntities, describePhysicalHome, homeInventoryQueryDomains, isHomeInventoryRead, matchHomeInventoryQuestion,
-  matchPhysicalHomeQuestion, matchSpokenClimatePower, queryHomeInventory, summarizeHomeInventory,
+  describeHomeEntities, describePhysicalHome, homeInventoryQueryDomains, isHomeInventoryRead, isSpokenHomeControlRequest,
+  matchHomeInventoryQuestion, matchPhysicalHomeQuestion, matchSpokenClimatePower, queryHomeInventory, summarizeHomeInventory,
 } from "./voice-home.js";
 import type { HomeVoiceContext, HomeVoiceResult } from "./voice-home.js";
 import { VoiceHomeAllowlist } from "./voice-home-allowlist.js";
@@ -442,7 +443,7 @@ export interface VoiceEngineContext {
     read(): Promise<HomeAllowlistResult>;
     edit(change: HomeAllowlistChange): Promise<HomeAllowlistResult>;
   };
-  executeSmartHomeAction: (input: unknown) => Promise<HomeActionResponse>;
+  executeSmartHomeAction: (input: unknown, onConfirmed?: (device: SmartHomeDevice) => void) => Promise<HomeActionResponse>;
   runHomeScene?: (scene: HomeSceneId) => Promise<HomeSceneResult>;
   getDefaultWeatherLocation?: () => WeatherLocation;
   listMemories?: (category?: VoiceMemoryCategory) => VoiceMemoryRecord[];
@@ -568,6 +569,12 @@ interface HomeVoiceTurn {
   snapshot?: SmartHomeSnapshot;
   result?: HomeVoiceResult;
   cleared?: boolean;
+  receiptIds?: string[];
+}
+
+interface VoiceHomeReceipt {
+  expiresAt: number;
+  text?: string;
 }
 
 interface SmartHomePayload {
@@ -910,6 +917,7 @@ export class VoiceEngine {
   #visionCommand: VisionCommandEvent | undefined;
   #homeContext?: HomeVoiceContext;
   #homeTurn?: HomeVoiceTurn;
+  readonly #homeReceipts = new Map<string, VoiceHomeReceipt>();
   readonly #homeAllowlist: VoiceHomeAllowlist;
 
   constructor(options: VoiceEngineOptions) {
@@ -1093,6 +1101,7 @@ export class VoiceEngine {
   clearHistory(): VoiceSnapshot {
     this.#turns = [];
     this.#homeContext = undefined;
+    this.#homeReceipts.clear();
     this.#homeAllowlist.clear();
     // A turn already awaiting the model must not restore cleared history or device context.
     if (this.#homeTurn) this.#homeTurn.cleared = true;
@@ -1113,7 +1122,7 @@ export class VoiceEngine {
 
     const startedAt = this.#now();
     this.#turnInFlight = true;
-    const homeTurn: HomeVoiceTurn = {};
+    const homeTurn: HomeVoiceTurn = native && request.homeReceipts ? { receiptIds: [] } : {};
     this.#homeTurn = homeTurn;
     const previousState = this.#state;
     this.#state = "thinking";
@@ -1225,12 +1234,18 @@ export class VoiceEngine {
       const visionResults = toolCalls.filter(({ name }) => visionToolNames.has(name));
       const homeResults = toolCalls.filter((call) => call.name === "get_smart_home_status");
       const homeControls = toolCalls.filter((call) => call.name === "control_smart_home");
+      const unsentHomeControl = homeControls.length === 0 && !allowlist && !scene && !homeQuery
+        && isSpokenHomeControlRequest(userText, homeTurn.snapshot.devices, lastPresentation?.role === "home");
       if (homeResults.length || visionResults.length) {
         const homeFacts = homeControls.length ? homeControls : homeResults;
         const facts = [...homeFacts, ...visionResults];
         replyText = [...new Set(facts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
       } else if (isHomeInventoryRead(userText) && !toolCalls.length) {
         replyText = "没有读到 Home Assistant 的查询结果。可以试试说出设备名、型号或所在区域。";
+      }
+      if (unsentHomeControl) {
+        const unsent = homeTurn.receiptIds ? "未下发。" : "这次没有下发家居控制指令。";
+        replyText = homeResults.length || visionResults.length ? `${unsent}${replyText}` : unsent;
       }
       const reminderTurn = toolCalls.some((call) => call.name === "list_reminders" || reminderMutationTools.has(call.name));
       const publicReply = redactSecrets(replyText, secretsToRedact);
@@ -1244,7 +1259,7 @@ export class VoiceEngine {
       const speechText = formatSpeechText(safeReply);
       const createdAt = this.#isoNow();
       const latencyMs = Math.max(0, Math.round(this.#now() - startedAt));
-      const role = preference?.role ?? (scrollCommand ? "home" : turnRole(userText, toolCalls, panelCommand));
+      const role = preference?.role ?? (scrollCommand || unsentHomeControl ? "home" : turnRole(userText, toolCalls, panelCommand));
       const legacyVoiceChanged = toolCalls.some((call) => call.name === "set_voice_persona" && call.ok);
       const roleVoice = legacyVoiceChanged ? this.#readTtsVoice() : this.#readDeskPreferences().roles[role].voice;
       const historyCleared = homeTurn.cleared === true;
@@ -1303,6 +1318,7 @@ export class VoiceEngine {
         replyText: turn.replyText,
         speechText: clarifyMandarinPronunciation(formatSpeechText(turn.replyText)),
         roleVoice,
+        ...(homeTurn.receiptIds?.length && { homeReceiptIds: homeTurn.receiptIds }),
         ...(panelCommand ? { panelCommand } : {}),
         ...(this.#visionCommand ? { visionCommand: this.#visionCommand } : {}),
       };
@@ -1459,7 +1475,7 @@ export class VoiceEngine {
 
     const outcomes: VoiceControlOutcome[] = [];
     for (const { entityId, alias } of matches) {
-      const result = await this.#context.executeSmartHomeAction({ action, entityId });
+      const result = await this.#executeHomeControl({ action, entityId });
       const message = homeActionReasonMessage(result.reason) ?? result.message;
       const outcome = { action, result: { ...result, message }, alias };
       outcomes.push(outcome);
@@ -1475,6 +1491,8 @@ export class VoiceEngine {
     const parts = outcomes.map(({ action, result, alias: target }) => {
       const alias = result.device?.alias ?? target ?? "家居设备";
       if (!result.ok) return `${alias}：${result.message || "控制未成功"}`;
+      const queued = this.#homeDispatchSummary(result, alias);
+      if (queued) return queued;
       const label = homeActionLabels[action] ?? "控制";
       if (result.outcome === "accepted_unconfirmed") {
         return `${alias}：已发送${label}指令，设备状态尚未确认`;
@@ -1497,7 +1515,52 @@ export class VoiceEngine {
       }
       return `${alias}：${label}成功${facts.length > 0 ? `（${facts.join("，")}）` : ""}`;
     });
-    return `${parts.join("；")}。`;
+    const distinct = this.#homeTurn?.receiptIds ? [...new Set(parts)] : parts;
+    return `${distinct.join("；")}。`;
+  }
+
+  #homeDispatchSummary(result: HomeActionResponse, alias: string): string | undefined {
+    if (!this.#homeTurn?.receiptIds || !result.ok || !result.haAcceptedAt) return;
+    return result.device?.readback === "unconfirmed_ir" ? `${alias}已下发，无法回读` : `${alias}已下发`;
+  }
+
+  getHomeReceipt(id: string): { status: "pending" | "confirmed" | "expired"; text?: string } {
+    const receipt = this.#homeReceipts.get(id);
+    if (!receipt || this.#now() >= receipt.expiresAt) {
+      this.#homeReceipts.delete(id);
+      return { status: "expired" };
+    }
+    return receipt.text === undefined ? { status: "pending" } : { status: "confirmed", text: receipt.text };
+  }
+
+  async #executeHomeControl(input: Record<string, unknown>): Promise<HomeActionResponse> {
+    const receipts = this.#homeTurn?.receiptIds;
+    if (!receipts) return this.#context.executeSmartHomeAction(input);
+    const id = randomUUID();
+    const receipt: VoiceHomeReceipt = { expiresAt: this.#now() + 90_000 };
+    const onConfirmed = (device: SmartHomeDevice) => {
+      const mode = hvacModeLabels[device.hvacMode ?? device.state];
+      const temperature = formatHomeTemperature(device.targetTemperature);
+      const position = device.positionPercent;
+      const value = input.action === "set_hvac_mode" && mode ? `已切到${mode}`
+        : input.action === "set_temperature" && temperature ? `已设为${temperature}度`
+        : input.action === "set_position" && position != null ? `开合已到${position}%`
+        : input.action === "set_brightness" && device.brightnessPercent != null ? `亮度已设为${device.brightnessPercent}%`
+        : `已${homeActionLabels[String(input.action)] ?? "完成"}`;
+      receipt.text ??= `${device.alias}${value}。`;
+    };
+    const result = await this.#context.executeSmartHomeAction(input, onConfirmed);
+    if (!result.ok || !result.haAcceptedAt || result.device?.readback === "unconfirmed_ir") return result;
+    if (result.outcome === "confirmed" && result.device) onConfirmed(result.device);
+    if (result.outcome === "confirmed" && !receipt.text) return result;
+    receipt.expiresAt = this.#now() + 90_000;
+    for (const [previous, value] of this.#homeReceipts) {
+      if (this.#now() >= value.expiresAt) this.#homeReceipts.delete(previous);
+    }
+    while (this.#homeReceipts.size >= 128) this.#homeReceipts.delete(this.#homeReceipts.keys().next().value!);
+    this.#homeReceipts.set(id, receipt);
+    receipts.push(id);
+    return result;
   }
 
   async #appendToolResults(
@@ -1614,14 +1677,16 @@ export class VoiceEngine {
         if (args.temperature !== undefined) payload.temperature = args.temperature;
         if (args.positionPercent !== undefined) payload.positionPercent = args.positionPercent;
 
-        const result = await this.#context.executeSmartHomeAction(payload);
+        const result = await this.#executeHomeControl(payload);
         const summary = result.ok
-          ? `${result.device?.alias ?? "家居设备"}：${result.message}`
+          ? this.#homeDispatchSummary(result, result.device?.alias ?? "家居设备")
+            ?? `${result.device?.alias ?? "家居设备"}：${result.message}`
           : `家居控制已拦截或失败（${result.reason ?? result.outcome}）`;
         toolCalls.push({ name: "control_smart_home", ok: result.ok, summary });
         return {
           ok: result.ok,
           outcome: result.outcome,
+          haAcceptedAt: result.haAcceptedAt,
           permissionLevel: result.permissionLevel,
           message: result.message,
           ...(result.reason ? { reason: result.reason } : {}),
@@ -1640,6 +1705,7 @@ export class VoiceEngine {
               currentTemperature: result.device.currentTemperature ?? null,
               targetTemperature: result.device.targetTemperature ?? null,
               hvacMode: result.device.hvacMode ?? null,
+              readback: result.device.readback,
               positionPercent: result.device.positionPercent ?? null,
               unconfirmed: result.device.unconfirmed === true,
             },

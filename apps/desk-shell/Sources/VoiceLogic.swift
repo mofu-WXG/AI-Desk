@@ -968,6 +968,7 @@ struct VoiceCapturePrivacy {
 struct VoiceTurnRequest: Codable, Equatable, Sendable {
     let text: String
     let source: VoiceTriggerSource
+    var homeReceipts: Bool? = nil
 }
 
 struct VoicePanelCommand: Codable, Equatable, Sendable {
@@ -1009,10 +1010,16 @@ struct VoiceTurnResponse: Codable, Equatable, Sendable {
     let reason: String?
     let roleVoice: String?
     let turn: VoiceTurnRecord?
+    let homeReceiptIds: [String]?
 
     var playbackVoice: VoiceTurnPlaybackVoice {
         VoiceTurnPlaybackVoice(id: roleVoice)
     }
+}
+
+struct VoiceHomeReceiptResponse: Decodable, Sendable {
+    let status: String
+    let text: String?
 }
 
 enum VoiceTurnPlaybackVoice: Equatable, Sendable {
@@ -1179,7 +1186,7 @@ enum VoiceAPIRequestBuilder {
         guard !cleaned.isEmpty else {
             throw VoiceAPIError.emptyText
         }
-        let sanitized = VoiceTurnRequest(text: cleaned, source: payload.source)
+        let sanitized = VoiceTurnRequest(text: cleaned, source: payload.source, homeReceipts: payload.homeReceipts)
         return try makePostRequest(
             origin: origin,
             path: "/api/v1/voice/turn",
@@ -1187,6 +1194,16 @@ enum VoiceAPIRequestBuilder {
             timeout: 35,
             body: JSONEncoder().encode(sanitized)
         )
+    }
+
+    static func buildHomeReceiptRequest(origin: LoopbackOrigin, id: UUID, token: String) throws -> URLRequest {
+        guard let validToken = VoiceBridgeToken.validate(token) else { throw VoiceAPIError.invalidToken }
+        var request = try makeGetRequest(
+            origin: origin, path: "/api/v1/voice/home-receipts/\(id.uuidString.lowercased())",
+            queryItems: nil, timeout: 2, accept: "application/json"
+        )
+        request.setValue("Bearer \(validToken)", forHTTPHeaderField: "Authorization")
+        return request
     }
 
     static func memoDraftRequest(origin: LoopbackOrigin, token: String, body: String) throws -> URLRequest {

@@ -458,10 +458,20 @@ do {
 let turnURLReq = try VoiceAPIRequestBuilder.turnRequest(
     origin: defaults.origin,
     token: validHexToken,
-    payload: VoiceTurnRequest(text: "  你好\n世界  ", source: .hotkey)
+    payload: VoiceTurnRequest(text: "  你好\n世界  ", source: .hotkey, homeReceipts: true)
 )
 expect(turnURLReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/turn", "builds loopback voice turn URL")
 expect(turnURLReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header for voice turn")
+let encodedTurn = try JSONDecoder().decode(VoiceTurnRequest.self, from: turnURLReq.httpBody!)
+expect(encodedTurn.homeReceipts == true, "voice turn keeps the separate home receipt capability")
+let homeReceiptID = UUID()
+let homeReceiptRequest = try VoiceAPIRequestBuilder.buildHomeReceiptRequest(
+    origin: defaults.origin, id: homeReceiptID, token: validHexToken
+)
+expect(homeReceiptRequest.url?.path == "/api/v1/voice/home-receipts/\(homeReceiptID.uuidString.lowercased())",
+       "home receipt lookup stays on the native loopback route")
+expect(homeReceiptRequest.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)",
+       "home receipt lookup uses the local bridge token")
 var rejectedBadToken = false
 do {
     _ = try VoiceAPIRequestBuilder.turnRequest(
