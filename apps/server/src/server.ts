@@ -121,6 +121,7 @@ export interface ServerOptions {
   visionReportStaleAfterMs?: number;
   memoDirectories?: MemoDirectories;
   lanAuthStore?: LanAuthCredentialStore;
+  lanAuthWritesDisabled?: boolean;
   lanGatewaySecret?: string;
   lanAuthCommitMutex?: AsyncMutexRunner;
   onLanCredentialChanged?: (credential: LanUserCredential | null) => void;
@@ -1717,6 +1718,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
         // Shares the exact same serialized mutex and commit barrier as Web credential updates and logout.
         return runSerializedLanAuth(async () => {
+          if (options.lanAuthWritesDisabled) {
+            return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+          }
           if (lanAuthWriteUncertain) {
             return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
           }
@@ -1795,6 +1799,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         const sessionHash = typeof rawSessionHash === "string" ? rawSessionHash : "";
 
         return runSerializedLanAuth(async () => {
+          if (options.lanAuthWritesDisabled) {
+            return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+          }
           if (lanAuthWriteUncertain) {
             return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
           }

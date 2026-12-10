@@ -94,6 +94,7 @@ export interface LanGatewayOptions {
   sessionSweepIntervalMs?: number;
   allowLoopbackBindForTest?: boolean;
   runWithAuthCommitLock?: AsyncMutexRunner;
+  verifyCredentials?: typeof verifyLanCredentials;
 }
 
 export interface LanGatewayHandle {
@@ -590,7 +591,8 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         const username = typeof payload.username === "string" ? payload.username : "";
         const password = typeof payload.password === "string" ? payload.password : "";
         const remember = payload.remember !== false;
-        const verified = await verifyLanCredentials(credentialSnapshot, username, password);
+        const verifyFn = options.verifyCredentials ?? verifyLanCredentials;
+        const verified = await verifyFn(credentialSnapshot, username, password);
         if (closing) {
           sendJson(res, 503, { ok: false, error: "lan_gateway_closing" });
           return;

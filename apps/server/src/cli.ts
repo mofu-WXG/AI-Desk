@@ -1,4 +1,5 @@
 import { randomBytes, X509Certificate } from "node:crypto";
+import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
@@ -12,7 +13,7 @@ import {
   createReadOnlyMacKeychainLanAuthStore,
 } from "./lan-auth.js";
 import type { LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
-import { acquireLanAuthWriterLock } from "./lan-auth-writer-lock.js";
+import { acquireLanAuthWriterLock, LanAuthWriterLockBusyError } from "./lan-auth-writer-lock.js";
 import type { LanAuthWriterLock } from "./lan-auth-writer-lock.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
@@ -38,6 +39,19 @@ function readSceneConfig() {
   process.stderr.write("家居场景配置无法载入，工作与睡眠场景暂不可用。\n");
 }
 
+function isLoopbackPortOccupied(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: "127.0.0.1", port });
+    const done = (occupied: boolean) => {
+      socket.destroy();
+      resolve(occupied);
+    };
+    socket.setTimeout(500, () => done(true));
+    socket.once("connect", () => done(true));
+    socket.once("error", (err: NodeJS.ErrnoException) => done(err.code !== "ECONNREFUSED"));
+  });
+}
+
 let lanAuthWriterLock: LanAuthWriterLock | undefined;
 try {
   const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
@@ -54,13 +68,16 @@ try {
   let currentLanCredential: LanUserCredential | null = null;
   let lanCredentialEpoch = 0;
   let lanWriterLockLost = false;
+  let lanAuthWritesDisabled = false;
   let tripServerLanAuthBreaker: (() => void) | undefined;
   let lanSessionStore: LanSessionStore | undefined;
   let lanListener: ReturnType<typeof monitorLanListener> | undefined;
 
-  // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE reading
-  // or starting LAN listener. If lock initialization fails, keep the loopback server running while
-  // disabling LAN listener and all LAN credential writes (fail-closed per SPEC §7.5).
+  // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE opening
+  // desk.sqlite or starting the server. If another instance already holds the lock (busy), abort startup
+  // immediately so we never touch the running instance's SQLite outbox or LAN sessions. On non-busy local
+  // lock setup failures, keep the loopback server running (unless the loopback port is already occupied)
+  // while disabling LAN listener and LAN credential writes without revoking existing sessions.
   let lanAuthStore: LanAuthCredentialStore = createReadOnlyMacKeychainLanAuthStore();
   try {
     lanAuthWriterLock = await acquireLanAuthWriterLock({
@@ -84,8 +101,15 @@ try {
         currentLanCredential = null;
       }
     }
-  } catch {
-    lanWriterLockLost = true;
+  } catch (error) {
+    if (error instanceof LanAuthWriterLockBusyError) {
+      throw error;
+    }
+    const targetPort = port ?? 4170;
+    if (targetPort > 0 && await isLoopbackPortOccupied(targetPort)) {
+      throw new LanAuthWriterLockBusyError();
+    }
+    lanAuthWritesDisabled = true;
     currentLanCredential = null;
     process.stderr.write("AI Desk 局域网凭据锁不可用，已停用局域网控制台与凭据写入，本机服务继续运行。\n");
   }
@@ -110,6 +134,7 @@ try {
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
     adminToken,
     lanAuthStore,
+    lanAuthWritesDisabled,
     lanGatewaySecret,
     lanAuthCommitMutex,
     onLanSessionStoreReady: (store) => {
@@ -191,8 +216,12 @@ try {
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-} catch {
+} catch (error) {
   await lanAuthWriterLock?.release().catch(() => {});
-  process.stderr.write("AI Desk 启动失败\n");
+  if (error instanceof LanAuthWriterLockBusyError) {
+    process.stderr.write("已有另一个 AI Desk 实例正在运行，已中止重复启动\n");
+  } else {
+    process.stderr.write("AI Desk 启动失败\n");
+  }
   process.exitCode = 1;
 }

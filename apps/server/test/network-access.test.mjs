@@ -1175,7 +1175,8 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.equal(cliAfterUncertain.updateRes.statusCode, 503);
   assert.equal(cliAfterUncertain.updateRes.json().error, "keychain_write_uncertain");
 
-  // 10. Closing gateway synchronously stops authentication (both in-flight and new logins during close()).
+  // 10. Closing gateway synchronously stops authentication (deterministic sync gate proves in-flight
+  //     verifyCredentials entered BEFORE close(), finished AFTER close(), and created zero sessions).
   const closingCred = await createLanUserCredential("closeuser", "closing-password-123");
   let closingSessionsCreated = 0;
   const closingSessionStore = {
@@ -1185,6 +1186,13 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     deleteAll() { return []; },
     pruneExpired() { return []; },
   };
+  let verifyEntered = false;
+  let verifyFinished = false;
+  let markVerifyEntered;
+  let releaseVerify;
+  const verifyEnteredPromise = new Promise((resolve) => { markVerifyEntered = resolve; });
+  const verifyGate = new Promise((resolve) => { releaseVerify = resolve; });
+
   const closingGw = await startLanGateway({
     host: bindHost,
     port: 0,
@@ -1196,17 +1204,27 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     tlsKey,
     mdnsHost,
     allowLoopbackBindForTest: !realPrivateIp,
+    verifyCredentials: async () => {
+      verifyEntered = true;
+      markVerifyEntered();
+      await verifyGate;
+      verifyFinished = true;
+      return true;
+    },
   });
   const closingHost = `${bindHost}:${closingGw.port}`;
   const closingOrigin = `https://${closingHost}`;
-  // Start an in-flight login and immediately invoke close() while scrypt is running,
-  // plus attempt a new login and reloadCredential() right after close() begins.
+
   const inFlightLoginPromise = sendHttps({
     host: bindHost, port: closingGw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
     headers: { host: closingHost, origin: closingOrigin, "content-type": "application/json" },
     body: { username: "closeuser", password: "closing-password-123" },
   }).catch((err) => ({ error: err }));
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  // Wait deterministically until verifyCredentials has actually started!
+  await verifyEnteredPromise;
+  assert.equal(verifyEntered, true);
+  assert.equal(verifyFinished, false);
+
   const closePromise = closingGw.close();
   closingGw.reloadCredential(closingCred);
   const afterCloseStartLoginPromise = sendHttps({
@@ -1214,18 +1232,70 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     headers: { host: closingHost, origin: closingOrigin, "content-type": "application/json" },
     body: { username: "closeuser", password: "closing-password-123" },
   }).catch((err) => ({ error: err }));
+  releaseVerify();
   const [inFlightOutcome, afterCloseOutcome] = await Promise.all([
     inFlightLoginPromise,
     afterCloseStartLoginPromise,
     closePromise,
   ]);
+  assert.equal(verifyFinished, true);
   if ("statusCode" in inFlightOutcome) {
-    assert.notEqual(inFlightOutcome.statusCode, 200);
+    assert.equal(inFlightOutcome.statusCode, 503);
   }
   if ("statusCode" in afterCloseOutcome) {
     assert.notEqual(afterCloseOutcome.statusCode, 200);
   }
   assert.equal(closingSessionsCreated, 0);
+
+  // 11. Startup lanAuthWritesDisabled rejects writes with 503 WITHOUT deleting existing SQLite lan_sessions.
+  const sharedDbPath = join(dir, "shared-disabled.sqlite");
+  let primarySessionStore;
+  const primaryApp = await startServer({
+    port: 0,
+    storePath: sharedDbPath,
+    watcherOptions: { databasePath: join(dir, "missing.sqlite") },
+    adminToken,
+    uiDistDir: dir,
+    now: () => fakeNow,
+    onLanSessionStoreReady: (s) => { primarySessionStore = s; },
+  });
+  t.after(() => primaryApp.close());
+  primarySessionStore.put({
+    sessionHash: "a".repeat(64),
+    username: "wxgadmin",
+    credentialVersion: "v1-test",
+    remember: true,
+    createdAt: fakeNow,
+    expiresAt: fakeNow + 60_000,
+  }, 32, fakeNow);
+  assert.ok(primarySessionStore.get("a".repeat(64), fakeNow));
+
+  const disabledApp = await startServer({
+    port: 0,
+    storePath: sharedDbPath,
+    watcherOptions: { databasePath: join(dir, "missing.sqlite") },
+    adminToken,
+    uiDistDir: dir,
+    now: () => fakeNow,
+    lanAuthWritesDisabled: true,
+  });
+  t.after(() => disabledApp.close());
+  // Existing session row in shared SQLite MUST survive startup of a writes-disabled instance!
+  assert.ok(primarySessionStore.get("a".repeat(64), fakeNow));
+  const disabledAddr = disabledApp.server.address();
+  const disabledWriteRes = await disabledApp.inject({
+    method: "POST",
+    url: "/api/v1/lan/credentials",
+    headers: {
+      host: `127.0.0.1:${disabledAddr.port}`,
+      origin: `http://127.0.0.1:${disabledAddr.port}`,
+      authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
+    },
+    payload: { username: "wxgadmin", password: "blocked-write-123" },
+  });
+  assert.equal(disabledWriteRes.statusCode, 503);
+  assert.equal(disabledWriteRes.json().error, "keychain_unavailable");
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {
