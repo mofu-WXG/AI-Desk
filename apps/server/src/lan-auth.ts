@@ -1,5 +1,6 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { runSecurity } from "./keychain.js";
+import type { LanAuthWriterLock } from "./lan-auth-writer-lock.js";
 
 const keychainService = "com.ai-desk.lan-auth";
 const keychainAccount = "admin";
@@ -188,27 +189,39 @@ export async function verifyLanCredentials(
   return usernameMatches && passwordMatches;
 }
 
-export function createMacKeychainLanAuthStore(): LanAuthCredentialStore {
+async function readMacKeychainLanCredential(): Promise<LanUserCredential | null> {
+  if (process.platform !== "darwin") return null;
+  let raw: string | null;
+  try {
+    raw = await runSecurity(
+      ["find-generic-password", "-s", keychainService, "-a", keychainAccount, "-w"],
+      undefined,
+      true,
+    );
+  } catch {
+    throw new LanAuthStoreError("keychain_unavailable");
+  }
+  if (raw === null) return null;
+  const parsed = parseLanUserCredential(raw.replace(/\r?\n$/u, ""));
+  if (!parsed) {
+    throw new LanAuthStoreError("invalid_credential");
+  }
+  return parsed;
+}
+
+export function createReadOnlyMacKeychainLanAuthStore(): LanAuthCredentialStore {
   return {
-    async read() {
-      if (process.platform !== "darwin") return null;
-      let raw: string | null;
-      try {
-        raw = await runSecurity(
-          ["find-generic-password", "-s", keychainService, "-a", keychainAccount, "-w"],
-          undefined,
-          true,
-        );
-      } catch {
-        throw new LanAuthStoreError("keychain_unavailable");
-      }
-      if (raw === null) return null;
-      const parsed = parseLanUserCredential(raw.replace(/\r?\n$/u, ""));
-      if (!parsed) {
-        throw new LanAuthStoreError("invalid_credential");
-      }
-      return parsed;
+    read: readMacKeychainLanCredential,
+    async write() {
+      // Production writes MUST go through a flock-backed LanAuthWriterLock supervisor.
+      throw new LanAuthStoreError("keychain_unavailable");
     },
+  };
+}
+
+export function createMacKeychainLanAuthStore(writerLock: LanAuthWriterLock): LanAuthCredentialStore {
+  return {
+    read: readMacKeychainLanCredential,
     async write(credential: LanUserCredential) {
       if (process.platform !== "darwin") {
         throw new LanAuthStoreError("keychain_unavailable");
@@ -216,10 +229,7 @@ export function createMacKeychainLanAuthStore(): LanAuthCredentialStore {
       const serialized = JSON.stringify(credential);
       const hex = Buffer.from(serialized, "utf8").toString("hex");
       try {
-        await runSecurity(
-          ["-i"],
-          `add-generic-password -U -s ${keychainService} -a ${keychainAccount} -X ${hex}\n`,
-        );
+        await writerLock.writeKeychainHex(hex);
       } catch {
         throw new LanAuthStoreError("keychain_unavailable");
       }

@@ -27,6 +27,7 @@ import { ConsoleVoiceSection } from "../components/ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../components/ModelBrandIcon";
 import {
   acknowledgeRun,
+  consumeLanSessionConfirmedExpired,
   fetchLanCredentialsStatus,
   fetchLanSession,
   isLanTlsOrigin,
@@ -74,8 +75,9 @@ function readStoredToken(): string {
 
 export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const isLanTls = isLanTlsOrigin();
+  const [initialExpired] = useState(() => isLanTls && consumeLanSessionConfirmedExpired());
   const [lanAuthState, setLanAuthState] = useState<"checking" | "required" | "authenticated">(
-    isLanTls ? "checking" : "authenticated",
+    !isLanTls ? "authenticated" : initialExpired ? "required" : "checking",
   );
   const [lanSession, setLanSession] = useState<LanSessionStatus | null>(null);
   const [loginUsername, setLoginUsername] = useState("");
@@ -83,7 +85,9 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const [rememberLogin, setRememberLogin] = useState(true);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(
+    initialExpired ? "当前局域网会话已过期或已在其他设备重置，请重新登录。" : null,
+  );
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const recheckInFlightRef = useRef(false);
   const recheckPendingRef = useRef(false);
@@ -136,11 +140,15 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     const controller = new AbortController();
     void fetchLanSession(controller.signal).then((session) => {
       if (controller.signal.aborted) return;
-      setLanSession(session);
-      setLanAuthState(session?.authenticated ? "authenticated" : "required");
+      if (session) {
+        setLanSession(session);
+        setLanAuthState(session.authenticated ? "authenticated" : "required");
+      } else if (!initialExpired) {
+        setLanAuthState("required");
+      }
     });
     return () => controller.abort();
-  }, [isLanTls]);
+  }, [isLanTls, initialExpired]);
 
   useEffect(() => {
     if (!isLanTls || lanAuthState !== "authenticated") return;

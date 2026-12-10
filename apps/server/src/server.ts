@@ -31,7 +31,7 @@ import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
 import {
-  createAsyncMutex, createLanUserCredential, createMacKeychainLanAuthStore, credentialVersion,
+  createAsyncMutex, createLanUserCredential, createReadOnlyMacKeychainLanAuthStore, credentialVersion,
   LanAuthStoreError, normalizeLanUsername, validateLanPassword, verifyLanPassword,
 } from "./lan-auth.js";
 import type { AsyncMutexRunner, LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
@@ -244,7 +244,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     projectAliases: options.watcherOptions?.projectAliases,
     now,
   });
-  const lanAuthStore = options.lanAuthStore ?? createMacKeychainLanAuthStore();
+  const lanAuthStore = options.lanAuthStore ?? createReadOnlyMacKeychainLanAuthStore();
   const lanSessionStore = store.createLanSessionStore();
   options.onLanSessionStoreReady?.(lanSessionStore);
   const lanGatewaySecretDigest = options.lanGatewaySecret ? tokenDigest(options.lanGatewaySecret) : undefined;
@@ -1724,7 +1724,6 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
             }
             return {
               ok: true,
-              username: next.username,
               updatedAt: next.updatedAt,
               confirmProof: computeCliConfirmProof(adminToken, clientNonce, serverNonce, next.username, next.updatedAt),
             };

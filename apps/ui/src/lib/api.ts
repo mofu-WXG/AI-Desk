@@ -99,6 +99,13 @@ export interface ApiErrorResult {
 export type LanSessionEvent = "recheck" | "expired";
 
 const lanSessionRecheckListeners = new Set<(event: LanSessionEvent) => void>();
+let lanSessionConfirmedExpired = false;
+
+export function consumeLanSessionConfirmedExpired(): boolean {
+  const expired = lanSessionConfirmedExpired;
+  lanSessionConfirmedExpired = false;
+  return expired;
+}
 
 export function subscribeLanSessionRecheck(listener: (event: LanSessionEvent) => void): () => void {
   lanSessionRecheckListeners.add(listener);
@@ -108,6 +115,9 @@ export function subscribeLanSessionRecheck(listener: (event: LanSessionEvent) =>
 }
 
 export function notifyLanSessionRecheck(event: LanSessionEvent = "recheck"): void {
+  if (event === "expired") {
+    lanSessionConfirmedExpired = true;
+  }
   for (const listener of lanSessionRecheckListeners) {
     listener(event);
   }
@@ -2351,6 +2361,7 @@ export async function loginLanSession(credentials: {
       }),
     });
     if (res.ok) {
+      lanSessionConfirmedExpired = false;
       const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       return {
         ok: true,

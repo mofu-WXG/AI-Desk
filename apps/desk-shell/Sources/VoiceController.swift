@@ -1951,7 +1951,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             "isWakeFeedbackActive": isWakeFeedbackActive,
             "postPlaybackTailChars": postPlaybackTail?.count ?? 0,
             "engineRunning": audioEngine?.isRunning ?? false,
-            "device": inputDeviceName ?? "",
+            "deviceCategory": Self.diagnosticDeviceCategory(inputDeviceName),
         ])
 
         recognitionTask = Self.makeRecognitionTask(
@@ -2511,11 +2511,24 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         if state == .listening { scheduleStateReport() }
     }
 
+    private static func diagnosticDeviceCategory(_ name: String?) -> String {
+        guard let raw = name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "none"
+        }
+        let lower = raw.lowercased()
+        if lower.contains("usb") { return "usb" }
+        if lower.contains("airpods") || lower.contains("bluetooth") { return "bluetooth" }
+        if lower.contains("built-in") || lower.contains("macbook") || lower.contains("mac mini") || lower.contains("内建") {
+            return "builtin"
+        }
+        return "external"
+    }
+
     private func handleAudioConfigurationChanged(engineID: ObjectIdentifier) {
         guard !isShutDown, audioEngine.map(ObjectIdentifier.init) == engineID else { return }
         diagLogger.log(event: "audio_config_change", fields: [
             "state": state.rawValue,
-            "device": inputDeviceName ?? "",
+            "deviceCategory": Self.diagnosticDeviceCategory(inputDeviceName),
             "engineRunning": audioEngine?.isRunning ?? false,
             "gen": recognitionGeneration,
         ])

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { fileURLToPath } from "node:url";
@@ -10,7 +10,18 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import WebSocket from "ws";
-import { createAsyncMutex, createLanUserCredential, LanAuthStoreError, parseLanUserCredential } from "../dist/lan-auth.js";
+import {
+  createAsyncMutex,
+  createLanUserCredential,
+  createReadOnlyMacKeychainLanAuthStore,
+  LanAuthStoreError,
+  parseLanUserCredential,
+} from "../dist/lan-auth.js";
+import {
+  acquireLanAuthWriterLock,
+  LanAuthWriterLockBusyError,
+  LanAuthWriterLockError,
+} from "../dist/lan-auth-writer-lock.js";
 import {
   computeCliConfirmProof,
   computeCliServerProof,
@@ -594,7 +605,16 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   let activeGateway;
   let fakeNow = Date.now();
 
-  const lanAuthCommitMutex = createAsyncMutex();
+  const rawCommitMutex = createAsyncMutex();
+  let inCommitBarrierCount = 0;
+  const lanAuthCommitMutex = (task) => rawCommitMutex(async () => {
+    inCommitBarrierCount += 1;
+    try {
+      return await task();
+    } finally {
+      inCommitBarrierCount -= 1;
+    }
+  });
   const app = await startServer({
     port: 0,
     storePath: join(dir, "desk.sqlite"),
@@ -811,9 +831,10 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   const cliFirst = await performCliUpdate("wxgadmin2", "third-password-789");
   assert.equal(cliFirst.updateRes.statusCode, 200);
   const cliFirstBody = cliFirst.updateRes.json();
+  assert.equal(cliFirstBody.username, undefined);
   assert.equal(
     verifyCliMac(
-      computeCliConfirmProof(adminToken, cliFirst.clientNonce, cliFirst.serverNonce, cliFirstBody.username, cliFirstBody.updatedAt),
+      computeCliConfirmProof(adminToken, cliFirst.clientNonce, cliFirst.serverNonce, "wxgadmin2", cliFirstBody.updatedAt),
       cliFirstBody.confirmProof,
     ),
     true,
@@ -924,30 +945,33 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   const expectedWinnerPassword = "cli-second-password-444";
 
   // 6b. P1-1: Web credential change aborts (401) with zero Keychain write if session logs out or expires
-  //     STRICTLY AFTER the initial in-mutex session check passes (during scrypt, before commit barrier).
+  //     STRICTLY AFTER the initial in-mutex session check passes (after lanAuthStore.read() inside runSerializedLanAuth),
+  //     proven directly by asserting rejection inside runLanAuthCommit (inCommitBarrierCount > 0).
   fakeNow += 61_000;
   const cookieBeforeLogoutRace = await loginAndGetCookie(expectedWinnerPassword);
   const origSessionGet = sessionStore.get.bind(sessionStore);
   let unexpectedWriteCount = 0;
-  let logoutRaceCalls = 0;
-  let logoutTriggered = false;
+  let logoutReadDone = false;
+  let logoutFirstInnerCheckPassed = false;
+  let logoutCommitCheckRejected = false;
   let logoutPromise;
-  let preCommitSawMissingAfterLogout = false;
+  lanAuthStore.read = async () => {
+    const val = await origRead();
+    logoutReadDone = true;
+    return val;
+  };
   sessionStore.get = (hash, ts) => {
     const result = origSessionGet(hash, ts);
-    logoutRaceCalls += 1;
-    // Call 1 = gateway lookupValidSession for /credentials;
-    // Call 2 = initial session check inside runSerializedLanAuth (must PASS!).
-    if (logoutRaceCalls === 2) {
+    if (logoutReadDone && !logoutFirstInnerCheckPassed && inCommitBarrierCount === 0) {
       assert.ok(result, "initial in-mutex session check must pass before logout race begins");
-      logoutTriggered = true;
-      // Trigger real HTTP logout while verifyLanPassword/createLanUserCredential scrypt is executing.
+      logoutFirstInnerCheckPassed = true;
+      // Trigger real HTTP logout while verifyLanPassword + createLanUserCredential scrypt are running.
       logoutPromise = sendHttps({
         host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/logout",
         headers: { host: hostHeader, origin, cookie: cookieBeforeLogoutRace },
       });
-    } else if (logoutTriggered && result === undefined) {
-      preCommitSawMissingAfterLogout = true;
+    } else if (logoutFirstInnerCheckPassed && inCommitBarrierCount > 0 && result === undefined) {
+      logoutCommitCheckRejected = true;
     }
     return result;
   };
@@ -963,15 +987,17 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     });
     const logoutRaceRes = await logoutPromise;
     assert.equal(logoutRaceRes.statusCode, 200);
+    assert.equal(logoutFirstInnerCheckPassed, true);
+    assert.equal(logoutCommitCheckRejected, true);
     assert.equal(webAfterLogoutRes.statusCode, 401);
-    assert.equal(preCommitSawMissingAfterLogout, true);
     assert.equal(unexpectedWriteCount, 0);
   } finally {
+    lanAuthStore.read = origRead;
     sessionStore.get = origSessionGet;
     lanAuthStore.write = origWrite;
   }
 
-  // Also verify session expiring strictly AFTER the initial in-mutex session check passes aborts BEFORE Keychain write.
+  // Also verify session expiring strictly AFTER the initial in-mutex session check passes aborts inside commit barrier.
   fakeNow += 61_000;
   const shortLogin = await sendHttps({
     host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
@@ -981,17 +1007,23 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.equal(shortLogin.statusCode, 200);
   const shortCookie = (shortLogin.headers["set-cookie"]?.[0] ?? "").split(";")[0];
   let expiryWriteCount = 0;
-  let expiryGetCalls = 0;
-  let preCommitSawExpired = false;
+  let expiryReadDone = false;
+  let expiryFirstInnerCheckPassed = false;
+  let expiryCommitCheckRejected = false;
+  lanAuthStore.read = async () => {
+    const val = await origRead();
+    expiryReadDone = true;
+    return val;
+  };
   sessionStore.get = (hash, ts) => {
     const result = origSessionGet(hash, ts);
-    expiryGetCalls += 1;
-    if (expiryGetCalls === 2) {
+    if (expiryReadDone && !expiryFirstInnerCheckPassed && inCommitBarrierCount === 0) {
       assert.ok(result, "initial in-mutex session check must pass before expiry occurs during scrypt");
-      // Advance clock past the 12h non-remember TTL strictly after Call 2 returns valid session.
+      expiryFirstInnerCheckPassed = true;
+      // Advance clock past the 12h non-remember TTL strictly after the initial in-mutex check returns valid session.
       fakeNow += 13 * 60 * 60 * 1_000;
-    } else if (expiryGetCalls === 3 && result === undefined) {
-      preCommitSawExpired = true;
+    } else if (expiryFirstInnerCheckPassed && inCommitBarrierCount > 0 && result === undefined) {
+      expiryCommitCheckRejected = true;
     }
     return result;
   };
@@ -1005,11 +1037,12 @@ test("LAN password auth persists remember sessions across restarts, fails closed
       headers: { host: hostHeader, origin, cookie: shortCookie, "content-type": "application/json" },
       body: { username: "wxgadmin2", password: "aborted-after-expiry-666", currentPassword: expectedWinnerPassword },
     });
-    assert.equal(expiryGetCalls, 3);
-    assert.equal(preCommitSawExpired, true);
+    assert.equal(expiryFirstInnerCheckPassed, true);
+    assert.equal(expiryCommitCheckRejected, true);
     assert.equal(webAfterExpiryRes.statusCode, 401);
     assert.equal(expiryWriteCount, 0);
   } finally {
+    lanAuthStore.read = origRead;
     sessionStore.get = origSessionGet;
     lanAuthStore.write = origWrite;
   }
@@ -1344,11 +1377,6 @@ test("lan-auth-cli protects credentials with AEAD encryption against local MITM,
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
       const rawBody = Buffer.concat(chunks).toString("utf8");
-      mitmCaptured.push({
-        url: req.url,
-        authorization: req.headers.authorization ?? null,
-        body: rawBody,
-      });
       let forwardedBody = rawBody;
       if (tamperStep2 && req.url === "/api/v1/lan/credentials/cli") {
         const obj = JSON.parse(rawBody);
@@ -1364,6 +1392,13 @@ test("lan-auth-cli protects credentials with AEAD encryption against local MITM,
           "content-type": "application/json",
         },
         payload: forwardedBody,
+      });
+      mitmCaptured.push({
+        url: req.url,
+        authorization: req.headers.authorization ?? null,
+        requestBody: rawBody,
+        responseStatus: upstream.statusCode,
+        responseBody: upstream.body,
       });
       res.writeHead(upstream.statusCode, { "Content-Type": "application/json" });
       res.end(upstream.body);
@@ -1382,21 +1417,69 @@ test("lan-auth-cli protects credentials with AEAD encryption against local MITM,
   assert.notEqual(tamperedRun.status, 0);
   assert.equal(cliStored, null);
   assert.equal(mitmCaptured.length, 2);
-  for (const reqInfo of mitmCaptured) {
-    assert.equal(reqInfo.authorization, null);
-    assert.equal(reqInfo.body.includes(sentinelSecret), false);
-    assert.equal(reqInfo.body.includes("mitmuser"), false);
-    assert.equal(reqInfo.body.includes(adminToken), false);
+  for (const exchange of mitmCaptured) {
+    assert.equal(exchange.authorization, null);
+    assert.equal(exchange.requestBody.includes(sentinelSecret), false);
+    assert.equal(exchange.requestBody.includes("mitmuser"), false);
+    assert.equal(exchange.requestBody.includes(adminToken), false);
+    assert.equal(exchange.responseBody.includes(sentinelSecret), false);
+    assert.equal(exchange.responseBody.includes("mitmuser"), false);
+    assert.equal(exchange.responseBody.includes(adminToken), false);
   }
 
-  // Untampered end-to-end AEAD request succeeds cleanly and updates credential.
+  // Untampered end-to-end AEAD request routed THROUGH MITM proxy succeeds cleanly AND reveals ZERO plaintext
+  // username, password, or adminToken in either request or response!
   tamperStep2 = false;
+  mitmCaptured.length = 0;
   const okCliRun = await runCli(["--set-stdin"], {
     input: JSON.stringify({ username: "cliuser", password: "cli-e2e-password-123" }),
-    env: { ...process.env, AI_DESK_ADMIN_TOKEN: adminToken, AI_DESK_PORT: String(liveAddr.port) },
+    env: { ...process.env, AI_DESK_ADMIN_TOKEN: adminToken, AI_DESK_PORT: String(mitmAddr.port) },
   });
   assert.equal(okCliRun.status, 0, okCliRun.stderr);
   assert.equal(cliStored?.username, "cliuser");
+  assert.equal(mitmCaptured.length, 2);
+  assert.equal(mitmCaptured[1].responseStatus, 200);
+  for (const exchange of mitmCaptured) {
+    assert.equal(exchange.authorization, null);
+    assert.equal(exchange.requestBody.includes("cli-e2e-password-123"), false);
+    assert.equal(exchange.requestBody.includes("cliuser"), false);
+    assert.equal(exchange.requestBody.includes(adminToken), false);
+    assert.equal(exchange.responseBody.includes("cli-e2e-password-123"), false);
+    assert.equal(exchange.responseBody.includes("cliuser"), false);
+    assert.equal(exchange.responseBody.includes(adminToken), false);
+  }
+
+  // 6. Single-writer BSD flock lock bound to Keychain item rejects concurrent second instance,
+  //    rejects symlink lock files, releases cleanly, and read-only Keychain store refuses writes.
+  const readOnlyStore = createReadOnlyMacKeychainLanAuthStore();
+  await assert.rejects(
+    () => readOnlyStore.write(cliStored),
+    (err) => err instanceof LanAuthStoreError && err.reason === "keychain_unavailable",
+  );
+
+  const lockDir = join(dir, "writer-lock-dir");
+  const lock1 = await acquireLanAuthWriterLock({ lockDir, timeoutMs: 200 });
+  try {
+    await assert.rejects(
+      () => acquireLanAuthWriterLock({ lockDir, timeoutMs: 100 }),
+      (err) => err instanceof LanAuthWriterLockBusyError,
+    );
+  } finally {
+    await lock1.release();
+  }
+  const lock2 = await acquireLanAuthWriterLock({ lockDir, timeoutMs: 200 });
+  await lock2.release();
+
+  const symlinkDir = join(dir, "symlink-lock-dir");
+  const targetFile = join(dir, "outside-target");
+  writeFileSync(targetFile, "untouched", "utf8");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(symlinkDir, { mode: 0o700 });
+  symlinkSync(targetFile, join(symlinkDir, "com.ai-desk.lan-auth.admin.lock"));
+  await assert.rejects(
+    () => acquireLanAuthWriterLock({ lockDir: symlinkDir, timeoutMs: 100 }),
+    (err) => err instanceof LanAuthWriterLockError,
+  );
 });
 
 test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {

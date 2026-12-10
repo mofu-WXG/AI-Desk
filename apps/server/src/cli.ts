@@ -8,6 +8,8 @@ import { readFeishuQueryPolicy } from "./feishu-query/policy.js";
 import { parseHomeSceneConfig } from "./home-scenes.js";
 import { createAsyncMutex, createMacKeychainLanAuthStore } from "./lan-auth.js";
 import type { LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import { acquireLanAuthWriterLock, LanAuthWriterLockBusyError } from "./lan-auth-writer-lock.js";
+import type { LanAuthWriterLock } from "./lan-auth-writer-lock.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startLanGateway } from "./lan-gateway.js";
@@ -32,6 +34,7 @@ function readSceneConfig() {
   process.stderr.write("家居场景配置无法载入，工作与睡眠场景暂不可用。\n");
 }
 
+let lanAuthWriterLock: LanAuthWriterLock | undefined;
 try {
   const port = process.env.AI_DESK_PORT === undefined ? undefined : Number(process.env.AI_DESK_PORT);
   if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65_535)) {
@@ -44,8 +47,10 @@ try {
     process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
   }
   const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
-  // Single-writer architecture: only the running AI Desk server mutates com.ai-desk.lan-auth.
-  const lanAuthStore = createMacKeychainLanAuthStore();
+  // Acquire the fixed-path BSD flock(2) lock bound to Keychain com.ai-desk.lan-auth/admin BEFORE reading
+  // or starting any server instance (regardless of AI_DESK_PORT) and route all Keychain writes through it.
+  lanAuthWriterLock = await acquireLanAuthWriterLock();
+  const lanAuthStore = createMacKeychainLanAuthStore(lanAuthWriterLock);
   let currentLanCredential: LanUserCredential | null = null;
   try {
     currentLanCredential = await lanAuthStore.read();
@@ -131,16 +136,25 @@ try {
     }
   }
   const shutdown = () => {
-    Promise.allSettled([lanListener?.close(), app.close()]).then((results) => {
-      if (results.some((result) => result.status === "rejected")) {
-        process.stderr.write("AI Desk 关闭失败\n");
-        process.exitCode = 1;
-      }
-    });
+    Promise.allSettled([lanListener?.close(), app.close()])
+      .then((results) => {
+        if (results.some((result) => result.status === "rejected")) {
+          process.stderr.write("AI Desk 关闭失败\n");
+          process.exitCode = 1;
+        }
+      })
+      .finally(() => {
+        void lanAuthWriterLock?.release();
+      });
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-} catch {
-  process.stderr.write("AI Desk 启动失败\n");
+} catch (error) {
+  await lanAuthWriterLock?.release().catch(() => {});
+  if (error instanceof LanAuthWriterLockBusyError) {
+    process.stderr.write("已有另一个 AI Desk 实例持有局域网凭据锁，已中止启动\n");
+  } else {
+    process.stderr.write("AI Desk 启动失败\n");
+  }
   process.exitCode = 1;
 }

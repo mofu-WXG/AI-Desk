@@ -6,7 +6,7 @@ import { request as httpRequest } from "node:http";
 import { stderr, stdin, stdout } from "node:process";
 import { readMacAdminToken } from "./admin-keychain.js";
 import {
-  createMacKeychainLanAuthStore,
+  createReadOnlyMacKeychainLanAuthStore,
   normalizeLanUsername,
   validateLanPassword,
 } from "./lan-auth.js";
@@ -200,14 +200,13 @@ async function updateViaRunningServer(
   if (
     !rec
     || rec.ok !== true
-    || rec.username !== username
     || typeof rec.updatedAt !== "string"
     || rec.updatedAt.trim().length === 0
-    || !verifyCliMac(computeCliConfirmProof(adminToken, clientNonce, serverNonce, rec.username, rec.updatedAt), rec.confirmProof)
+    || !verifyCliMac(computeCliConfirmProof(adminToken, clientNonce, serverNonce, username, rec.updatedAt), rec.confirmProof)
   ) {
     return { kind: "failed", code: "invalid_server_response" };
   }
-  return { kind: "updated", username: rec.username, updatedAt: rec.updatedAt };
+  return { kind: "updated", username, updatedAt: rec.updatedAt };
 }
 
 const errorMessages: Record<string, string> = {
@@ -225,7 +224,7 @@ const errorMessages: Record<string, string> = {
   connection_error: "连接本机服务时发生网络错误",
 };
 
-const store = createMacKeychainLanAuthStore();
+const store = createReadOnlyMacKeychainLanAuthStore();
 
 try {
   const command = await parseCliCommand(process.argv.slice(2));
