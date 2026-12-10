@@ -16,6 +16,7 @@ import type {
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
 import { FeishuQueryInbox } from "./feishu-query/inbox.js";
+import type { LanSessionRecord, LanSessionStore } from "./lan-auth.js";
 import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionHeadForward, visionSeatZone, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
@@ -167,6 +168,15 @@ const schema = `
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS lan_sessions (
+    session_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    remember INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS lan_sessions_expires_at ON lan_sessions (expires_at);
 `;
 
 const eventColumns = `seq, event_key AS eventKey, run_key AS runKey, type, source, project_id AS projectId,
@@ -1931,6 +1941,83 @@ export class DeskStore {
     return {
       ...counts, testAcceptedAt: test?.at ?? null,
       authPaused: this.#latestAuthChange()?.summary === deliverySummaries.auth_failed,
+    };
+  }
+
+  createLanSessionStore(): LanSessionStore {
+    return {
+      get: (sessionHash, nowMs) => this.#access(() => {
+        const row = this.#db.prepare<[string], {
+          sessionHash: string;
+          username: string;
+          remember: number;
+          createdAt: number;
+          expiresAt: number;
+        }>(`
+          SELECT session_hash AS sessionHash, username, remember, created_at AS createdAt, expires_at AS expiresAt
+          FROM lan_sessions WHERE session_hash = ?
+        `).get(sessionHash);
+        if (!row) return undefined;
+        if (row.expiresAt <= nowMs) return undefined;
+        return {
+          sessionHash: row.sessionHash,
+          username: row.username,
+          remember: row.remember !== 0,
+          createdAt: row.createdAt,
+          expiresAt: row.expiresAt,
+        };
+      }),
+      put: (record, maxActive, nowMs) => this.#write(() => {
+        const evicted: string[] = [];
+        const expiredRows = this.#db.prepare<[number], { sessionHash: string }>(
+          "SELECT session_hash AS sessionHash FROM lan_sessions WHERE expires_at <= ?",
+        ).all(nowMs);
+        for (const row of expiredRows) evicted.push(row.sessionHash);
+        if (expiredRows.length > 0) {
+          this.#db.prepare("DELETE FROM lan_sessions WHERE expires_at <= ?").run(nowMs);
+        }
+        const countRow = this.#db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM lan_sessions").get()!;
+        const overflow = countRow.count - maxActive + 1;
+        if (overflow > 0) {
+          const oldest = this.#db.prepare<[number], { sessionHash: string }>(
+            "SELECT session_hash AS sessionHash FROM lan_sessions ORDER BY created_at ASC, rowid ASC LIMIT ?",
+          ).all(overflow);
+          for (const row of oldest) {
+            this.#db.prepare("DELETE FROM lan_sessions WHERE session_hash = ?").run(row.sessionHash);
+            evicted.push(row.sessionHash);
+          }
+        }
+        this.#db.prepare(`
+          INSERT OR REPLACE INTO lan_sessions (session_hash, username, remember, created_at, expires_at)
+          VALUES (@sessionHash, @username, @remember, @createdAt, @expiresAt)
+        `).run({
+          sessionHash: record.sessionHash,
+          username: record.username,
+          remember: record.remember ? 1 : 0,
+          createdAt: record.createdAt,
+          expiresAt: record.expiresAt,
+        });
+        return evicted;
+      }),
+      delete: (sessionHash) => this.#write(() =>
+        this.#db.prepare("DELETE FROM lan_sessions WHERE session_hash = ?").run(sessionHash).changes > 0,
+      ),
+      deleteAll: () => this.#write(() => {
+        const rows = this.#db.prepare<[], { sessionHash: string }>(
+          "SELECT session_hash AS sessionHash FROM lan_sessions",
+        ).all();
+        this.#db.prepare("DELETE FROM lan_sessions").run();
+        return rows.map((row) => row.sessionHash);
+      }),
+      pruneExpired: (nowMs) => this.#write(() => {
+        const rows = this.#db.prepare<[number], { sessionHash: string }>(
+          "SELECT session_hash AS sessionHash FROM lan_sessions WHERE expires_at <= ?",
+        ).all(nowMs);
+        if (rows.length > 0) {
+          this.#db.prepare("DELETE FROM lan_sessions WHERE expires_at <= ?").run(nowMs);
+        }
+        return rows.map((row) => row.sessionHash);
+      }),
     };
   }
 

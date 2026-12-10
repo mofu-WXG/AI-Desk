@@ -1,0 +1,248 @@
+import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { runSecurity } from "./keychain.js";
+
+const keychainService = "com.ai-desk.lan-auth";
+const keychainAccount = "admin";
+const scryptN = 16_384;
+const scryptR = 8;
+const scryptP = 1;
+const scryptKeyLength = 64;
+const saltBytes = 16;
+
+const usernamePattern = /^[a-z0-9._@-]{2,32}$/;
+const controlCharacters = /[\x00-\x1f\x7f]/;
+
+// Constant dummy hash used when a submitted username does not match, keeping verification timing uniform.
+const dummyPasswordHash =
+  `v1$${scryptN}$${scryptR}$${scryptP}$` +
+  `${"00".repeat(saltBytes)}$${"00".repeat(scryptKeyLength)}`;
+
+export interface LanUserCredential {
+  version: 1;
+  username: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+
+export interface LanAuthCredentialStore {
+  read(): Promise<LanUserCredential | null>;
+  write(credential: LanUserCredential): Promise<void>;
+}
+
+export interface LanSessionRecord {
+  sessionHash: string;
+  username: string;
+  remember: boolean;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface LanSessionStore {
+  get(sessionHash: string, nowMs: number): LanSessionRecord | undefined;
+  put(record: LanSessionRecord, maxActive: number, nowMs: number): string[];
+  delete(sessionHash: string): boolean;
+  deleteAll(): string[];
+  pruneExpired(nowMs: number): string[];
+}
+
+export function normalizeLanUsername(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return;
+  const normalized = raw.trim().toLowerCase();
+  return usernamePattern.test(normalized) ? normalized : undefined;
+}
+
+export function validateLanPassword(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return;
+  if (raw.length < 8 || Buffer.byteLength(raw, "utf8") > 128 || controlCharacters.test(raw)) {
+    return;
+  }
+  return raw;
+}
+
+function scryptAsync(password: string, salt: Buffer, keylen: number, N: number, r: number, p: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, keylen, { N, r, p, maxmem: 64 * 1024 * 1024 }, (err, derived) => {
+      if (err) reject(err);
+      else resolve(derived);
+    });
+  });
+}
+
+export async function hashLanPassword(password: string): Promise<string> {
+  const valid = validateLanPassword(password);
+  if (!valid) {
+    throw new RangeError("invalid_lan_password");
+  }
+  const salt = randomBytes(saltBytes);
+  const derived = await scryptAsync(valid, salt, scryptKeyLength, scryptN, scryptR, scryptP);
+  return `v1$${scryptN}$${scryptR}$${scryptP}$${salt.toString("hex")}$${derived.toString("hex")}`;
+}
+
+function parseScryptHash(stored: string): {
+  N: number;
+  r: number;
+  p: number;
+  salt: Buffer;
+  expected: Buffer;
+} | null {
+  const parts = stored.split("$");
+  if (parts.length !== 6) return null;
+  const [version, rawN, rawR, rawP, saltHex, hashHex] = parts;
+  if (version !== "v1" || !rawN || !rawR || !rawP || !saltHex || !hashHex) return null;
+  const N = Number(rawN);
+  const r = Number(rawR);
+  const p = Number(rawP);
+  if (!Number.isSafeInteger(N) || N < 1024 || N > 65_536 || (N & (N - 1)) !== 0) return null;
+  if (!Number.isSafeInteger(r) || r < 1 || r > 32) return null;
+  if (!Number.isSafeInteger(p) || p < 1 || p > 8) return null;
+  if (!/^[a-f0-9]{32,64}$/i.test(saltHex) || !/^[a-f0-9]{64,128}$/i.test(hashHex)) return null;
+  const salt = Buffer.from(saltHex, "hex");
+  const expected = Buffer.from(hashHex, "hex");
+  if (salt.length < 16 || expected.length < 32) return null;
+  return { N, r, p, salt, expected };
+}
+
+export async function verifyLanPassword(password: string, storedHash: string): Promise<boolean> {
+  const parsed = parseScryptHash(storedHash);
+  if (!parsed || typeof password !== "string" || password.length === 0 || Buffer.byteLength(password, "utf8") > 128) {
+    return false;
+  }
+  try {
+    const derived = await scryptAsync(password, parsed.salt, parsed.expected.length, parsed.N, parsed.r, parsed.p);
+    return derived.length === parsed.expected.length && timingSafeEqual(derived, parsed.expected);
+  } catch {
+    return false;
+  }
+}
+
+export async function createLanUserCredential(
+  username: string,
+  password: string,
+  now: () => number = () => Date.now(),
+): Promise<LanUserCredential> {
+  const normalizedUsername = normalizeLanUsername(username);
+  if (!normalizedUsername) {
+    throw new RangeError("invalid_lan_username");
+  }
+  const passwordHash = await hashLanPassword(password);
+  return {
+    version: 1,
+    username: normalizedUsername,
+    passwordHash,
+    updatedAt: new Date(now()).toISOString(),
+  };
+}
+
+export function parseLanUserCredential(raw: string): LanUserCredential | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (parsed.version !== 1) return null;
+    const username = normalizeLanUsername(parsed.username);
+    if (!username) return null;
+    if (typeof parsed.passwordHash !== "string" || !parseScryptHash(parsed.passwordHash)) return null;
+    const updatedAt = typeof parsed.updatedAt === "string" && parsed.updatedAt.length > 0
+      ? parsed.updatedAt
+      : new Date(0).toISOString();
+    return { version: 1, username, passwordHash: parsed.passwordHash, updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+const sha256Digest = (value: string): Buffer => createHash("sha256").update(value).digest();
+
+export async function verifyLanCredentials(
+  credential: LanUserCredential,
+  submittedUsername: string,
+  submittedPassword: string,
+): Promise<boolean> {
+  const normalized = normalizeLanUsername(submittedUsername);
+  const usernameMatches = Boolean(
+    normalized && timingSafeEqual(sha256Digest(credential.username), sha256Digest(normalized)),
+  );
+  // Always execute scrypt against either the real hash or the dummy hash to avoid username timing oracle.
+  const hashToCheck = usernameMatches ? credential.passwordHash : dummyPasswordHash;
+  const passwordMatches = await verifyLanPassword(submittedPassword, hashToCheck);
+  return usernameMatches && passwordMatches;
+}
+
+export function createMacKeychainLanAuthStore(): LanAuthCredentialStore {
+  return {
+    async read() {
+      if (process.platform !== "darwin") return null;
+      try {
+        const raw = await runSecurity(
+          ["find-generic-password", "-s", keychainService, "-a", keychainAccount, "-w"],
+          undefined,
+          true,
+        );
+        if (raw === null) return null;
+        return parseLanUserCredential(raw.replace(/\r?\n$/u, ""));
+      } catch {
+        return null;
+      }
+    },
+    async write(credential: LanUserCredential) {
+      if (process.platform !== "darwin") {
+        throw new Error("keychain_unavailable");
+      }
+      const serialized = JSON.stringify(credential);
+      const hex = Buffer.from(serialized, "utf8").toString("hex");
+      await runSecurity(
+        ["-i"],
+        `add-generic-password -U -s ${keychainService} -a ${keychainAccount} -X ${hex}\n`,
+      );
+    },
+  };
+}
+
+export function createMemoryLanSessionStore(): LanSessionStore {
+  const map = new Map<string, LanSessionRecord>();
+  return {
+    get(sessionHash, nowMs) {
+      const record = map.get(sessionHash);
+      if (!record) return undefined;
+      if (record.expiresAt <= nowMs) {
+        map.delete(sessionHash);
+        return undefined;
+      }
+      return record;
+    },
+    put(record, maxActive, nowMs) {
+      const evicted: string[] = [];
+      for (const [key, existing] of map) {
+        if (existing.expiresAt <= nowMs) {
+          map.delete(key);
+          evicted.push(key);
+        }
+      }
+      while (map.size >= maxActive) {
+        const oldestKey = map.keys().next().value;
+        if (!oldestKey) break;
+        map.delete(oldestKey);
+        evicted.push(oldestKey);
+      }
+      map.set(record.sessionHash, record);
+      return evicted;
+    },
+    delete(sessionHash) {
+      return map.delete(sessionHash);
+    },
+    deleteAll() {
+      const keys = [...map.keys()];
+      map.clear();
+      return keys;
+    },
+    pruneExpired(nowMs) {
+      const expired: string[] = [];
+      for (const [key, existing] of map) {
+        if (existing.expiresAt <= nowMs) {
+          map.delete(key);
+          expired.push(key);
+        }
+      }
+      return expired;
+    },
+  };
+}

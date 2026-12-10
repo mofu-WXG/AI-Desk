@@ -30,6 +30,11 @@ import { HomeScenes } from "./home-scenes.js";
 import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
+import {
+  createLanUserCredential, createMacKeychainLanAuthStore, normalizeLanUsername, validateLanPassword, verifyLanPassword,
+} from "./lan-auth.js";
+import type { LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import { lanGatewayInternalHeader } from "./lan-gateway.js";
 import { MemoDrafts, isMemoCommand, memoCleanupIntervalMs, memoPath, memoRequestLimit, parseMemoInput, voiceMemoPath } from "./memos.js";
 import type { MemoDirectories } from "./memos.js";
 import { FeishuNotifier } from "./notifier.js";
@@ -111,6 +116,10 @@ export interface ServerOptions {
   ttsCacheDir?: string;
   visionReportStaleAfterMs?: number;
   memoDirectories?: MemoDirectories;
+  lanAuthStore?: LanAuthCredentialStore;
+  lanGatewaySecret?: string;
+  onLanCredentialChanged?: (credential: LanUserCredential) => void;
+  onLanSessionStoreReady?: (sessionStore: LanSessionStore) => void;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -230,6 +239,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     projectAliases: options.watcherOptions?.projectAliases,
     now,
   });
+  const lanAuthStore = options.lanAuthStore ?? createMacKeychainLanAuthStore();
+  const lanSessionStore = store.createLanSessionStore();
+  options.onLanSessionStoreReady?.(lanSessionStore);
+  const lanGatewaySecretDigest = options.lanGatewaySecret ? tokenDigest(options.lanGatewaySecret) : undefined;
+  let lanCredWriteWindowStart = -Infinity;
+  let lanCredWriteCount = 0;
   const collector = new SourceCollector(store, watcher, timing.heartbeatMs, now);
   const notifier = new FeishuNotifier(store, {
     credentialProvider: options.feishuCredentialProvider ?? createMacKeychainFeishuCredentialProvider(),
@@ -1571,6 +1586,82 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       const response: NotifyTestResponse = { diagnosticId, ...result };
       return reply.code(result.ok ? 200 : 502).send(response);
     });
+
+    routes.get("/api/v1/lan/credentials", async (request, reply) => {
+      const denied = writeAccess(request, true);
+      reply.header("Cache-Control", "no-store");
+      if (denied) return reply.code(denied).send({ ok: false, error: denied === 403 ? "origin_rejected" : "session_required" });
+      const current = await lanAuthStore.read();
+      return {
+        ok: true,
+        configured: Boolean(current),
+        username: current?.username ?? null,
+        updatedAt: current?.updatedAt ?? null,
+      };
+    });
+
+    routes.post<{ Body: { username?: unknown; password?: unknown; currentPassword?: unknown } }>(
+      "/api/v1/lan/credentials",
+      {
+        onRequest: async (request, reply) => {
+          const denied = writeAccess(request);
+          if (denied) return reply.code(denied).send({ ok: false, error: denied === 403 ? "origin_rejected" : "session_required" });
+        },
+      },
+      async (request, reply) => {
+        reply.header("Cache-Control", "no-store");
+        const checkedAt = now();
+        if (checkedAt - lanCredWriteWindowStart >= 60_000 || checkedAt < lanCredWriteWindowStart) {
+          lanCredWriteWindowStart = checkedAt;
+          lanCredWriteCount = 0;
+        }
+        if (lanCredWriteCount >= 5) {
+          reply.header("Retry-After", String(Math.max(1, Math.ceil((lanCredWriteWindowStart + 60_000 - checkedAt) / 1_000))));
+          return reply.code(429).send({ ok: false, error: "rate_limited" });
+        }
+        lanCredWriteCount += 1;
+
+        const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+          ? request.body
+          : undefined;
+        const username = normalizeLanUsername(body?.username);
+        if (!username) return reply.code(400).send({ ok: false, error: "invalid_username" });
+        const password = validateLanPassword(body?.password);
+        if (!password) return reply.code(400).send({ ok: false, error: "invalid_password" });
+
+        const rawLanHeader = request.headers[lanGatewayInternalHeader];
+        const lanHeaderValue = typeof rawLanHeader === "string" ? rawLanHeader : "";
+        const isLanRequest = Boolean(
+          lanGatewaySecretDigest
+          && lanHeaderValue
+          && timingSafeEqual(lanGatewaySecretDigest, tokenDigest(lanHeaderValue)),
+        );
+        const existing = await lanAuthStore.read();
+        if (isLanRequest && existing) {
+          const currentPassword = typeof body?.currentPassword === "string" ? body.currentPassword : "";
+          const matched = await verifyLanPassword(currentPassword, existing.passwordHash);
+          if (!matched) {
+            return reply.code(401).send({ ok: false, error: "invalid_current_password" });
+          }
+        }
+
+        let next: LanUserCredential;
+        try {
+          next = await createLanUserCredential(username, password, now);
+          await lanAuthStore.write(next);
+        } catch {
+          return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+        }
+        lanSessionStore.deleteAll();
+        options.onLanCredentialChanged?.(next);
+        return {
+          ok: true,
+          username: next.username,
+          updatedAt: next.updatedAt,
+          reloginRequired: isLanRequest,
+        };
+      },
+    );
 
     routes.post<{ Body: { runKey?: string } }>("/api/v1/runs/ack", {
       onRequest: async (request, reply) => {

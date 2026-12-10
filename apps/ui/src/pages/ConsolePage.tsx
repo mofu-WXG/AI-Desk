@@ -27,11 +27,14 @@ import { ConsoleVoiceSection } from "../components/ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../components/ModelBrandIcon";
 import {
   acknowledgeRun,
+  fetchLanCredentialsStatus,
   fetchLanSession,
   loginLanSession,
   logoutLanSession,
+  saveLanCredentials,
   sendTestNotification,
 } from "../lib/api";
+import type { LanSessionStatus } from "../lib/api";
 import {
   eventTypeLabel,
   formatCompactTokens,
@@ -80,9 +83,13 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const [lanAuthState, setLanAuthState] = useState<"checking" | "required" | "authenticated">(
     isLanTls ? "checking" : "authenticated",
   );
-  const [loginToken, setLoginToken] = useState("");
+  const [lanSession, setLanSession] = useState<LanSessionStatus | null>(null);
+  const [loginUsername, setLoginUsername] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [rememberLogin, setRememberLogin] = useState(true);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -90,6 +97,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     const controller = new AbortController();
     void fetchLanSession(controller.signal).then((session) => {
       if (controller.signal.aborted) return;
+      setLanSession(session);
       setLanAuthState(session?.authenticated ? "authenticated" : "required");
     });
     return () => controller.abort();
@@ -97,14 +105,20 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 
   async function handleLanLogin(event: React.FormEvent) {
     event.preventDefault();
-    const trimmed = loginToken.trim();
-    if (!trimmed || loginBusy) return;
+    const trimmedUser = loginUsername.trim();
+    if (!trimmedUser || !loginPassword || loginBusy) return;
     setLoginBusy(true);
     setLoginError(null);
+    setLoginNotice(null);
     try {
-      const result = await loginLanSession(trimmed);
+      const result = await loginLanSession({
+        username: trimmedUser,
+        password: loginPassword,
+        remember: rememberLogin,
+      });
       if (result.ok) {
-        setLoginToken("");
+        setLoginPassword("");
+        setLanSession(result.session);
         setLanAuthState("authenticated");
       } else {
         setLoginError(result.message);
@@ -118,11 +132,21 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     setLogoutError(null);
     const ok = await logoutLanSession();
     if (ok) {
+      setLanSession((prev) => (prev ? { ...prev, authenticated: false, username: undefined, expiresAt: undefined } : null));
       setLanAuthState("required");
       return true;
     }
     setLogoutError("退出局域网会话失败，当前登录态可能仍有效，请检查网络连接后重试。");
     return false;
+  }
+
+  function handleLanReloginRequired(username: string) {
+    setLoginUsername(username);
+    setLoginPassword("");
+    setLoginError(null);
+    setLoginNotice("登录账号已更新，请使用新密码重新登录（浏览器可顺便更新记住的密码）。");
+    setLanSession((prev) => (prev ? { ...prev, authenticated: false, configured: true, username: undefined, expiresAt: undefined } : null));
+    setLanAuthState("required");
   }
 
   if (isLanTls && lanAuthState === "checking") {
@@ -136,9 +160,11 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   }
 
   if (isLanTls && lanAuthState === "required") {
+    const authConfigured = lanSession?.configured !== false;
     return (
       <div className="min-h-dvh bg-[#f5f5ef] text-[#202928] flex items-center justify-center p-6">
         <form
+          method="post"
           onSubmit={(event) => void handleLanLogin(event)}
           className="w-full max-w-md rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-6 space-y-4 shadow-xs"
         >
@@ -155,21 +181,64 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           </div>
 
           <p className="text-xs leading-relaxed text-[#415246]">
-            为保护本机任务、语音记录与家居控制，局域网访问需先验证 Mac mini 管理员会话令牌。验证后会话仅保存在
-            HttpOnly 安全 Cookie 中，不会明文留在浏览器存储里。
+            使用你设置的用户名与密码登录，支持浏览器自动填充并持久保持登录状态，无需再手动输入令牌。
           </p>
 
-          <label className="block space-y-1.5 text-xs text-[#27362d]">
-            <span className="font-medium">管理员会话令牌</span>
+          {!authConfigured && (
+            <p role="alert" className="rounded-lg border border-[#e8bf98] bg-[#fff0e4] px-3 py-2 text-xs text-[#8a3f19]">
+              尚未配置局域网登录账号。请先在 Mac mini 本机打开 <code>http://127.0.0.1:4170/console</code> 设置用户名与密码。
+            </p>
+          )}
+
+          {loginNotice && (
+            <p role="status" className="rounded-lg border border-[#c6d1c3] bg-[#eaf1e6] px-3 py-2 text-xs text-[#28482f]">
+              {loginNotice}
+            </p>
+          )}
+
+          <label htmlFor="lan-username" className="block space-y-1.5 text-xs text-[#27362d]">
+            <span className="font-medium">用户名</span>
             <input
-              type="password"
-              value={loginToken}
-              onChange={(event) => setLoginToken(event.target.value)}
-              placeholder="输入 macOS 钥匙串中的控制台令牌"
-              autoComplete="off"
+              id="lan-username"
+              name="username"
+              type="text"
+              value={loginUsername}
+              onChange={(event) => setLoginUsername(event.target.value)}
+              placeholder="输入局域网登录用户名"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               autoFocus
-              className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#26382f]/30"
+              disabled={!authConfigured}
+              className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#26382f]/30 disabled:opacity-60"
             />
+          </label>
+
+          <label htmlFor="lan-password" className="block space-y-1.5 text-xs text-[#27362d]">
+            <span className="font-medium">密码</span>
+            <input
+              id="lan-password"
+              name="password"
+              type="password"
+              value={loginPassword}
+              onChange={(event) => setLoginPassword(event.target.value)}
+              placeholder="输入登录密码"
+              autoComplete="current-password"
+              disabled={!authConfigured}
+              className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#26382f]/30 disabled:opacity-60"
+            />
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-[#3b4741] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={rememberLogin}
+              onChange={(event) => setRememberLogin(event.target.checked)}
+              disabled={!authConfigured}
+              className="rounded border-[#b8c1b6]"
+            />
+            <span>保持登录 30 天（服务重启后仍自动保持）</span>
           </label>
 
           {loginError && (
@@ -180,11 +249,11 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 
           <button
             type="submit"
-            disabled={loginBusy || !loginToken.trim()}
+            disabled={!authConfigured || loginBusy || !loginUsername.trim() || !loginPassword}
             className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#26382f] text-white px-4 py-2 text-xs font-medium hover:bg-[#1e2d25] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
           >
             <KeyRound className="h-3.5 w-3.5" />
-            {loginBusy ? "正在验证..." : "登录局域网控制台"}
+            {loginBusy ? "正在登录..." : "登录局域网控制台"}
           </button>
         </form>
       </div>
@@ -195,8 +264,10 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     <ConsoleDashboard
       onNavigate={onNavigate}
       isLanTls={isLanTls}
+      lanSession={lanSession}
       logoutError={logoutError}
       onLanLogout={isLanTls ? handleLanLogout : undefined}
+      onLanReloginRequired={isLanTls ? handleLanReloginRequired : undefined}
     />
   );
 }
@@ -204,13 +275,17 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 function ConsoleDashboard({
   onNavigate,
   isLanTls,
+  lanSession,
   logoutError,
   onLanLogout,
+  onLanReloginRequired,
 }: {
   onNavigate: (path: string) => void;
   isLanTls: boolean;
+  lanSession: LanSessionStatus | null;
   logoutError: string | null;
   onLanLogout?: () => Promise<boolean>;
+  onLanReloginRequired?: (username: string) => void;
 }) {
   const { state, nowMs, refreshSnapshot, loadOlderEvents } = useDeskStream({
     loadInitialTimeline: true,
@@ -228,6 +303,65 @@ function ConsoleDashboard({
     diagnosticId?: string;
   } | null>(null);
   const [ackFeedback, setAckFeedback] = useState<string | null>(null);
+  const [lanCredOpen, setLanCredOpen] = useState(false);
+  const [lanCredUsername, setLanCredUsername] = useState(lanSession?.username ?? "");
+  const [lanCredCurrentPassword, setLanCredCurrentPassword] = useState("");
+  const [lanCredPassword, setLanCredPassword] = useState("");
+  const [lanCredBusy, setLanCredBusy] = useState(false);
+  const [lanCredFeedback, setLanCredFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [localLanUser, setLocalLanUser] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isLanTls) {
+      if (lanSession?.username) setLanCredUsername((prev) => prev || lanSession.username || "");
+      return;
+    }
+    if (!adminToken.trim()) {
+      setLocalLanUser(null);
+      return;
+    }
+    const controller = new AbortController();
+    void fetchLanCredentialsStatus(adminToken, controller.signal).then((status) => {
+      if (controller.signal.aborted || !status) return;
+      setLocalLanUser(status.username);
+      if (status.username) setLanCredUsername((prev) => prev || status.username || "");
+    });
+    return () => controller.abort();
+  }, [isLanTls, adminToken, lanSession?.username]);
+
+  async function handleSaveLanCredentials(event: React.FormEvent) {
+    event.preventDefault();
+    const trimmedUser = lanCredUsername.trim();
+    if (!trimmedUser || !lanCredPassword || lanCredBusy) return;
+    if (isLanTls && !lanCredCurrentPassword) return;
+    setLanCredBusy(true);
+    setLanCredFeedback(null);
+    try {
+      const result = await saveLanCredentials(
+        {
+          username: trimmedUser,
+          password: lanCredPassword,
+          ...(isLanTls ? { currentPassword: lanCredCurrentPassword } : {}),
+        },
+        adminToken,
+      );
+      if (result.ok) {
+        setLanCredCurrentPassword("");
+        setLanCredPassword("");
+        setLocalLanUser(result.username);
+        if (result.reloginRequired && onLanReloginRequired) {
+          onLanReloginRequired(result.username);
+          return;
+        }
+        setLanCredOpen(false);
+        setLanCredFeedback({ ok: true, text: `已更新局域网登录账号（${result.username}），旧会话已失效` });
+      } else {
+        setLanCredFeedback({ ok: false, text: result.message });
+      }
+    } finally {
+      setLanCredBusy(false);
+    }
+  }
   const [loadingEvents, setLoadingEvents] = useState(false);
 
   const snapshot = state.snapshot;
@@ -810,19 +944,74 @@ function ConsoleDashboard({
                 {isLanTls ? "局域网加密会话" : "本地管理会话"}
               </h2>
               {isLanTls ? (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   <p className="rounded-lg border border-[#c6d1c3] bg-[#eaf1e6] px-3 py-2 text-xs text-[#28482f] leading-relaxed">
-                    已通过局域网 TLS 会话认证（HttpOnly 安全 Cookie，未在浏览器存储明文令牌）。
+                    已登录用户：<strong>{lanSession?.username ?? "管理员"}</strong>（{lanSession?.remember === false ? "12 小时会话" : "30 天持久会话"}，HttpOnly 安全 Cookie）。
+                    {lanSession?.expiresAt ? ` 有效期至 ${formatTimeWithSeconds(lanSession.expiresAt)}。` : ""}
                   </p>
-                  {onLanLogout && (
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => void onLanLogout()}
+                      onClick={() => { setLanCredOpen((prev) => !prev); setLanCredFeedback(null); }}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#eef0e8] cursor-pointer"
                     >
-                      <LogOut className="h-3.5 w-3.5" />
-                      退出当前局域网会话
+                      <KeyRound className="h-3.5 w-3.5" />
+                      {lanCredOpen ? "收起账号修改" : "修改用户名 / 密码"}
                     </button>
+                    {onLanLogout && (
+                      <button
+                        type="button"
+                        onClick={() => void onLanLogout()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#eef0e8] cursor-pointer"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        退出当前局域网会话
+                      </button>
+                    )}
+                  </div>
+                  {lanCredOpen && (
+                    <form onSubmit={(e) => void handleSaveLanCredentials(e)} className="rounded-xl border border-[#dce1d8] bg-[#fafaf6] p-3 space-y-2">
+                      <input
+                        name="username"
+                        type="text"
+                        value={lanCredUsername}
+                        onChange={(e) => setLanCredUsername(e.target.value)}
+                        placeholder="用户名（2-32 位字母/数字/._@-）"
+                        autoComplete="username"
+                        autoCapitalize="none"
+                        className="w-full rounded-lg border border-[#cdd2c9] bg-white px-2.5 py-1.5 text-xs"
+                      />
+                      <input
+                        name="current-password"
+                        type="password"
+                        value={lanCredCurrentPassword}
+                        onChange={(e) => setLanCredCurrentPassword(e.target.value)}
+                        placeholder="输入当前密码"
+                        autoComplete="current-password"
+                        className="w-full rounded-lg border border-[#cdd2c9] bg-white px-2.5 py-1.5 text-xs"
+                      />
+                      <input
+                        name="new-password"
+                        type="password"
+                        value={lanCredPassword}
+                        onChange={(e) => setLanCredPassword(e.target.value)}
+                        placeholder="设置新密码（至少 8 位）"
+                        autoComplete="new-password"
+                        className="w-full rounded-lg border border-[#cdd2c9] bg-white px-2.5 py-1.5 text-xs"
+                      />
+                      <button
+                        type="submit"
+                        disabled={lanCredBusy || !lanCredUsername.trim() || !lanCredCurrentPassword || lanCredPassword.length < 8}
+                        className="w-full rounded-lg bg-[#26382f] text-white px-3 py-1.5 text-xs font-medium hover:bg-[#1e2d25] disabled:opacity-45 cursor-pointer"
+                      >
+                        {lanCredBusy ? "正在保存..." : "保存并重新登录"}
+                      </button>
+                    </form>
+                  )}
+                  {lanCredFeedback && (
+                    <p role="status" className={`text-xs ${lanCredFeedback.ok ? "text-[#28482f]" : "text-[#8a3f19]"}`}>
+                      {lanCredFeedback.text}
+                    </p>
                   )}
                 </div>
               ) : (
@@ -841,6 +1030,56 @@ function ConsoleDashboard({
                   {tokenSavedNotice && (
                     <p className="text-[11px] text-[#5b6864]">{tokenSavedNotice}</p>
                   )}
+                  <div className="pt-2 border-t border-[#e8ebe3] space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[#27362d]">
+                        局域网登录账号：{localLanUser ?? "需先输入本机令牌查看/设置"}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!adminToken.trim()}
+                        onClick={() => { setLanCredOpen((prev) => !prev); setLanCredFeedback(null); }}
+                        className="rounded-md border border-[#cdd2c9] bg-[#fcfcf9] px-2.5 py-1 text-[11px] font-medium text-[#27362d] hover:bg-[#eef0e8] disabled:opacity-45 cursor-pointer"
+                      >
+                        {lanCredOpen ? "收起" : "设置 / 重置"}
+                      </button>
+                    </div>
+                    {lanCredOpen && (
+                      <form onSubmit={(e) => void handleSaveLanCredentials(e)} className="rounded-xl border border-[#dce1d8] bg-[#fafaf6] p-3 space-y-2">
+                        <input
+                          name="username"
+                          type="text"
+                          value={lanCredUsername}
+                          onChange={(e) => setLanCredUsername(e.target.value)}
+                          placeholder="局域网登录用户名（2-32 位）"
+                          autoComplete="username"
+                          autoCapitalize="none"
+                          className="w-full rounded-lg border border-[#cdd2c9] bg-white px-2.5 py-1.5 text-xs"
+                        />
+                        <input
+                          name="new-password"
+                          type="password"
+                          value={lanCredPassword}
+                          onChange={(e) => setLanCredPassword(e.target.value)}
+                          placeholder="局域网登录密码（至少 8 位）"
+                          autoComplete="new-password"
+                          className="w-full rounded-lg border border-[#cdd2c9] bg-white px-2.5 py-1.5 text-xs"
+                        />
+                        <button
+                          type="submit"
+                          disabled={lanCredBusy || !adminToken.trim() || !lanCredUsername.trim() || lanCredPassword.length < 8}
+                          className="w-full rounded-lg bg-[#26382f] text-white px-3 py-1.5 text-xs font-medium hover:bg-[#1e2d25] disabled:opacity-45 cursor-pointer"
+                        >
+                          {lanCredBusy ? "正在保存..." : "保存局域网账号"}
+                        </button>
+                      </form>
+                    )}
+                    {lanCredFeedback && (
+                      <p role="status" className={`text-xs ${lanCredFeedback.ok ? "text-[#28482f]" : "text-[#8a3f19]"}`}>
+                        {lanCredFeedback.text}
+                      </p>
+                    )}
+                  </div>
                 </>
               )}
             </div>

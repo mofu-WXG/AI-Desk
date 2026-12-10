@@ -1,4 +1,4 @@
-import { X509Certificate } from "node:crypto";
+import { randomBytes, X509Certificate } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
@@ -6,6 +6,8 @@ import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
 import { readMacAdminToken } from "./admin-keychain.js";
 import { readFeishuQueryPolicy } from "./feishu-query/policy.js";
 import { parseHomeSceneConfig } from "./home-scenes.js";
+import { createMacKeychainLanAuthStore } from "./lan-auth.js";
+import type { LanSessionStore, LanUserCredential } from "./lan-auth.js";
 import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startLanGateway } from "./lan-gateway.js";
@@ -42,6 +44,11 @@ try {
     process.stderr.write("飞书任务查询保持禁用（invalid_policy）\n");
   }
   const adminToken = process.env.AI_DESK_ADMIN_TOKEN || await readMacAdminToken();
+  const lanAuthStore = createMacKeychainLanAuthStore();
+  let currentLanCredential: LanUserCredential | null = await lanAuthStore.read();
+  const lanGatewaySecret = randomBytes(32).toString("hex");
+  let lanSessionStore: LanSessionStore | undefined;
+  let lanListener: ReturnType<typeof monitorLanListener> | undefined;
   const app = await startServer({
     memoDirectories: AI_DESK_MEMO_VAULT && AI_DESK_MEMO_DIR && AI_DESK_MEMO_STAGING
       ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
@@ -60,6 +67,16 @@ try {
     ttsCacheDir,
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
     adminToken,
+    lanAuthStore,
+    lanGatewaySecret,
+    onLanSessionStoreReady: (store) => {
+      lanSessionStore = store;
+    },
+    onLanCredentialChanged: (credential) => {
+      currentLanCredential = credential;
+      lanListener?.reloadCredential(credential);
+      lanListener?.revokeAllSessions();
+    },
     feishuQuery: feishuQueryPolicy && {
       policy: feishuQueryPolicy,
       report: (failure) => { process.stderr.write(`飞书任务查询异常（${failure}）\n`); },
@@ -67,7 +84,6 @@ try {
     uiDistDir: process.env.AI_DESK_UI_DIST?.trim() || defaultUiDist,
   });
   const address = app.server.address();
-  let lanListener: ReturnType<typeof monitorLanListener> | undefined;
   if (address && typeof address !== "string") {
     process.stdout.write(`AI Desk 已在 http://127.0.0.1:${address.port} 监听\n`);
     const reportUnavailable = () => process.stderr.write("AI Desk 局域网控制台暂不可用，本机服务继续运行。\n");
@@ -88,6 +104,9 @@ try {
               port: lanConfig.port,
               upstreamPort: address.port,
               adminToken: adminToken ?? "",
+              userCredential: currentLanCredential,
+              sessionStore: lanSessionStore,
+              lanGatewaySecret,
               tlsCert,
               tlsKey: readFileSync(lanConfig.tlsKeyPath),
               mdnsHost: lanConfig.mdnsHost,

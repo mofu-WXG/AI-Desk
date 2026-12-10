@@ -1,10 +1,15 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Server as HttpsServer } from "node:https";
 import type { Duplex } from "node:stream";
 import WebSocket, { WebSocketServer } from "ws";
+import {
+  createMemoryLanSessionStore,
+  verifyLanCredentials,
+} from "./lan-auth.js";
+import type { LanSessionRecord, LanSessionStore, LanUserCredential } from "./lan-auth.js";
 import {
   defaultLanPort,
   isLoopbackIp,
@@ -16,7 +21,9 @@ import {
 
 const sessionCookieName = "ai_desk_lan_session";
 const defaultSessionTtlMs = 12 * 60 * 60 * 1_000;
+const defaultRememberSessionTtlMs = 30 * 24 * 60 * 60 * 1_000;
 const defaultSessionSweepIntervalMs = 30_000;
+export const lanGatewayInternalHeader = "x-ai-desk-lan-gateway";
 const maxActiveSessions = 32;
 const loginWindowMs = 60_000;
 const loginWindowLimit = 10;
@@ -71,11 +78,15 @@ export interface LanGatewayOptions {
   port?: number;
   upstreamPort: number;
   adminToken: string;
+  userCredential: LanUserCredential | null;
+  sessionStore?: LanSessionStore;
+  lanGatewaySecret?: string;
   tlsCert: string | Buffer;
   tlsKey: string | Buffer;
   mdnsHost?: string;
   now?: () => number;
   sessionTtlMs?: number;
+  rememberSessionTtlMs?: number;
   sessionSweepIntervalMs?: number;
   allowLoopbackBindForTest?: boolean;
 }
@@ -84,13 +95,9 @@ export interface LanGatewayHandle {
   server: HttpsServer;
   host: string;
   port: number;
+  reloadCredential(credential: LanUserCredential | null): void;
+  revokeAllSessions(): void;
   close(): Promise<void>;
-}
-
-interface SessionRecord {
-  id: string;
-  digest: Buffer;
-  expiresAt: number;
 }
 
 interface PeerRateBucket {
@@ -105,7 +112,7 @@ interface CanonicalRequestPath {
   search: string;
 }
 
-const sha256 = (value: string): Buffer => createHash("sha256").update(value).digest();
+const sha256Hex = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 function parseCookieHeader(header: string | undefined): string | undefined {
   if (!header) return;
@@ -237,13 +244,19 @@ function readBoundedBodyBuffer(req: IncomingMessage, maxBytes: number): Promise<
 function buildUpstreamHeaders(
   incoming: IncomingHttpHeaders,
   upstreamPort: number,
-  options: { rewriteOrigin: boolean; injectAdminToken?: string; bodyLength?: number },
+  options: { rewriteOrigin: boolean; injectAdminToken?: string; lanGatewaySecret?: string; bodyLength?: number },
 ): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
   for (const [rawKey, value] of Object.entries(incoming)) {
     if (value === undefined) continue;
     const key = rawKey.toLowerCase();
-    if (hopByHopHeaders.has(key) || key === "host" || key === "origin" || key === "authorization") {
+    if (
+      hopByHopHeaders.has(key)
+      || key === "host"
+      || key === "origin"
+      || key === "authorization"
+      || key === lanGatewayInternalHeader
+    ) {
       continue;
     }
     out[key] = value;
@@ -254,6 +267,9 @@ function buildUpstreamHeaders(
   }
   if (options.injectAdminToken) {
     out.authorization = `Bearer ${options.injectAdminToken}`;
+  }
+  if (options.lanGatewaySecret) {
+    out[lanGatewayInternalHeader] = options.lanGatewaySecret;
   }
   if (options.bodyLength !== undefined) {
     out["content-length"] = String(options.bodyLength);
@@ -286,16 +302,21 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
 
   const now = options.now ?? (() => Date.now());
   const sessionTtlMs = options.sessionTtlMs ?? defaultSessionTtlMs;
+  const rememberSessionTtlMs = options.rememberSessionTtlMs ?? defaultRememberSessionTtlMs;
   const sessionSweepIntervalMs = options.sessionSweepIntervalMs ?? defaultSessionSweepIntervalMs;
   if (!Number.isSafeInteger(sessionTtlMs) || sessionTtlMs < 10) {
     throw new RangeError("invalid_session_ttl");
+  }
+  if (!Number.isSafeInteger(rememberSessionTtlMs) || rememberSessionTtlMs < 10) {
+    throw new RangeError("invalid_remember_session_ttl");
   }
   if (!Number.isSafeInteger(sessionSweepIntervalMs) || sessionSweepIntervalMs < 10) {
     throw new RangeError("invalid_session_sweep_interval");
   }
 
-  const adminDigest = sha256(adminToken);
-  const sessions = new Map<string, SessionRecord>();
+  let currentCredential: LanUserCredential | null = options.userCredential;
+  const sessionStore: LanSessionStore = options.sessionStore ?? createMemoryLanSessionStore();
+  const lanGatewaySecret = options.lanGatewaySecret;
   const loginBuckets = new Map<string, PeerRateBucket>();
   let boundPort = requestedPort;
 
@@ -303,11 +324,19 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     noServer: true,
     maxPayload: maxClientWsPayloadBytes,
   });
-  const activeWsPairs = new Set<{ sessionId: string; client: WebSocket; upstream: WebSocket }>();
+  const activeWsPairs = new Set<{ sessionHash: string; client: WebSocket; upstream: WebSocket }>();
 
-  function terminateSessionSockets(sessionId: string) {
+  function terminateSessionSockets(sessionHash: string) {
     for (const pair of activeWsPairs) {
-      if (pair.sessionId !== sessionId) continue;
+      if (pair.sessionHash !== sessionHash) continue;
+      activeWsPairs.delete(pair);
+      pair.client.terminate();
+      pair.upstream.terminate();
+    }
+  }
+
+  function terminateAllSockets() {
+    for (const pair of activeWsPairs) {
       activeWsPairs.delete(pair);
       pair.client.terminate();
       pair.upstream.terminate();
@@ -315,16 +344,14 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
   }
 
   // Single revocation path used by logout, expiry sweeps, and capacity eviction.
-  function revokeSession(sessionId: string) {
-    sessions.delete(sessionId);
-    terminateSessionSockets(sessionId);
+  function revokeSession(sessionHash: string) {
+    sessionStore.delete(sessionHash);
+    terminateSessionSockets(sessionHash);
   }
 
   function pruneSessions(ts: number) {
-    for (const [key, session] of sessions) {
-      if (session.expiresAt <= ts) {
-        revokeSession(key);
-      }
+    for (const expiredHash of sessionStore.pruneExpired(ts)) {
+      terminateSessionSockets(expiredHash);
     }
   }
 
@@ -356,34 +383,35 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     return { allowed: true };
   }
 
-  function findValidSession(req: IncomingMessage): SessionRecord | undefined {
+  function findValidSession(req: IncomingMessage): LanSessionRecord | undefined {
     const cookieId = parseCookieHeader(req.headers.cookie);
     if (!cookieId) return;
     const ts = now();
-    pruneSessions(ts);
-    const candidateDigest = sha256(cookieId);
-    for (const session of sessions.values()) {
-      if (timingSafeEqual(session.digest, candidateDigest) && session.expiresAt > ts) {
-        return session;
-      }
-    }
+    const candidateHash = sha256Hex(cookieId);
+    const session = sessionStore.get(candidateHash, ts);
+    if (!session || session.expiresAt <= ts) return;
+    // If credentials were removed or username changed outside reload, fail closed.
+    if (!currentCredential || session.username !== currentCredential.username) return;
+    return session;
   }
 
-  function createSession(): SessionRecord {
+  function createSession(username: string, remember: boolean): { id: string; record: LanSessionRecord } {
     const ts = now();
-    pruneSessions(ts);
-    if (sessions.size >= maxActiveSessions) {
-      const oldestKey = sessions.keys().next().value;
-      if (oldestKey) revokeSession(oldestKey);
-    }
     const id = randomBytes(32).toString("base64url");
-    const record: SessionRecord = {
-      id,
-      digest: sha256(id),
-      expiresAt: ts + sessionTtlMs,
+    const sessionHash = sha256Hex(id);
+    const ttlMs = remember ? rememberSessionTtlMs : sessionTtlMs;
+    const record: LanSessionRecord = {
+      sessionHash,
+      username,
+      remember,
+      createdAt: ts,
+      expiresAt: ts + ttlMs,
     };
-    sessions.set(id, record);
-    return record;
+    const evicted = sessionStore.put(record, maxActiveSessions, ts);
+    for (const evictedHash of evicted) {
+      terminateSessionSockets(evictedHash);
+    }
+    return { id, record };
   }
 
   function resolveExpectedOrigin(req: IncomingMessage): string | undefined {
@@ -440,9 +468,21 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     if (canonicalPath === "/api/v1/lan/session") {
       if (method === "GET") {
         const session = findValidSession(req);
-        sendJson(res, 200, {
-          authenticated: Boolean(session),
+        sendJson(res, 200, session ? {
+          authenticated: true,
           mode: "lan_tls",
+          authMethod: "password",
+          configured: true,
+          username: session.username,
+          remember: session.remember,
+          expiresAt: new Date(session.expiresAt).toISOString(),
+          host: boundHost,
+          port: boundPort,
+        } : {
+          authenticated: false,
+          mode: "lan_tls",
+          authMethod: "password",
+          configured: Boolean(currentCredential),
           host: boundHost,
           port: boundPort,
         });
@@ -469,23 +509,46 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
           sendJson(res, code, { ok: false, error: "invalid_login_payload" });
           return;
         }
-        const candidate =
-          body && typeof body === "object" && !Array.isArray(body) && typeof (body as { token?: unknown }).token === "string"
-            ? (body as { token: string }).token.trim()
-            : "";
-        if (!candidate || !timingSafeEqual(adminDigest, sha256(candidate))) {
-          sendJson(res, 401, { ok: false, error: "invalid_admin_token" });
+        const credentialSnapshot = currentCredential;
+        if (!credentialSnapshot) {
+          sendJson(res, 503, { ok: false, error: "lan_auth_not_configured" });
+          return;
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { ok: false, error: "invalid_login_payload" });
+          return;
+        }
+        const payload = body as { username?: unknown; password?: unknown; remember?: unknown };
+        if (payload.remember !== undefined && typeof payload.remember !== "boolean") {
+          sendJson(res, 400, { ok: false, error: "invalid_login_payload" });
+          return;
+        }
+        const username = typeof payload.username === "string" ? payload.username : "";
+        const password = typeof payload.password === "string" ? payload.password : "";
+        const remember = payload.remember !== false;
+        const verified = await verifyLanCredentials(credentialSnapshot, username, password);
+        if (!verified || currentCredential !== credentialSnapshot) {
+          sendJson(res, 401, { ok: false, error: "invalid_credentials" });
           return;
         }
 
-        const session = createSession();
-        const maxAgeSec = Math.max(1, Math.floor(sessionTtlMs / 1_000));
+        const { id, record } = createSession(credentialSnapshot.username, remember);
+        const maxAgeSec = Math.max(1, Math.floor((record.expiresAt - record.createdAt) / 1_000));
         sendJson(
           res,
           200,
-          { ok: true, authenticated: true, mode: "lan_tls" },
           {
-            "Set-Cookie": `${sessionCookieName}=${session.id}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`,
+            ok: true,
+            authenticated: true,
+            mode: "lan_tls",
+            authMethod: "password",
+            configured: true,
+            username: record.username,
+            remember: record.remember,
+            expiresAt: new Date(record.expiresAt).toISOString(),
+          },
+          {
+            "Set-Cookie": `${sessionCookieName}=${id}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`,
           },
         );
         return;
@@ -505,7 +568,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       }
       const session = findValidSession(req);
       if (session) {
-        revokeSession(session.id);
+        revokeSession(session.sessionHash);
       }
       sendJson(
         res,
@@ -568,6 +631,8 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     proxyHttp(req, res, forwardPath + search, bodyBuffer, {
       rewriteOrigin: req.headers.origin === expectedOrigin,
       injectAdminToken: adminToken,
+      lanGatewaySecret,
+      clearCookieOnOk: method === "POST" && canonicalPath === "/api/v1/lan/credentials",
     });
   }
 
@@ -576,7 +641,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     res: ServerResponse,
     targetPath: string,
     bodyBuffer: Buffer | undefined,
-    proxyOpts: { rewriteOrigin: boolean; injectAdminToken?: string },
+    proxyOpts: { rewriteOrigin: boolean; injectAdminToken?: string; lanGatewaySecret?: string; clearCookieOnOk?: boolean },
   ) {
     const upstreamReq = httpRequest(
       {
@@ -596,6 +661,9 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
           const lower = k.toLowerCase();
           if (hopByHopHeaders.has(lower) && lower !== "content-length") continue;
           headers[k] = v;
+        }
+        if (proxyOpts.clearCookieOnOk && upstreamRes.statusCode === 200) {
+          headers["Set-Cookie"] = `${sessionCookieName}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`;
         }
         res.writeHead(upstreamRes.statusCode ?? 502, headers);
         upstreamRes.pipe(res);
@@ -659,7 +727,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         clientWs.terminate();
         return;
       }
-      const pair = { sessionId: session.id, client: clientWs, upstream: upstreamWs };
+      const pair = { sessionHash: session.sessionHash, client: clientWs, upstream: upstreamWs };
       activeWsPairs.add(pair);
 
       const cleanup = () => {
@@ -726,14 +794,16 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     server,
     host: boundHost,
     port: boundPort,
+    reloadCredential(credential: LanUserCredential | null) {
+      currentCredential = credential;
+    },
+    revokeAllSessions() {
+      sessionStore.deleteAll();
+      terminateAllSockets();
+    },
     async close() {
       clearInterval(sessionSweepTimer);
-      for (const pair of activeWsPairs) {
-        pair.client.terminate();
-        pair.upstream.terminate();
-      }
-      activeWsPairs.clear();
-      sessions.clear();
+      terminateAllSockets();
       await new Promise<void>((resolve) => {
         wss.close(() => {
           server.close(() => resolve());

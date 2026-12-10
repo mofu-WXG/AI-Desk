@@ -2256,8 +2256,19 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
 export interface LanSessionStatus {
   authenticated: boolean;
   mode: "lan_tls";
+  authMethod?: "password";
+  configured?: boolean;
+  username?: string;
+  remember?: boolean;
+  expiresAt?: string;
   host?: string;
   port?: number;
+}
+
+export interface LanCredentialStatus {
+  configured: boolean;
+  username: string | null;
+  updatedAt: string | null;
 }
 
 export async function fetchLanSession(signal?: AbortSignal): Promise<LanSessionStatus | null> {
@@ -2269,6 +2280,11 @@ export async function fetchLanSession(signal?: AbortSignal): Promise<LanSessionS
     return {
       authenticated: body.authenticated,
       mode: "lan_tls",
+      authMethod: body.authMethod === "password" ? "password" : undefined,
+      configured: typeof body.configured === "boolean" ? body.configured : undefined,
+      username: typeof body.username === "string" ? body.username : undefined,
+      remember: typeof body.remember === "boolean" ? body.remember : undefined,
+      expiresAt: typeof body.expiresAt === "string" ? body.expiresAt : undefined,
       host: typeof body.host === "string" ? body.host : undefined,
       port: typeof body.port === "number" ? body.port : undefined,
     };
@@ -2277,25 +2293,114 @@ export async function fetchLanSession(signal?: AbortSignal): Promise<LanSessionS
   }
 }
 
-export async function loginLanSession(
-  token: string,
-): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+export async function loginLanSession(credentials: {
+  username: string;
+  password: string;
+  remember?: boolean;
+}): Promise<{ ok: true; session: LanSessionStatus } | { ok: false; status: number; message: string }> {
   try {
     const res = await fetch("/api/v1/lan/session", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token }),
+      body: JSON.stringify({
+        username: credentials.username,
+        password: credentials.password,
+        remember: credentials.remember !== false,
+      }),
     });
-    if (res.ok) return { ok: true };
+    if (res.ok) {
+      const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return {
+        ok: true,
+        session: {
+          authenticated: true,
+          mode: "lan_tls",
+          authMethod: "password",
+          configured: true,
+          username: typeof body.username === "string" ? body.username : credentials.username.trim().toLowerCase(),
+          remember: typeof body.remember === "boolean" ? body.remember : credentials.remember !== false,
+          expiresAt: typeof body.expiresAt === "string" ? body.expiresAt : undefined,
+        },
+      };
+    }
     if (res.status === 401) {
-      return { ok: false, status: 401, message: "管理员会话令牌不正确，请核对后重试" };
+      return { ok: false, status: 401, message: "用户名或密码不正确，请核对后重试" };
     }
     if (res.status === 429) {
-      return { ok: false, status: 429, message: "尝试过于频繁，请稍后再试" };
+      return { ok: false, status: 429, message: "登录尝试过于频繁，请稍后再试" };
+    }
+    if (res.status === 503) {
+      return { ok: false, status: 503, message: "尚未配置局域网登录账号，请先在 Mac mini 本机控制台设置" };
     }
     return { ok: false, status: res.status, message: `局域网登录失败（HTTP ${res.status}）` };
   } catch {
     return { ok: false, status: 0, message: "无法连接 AI Desk 加密网关，请检查网络或证书信任状态" };
+  }
+}
+
+export async function fetchLanCredentialsStatus(
+  adminToken: string,
+  signal?: AbortSignal,
+): Promise<LanCredentialStatus | null> {
+  if (!adminToken.trim()) return null;
+  try {
+    const res = await fetch("/api/v1/lan/credentials", {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${adminToken.trim()}` },
+      signal,
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as Record<string, unknown>;
+    if (typeof body.configured !== "boolean") return null;
+    return {
+      configured: body.configured,
+      username: typeof body.username === "string" ? body.username : null,
+      updatedAt: typeof body.updatedAt === "string" ? body.updatedAt : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveLanCredentials(
+  payload: { username: string; password: string; currentPassword?: string },
+  adminToken: string,
+): Promise<{ ok: true; username: string; reloginRequired: boolean } | { ok: false; message: string }> {
+  try {
+    const res = await fetch("/api/v1/lan/credentials", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken.trim() ? { Authorization: `Bearer ${adminToken.trim()}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (res.ok && typeof body.username === "string") {
+      return {
+        ok: true,
+        username: body.username,
+        reloginRequired: body.reloginRequired === true,
+      };
+    }
+    if (body.error === "invalid_username") {
+      return { ok: false, message: "用户名需为 2-32 位字母、数字或 . _ @ -" };
+    }
+    if (body.error === "invalid_password") {
+      return { ok: false, message: "密码需为 8-128 位且不含控制字符" };
+    }
+    if (body.error === "invalid_current_password") {
+      return { ok: false, message: "当前密码不正确，请重试" };
+    }
+    if (res.status === 429) {
+      return { ok: false, message: "修改过于频繁，请稍后再试" };
+    }
+    if (res.status === 401) {
+      return { ok: false, message: "需要有效的本机管理员会话" };
+    }
+    return { ok: false, message: `保存失败（HTTP ${res.status}）` };
+  } catch {
+    return { ok: false, message: "无法连接 AI Desk 服务，请检查网络" };
   }
 }
 

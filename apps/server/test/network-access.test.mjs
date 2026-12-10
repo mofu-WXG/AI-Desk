@@ -7,6 +7,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import WebSocket from "ws";
+import { createLanUserCredential } from "../dist/lan-auth.js";
 import {
   canonicalizeGatewayUrl,
   isLoopbackOnlyPath,
@@ -69,6 +70,7 @@ function sendHttps({ host, port, ca, servername, method = "GET", path, headers =
         method,
         path,
         headers,
+        agent: false,
       },
       (res) => {
         const chunks = [];
@@ -248,6 +250,7 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
   const bindHost = realPrivateIp ?? "127.0.0.1";
   const mdnsHost = "mac-mini.local";
   const { tlsCert, tlsKey } = createSelfSignedCert(dir, bindHost, mdnsHost);
+  const initialCredential = await createLanUserCredential("Admin", "secret-pass-123");
 
   let fakeNow = Date.now();
   const gateway = await startLanGateway({
@@ -255,11 +258,13 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
     port: 0,
     upstreamPort: upstreamAddress.port,
     adminToken,
+    userCredential: initialCredential,
     tlsCert,
     tlsKey,
     mdnsHost,
     now: () => fakeNow,
     sessionTtlMs: 5_000,
+    rememberSessionTtlMs: 60_000,
     sessionSweepIntervalMs: 30,
     allowLoopbackBindForTest: !realPrivateIp,
   });
@@ -325,8 +330,11 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
   });
   assert.equal(okMdns.statusCode, 200);
   assert.equal(okMdns.json.authenticated, false);
+  assert.equal(okMdns.json.authMethod, "password");
+  assert.equal(okMdns.json.configured, true);
+  assert.equal(okMdns.json.username, undefined);
 
-  // 5. Login enforces exact Origin and admin token; sets HttpOnly Secure SameSite=Strict cookie.
+  // 5. Login enforces exact Origin and username+password (token login is rejected); sets HttpOnly Secure SameSite=Strict cookie.
   const crossOriginLogin = await sendHttps({
     host: bindHost,
     port: gateway.port,
@@ -334,11 +342,11 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
     method: "POST",
     path: "/api/v1/lan/session",
     headers: { host: hostHeader, origin: "https://evil.example", "content-type": "application/json" },
-    body: { token: adminToken },
+    body: { username: "admin", password: "secret-pass-123" },
   });
   assert.equal(crossOriginLogin.statusCode, 403);
 
-  const okLogin = await sendHttps({
+  const legacyTokenLogin = await sendHttps({
     host: bindHost,
     port: gateway.port,
     ca: tlsCert,
@@ -347,7 +355,32 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
     headers: { host: hostHeader, origin, "content-type": "application/json" },
     body: { token: adminToken },
   });
+  assert.equal(legacyTokenLogin.statusCode, 401);
+  assert.equal(legacyTokenLogin.json.error, "invalid_credentials");
+
+  const wrongPasswordLogin = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    method: "POST",
+    path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "admin", password: "wrong-password" },
+  });
+  assert.equal(wrongPasswordLogin.statusCode, 401);
+
+  const okLogin = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    method: "POST",
+    path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "Admin", password: "secret-pass-123", remember: false },
+  });
   assert.equal(okLogin.statusCode, 200);
+  assert.equal(okLogin.json.username, "admin");
+  assert.equal(okLogin.json.remember, false);
   const setCookie = okLogin.headers["set-cookie"]?.[0] ?? "";
   assert.match(setCookie, /ai_desk_lan_session=/);
   assert.match(setCookie, /HttpOnly/);
@@ -534,6 +567,182 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
     headers: { host: hostHeader, cookie: cookieHeader },
   });
   assert.equal(afterExpiry.statusCode, 401);
+});
+
+test("LAN password auth persists remember sessions across restarts, fails closed when unconfigured, and revokes on credential change", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-desk-lan-persist-"));
+  const adminToken = "lan-persist-admin-secret-token";
+  const lanGatewaySecret = "lan-gateway-internal-test-secret";
+  writeFileSync(join(dir, "index.html"), "<!doctype html><title>AI Desk</title>");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let storedCredential = null;
+  const lanAuthStore = {
+    async read() { return storedCredential; },
+    async write(next) { storedCredential = next; },
+  };
+  let sessionStore;
+  let activeGateway;
+  let fakeNow = Date.now();
+
+  const app = await startServer({
+    port: 0,
+    storePath: join(dir, "desk.sqlite"),
+    watcherOptions: { databasePath: join(dir, "missing.sqlite") },
+    adminToken,
+    uiDistDir: dir,
+    now: () => fakeNow,
+    lanAuthStore,
+    lanGatewaySecret,
+    onLanSessionStoreReady: (store) => { sessionStore = store; },
+    onLanCredentialChanged: (next) => {
+      activeGateway?.reloadCredential(next);
+      activeGateway?.revokeAllSessions();
+    },
+  });
+  t.after(() => app.close());
+
+  const upstreamAddress = app.server.address();
+  assert.ok(upstreamAddress && typeof upstreamAddress !== "string");
+  const realPrivateIp = findLocalPrivateIpv4();
+  const bindHost = realPrivateIp ?? "127.0.0.1";
+  const mdnsHost = "mac-mini.local";
+  const { tlsCert, tlsKey } = createSelfSignedCert(dir, bindHost, mdnsHost);
+
+  const startGw = async (port = 0) => {
+    const gw = await startLanGateway({
+      host: bindHost,
+      port,
+      upstreamPort: upstreamAddress.port,
+      adminToken,
+      userCredential: storedCredential,
+      sessionStore,
+      lanGatewaySecret,
+      tlsCert,
+      tlsKey,
+      mdnsHost,
+      now: () => fakeNow,
+      sessionTtlMs: 12 * 60 * 60 * 1_000,
+      rememberSessionTtlMs: 30 * 24 * 60 * 60 * 1_000,
+      sessionSweepIntervalMs: 30,
+      allowLoopbackBindForTest: !realPrivateIp,
+    });
+    activeGateway = gw;
+    return gw;
+  };
+
+  let gw = await startGw();
+  t.after(async () => { await activeGateway?.close(); });
+  const hostHeader = `${bindHost}:${gw.port}`;
+  const origin = `https://${hostHeader}`;
+
+  // 1. Fails closed with 503 when no LAN user is configured yet.
+  const unconfiguredStatus = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, path: "/api/v1/lan/session", headers: { host: hostHeader },
+  });
+  assert.equal(unconfiguredStatus.statusCode, 200);
+  assert.equal(unconfiguredStatus.json.configured, false);
+  const unconfiguredLogin = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "admin", password: "first-password-123" },
+  });
+  assert.equal(unconfiguredLogin.statusCode, 503);
+  assert.equal(unconfiguredLogin.json.error, "lan_auth_not_configured");
+
+  // 2. Local loopback console configures initial username + password without currentPassword.
+  const localOrigin = `http://127.0.0.1:${upstreamAddress.port}`;
+  const setupRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/lan/credentials",
+    headers: {
+      host: `127.0.0.1:${upstreamAddress.port}`,
+      origin: localOrigin,
+      authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
+    },
+    payload: { username: "WxgAdmin", password: "first-password-123" },
+  });
+  assert.equal(setupRes.statusCode, 200);
+  assert.equal(setupRes.json().username, "wxgadmin");
+  assert.equal(setupRes.json().reloginRequired, false);
+
+  // 3. Login over LAN with remember=true (default), verify persistent cookie survives gateway restart.
+  const loginRes = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "wxgadmin", password: "first-password-123" },
+  });
+  assert.equal(loginRes.statusCode, 200);
+  assert.equal(loginRes.json.remember, true);
+  const cookieHeader = (loginRes.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+  assert.match(loginRes.headers["set-cookie"]?.[0] ?? "", /Max-Age=2592000/);
+
+  // Simulate restart: close old gateway and reopen on the same port using the same SQLite sessionStore.
+  const fixedPort = gw.port;
+  await gw.close();
+  gw = await startGw(fixedPort);
+
+  const afterRestart = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, path: "/api/v1/lan/session",
+    headers: { host: hostHeader, cookie: cookieHeader },
+  });
+  assert.equal(afterRestart.statusCode, 200);
+  assert.equal(afterRestart.json.authenticated, true);
+  assert.equal(afterRestart.json.username, "wxgadmin");
+
+  // 4. Changing password over LAN requires currentPassword (even if client attempts to spoof internal header); succeeds with valid currentPassword and revokes old session.
+  const spoofedBadChange = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
+    headers: {
+      host: hostHeader,
+      origin,
+      cookie: cookieHeader,
+      "x-ai-desk-lan-gateway": "spoofed-empty",
+      "content-type": "application/json",
+    },
+    body: { username: "wxgadmin", password: "second-password-456" },
+  });
+  assert.equal(spoofedBadChange.statusCode, 401);
+  assert.equal(spoofedBadChange.json.error, "invalid_current_password");
+
+  const badChange = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
+    headers: { host: hostHeader, origin, cookie: cookieHeader, "content-type": "application/json" },
+    body: { username: "wxgadmin", password: "second-password-456", currentPassword: "wrong-password" },
+  });
+  assert.equal(badChange.statusCode, 401);
+  assert.equal(badChange.json.error, "invalid_current_password");
+
+  // Verify SQLite never stores raw session cookie IDs (only SHA-256 hashes).
+  const rawCookieToken = cookieHeader.slice("ai_desk_lan_session=".length);
+  const rawDbBytes = readFileSync(join(dir, "desk.sqlite"));
+  assert.equal(rawDbBytes.includes(Buffer.from(rawCookieToken, "utf8")), false);
+
+  const okChange = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/credentials",
+    headers: { host: hostHeader, origin, cookie: cookieHeader, "content-type": "application/json" },
+    body: { username: "wxgadmin2", password: "second-password-456", currentPassword: "first-password-123" },
+  });
+  assert.equal(okChange.statusCode, 200);
+  assert.equal(okChange.json.reloginRequired, true);
+  assert.match(okChange.headers["set-cookie"]?.[0] ?? "", /Max-Age=0/);
+
+  // Old session cookie is immediately invalid after password rotation.
+  const revokedCheck = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, path: "/api/v1/desk",
+    headers: { host: hostHeader, cookie: cookieHeader },
+  });
+  assert.equal(revokedCheck.statusCode, 401);
+
+  // New credentials work immediately.
+  const newLogin = await sendHttps({
+    host: bindHost, port: gw.port, ca: tlsCert, method: "POST", path: "/api/v1/lan/session",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { username: "wxgadmin2", password: "second-password-456" },
+  });
+  assert.equal(newLogin.statusCode, 200);
+  assert.equal(newLogin.json.username, "wxgadmin2");
 });
 
 test("dynamic LAN binds only the configured interface with one private IPv4 address", () => {
