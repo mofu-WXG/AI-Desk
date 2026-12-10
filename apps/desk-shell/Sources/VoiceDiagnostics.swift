@@ -66,16 +66,52 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
         queue.sync {}
     }
 
-    private static func ensureOwnedRegularDirectory(_ path: String) -> Bool {
+    /// Walks and validates every directory level using descriptor-relative openat/mkdirat
+    /// with O_NOFOLLOW + fstat(S_IFDIR, uid == getuid()) to prevent intermediate symlink TOCTOU.
+    private static func openSafeDirectoryFD(baseDirectory: URL, relativeDirectories: [String]) -> Int32? {
+        guard baseDirectory.isFileURL else { return nil }
+        let basePath = baseDirectory.path
+        guard !basePath.isEmpty, !basePath.contains("\0") else { return nil }
+
+        let uid = getuid()
+        var currentFD = open(basePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard currentFD >= 0 else { return nil }
+
         var st = stat()
-        if lstat(path, &st) == 0 {
-            // Reject symlinks or directories owned by another user.
-            return (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == getuid()
+        guard fstat(currentFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == uid else {
+            close(currentFD)
+            return nil
         }
-        guard errno == ENOENT else { return false }
-        guard mkdir(path, 0o700) == 0 || errno == EEXIST else { return false }
-        guard lstat(path, &st) == 0 else { return false }
-        return (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == getuid()
+
+        for component in relativeDirectories {
+            guard !component.isEmpty,
+                  !component.contains("/"),
+                  !component.contains("\0"),
+                  component != ".",
+                  component != ".." else {
+                close(currentFD)
+                return nil
+            }
+            var nextFD = openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            if nextFD < 0 && errno == ENOENT {
+                if mkdirat(currentFD, component, 0o700) == 0 || errno == EEXIST {
+                    nextFD = openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                }
+            }
+            close(currentFD)
+            guard nextFD >= 0 else { return nil }
+            var nextStat = stat()
+            guard fstat(nextFD, &nextStat) == 0,
+                  (nextStat.st_mode & S_IFMT) == S_IFDIR,
+                  nextStat.st_uid == uid else {
+                close(nextFD)
+                return nil
+            }
+            currentFD = nextFD
+        }
+        return currentFD
     }
 
     private static func appendSafe(
@@ -85,8 +121,7 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
         fileName: String,
         maxBytes: Int
     ) {
-        guard baseDirectory.isFileURL,
-              !fileName.isEmpty,
+        guard !fileName.isEmpty,
               !fileName.contains("/"),
               !fileName.contains("\0"),
               fileName != ".",
@@ -94,39 +129,15 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
             return
         }
 
-        // Validate base directory and every relative directory component with lstat (no symlink traversal).
-        var currentURL = baseDirectory
-        var baseStat = stat()
-        guard lstat(currentURL.path, &baseStat) == 0,
-              (baseStat.st_mode & S_IFMT) == S_IFDIR else {
+        guard let dirFD = openSafeDirectoryFD(baseDirectory: baseDirectory, relativeDirectories: relativeDirectories) else {
             return
         }
-        for component in relativeDirectories {
-            guard !component.isEmpty, !component.contains("/"), !component.contains("\0"),
-                  component != ".", component != ".." else {
-                return
-            }
-            currentURL = currentURL.appendingPathComponent(component, isDirectory: true)
-            guard ensureOwnedRegularDirectory(currentURL.path) else {
-                return
-            }
-        }
-
-        let dirFD = open(currentURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard dirFD >= 0 else { return }
         defer { close(dirFD) }
 
-        var dirStat = stat()
-        guard fstat(dirFD, &dirStat) == 0,
-              (dirStat.st_mode & S_IFMT) == S_IFDIR,
-              dirStat.st_uid == getuid() else {
-            return
-        }
-
-        // Check existing destination file via dirFD without following symlinks.
+        let uid = getuid()
         var lst = stat()
         if fstatat(dirFD, fileName, &lst, AT_SYMLINK_NOFOLLOW) == 0 {
-            guard (lst.st_mode & S_IFMT) == S_IFREG, lst.st_uid == getuid() else { return }
+            guard (lst.st_mode & S_IFMT) == S_IFREG, lst.st_uid == uid else { return }
             if Int(lst.st_size) >= maxBytes {
                 guard rotateFile(dirFD: dirFD, fileName: fileName) else {
                     // Fail closed: stop appending if rotation fails so log size stays bounded.
@@ -144,7 +155,7 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
         var fst = stat()
         guard fstat(fd, &fst) == 0,
               (fst.st_mode & S_IFMT) == S_IFREG,
-              fst.st_uid == getuid(),
+              fst.st_uid == uid,
               fchmod(fd, 0o600) == 0,
               fstat(fd, &fst) == 0,
               (fst.st_mode & 0o777) == 0o600 else {
