@@ -138,7 +138,7 @@
 3. 返回给 `/desk`、`/console` 与手机推送的项目展示信息允许直接显示清洗后的项目名称（`projectName`）与任务标题（`taskTitle`），但仍严禁泄露 `workspace_root` 等原始文件路径、用户提示词正文、源码片段、访问凭据与原始命令输出。
 4. 浏览器写接口（如 `POST /api/v1/notify/test`、告警标为已读、`POST /api/v1/home/action`）必须校验同源 `Origin`、本地管理会话（Bearer Token）与服务端限流。
 5. 可选局域网 HTTPS 控制台单独监听指定的私网 IPv4。可使用固定地址，或配置 `AI_DESK_LAN_INTERFACE` 与证书 SAN 中的 `AI_DESK_LAN_MDNS_HOST`，用该网口的唯一私网 IPv4 监听，并按约 5 秒检查地址变化。网口失联、地址冲突或 TLS 启动异常时，本机回环服务继续运行。地址变动时关闭旧监听及其活动连接。局域网登录采用单管理员用户名与密码（`scrypt` 随机加盐哈希存 macOS Keychain `com.ai-desk.lan-auth` / `admin`，严禁明文保存或回显，不再在局域网输入 64 位令牌），未配置账号时默认 fail-closed（`503 lan_auth_not_configured`）；会话 Cookie 仅在 SQLite `lan_sessions` 表保存 SHA-256 摘要（默认 30 天持久会话，不选保持登录时 12 小时），服务重启可保持登录，修改密码或主动退出时立即作废旧会话并断开活动 WebSocket。
-6. 语音壳体可在 `~/.ai-desk/logs/voice-diag.jsonl`（`0600` 常规文件，拒绝跟随符号链接，2 MiB 自动轮转）写入只读脱敏诊断日志用于排查收音与吞字问题；涉及私密口述备忘时一律强制脱敏（仅记录长度，严禁落盘正文），且不暴露给浏览器接口或手机推送。
+6. 语音壳体可在 `~/.ai-desk/logs/voice-diag.jsonl`（逐级校验目录属主并拒绝符号链接、`0600` 常规文件、2 MiB 轮转且轮转失败即停写）写入只读结构化诊断日志用于排查收音与吞字问题；**绝不落盘任何转写正文**（仅记录字符长度、状态机事件、分段起止时序与错误码），且不暴露给浏览器接口或手机推送。
 
 ---
 
