@@ -845,6 +845,9 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   const nextWeek = await ask("下个周的天气怎么样");
   equal(nextWeek.turn.toolCalls[0].ok, true);
   match(nextWeek.replyText, /烟台下周（12月14日至12月20日）.*12月14日有雨/u);
+  const nextSevenDays = await ask("上海的未来一周的天气怎么样");
+  equal(nextSevenDays.turn.toolCalls[0].ok, true);
+  match(nextSevenDays.replyText, /上海未来 7 天（12月10日至12月16日）/u);
   match((await ask("浙江杭州今天的天气")).replyText, /杭州当前多云/);
   const missing = await ask("虚构城的天气");
   equal(missing.turn.toolCalls[0].ok, false);
@@ -853,7 +856,8 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
     u.searchParams.get("province"), u.searchParams.get("city"),
   ]), [
     ["上海", "上海"], ["上海", "上海"], ["上海", "上海"],
-    ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"],
+    ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"],
+    ["上海", "上海"], ["浙江", "杭州"],
   ]);
   equal(requested.filter((u) => u.pathname === "/city/like").length, 2);
   const geoSearches = requested.filter((u) => u.hostname === "geocoding-api.open-meteo.com");

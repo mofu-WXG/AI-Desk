@@ -170,7 +170,7 @@ function openForecastDays(data: unknown): WeatherForecastDay[] {
 
 export async function readOpenForecast(location: Coordinates, get: JsonRequest, days: number): Promise<WeatherForecastDay[]> {
   const data = await get(openForecast, {
-    ...openCoordinates(location), timezone: localTimeZone, forecast_days: String(days),
+    ...openCoordinates(location), timezone: localTimeZone, forecast_days: String(Math.min(16, days)),
     temperature_unit: "celsius", daily: openDailyFields,
   });
   return openForecastDays(data?.daily);
@@ -218,10 +218,13 @@ export async function readQForecast(
     if (!Number.isFinite(start)) return [];
     const daytime = record(day.daytime);
     const night = record(day.nighttime);
-    const probability = number(record(daytime.precipitation).probability, 0, 1);
+    const probabilities = [daytime, night].flatMap((period) => {
+      const probability = number(record(period.precipitation).probability, 0, 1);
+      return probability === undefined ? [] : [probability];
+    });
     const forecast = forecastDay(weatherDate(start), label(record(daytime.condition).text),
       label(record(night.condition).text), record(day.temperatureMin).value, record(day.temperatureMax).value,
-      probability === undefined ? undefined : probability * 100);
+      probabilities.length ? Math.max(...probabilities) * 100 : undefined);
     return forecast ? [forecast] : [];
   });
 }

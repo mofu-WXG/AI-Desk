@@ -15,8 +15,21 @@ test("weather expressions keep date ranges out of geocoding and use Beijing cale
   deepEqual(matchWeatherQuestion("烟台下周的天气会不会下雨"), { city: "烟台", when: "下周", focus: "rain" });
   deepEqual(matchWeatherQuestion("上海未来７天空气质量怎么样"), { city: "上海", when: "未来7天", focus: "air" });
   deepEqual(matchWeatherQuestion("明天的上海天气"), { city: "上海", when: "明天" });
+  deepEqual(matchWeatherQuestion("上海的下周天气"), { city: "上海", when: "下周" });
+  deepEqual(matchWeatherQuestion("烟台的明天天气"), { city: "烟台", when: "明天" });
+  deepEqual(matchWeatherQuestion("未来一周的天气怎么样"), { when: "未来一周" });
+  deepEqual(matchWeatherQuestion("上海未来 ２ 周的天气"), { city: "上海", when: "未来2周" });
+  deepEqual(matchWeatherQuestion("你觉得明天会下雨吗"), { when: "明天", focus: "rain" });
+  deepEqual(matchWeatherQuestion("明天出门要不要带伞"), { when: "明天", focus: "rain" });
+  deepEqual(matchWeatherQuestion("下周示例城县的天气"), { city: "示例城县", when: "下周" });
+  deepEqual(matchWeatherQuestion("周三的天气怎么样"), { when: "周三" });
+  deepEqual(matchWeatherQuestion("今明两天的天气"), { when: "今明两天" });
+  deepEqual(matchWeatherQuestion("下个月的天气"), { when: "下个月" });
   deepEqual(matchWeatherQuestion("查看一下烟台的天气"), { city: "烟台" });
-  equal(matchWeatherQuestion("关掉空调再查下周天气"), undefined);
+  for (const question of ["关掉空调再查下周天气", "帮我记一条备忘下周天气", "记个备忘明天会下雨吗",
+    "阳台明天会下雨吗", "明天晚上会不会下雨", "明天下班会下雨吗", "去上海出差下周天气怎么样"]) {
+    equal(matchWeatherQuestion(question), undefined, question);
+  }
 
   const mondayInChina = Date.parse("2026-12-27T16:00:01Z");
   deepEqual(forecastRange("下礼拜天", mondayInChina).dates, ["2027-01-10"]);
@@ -24,6 +37,12 @@ test("weather expressions keep date ranges out of geocoding and use Beijing cale
   deepEqual(forecastRange("下个周", now).dates,
     ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19", "2026-12-20"]);
   deepEqual(forecastRange("周末", now).dates, ["2026-12-12", "2026-12-13"]);
+  deepEqual(forecastRange("周三", now).dates, ["2026-12-16"]);
+  deepEqual(forecastRange("今明两天", now).dates, ["2026-12-10", "2026-12-11"]);
+  deepEqual(forecastRange("接下来一星期", now), forecastRange("未来 ７ 天的", now));
+  equal(forecastRange("未来两周", now).dates.length, 14);
+  equal(forecastRange("下个月", now), undefined);
+  equal(forecastRange("未来三周", now), undefined);
 });
 
 function qForecastResponse(dates) {
@@ -56,6 +75,28 @@ test("dated rain questions use daily forecasts without current weather or air re
   });
   match(cloudy.summary, /降水概率 90%/u);
   equal(cloudy.summary.includes("未显示降雨"), false);
+  const evening = await lookupWeather(undefined, {
+    now, when: "明天", focus: "rain", readQWeatherCredentials: async () => credentials,
+    fetch: async () => Response.json({ days: [{
+      forecastStartTime: "2026-12-11T06:00+08:00", temperatureMin: { value: 4 }, temperatureMax: { value: 11 },
+      daytime: { condition: { text: "晴" }, precipitation: { probability: 0 } },
+      nighttime: { condition: { text: "小雨" }, precipitation: { probability: 0.85 } },
+    }] }),
+  });
+  match(evening.summary, /夜间小雨.*全天最高降水概率 85%/u);
+});
+
+test("rain-only range reports the peak probability date without claiming rain on other days", async () => {
+  const forecasts = (rainProbability) => async () => Response.json({
+    daily: { time: ["2026-12-10", "2026-12-11"], weather_code: [0, 3],
+      temperature_2m_min: [4, 5], temperature_2m_max: [10, 12], precipitation_probability_max: [0, rainProbability] },
+  });
+  const options = { now, when: "未来 2 天的", focus: "rain" };
+  const dry = await lookupWeather(undefined, { ...options, fetch: forecasts(0) });
+  match(dry.summary, /未显示降雨.*0%/u);
+  const uncertain = await lookupWeather(undefined, { ...options, fetch: forecasts(80) });
+  match(uncertain.summary, /12月11日的降水概率最高，为 80%/u);
+  equal(uncertain.summary.includes("未显示降雨"), false);
 });
 
 test("a weekly query prefers a backup with all requested dates over a partial primary forecast", async () => {
@@ -77,7 +118,7 @@ test("a weekly query prefers a backup with all requested dates over a partial pr
   equal(result.source, "open-meteo");
   deepEqual(result.requestedDates, dates);
   equal(result.forecasts.length, 7);
-  match(result.summary, /上海下周（12月14日至12月20日）.*数据来自Open-Meteo/u);
+  match(result.summary, /上海下周（12月14日至12月20日）.*数据来自 Open-Meteo/u);
 });
 
 test("partial forecasts name missing dates and current weather cannot satisfy an empty date range", async () => {

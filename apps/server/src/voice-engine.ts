@@ -1749,7 +1749,7 @@ export class VoiceEngine {
       }
       case "get_weather": {
         const city = typeof args.city === "string" ? args.city.trim() : undefined;
-        const when = typeof args.when === "string" ? args.when.trim().normalize("NFKC") : undefined;
+        const when = typeof args.when === "string" ? args.when : undefined;
         const weather = await lookupWeather(city || undefined, {
           fetch: this.#fetch,
           defaultLocation: this.#context.getDefaultWeatherLocation?.(),

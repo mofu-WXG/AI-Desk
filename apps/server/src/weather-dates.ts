@@ -2,16 +2,30 @@ const dayMs = 86_400_000;
 const shanghaiDate = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", dateStyle: "short" });
 const weekdays = "一二三四五六日";
 const weekWords = "(?:周|星期|礼拜)";
-const weekName = "(?:下(?:一?个)?|这(?:个)?|本)" + weekWords;
-const futureDays = "(?:未来|接下来)(?:的)?[一二两三四五六七八九十0-9]{1,3}天";
+const weekdayWord = "[一二三四五六日天]";
+const weekPrefix = "(?:下(?:一?个)?|这(?:个)?|本)";
+const weekDate = weekWords + weekdayWord;
+const future = "(?:未来|接下来)的?([一二两三四五六七八九十0-9]{1,3})(天|" + weekWords + ")";
+const todayAndTomorrow = "今明(?:两天|2天|天)?";
+const futurePeriod = new RegExp(`^${future}$`, "u");
+const namedWeek = new RegExp(`^${weekPrefix}${weekWords}(周末|末|${weekdayWord})?$`, "u");
+const bareWeekday = new RegExp(`^${weekWords}(${weekdayWord})$`, "u");
 
 export const weatherTimePattern = [
-  futureDays, weekName + "(?:周末|末|[一二三四五六日天])?", "周末",
+  future,
+  "下下" + weekWords + `(?:周末|末|${weekdayWord})?`,
+  weekPrefix + weekWords + `(?:周末|末|${weekdayWord})?`,
+  "上(?:个)?" + weekWords + `(?:${weekdayWord})?`, weekDate, "周末", todayAndTomorrow,
+  "(?:下|上|本|这)(?:一?个)?月",
   "大后天", "后天", "明天", "今天", "现在", "当前", "最近", "实时",
-  "大前天", "前天", "昨天", "上(?:个)?" + weekWords + "(?:[一二三四五六日天])?",
+  "大前天", "前天", "昨天",
 ].join("|");
 
 export const currentWeatherTimes = /^(?:今天|现在|当前|最近|实时)$/u;
+
+export function normalizeWeatherTime(when: string): string {
+  return when.normalize("NFKC").replace(/\s+/gu, "").replace(/的$/u, "");
+}
 
 export function weatherDate(now: number): string {
   return shanghaiDate.format(now);
@@ -28,29 +42,39 @@ export interface ForecastRange {
   daysToFetch: number;
 }
 
-export function forecastRange(when: string, now: number): ForecastRange | undefined {
+export function forecastRange(rawWhen: string, now: number): ForecastRange | undefined {
+  const when = normalizeWeatherTime(rawWhen);
   const today = Date.parse(weatherDate(now) + "T00:00:00Z");
   const weekday = (new Date(today).getUTCDay() + 6) % 7;
   let first = 0;
   let last = 0;
   let label = when;
   const relative = ["今天", "明天", "后天", "大后天"].indexOf(when);
-  const future = /^(?:未来|接下来)(?:的)?([一二两三四五六七八九十0-9]{1,3})天$/u.exec(when);
-  const week = /^(下(?:一?个)?|这(?:个)?|本)(?:周|星期|礼拜)(周末|末|[一二三四五六日天])?$/u.exec(when);
+  const futureMatch = futurePeriod.exec(when);
+  const week = namedWeek.exec(when);
+  const weekdayMatch = bareWeekday.exec(when);
   if (relative >= 0) {
     first = last = relative;
-  } else if (future) {
-    const amount = future[1]!;
+  } else if (/^今明(?:两天|2天|天)?$/u.test(when)) {
+    last = 1;
+    label = "今明两天";
+  } else if (futureMatch) {
+    const amount = futureMatch[1]!;
     const count = /^[0-9]+$/u.test(amount) ? Number(amount)
       : "一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十四".split(" ").indexOf(amount.replace("两", "二")) + 1;
-    if (count < 1 || count > 14) return;
-    last = count - 1;
-    label = `未来 ${count} 天`;
+    const days = futureMatch[2] === "天" ? count : count * 7;
+    if (days < 1 || days > 14) return;
+    last = days - 1;
+    label = `未来 ${days} 天`;
+  } else if (weekdayMatch) {
+    const day = weekdayMatch[1] === "天" ? "日" : weekdayMatch[1]!;
+    first = last = (weekdays.indexOf(day) - weekday + 7) % 7;
+    label = (first + weekday >= 7 ? "下周" : "本周") + day;
   } else if (week || when === "周末") {
     const nextWeek = when.startsWith("下");
     const monday = (nextWeek ? 7 : 0) - weekday;
     const period = nextWeek ? "下周" : "本周";
-    const day = week?.[2] ?? (week ? undefined : "末");
+    const day = week?.[1] ?? (week ? undefined : "末");
     if (day === "末" || day === "周末") {
       first = monday + 5;
       last = monday + 6;
