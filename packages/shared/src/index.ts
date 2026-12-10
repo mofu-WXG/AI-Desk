@@ -256,6 +256,26 @@ export type HomeActionRequest = {
   entityId: string;
 } & HomeActionCommand;
 
+export function canConfirmHomeActionsTogether(first: HomeActionCommand, second: HomeActionCommand): boolean {
+  if (first.action === second.action) return false;
+  const actions = [first, second];
+  const settings = actions.every((command) => command.action === "turn_on" || command.action === "set_temperature"
+    || (command.action === "set_hvac_mode" && command.hvacMode !== "off"));
+  return settings || (actions.some((command) => command.action === "turn_on")
+    && actions.some((command) => command.action === "set_brightness" && command.brightnessPercent > 0));
+}
+
+export interface HomeActionConfirmation {
+  groupId: string;
+  confirmed(device: SmartHomeDevice): void;
+  cancelled(): void;
+}
+
+export interface HomeActionOptions {
+  confirmation?: HomeActionConfirmation;
+  beforeDispatch?(): void;
+}
+
 export interface HomeActionResponse {
   ok: boolean;
   actionId: string;
@@ -307,7 +327,7 @@ export interface SmartHomeProvider {
   stop(): void;
   getSnapshot(): SmartHomeSnapshot;
   onUpdate(listener: (snapshot: SmartHomeSnapshot) => void): () => void;
-  executeAction(request: HomeActionRequest, onConfirmed?: (device: SmartHomeDevice) => void): Promise<HomeActionResponse>;
+  executeAction(request: HomeActionRequest, options?: HomeActionOptions): Promise<HomeActionResponse>;
   refreshPendingDevice?(entityId: string): Promise<void>;
   getAllowlist?(): Promise<HomeAllowlistResult>;
   editAllowlist?(change: HomeAllowlistChange): Promise<HomeAllowlistResult>;

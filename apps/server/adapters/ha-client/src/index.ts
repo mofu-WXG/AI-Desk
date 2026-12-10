@@ -1,7 +1,9 @@
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
+import { canConfirmHomeActionsTogether } from "@ai-desk/shared";
 import type {
-  HomeActionRequest, HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, SmartHomeDevice, SmartHomeProvider, SmartHomeSnapshot,
+  HomeActionConfirmation, HomeActionOptions, HomeActionRequest, HomeActionResponse,
+  HomeAllowlistChange, HomeAllowlistResult, SmartHomeDevice, SmartHomeProvider, SmartHomeSnapshot,
 } from "@ai-desk/shared";
 import { asRecord, cleanHomeLabel, getTemperatureUnit, homeService, matchesHomeAction, parseDevice } from "./device.js";
 import type { TemperatureUnit } from "./device.js";
@@ -57,7 +59,7 @@ const metadataRetryMs = 5_000;
 interface PendingConfirmation {
   request: HomeActionRequest;
   deadline: number;
-  onConfirmed?: (device: SmartHomeDevice) => void;
+  confirmation?: HomeActionConfirmation;
 }
 
 interface MetadataCache<T> {
@@ -81,7 +83,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
   readonly #now: () => number;
   readonly #restricted = new Set<string>();
   readonly #devices = new Map<string, SmartHomeDevice>();
-  readonly #pending = new Map<string, PendingConfirmation>();
+  readonly #pending = new Map<string, PendingConfirmation[]>();
   #entities: HomeEntityList = { allowed: new Map(), forbidden: new Set(), invalid: false };
   #snapshot = emptyHomeSnapshot;
   #timer?: NodeJS.Timeout;
@@ -114,6 +116,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     this.#session = undefined;
     session?.lifecycle.abort();
     session?.transport.close();
+    for (const id of this.#pending.keys()) this.#replacePending(id, []);
   }
 
   getSnapshot(): SmartHomeSnapshot {
@@ -122,8 +125,8 @@ class HomeAssistantProvider implements SmartHomeProvider {
 
   async refreshPendingDevice(entityId: string): Promise<void> {
     const session = this.#session;
-    const pending = this.#pending.get(entityId);
-    if (!session || !pending || pending.deadline <= performance.now() || this.#editingAllowlist || session.actionPending) return;
+    const active = this.#pending.get(entityId)?.some(({ deadline }) => deadline > performance.now());
+    if (!session || !active || this.#editingAllowlist || session.actionPending) return;
     if (session.polling) return session.polling;
     const entry = this.#entities.allowed.get(entityId);
     const connection = session.connection;
@@ -183,7 +186,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
       );
       if (change.operation === "remove") {
         this.#devices.delete(change.entityId);
-        this.#pending.delete(change.entityId);
+        this.#replacePending(change.entityId, []);
       }
       return this.#publicAllowlist(this.#entities);
     } catch (error) {
@@ -216,7 +219,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     return () => this.#events.off("update", listener);
   }
 
-  async executeAction(request: HomeActionRequest, onConfirmed?: (device: SmartHomeDevice) => void): Promise<HomeActionResponse> {
+  async executeAction(request: HomeActionRequest, options?: HomeActionOptions): Promise<HomeActionResponse> {
     const response = newHomeActionResponse(request.entityId, this.#time());
     if (this.#isForbidden(request.entityId)) return rejectHomeAction(response, "forbidden_l4_device", "L4");
     const session = this.#session;
@@ -242,7 +245,6 @@ class HomeAssistantProvider implements SmartHomeProvider {
 
     response.permissionLevel = decision.permissionLevel;
     session.actionPending = true;
-    this.#pending.delete(checked.entityId);
     clearTimeout(this.#timer);
     try {
 
@@ -268,6 +270,11 @@ class HomeAssistantProvider implements SmartHomeProvider {
       }
 
       const service = homeService(checked, session.unit, currentEntry.category);
+      const confirmation = options?.confirmation;
+      const retained = (this.#pending.get(checked.entityId) ?? []).filter((pending) => confirmation
+        && pending.confirmation?.groupId === confirmation.groupId && canConfirmHomeActionsTogether(pending.request, checked));
+      this.#replacePending(checked.entityId, retained);
+      options?.beforeDispatch?.();
       const sent = await session.transport.request(
         connection, service.path, this.#timeoutMs, session.lifecycle.signal, service.data,
       );
@@ -277,7 +284,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
       }
 
       response.haAcceptedAt = this.#time();
-      if (currentEntry.readback === "confirmed" && !onConfirmed) {
+      if (currentEntry.readback === "confirmed" && !confirmation) {
         const confirmed = await this.#confirm(checked, currentEntry, session, connection, statePath);
         if (confirmed) {
           return {
@@ -291,7 +298,17 @@ class HomeAssistantProvider implements SmartHomeProvider {
         // Slow cloud integrations may confirm after the synchronous readback window;
         // keep tracking the request so a later poll can clear the pending badge.
         if (currentEntry.readback === "confirmed") {
-          this.#pending.set(checked.entityId, { request: checked, deadline: performance.now() + pendingConfirmMs, onConfirmed });
+          const pending = { request: checked, deadline: performance.now() + pendingConfirmMs, confirmation };
+          this.#pending.set(checked.entityId, [...retained, pending]);
+          if (confirmation) {
+            for (const waitMs of [250, 1_000, 2_500]) {
+              setTimeout(() => {
+                if (this.#pending.get(checked.entityId)?.includes(pending)) {
+                  void this.refreshPendingDevice(checked.entityId);
+                }
+              }, waitMs).unref();
+            }
+          }
         }
         const observed = this.#devices.get(checked.entityId);
         if (observed) {
@@ -304,18 +321,19 @@ class HomeAssistantProvider implements SmartHomeProvider {
     } finally {
       session.actionPending = false;
       this.#schedule(session);
-      if (onConfirmed && this.#pending.get(checked.entityId)?.onConfirmed === onConfirmed) {
-        setTimeout(() => {
-          if (this.#pending.get(checked.entityId)?.onConfirmed === onConfirmed) {
-            void this.refreshPendingDevice(checked.entityId);
-          }
-        }, 250).unref();
-      }
     }
   }
 
   #time(): string {
     return new Date(this.#now()).toISOString();
+  }
+
+  #replacePending(entityId: string, remaining: PendingConfirmation[]): void {
+    for (const entry of this.#pending.get(entityId) ?? []) {
+      if (!remaining.includes(entry)) entry.confirmation?.cancelled();
+    }
+    if (remaining.length > 0) this.#pending.set(entityId, remaining);
+    else this.#pending.delete(entityId);
   }
 
   #isForbidden(entityId: string): boolean {
@@ -415,7 +433,10 @@ class HomeAssistantProvider implements SmartHomeProvider {
       if (typeof id === "string" && entities.allowed.has(id)) byId.set(id, state);
     }
     for (const id of this.#devices.keys()) {
-      if (!entities.allowed.has(id)) this.#devices.delete(id);
+      if (!entities.allowed.has(id)) {
+        this.#devices.delete(id);
+        this.#replacePending(id, []);
+      }
     }
     for (const [id, entity] of entities.allowed) this.#setDevice(entity, byId.get(id), session);
     const { value: areas } = areaCache;
@@ -438,20 +459,22 @@ class HomeAssistantProvider implements SmartHomeProvider {
     if (device === "forbidden") this.#restricted.add(entity.entityId);
     if (device === "forbidden" || this.#isForbidden(entity.entityId)) {
       this.#devices.delete(entity.entityId);
+      this.#replacePending(entity.entityId, []);
       return;
     }
     if (this.#devices.get(entity.entityId)?.unconfirmed) device.unconfirmed = true;
     const pending = this.#pending.get(entity.entityId);
     if (pending) {
-      if (performance.now() >= pending.deadline) {
-        // Stop showing a stale pending badge once tracking expires; the snapshot
-        // then reflects the latest observed HA state.
+      const remaining = pending.filter((entry) => {
+        if (performance.now() >= entry.deadline) entry.confirmation?.cancelled();
+        else if (matchesHomeAction(entry.request, device)) entry.confirmation?.confirmed(device);
+        else return true;
+        return false;
+      });
+      if (remaining.length) this.#pending.set(entity.entityId, remaining);
+      else {
         this.#pending.delete(entity.entityId);
         delete device.unconfirmed;
-      } else if (matchesHomeAction(pending.request, device)) {
-        this.#pending.delete(entity.entityId);
-        delete device.unconfirmed;
-        pending.onConfirmed?.(device);
       }
     }
     this.#devices.set(entity.entityId, device);
@@ -495,7 +518,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
     session.unit = undefined;
     session.ready = false;
     this.#devices.clear();
-    this.#pending.clear();
+    for (const id of this.#pending.keys()) this.#replacePending(id, []);
     this.#restricted.clear();
     this.#snapshot = emptyHomeSnapshot;
   }

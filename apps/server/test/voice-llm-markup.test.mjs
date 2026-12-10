@@ -149,9 +149,18 @@ test("a spoken home command without a control call cannot claim it was sent", as
     "客厅空调制热二十六度",
     "先打开客厅空调，再告诉我温度多少度",
     "把窗帘拉到60%",
+    "把客厅空调开到26度",
+    "把窗帘开到50%",
+    "暂停窗帘",
+    "停止客厅窗帘",
+    "窗帘停一下",
+    "客厅空调开制热26度",
     "关客厅的灯",
     "关闭遮阳主帘",
+    "开遮阳主帘",
     "把它调到26度",
+    "把它切到制热",
+    "把它开到26度",
   ];
   let writes = 0;
   let modelTurns = 0;
@@ -200,6 +209,8 @@ test("air conditioner instructions and status questions keep their respective re
   for (const text of [
     "怎么打开客厅空调", "翻译：打开客厅空调到制暖26度", "客厅空调制热26度省电吗",
     "客厅空调可以调到多少度", "明早八点提醒我打开客厅空调",
+    "把空调调到26度省电吗", "空调调到26度好吗",
+    "设置十分钟后关客厅灯的提醒", "忘掉关于打开空调的记忆",
   ]) {
     const result = await engine.handleTurn({ text, source: "console" });
     equal(result.replyText, content, text);
@@ -251,7 +262,7 @@ test("native voice returns a short dispatch receipt and confirms only after HA r
     } : { content: "客厅空调已经设为制热 26 度。" });
   }, {
     homeAction: async (_request, callback) => {
-      onConfirmed = callback;
+      onConfirmed = callback.confirmed;
       return homeActionResult({ outcome: "accepted_unconfirmed", confirmedAt: null, message: "已发送，设备状态未确认" });
     },
   });

@@ -59,6 +59,21 @@ test("the native turn exposes dispatch before only the authenticated receipt can
   await homeProvider.refreshPendingDevice("climate.living");
   deepEqual((await get(nativeHeaders)).json(), { status: "confirmed", text: "客厅空调已开启。" });
   deepEqual(ha.posts().map(({ path }) => path), ["/api/services/climate/turn_on"]);
+
+  switched = false;
+  const consoleOff = await response(app, { entityId: "climate.living", action: "turn_off" });
+  equal(consoleOff.json().outcome, "confirmed");
+  equal((await get(nativeHeaders)).json().status, "expired", "an old confirmed receipt cannot speak after a console write");
+
+  const nativeTurn = (text) => app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers: nativeHeaders,
+    payload: { source: "wake_word", text, homeReceipts: true },
+  });
+  const pending = (await nativeTurn("打开客厅空调")).json().homeReceiptIds[0];
+  const pendingUrl = `/api/v1/voice/home-receipts/${pending}`;
+  equal((await app.inject({ method: "GET", url: pendingUrl, headers: nativeHeaders })).json().status, "pending");
+  await nativeTurn("关闭客厅空调");
+  equal((await app.inject({ method: "GET", url: pendingUrl, headers: nativeHeaders })).json().status, "expired");
 });
 
 test("spoken AC power uses the allowlist and actual HA outcomes without the LLM", async (t) => {

@@ -122,10 +122,10 @@ export function isHomeInventoryRead(text: string): boolean {
 }
 
 const homeControlDevice = /空调|窗帘|百叶|灯|照明/u;
-const homeControlVerb = /打开|开启|启动|关闭|关掉|关上|关了|拉开|拉上|拉到|调到|调成|调高|调低|调亮|调暗|调节|调整|设为|设成|设置|改成|切到|切换到/u;
+const homeControlVerb = /打开|开启|开到|启动|关闭|关掉|关上|关了|拉开|拉上|拉到|暂停|停止|停一下|调到|调成|调高|调低|调亮|调暗|调节|调整|设为|设成|设置|改成|切到|切换到/u;
 const climateControlMode = "(?:制暖|制热|制冷|暖风|冷风|除湿|送风)";
 const climateSetting = new RegExp(
-  `^(?:(?:打开|开启|开|切到|切换到|设为|设成|改成)?|[^，,]*空调)(?:到)?${climateControlMode}(?:模式)?(?:到|设到|调到)?(?:[\\d.零一二两三四五六七八九十]+(?:度|°c))?(?:吧)?$`, "u",
+  `^(?:[^，,]*空调)?(?:打开|开启|开|切到|切换到|设为|设成|改成)?(?:到)?${climateControlMode}(?:模式)?(?:到|设到|调到)?(?:[\\d.零一二两三四五六七八九十]+(?:度|°c))?(?:吧)?$`, "u",
 );
 
 export function isSpokenHomeControlRequest(
@@ -134,11 +134,11 @@ export function isSpokenHomeControlRequest(
   const command = text.normalize("NFKC").toLowerCase().replace(/\s+/gu, "")
     .replace(/^(?:(?:你好小桌|小桌|请帮我|帮我|请|麻烦你|现在|能不能|可以帮我)[,，]*)+/u, "")
     .replace(/[。！？!?]+$/u, "");
-  const nonControl = /^(?:告诉我|查|看一下|解释|翻译|写|举例|提醒|记住|如果|不要|不用|别)/u;
+  const nonControl = /^(?:告诉我|查|看一下|解释|翻译|写|举例|提醒|记住|忘掉|忘记|删除|如果|不要|不用|别)/u;
   if (isHomeInventoryRead(text) || nonControl.test(command)) return false;
   return command.split(/[,，。;；!?]+/u).some((clause) => {
-    const asksForInformation = /怎么|如何|怎样|为什么|(?:了吗|了没|过吗|成功吗|多少度|几度|好不好|对不对|是什么|什么意思)$/u;
-    if (nonControl.test(clause) || asksForInformation.test(clause) || /提醒我/u.test(clause)) {
+    const asksForInformation = /怎么|如何|怎样|为什么|(?:了吗|了没|过吗|成功吗|多少度|几度|好不好|对不对|是什么|什么意思|省电吗|费电吗|好吗|可以吗|行吗)$/u;
+    if (nonControl.test(clause) || asksForInformation.test(clause) || /提醒|翻译|造句/u.test(clause)) {
       return false;
     }
     const searchTerm = normalize(clause);
@@ -147,10 +147,12 @@ export function isSpokenHomeControlRequest(
       return name.length >= 2 && searchTerm.includes(name);
     });
     if (device && (homeControlVerb.test(clause)
-      || /^(?:先|再|把)?(?:开|关)(?:一下)?[^开关]{0,12}(?:空调|窗帘|百叶|灯)/u.test(clause)
-      || /(?:空调|窗帘|百叶|灯)(?:都)?[开关](?:一下|吧)?$/u.test(clause))) return true;
+      || /^(?:先|再|把)?[开关](?:一下)?[^开关]{1,18}$/u.test(clause)
+      || /[开关](?:一下|吧)$/u.test(clause)
+      || /(?:空调|窗帘|百叶|灯)(?:都)?[开关]$/u.test(clause)
+      || /^(?:把|先|再)[^开关]{1,18}[开关]$/u.test(clause))) return true;
     return climateSetting.test(clause)
-      || (hasHomeContext && /^(?:把)?(?:它|这台|那台|刚才那台)(?:打开|开启|关闭|关掉|关了|拉开|拉上|调|设)/u.test(clause));
+      || (hasHomeContext && /^(?:把)?(?:它|这台|那台|刚才那台)(?:开|关|拉|调|设|切|改|停)/u.test(clause));
   });
 }
 

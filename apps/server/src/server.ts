@@ -285,7 +285,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   let lastKnownSeq = 0;
 
   async function executeHomeAction(
-    input: unknown, ownsSceneLock = false, onConfirmed?: Parameters<SmartHomeProvider["executeAction"]>[1],
+    input: unknown, ownsSceneLock = false, confirmation?: NonNullable<Parameters<SmartHomeProvider["executeAction"]>[1]>["confirmation"],
   ): Promise<{
     result: HomeActionResponse;
     invalid?: boolean;
@@ -305,8 +305,14 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     } else {
       try {
         const provider = homeProvider;
-        const executed = ownsSceneLock ? await provider.executeAction(action)
-          : await homeScenes.runExclusive(() => provider.executeAction(action, onConfirmed));
+        const send = async () => {
+          const invalidate = () => voiceEngine.invalidateHomeReceipts(action, confirmation?.groupId);
+          const value = await provider.executeAction(action, { confirmation, beforeDispatch: invalidate });
+          // Providers that do not expose a dispatch hook can still invalidate on acceptance.
+          if (value.haAcceptedAt) invalidate();
+          return value;
+        };
+        const executed = ownsSceneLock ? await send() : await homeScenes.runExclusive(send);
         result = executed ? safeHomeActionResponse({ ...executed, entityId: action.entityId })
           : rejectHomeAction(fallback, "home_busy");
       } catch {
@@ -401,8 +407,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       getModelUsage: () => modelUsage,
       getSmartHomeStatus: () => home,
       refreshPendingHomeDevice: (entityId) => homeProvider?.refreshPendingDevice?.(entityId),
-      executeSmartHomeAction: async (input, onConfirmed) => {
-        const { result, auditFailed } = await executeHomeAction(input, false, onConfirmed);
+      executeSmartHomeAction: async (input, confirmation) => {
+        const { result, auditFailed } = await executeHomeAction(input, false, confirmation);
         if (auditFailed) {
           return {
             ...result,
@@ -1400,7 +1406,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.get<{ Params: { id: string } }>("/api/v1/voice/home-receipts/:id", (request, reply) => {
       const denied = bridgeTokenAccess(request);
-      if (denied) return reply.code(denied).send({ error: "session_required" });
+      if (denied) return reply.code(denied).send({ error: denied === 403 ? "origin_rejected" : "session_required" });
       return reply.header("Cache-Control", "no-store").send(voiceEngine.getHomeReceipt(request.params.id));
     });
 
