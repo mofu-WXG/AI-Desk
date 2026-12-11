@@ -127,6 +127,8 @@ export interface ServerOptions {
   onLanCredentialChanged?: (credential: LanUserCredential | null) => void;
   onLanSessionStoreReady?: (sessionStore: LanSessionStore) => void;
   onLanAuthBreakerReady?: (tripBreaker: () => void) => void;
+  isStoreLockHeld?: () => boolean;
+  onStoreHaltReady?: (haltStore: () => void) => void;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -248,6 +250,10 @@ export function createServer(
     sourceDatabasePath: options.watcherOptions?.databasePath,
     projectAliases: options.watcherOptions?.projectAliases,
     now,
+    isLockHeld: options.isStoreLockHeld,
+  });
+  options.onStoreHaltReady?.(() => {
+    store.close();
   });
   const lanAuthStore = options.lanAuthStore ?? createReadOnlyMacKeychainLanAuthStore();
   const lanSessionStore = store.createLanSessionStore();
@@ -1923,6 +1929,9 @@ export async function startServer(options: ServerOptions = {}): Promise<FastifyI
     // Bind the loopback TCP port BEFORE running notifier/outbox recovery or background collectors so
     // an EADDRINUSE collision never mutates an already-running instance's `sending` outbox rows.
     await app.listen({ host: loopback, port: options.port ?? defaultPort });
+    if (options.isStoreLockHeld && !options.isStoreLockHeld()) {
+      throw new Error("store_lock_lost");
+    }
     await startBackground?.();
     return app;
   } catch (error) {

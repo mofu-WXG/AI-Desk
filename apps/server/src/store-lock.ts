@@ -13,6 +13,7 @@ export type StoreProcessLockErrorReason =
   | "store_lock_hardlink_rejected"
   | "store_lock_owner_mismatch"
   | "store_lock_replaced"
+  | "store_lock_lost"
   | "store_lock_unavailable"
   | "store_overlaps_source";
 
@@ -30,7 +31,20 @@ export class StoreProcessLockError extends Error {
 
 export interface StoreProcessLock {
   canonicalStorePath: string;
+  readonly pid: number | undefined;
+  isHeld(): boolean;
   release(): Promise<void>;
+}
+
+function assertNoSourceOverlap(targetPath: string, sourceDatabasePath?: string): void {
+  try {
+    assertPrivateDatabase(targetPath, sourceDatabasePath);
+  } catch (error) {
+    if (error instanceof TypeError && error.message === "store_overlaps_source") {
+      throw new StoreProcessLockError("store_overlaps_source");
+    }
+    throw error;
+  }
 }
 
 function assertSafeRegularFile(target: string, requireExists: boolean): { dev: number; ino: number } | null {
@@ -103,13 +117,14 @@ function releaseHelperChild(child: ChildProcess): Promise<void> {
 /**
  * Canonicalizes `rawStorePath` (trimmed, realpath parent directory, zero trailing whitespace
  * after normalization so better-sqlite3's internal `trim()` is a no-op, non-symlink single-link
- * regular file), verifies neither the store nor its lock file/sidecars overlap the read-only
- * source database, and acquires a zero-write kernel BSD `flock(2)` exclusive lock directly on
- * an `O_NOFOLLOW`-verified file descriptor via `dist/store-lock`.
+ * regular file), verifies BEFORE any directory creation or file open that neither the store,
+ * its ancestors, nor its lock file/sidecars overlap the read-only source database, and acquires
+ * a zero-write kernel BSD `flock(2)` exclusive lock directly on an `O_NOFOLLOW`-verified file
+ * descriptor via `dist/store-lock`. Unexpected helper exit immediately notifies `onLockLost`.
  */
 export async function acquireStoreProcessLock(
   rawStorePath: string,
-  options: { sourceDatabasePath?: string; helperPath?: string } = {},
+  options: { sourceDatabasePath?: string; helperPath?: string; onLockLost?: () => void } = {},
 ): Promise<StoreProcessLock> {
   const trimmed = rawStorePath.trim();
   if (!trimmed || trimmed.includes("\0")) {
@@ -121,6 +136,12 @@ export async function acquireStoreProcessLock(
   if (!name || name === "." || name === ".." || name !== name.trim()) {
     throw new StoreProcessLockError("store_lock_invalid_path");
   }
+
+  // Verify BEFORE creating any parent directory that neither absPath, its ancestors, nor its lock
+  // file overlap the read-only source DB or its not-yet-created sidecars.
+  assertNoSourceOverlap(absPath, options.sourceDatabasePath);
+  assertNoSourceOverlap(`${absPath}.lock`, options.sourceDatabasePath);
+
   mkdirSync(rawDir, { recursive: true, mode: 0o700 });
   const realDir = realpathSync(rawDir);
   const canonicalStorePath = join(realDir, name);
@@ -130,17 +151,9 @@ export async function acquireStoreProcessLock(
   const lockName = `${name}.lock`;
   const lockPath = join(realDir, lockName);
 
-  // Verify BEFORE any open/create/chmod that neither the database nor its lock file/sidecars
-  // overlap the read-only source database (including trimmed, symlink alias, and canonical bases).
-  try {
-    assertPrivateDatabase(canonicalStorePath, options.sourceDatabasePath);
-    assertPrivateDatabase(lockPath, options.sourceDatabasePath);
-  } catch (error) {
-    if (error instanceof TypeError && error.message === "store_overlaps_source") {
-      throw new StoreProcessLockError("store_overlaps_source");
-    }
-    throw error;
-  }
+  // Re-verify canonicalized paths after realpathSync(rawDir) before spawning helper.
+  assertNoSourceOverlap(canonicalStorePath, options.sourceDatabasePath);
+  assertNoSourceOverlap(lockPath, options.sourceDatabasePath);
 
   const preStoreIdentity = assertSafeRegularFile(canonicalStorePath, false);
 
@@ -149,6 +162,17 @@ export async function acquireStoreProcessLock(
     stdio: ["pipe", "pipe", "ignore"],
   });
   child.stdin?.on("error", () => {});
+
+  let held = false;
+  let releaseRequested = false;
+  let lockLostNotified = false;
+  const handlePostLockExit = () => {
+    held = false;
+    if (!releaseRequested && !lockLostNotified) {
+      lockLostNotified = true;
+      options.onLockLost?.();
+    }
+  };
 
   await new Promise<void>((resolveLocked, rejectLocked) => {
     let buffer = "";
@@ -163,7 +187,11 @@ export async function acquireStoreProcessLock(
       buffer += chunk.toString("utf8");
       if (buffer.includes("LOCKED\n")) {
         settled = true;
+        held = true;
         cleanup();
+        // Keep watching helper lifecycle after LOCKED so unexpected exit immediately halts DB writes.
+        child.once("close", handlePostLockExit);
+        child.once("error", handlePostLockExit);
         resolveLocked();
       }
     };
@@ -183,6 +211,7 @@ export async function acquireStoreProcessLock(
       if (settled) return;
       settled = true;
       cleanup();
+      releaseRequested = true;
       void releaseHelperChild(child);
       rejectLocked(new StoreProcessLockError("store_lock_unavailable"));
     }, 5_000);
@@ -191,6 +220,11 @@ export async function acquireStoreProcessLock(
     child.once("error", onError);
     child.once("close", onClose);
   });
+
+  if (!held || child.exitCode !== null || child.signalCode !== null) {
+    held = false;
+    throw new StoreProcessLockError("store_lock_lost");
+  }
 
   try {
     const postStoreIdentity = assertSafeRegularFile(canonicalStorePath, false);
@@ -206,6 +240,8 @@ export async function acquireStoreProcessLock(
       throw new StoreProcessLockError("store_lock_replaced");
     }
   } catch (error) {
+    releaseRequested = true;
+    held = false;
     await releaseHelperChild(child);
     throw error;
   }
@@ -213,7 +249,13 @@ export async function acquireStoreProcessLock(
   let releasePromise: Promise<void> | undefined;
   return {
     canonicalStorePath,
+    pid: child.pid,
+    isHeld() {
+      return held && child.exitCode === null && child.signalCode === null;
+    },
     release() {
+      releaseRequested = true;
+      held = false;
       releasePromise ??= releaseHelperChild(child);
       return releasePromise;
     },

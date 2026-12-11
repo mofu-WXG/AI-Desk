@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { fileURLToPath } from "node:url";
@@ -46,6 +46,8 @@ import {
 } from "../dist/network-access.js";
 import { startServer } from "../dist/server.js";
 import { monitorLanListener } from "../dist/lan-listener.js";
+import { DeskStore } from "../dist/store.js";
+import { acquireStoreProcessLock } from "../dist/store-lock.js";
 
 function findLocalPrivateIpv4() {
   const nets = networkInterfaces();
@@ -1501,6 +1503,148 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.equal(readFileSync(realSourceWal, "utf8"), "REAL_SOURCE_WAL_SENTINEL");
   assert.equal(statSync(realSourceWal).mode & 0o777, 0o644);
   assertOutboxStillSending("symlinked source real -wal overlap");
+
+  // Verify target directory under a not-yet-created source sidecar is rejected BEFORE mkdirSync
+  // (including alternate casing on case-insensitive APFS).
+  const noSidecarSource = join(cliStoreDir, "apfs-source.sqlite");
+  const missingSourceWal = `${noSidecarSource}-wal`;
+  const ancestorWalOverlap = await runDuplicateCli(join(missingSourceWal, "sub", "desk.sqlite"), {
+    AI_DESK_SOURCE_DB: noSidecarSource,
+  });
+  assert.equal(ancestorWalOverlap.code, 1, "expected real cli.js to reject store parent under non-existent source -wal");
+  assert.match(ancestorWalOverlap.stderr, /store_overlaps_source/);
+  assert.equal(existsSync(missingSourceWal), false, "must not create directory at non-existent source -wal path");
+  assertOutboxStillSending("ancestor non-existent source -wal overlap");
+
+  if (process.platform === "darwin") {
+    const upperWalPath = join(cliStoreDir, "APFS-SOURCE.SQLITE-WAL");
+    const apfsDirectOverlap = await runDuplicateCli(upperWalPath, {
+      AI_DESK_SOURCE_DB: noSidecarSource,
+    });
+    assert.equal(apfsDirectOverlap.code, 1, "expected case-insensitive APFS overlap rejection");
+    assert.match(apfsDirectOverlap.stderr, /store_overlaps_source/);
+    assert.equal(existsSync(upperWalPath), false);
+
+    const apfsAncestorOverlap = await runDuplicateCli(join(upperWalPath, "desk.sqlite"), {
+      AI_DESK_SOURCE_DB: noSidecarSource,
+    });
+    assert.equal(apfsAncestorOverlap.code, 1, "expected case-insensitive APFS ancestor overlap rejection");
+    assert.match(apfsAncestorOverlap.stderr, /store_overlaps_source/);
+    assert.equal(existsSync(upperWalPath), false);
+    assertOutboxStillSending("APFS case-insensitive overlap");
+  }
+
+  // Verify inaccessible source DB parent directory (EACCES) does NOT prevent server startup on a separate private store.
+  const inaccessibleDir = join(realpathSync(dir), "inaccessible-source-dir");
+  mkdirSync(inaccessibleDir, { mode: 0o700 });
+  chmodSync(inaccessibleDir, 0o000);
+  t.after(() => {
+    try { chmodSync(inaccessibleDir, 0o700); } catch { /* ignore */ }
+  });
+  const separateStorePath = join(realpathSync(dir), "separate-store", "desk.sqlite");
+  const separateLock = await acquireStoreProcessLock(separateStorePath, {
+    sourceDatabasePath: join(inaccessibleDir, "state.sqlite"),
+  });
+  const separateApp = await startServer({
+    port: 0,
+    storePath: separateLock.canonicalStorePath,
+    watcherOptions: { databasePath: join(inaccessibleDir, "state.sqlite") },
+    adminToken,
+    uiDistDir: dir,
+    isStoreLockHeld: () => separateLock.isHeld(),
+  });
+  await separateApp.close();
+  await separateLock.release();
+
+  // Verify unexpected death of `dist/store-lock` immediately invokes `onLockLost` and halts SQLite writes.
+  const haltStorePath = join(realpathSync(dir), "halt-store", "desk.sqlite");
+  let haltTriggered = false;
+  let haltStoreInstance;
+  let resolveHalt;
+  const haltDone = new Promise((resolve) => { resolveHalt = resolve; });
+  const haltLock = await acquireStoreProcessLock(haltStorePath, {
+    sourceDatabasePath: join(dir, "missing.sqlite"),
+    onLockLost: () => {
+      haltTriggered = true;
+      haltStoreInstance?.close();
+      resolveHalt();
+    },
+  });
+  haltStoreInstance = new DeskStore(haltLock.canonicalStorePath, {
+    sourceDatabasePath: join(dir, "missing.sqlite"),
+    isLockHeld: () => haltLock.isHeld(),
+  });
+  assert.ok(haltLock.pid, "store lock helper should expose pid");
+  process.kill(haltLock.pid, "SIGKILL");
+  await haltDone;
+  assert.equal(haltTriggered, true);
+  assert.equal(haltLock.isHeld(), false);
+  assert.throws(
+    () => haltStoreInstance.acknowledge("t3:proj:run:1"),
+    /not open|closed/i,
+    "DeskStore must refuse all SQLite access immediately once store-lock dies",
+  );
+  await haltLock.release();
+
+  // Verify real `dist/cli.js` reports `lan_auth_writer_lock_busy` end-to-end when the Keychain
+  // writer lock is busy (isolated via a temp --dir lock + test-only ESM loader, never touching ~/.ai-desk).
+  const busyWriterDir = join(realpathSync(dir), "cli-busy-writer-dir");
+  mkdirSync(busyWriterDir, { mode: 0o700 });
+  const heldWriterLock = await acquireLanAuthWriterLock({ lockDir: busyWriterDir, timeoutMs: 200 });
+  try {
+    const loaderPath = join(realpathSync(dir), "writer-busy-loader.mjs");
+    const hookRegisterPath = join(realpathSync(dir), "writer-busy-register.mjs");
+    const realWriterLockUrl = new URL("../dist/lan-auth-writer-lock.js", import.meta.url).href;
+    writeFileSync(
+      loaderPath,
+      `
+      const busyDir = ${JSON.stringify(busyWriterDir)};
+      const targetUrl = ${JSON.stringify(realWriterLockUrl)};
+      export async function load(url, context, nextLoad) {
+        const res = await nextLoad(url, context);
+        if (url === targetUrl && res.source) {
+          const text = typeof res.source === "string" ? res.source : Buffer.from(res.source).toString("utf8");
+          const patched = text.replace(
+            '["--system", String(timeoutMs)]',
+            '["--dir", ' + JSON.stringify(busyDir) + ', "100"]',
+          );
+          return { ...res, source: patched };
+        }
+        return res;
+      }
+      `,
+      "utf8",
+    );
+    writeFileSync(
+      hookRegisterPath,
+      `import { register } from "node:module"; register(${JSON.stringify(`file://${loaderPath}`)});\n`,
+      "utf8",
+    );
+    const writerBusyStore = join(realpathSync(dir), "writer-busy-store", "desk.sqlite");
+    const writerBusyCli = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["--import", hookRegisterPath, serverCliScript], {
+        env: {
+          ...process.env,
+          AI_DESK_PORT: "0",
+          AI_DESK_STORE: writerBusyStore,
+          AI_DESK_SOURCE_DB: join(dir, "missing.sqlite"),
+          AI_DESK_VOICE_BRIDGE_TOKEN: join(dir, "bridge.token"),
+          AI_DESK_UI_DIST: dir,
+          AI_DESK_ADMIN_TOKEN: adminToken,
+          AI_DESK_LAN_HOST: "",
+          AI_DESK_LAN_INTERFACE: "",
+        },
+      });
+      let stderr = "";
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      child.once("error", reject);
+      child.once("close", (code) => resolve({ code, stderr }));
+    });
+    assert.equal(writerBusyCli.code, 1, "expected real cli.js to reject busy Keychain writer lock");
+    assert.match(writerBusyCli.stderr, /lan_auth_writer_lock_busy/, `unexpected stderr: ${writerBusyCli.stderr}`);
+  } finally {
+    await heldWriterLock.release();
+  }
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {

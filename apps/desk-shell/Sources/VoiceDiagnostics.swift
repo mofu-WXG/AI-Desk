@@ -170,7 +170,9 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
         let uid = getuid()
         var lst = stat()
         if fstatat(dirFD, fileName, &lst, AT_SYMLINK_NOFOLLOW) == 0 {
-            guard (lst.st_mode & S_IFMT) == S_IFREG, lst.st_uid == uid else { return }
+            guard (lst.st_mode & S_IFMT) == S_IFREG,
+                  lst.st_nlink == 1,
+                  lst.st_uid == uid else { return }
             if Int(lst.st_size) >= maxBytes {
                 guard rotateFile(dirFD: dirFD, fileName: fileName) else {
                     // Fail closed: stop appending if rotation fails so log size stays bounded.
@@ -188,9 +190,11 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
         var fst = stat()
         guard fstat(fd, &fst) == 0,
               (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_nlink == 1,
               fst.st_uid == uid,
               fchmod(fd, 0o600) == 0,
               fstat(fd, &fst) == 0,
+              fst.st_nlink == 1,
               (fst.st_mode & 0o777) == 0o600 else {
             return
         }
@@ -215,6 +219,7 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
         var st = stat()
         if fstatat(dirFD, backupName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
             guard (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_nlink == 1,
                   st.st_uid == getuid(),
                   unlinkat(dirFD, backupName, 0) == 0 else {
                 return false

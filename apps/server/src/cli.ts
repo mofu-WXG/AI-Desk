@@ -60,20 +60,40 @@ try {
   let lanCredentialEpoch = 0;
   let lanWriterLockLost = false;
   let lanAuthWritesDisabled = false;
+  let storeLockLost = false;
+  let shuttingDown = false;
+  let haltStore: (() => void) | undefined;
   let tripServerLanAuthBreaker: (() => void) | undefined;
   let lanSessionStore: LanSessionStore | undefined;
   let lanListener: ReturnType<typeof monitorLanListener> | undefined;
+  let app: Awaited<ReturnType<typeof startServer>> | undefined;
 
   // Acquire exclusive process ownership of desk.sqlite BEFORE opening the database or running
   // outbox recovery. Both the lock and startServer() receive the exact same canonical path
   // (trimmed, realpath parent directory, non-symlink file) so two processes can never open the
-  // same SQLite file under different lock names.
+  // same SQLite file under different lock names. Unexpected lock loss synchronously halts SQLite.
   const rawStoreEnv = process.env.AI_DESK_STORE?.trim();
   let effectiveStorePath: string | undefined = rawStoreEnv || undefined;
   if (rawStoreEnv !== ":memory:") {
     const targetStorePath = rawStoreEnv || resolve(homedir(), ".ai-desk", "desk.sqlite");
     const locked = await acquireStoreProcessLock(targetStorePath, {
       sourceDatabasePath: process.env.AI_DESK_SOURCE_DB,
+      onLockLost: () => {
+        if (shuttingDown) return;
+        storeLockLost = true;
+        try {
+          haltStore?.();
+        } catch { /* ignore */ }
+        process.stderr.write("AI Desk 数据库进程锁已丢失，已立即停止写入并退出\n");
+        process.exitCode = 1;
+        void Promise.allSettled([
+          lanListener?.close(),
+          app?.close(),
+          lanAuthWriterLock?.release(),
+        ]).finally(() => {
+          process.exit(1);
+        });
+      },
     });
     storeProcessLock = locked;
     effectiveStorePath = locked.canonicalStorePath;
@@ -114,9 +134,12 @@ try {
     currentLanCredential = null;
     process.stderr.write("AI Desk 局域网凭据锁不可用，已停用局域网控制台与凭据写入，本机服务继续运行。\n");
   }
+  if (storeLockLost || (storeProcessLock && !storeProcessLock.isHeld())) {
+    throw new StoreProcessLockError("store_lock_lost");
+  }
   const lanGatewaySecret = randomBytes(32).toString("hex");
   const lanAuthCommitMutex = createAsyncMutex();
-  const app = await startServer({
+  app = await startServer({
     memoDirectories: AI_DESK_MEMO_VAULT && AI_DESK_MEMO_DIR && AI_DESK_MEMO_STAGING
       ? { vault: AI_DESK_MEMO_VAULT, destination: AI_DESK_MEMO_DIR, staging: AI_DESK_MEMO_STAGING }
       : undefined,
@@ -138,6 +161,13 @@ try {
     lanAuthWritesDisabled,
     lanGatewaySecret,
     lanAuthCommitMutex,
+    isStoreLockHeld: () => !storeLockLost && (storeProcessLock?.isHeld() ?? true),
+    onStoreHaltReady: (halt) => {
+      haltStore = halt;
+      if (storeLockLost || (storeProcessLock && !storeProcessLock.isHeld())) {
+        halt();
+      }
+    },
     onLanSessionStoreReady: (store) => {
       lanSessionStore = store;
     },
@@ -204,7 +234,8 @@ try {
     }
   }
   const shutdown = () => {
-    Promise.allSettled([lanListener?.close(), app.close()])
+    shuttingDown = true;
+    Promise.allSettled([lanListener?.close(), app?.close()])
       .then((results) => {
         if (results.some((result) => result.status === "rejected")) {
           process.stderr.write("AI Desk 关闭失败\n");

@@ -1177,6 +1177,24 @@ fileSymlinkLogger.flushForTesting()
 let symlinkTargetContent = try String(contentsOf: symlinkTarget, encoding: .utf8)
 expect(symlinkTargetContent == "untouched", "refuses to follow file symlinks for voice-diag.jsonl")
 
+// Refuse same-owner hardlink at target path without modifying target content or permissions
+let hardlinkTarget = diagDir.appendingPathComponent("hardlink-target.txt")
+try "hardlink-untouched".write(to: hardlinkTarget, atomically: true, encoding: .utf8)
+expect(chmod(hardlinkTarget.path, 0o644) == 0, "sets 0644 on hardlink target")
+let hardlinkFile = diagDir.appendingPathComponent("sub/logs/hardlink.jsonl")
+expect(link(hardlinkTarget.path, hardlinkFile.path) == 0, "creates hardlink fixture")
+let hardlinkLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["sub", "logs"], fileName: "hardlink.jsonl", maxBytes: 4_096)
+hardlinkLogger.log(event: "asr_cb", fields: ["state": "idle"])
+hardlinkLogger.flushForTesting()
+let hardlinkContent = try String(contentsOf: hardlinkTarget, encoding: .utf8)
+var hardlinkStat = stat()
+expect(
+    hardlinkContent == "hardlink-untouched"
+        && lstat(hardlinkTarget.path, &hardlinkStat) == 0
+        && (hardlinkStat.st_mode & 0o777) == 0o644,
+    "refuses to write or chmod same-owner hardlink targets"
+)
+
 // Refuse directory symlink in intermediate path
 let externalDir = diagDir.appendingPathComponent("external", isDirectory: true)
 try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)

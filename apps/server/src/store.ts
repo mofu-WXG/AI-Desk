@@ -290,40 +290,59 @@ interface StoreOptions {
   sourceDatabasePath?: string;
   projectAliases?: ReadonlyMap<string, string>;
   now?: () => number;
+  isLockHeld?: () => boolean;
 }
 
-function canonicalPath(path: string, hops = 0): string {
+function normalizeComparablePath(path: string): string {
+  // APFS on macOS (and NTFS on Windows) defaults to case-insensitive paths; fold case so non-existent
+  // SQLite sidecars cannot bypass overlap checks via alternate casing.
+  return process.platform === "darwin" || process.platform === "win32"
+    ? path.normalize("NFC").toLowerCase()
+    : path;
+}
+
+function canonicalPath(path: string, hops = 0, mayBeInaccessible = false): string {
   if (hops > 32) throw new TypeError("invalid_store_path");
   try {
     return realpathSync(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") {
+      if (mayBeInaccessible && (code === "EACCES" || code === "EPERM")) {
+        const parent = dirname(path);
+        return parent === path ? path : resolve(canonicalPath(parent, hops + 1, true), basename(path));
+      }
+      throw error;
+    }
   }
   let link: string | undefined;
   try {
     link = readlinkSync(path);
   } catch (error) {
-    if (!["ENOENT", "EINVAL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    const allowed = mayBeInaccessible ? ["ENOENT", "EINVAL", "EACCES", "EPERM"] : ["ENOENT", "EINVAL"];
+    if (!allowed.includes(code)) throw error;
   }
   const parent = dirname(path);
-  if (link) return canonicalPath(resolve(parent, link), hops + 1);
-  return resolve(canonicalPath(parent, hops + 1), basename(path));
+  if (link) return canonicalPath(resolve(parent, link), hops + 1, mayBeInaccessible);
+  if (parent === path) return path;
+  return resolve(canonicalPath(parent, hops + 1, mayBeInaccessible), basename(path));
 }
 
 function fileIdentity(path: string, mayBeInaccessible = false) {
   let canonical = resolve(path);
   try {
-    canonical = canonicalPath(canonical);
+    canonical = canonicalPath(canonical, 0, mayBeInaccessible);
     const { dev, ino } = statSync(canonical, { bigint: true });
-    return { path: canonical, inode: `${dev}:${ino}` };
+    return { path: canonical, comparablePath: normalizeComparablePath(canonical), inode: `${dev}:${ino}` };
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     if (code !== "ENOENT" && !(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) throw error;
-    return { path: canonical, inode: null };
+    return { path: canonical, comparablePath: normalizeComparablePath(canonical), inode: null };
   }
 }
 
-function expandDatabaseBases(rawPath: string): string[] {
+function expandDatabaseBases(rawPath: string, mayBeInaccessible = false): string[] {
   const candidates = new Set<string>();
   for (const variant of [rawPath, rawPath.trim()]) {
     if (!variant || variant === ":memory:") continue;
@@ -331,10 +350,27 @@ function expandDatabaseBases(rawPath: string): string[] {
     for (const base of [resolved, resolved.trim()]) {
       if (!base) continue;
       candidates.add(base);
-      candidates.add(canonicalPath(base));
+      try {
+        candidates.add(canonicalPath(base, 0, mayBeInaccessible));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) throw error;
+      }
     }
   }
   return [...candidates];
+}
+
+function listAncestors(path: string): string[] {
+  const ancestors: string[] = [];
+  let current = dirname(path);
+  while (true) {
+    ancestors.push(current);
+    const next = dirname(current);
+    if (next === current) break;
+    current = next;
+  }
+  return ancestors;
 }
 
 export function assertPrivateDatabase(path: string, sourcePath?: string): void {
@@ -342,13 +378,23 @@ export function assertPrivateDatabase(path: string, sourcePath?: string): void {
   if (!normalizedTarget || normalizedTarget === ":memory:") return;
   const suffixes = ["", "-wal", "-shm", "-journal"];
   const protectedSources = [defaultDatabasePath, ...(sourcePath ? [sourcePath] : [])];
-  const protectedFiles = [...new Set(protectedSources.flatMap((file) => expandDatabaseBases(file)))]
+  const protectedFiles = [...new Set(protectedSources.flatMap((file) => expandDatabaseBases(file, true)))]
     .flatMap((base) => suffixes.map((suffix) => fileIdentity(base + suffix, true)));
-  const targetBases = expandDatabaseBases(normalizedTarget);
+  const overlapsProtected = (candidate: { comparablePath: string; inode: string | null }) =>
+    protectedFiles.some(
+      (file) => candidate.comparablePath === file.comparablePath || (candidate.inode !== null && candidate.inode === file.inode),
+    );
+  const targetBases = expandDatabaseBases(normalizedTarget, false);
   for (const base of targetBases) {
     for (const suffix of suffixes) {
-      const target = fileIdentity(base + suffix);
-      if (protectedFiles.some((file) => target.path === file.path || (target.inode && target.inode === file.inode))) {
+      if (overlapsProtected(fileIdentity(base + suffix))) {
+        throw new TypeError("store_overlaps_source");
+      }
+    }
+    // Also reject any target whose ancestor directory would collide with a protected source DB or
+    // not-yet-created sidecar, so recursive mkdir can never plant a directory in T3's DB path.
+    for (const ancestor of listAncestors(base)) {
+      if (overlapsProtected(fileIdentity(ancestor))) {
         throw new TypeError("store_overlaps_source");
       }
     }
@@ -436,12 +482,16 @@ export class DeskStore {
   readonly #aliases = new Map<string, string>();
   #health: ComponentStatusDetail = { status: "unknown", lastOkAt: null };
   #writeFailed = false;
+  #closed = false;
   #suppressTerminalNotify?: () => boolean;
   #visionCommitFault = false;
 
   constructor(path: string, options: StoreOptions = {}) {
     const normalizedPath = path.trim();
     assertPrivateDatabase(normalizedPath, options.sourceDatabasePath);
+    if (options.isLockHeld && !options.isLockHeld()) {
+      throw new Error("store_lock_lost");
+    }
     this.#now = options.now ?? Date.now;
     for (const [projectId, alias] of options.projectAliases ?? []) {
       this.#aliases.set(isDigest(projectId) ? projectId : opaqueId("project", projectId), alias);
@@ -456,6 +506,7 @@ export class DeskStore {
       this.#migrateColumns();
       this.#markHealthy();
     } catch (error) {
+      this.#closed = true;
       this.#db.close();
       throw error;
     }
@@ -466,6 +517,8 @@ export class DeskStore {
   }
 
   close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
     this.#db.close();
   }
 
