@@ -24,6 +24,7 @@ export type StoreProcessLockErrorReason =
   | "store_lock_hardlink_rejected"
   | "store_lock_owner_mismatch"
   | "store_lock_replaced"
+  | "store_lock_unsafe_dir"
   | "store_lock_lost"
   | "store_lock_unavailable"
   | "store_overlaps_source";
@@ -34,6 +35,7 @@ const knownErrorReasons = new Set<StoreProcessLockErrorReason>([
   "store_lock_hardlink_rejected",
   "store_lock_owner_mismatch",
   "store_lock_replaced",
+  "store_lock_unsafe_dir",
   "store_lock_lost",
   "store_lock_unavailable",
   "store_overlaps_source",

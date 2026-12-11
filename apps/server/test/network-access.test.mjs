@@ -1549,29 +1549,70 @@ test("LAN password auth persists remember sessions across restarts, fails closed
       assert.match(uRes.stderr, /store_overlaps_source/);
       assert.equal(existsSync(uTargetBase), false, `must not create ${uCase.targetName}`);
     }
-    assertOutboxStillSending("APFS case & Unicode equivalence overlap");
+    // Also cover macOS /System/Volumes/Data firmlink directory alias when source sidecars do not exist yet.
+    const dataVolumePrefix = "/System/Volumes/Data";
+    if (existsSync(`${dataVolumePrefix}${cliStoreDir}`)) {
+      const dataAliasedWal = `${dataVolumePrefix}${missingSourceWal}`;
+      const firmlinkDirect = await runDuplicateCli(dataAliasedWal, {
+        AI_DESK_SOURCE_DB: noSidecarSource,
+      });
+      assert.equal(firmlinkDirect.code, 1, "expected /System/Volumes/Data alias overlap rejection");
+      assert.match(firmlinkDirect.stderr, /store_overlaps_source/);
+      assert.equal(existsSync(missingSourceWal), false);
+
+      const firmlinkAncestor = await runDuplicateCli(join(dataAliasedWal, "sub", "desk.sqlite"), {
+        AI_DESK_SOURCE_DB: noSidecarSource,
+      });
+      assert.equal(firmlinkAncestor.code, 1, "expected /System/Volumes/Data ancestor overlap rejection");
+      assert.match(firmlinkAncestor.stderr, /store_overlaps_source/);
+      assert.equal(existsSync(missingSourceWal), false);
+    }
+    assertOutboxStillSending("APFS case, Unicode & Data volume alias overlap");
   }
+
+  // Verify group/world-writable store directories (0777 / 0775) are rejected with `store_lock_unsafe_dir`.
+  const unsafeStoreDir = join(realpathSync(dir), "unsafe-store-dir");
+  mkdirSync(unsafeStoreDir, { mode: 0o700 });
+  for (const looseMode of [0o777, 0o775]) {
+    chmodSync(unsafeStoreDir, looseMode);
+    const unsafeRes = await runDuplicateCli(join(unsafeStoreDir, "desk.sqlite"));
+    assert.equal(unsafeRes.code, 1, `expected real cli.js to reject 0${looseMode.toString(8)} store directory`);
+    assert.match(unsafeRes.stderr, /store_lock_unsafe_dir/);
+  }
+  chmodSync(unsafeStoreDir, 0o700);
+  assertOutboxStillSending("unsafe store directory rejection");
 
   // Verify real `dist/cli.js` reports `lan_auth_writer_lock_busy` end-to-end when the Keychain
   // writer lock is busy, and starts cleanly via real `dist/cli.js` when the source DB parent dir
-  // is inaccessible (0000 EACCES) — isolated via a temp --dir writer lock, never touching ~/.ai-desk.
+  // is inaccessible (0000 EACCES) — isolated via a temp --dir writer lock and stubbed Keychain read,
+  // never touching ~/.ai-desk or real macOS Keychain.
   const busyWriterDir = join(realpathSync(dir), "cli-busy-writer-dir");
   mkdirSync(busyWriterDir, { mode: 0o700 });
   const loaderPath = join(realpathSync(dir), "writer-busy-loader.mjs");
   const hookRegisterPath = join(realpathSync(dir), "writer-busy-register.mjs");
   const realWriterLockUrl = new URL("../dist/lan-auth-writer-lock.js", import.meta.url).href;
+  const realLanAuthUrl = new URL("../dist/lan-auth.js", import.meta.url).href;
   writeFileSync(
     loaderPath,
     `
     const busyDir = ${JSON.stringify(busyWriterDir)};
-    const targetUrl = ${JSON.stringify(realWriterLockUrl)};
+    const writerLockUrl = ${JSON.stringify(realWriterLockUrl)};
+    const lanAuthUrl = ${JSON.stringify(realLanAuthUrl)};
     export async function load(url, context, nextLoad) {
       const res = await nextLoad(url, context);
-      if (url === targetUrl && res.source) {
+      if (url === writerLockUrl && res.source) {
         const text = typeof res.source === "string" ? res.source : Buffer.from(res.source).toString("utf8");
         const patched = text.replace(
           '["--system", String(timeoutMs)]',
           '["--dir", ' + JSON.stringify(busyDir) + ', "100"]',
+        );
+        return { ...res, source: patched };
+      }
+      if (url === lanAuthUrl && res.source) {
+        const text = typeof res.source === "string" ? res.source : Buffer.from(res.source).toString("utf8");
+        const patched = text.replace(
+          "read: readMacKeychainLanCredential,",
+          "read: async () => null,",
         );
         return { ...res, source: patched };
       }

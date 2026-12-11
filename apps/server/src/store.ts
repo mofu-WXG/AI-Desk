@@ -358,16 +358,55 @@ function canonicalPath(path: string, hops = 0, mayBeInaccessible = false): strin
   return resolve(canonicalPath(parent, hops + 1, mayBeInaccessible), basename(path));
 }
 
+function resolveNearestAncestorAnchor(path: string, mayBeInaccessible: boolean): { anchorInode: string | null; tail: string } {
+  const tailSegments: string[] = [];
+  let current = path;
+  while (true) {
+    try {
+      const { dev, ino } = statSync(current, { bigint: true });
+      return { anchorInode: `${dev}:${ino}`, tail: tailSegments.join("/") };
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      const recoverable = code === "ENOENT" || code === "ENOTDIR"
+        || (mayBeInaccessible && (code === "EACCES" || code === "EPERM"));
+      if (!recoverable) throw error;
+      const parent = dirname(current);
+      if (parent === current) {
+        return { anchorInode: null, tail: tailSegments.join("/") };
+      }
+      tailSegments.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
 function fileIdentity(path: string, mayBeInaccessible = false) {
   let canonical = resolve(path);
   try {
     canonical = canonicalPath(canonical, 0, mayBeInaccessible);
     const { dev, ino } = statSync(canonical, { bigint: true });
-    return { path: canonical, foldedPath: foldComparablePath(canonical), inode: `${dev}:${ino}` };
+    return {
+      path: canonical,
+      foldedPath: foldComparablePath(canonical),
+      inode: `${dev}:${ino}`,
+      anchorInode: `${dev}:${ino}`,
+      tail: "",
+      foldedTail: "",
+    };
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
-    if (code !== "ENOENT" && !(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) throw error;
-    return { path: canonical, foldedPath: foldComparablePath(canonical), inode: null };
+    if (code !== "ENOENT" && code !== "ENOTDIR" && !(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) {
+      throw error;
+    }
+    const { anchorInode, tail } = resolveNearestAncestorAnchor(canonical, mayBeInaccessible);
+    return {
+      path: canonical,
+      foldedPath: foldComparablePath(canonical),
+      inode: null,
+      anchorInode,
+      tail,
+      foldedTail: foldComparablePath(tail),
+    };
   }
 }
 
@@ -409,12 +448,17 @@ export function assertPrivateDatabase(path: string, sourcePath?: string): void {
   const protectedSources = [defaultDatabasePath, ...(sourcePath ? [sourcePath] : [])];
   const protectedFiles = [...new Set(protectedSources.flatMap((file) => expandDatabaseBases(file, true)))]
     .flatMap((base) => suffixes.map((suffix) => fileIdentity(base + suffix, true)));
-  const overlapsProtected = (candidate: { path: string; foldedPath: string; inode: string | null }) =>
+  const overlapsProtected = (candidate: ReturnType<typeof fileIdentity>) =>
     protectedFiles.some(
       (file) =>
         candidate.foldedPath === file.foldedPath
         || pathsEquivalentOnPlatform(candidate.path, file.path)
-        || (candidate.inode !== null && candidate.inode === file.inode),
+        || (candidate.inode !== null && candidate.inode === file.inode)
+        || (
+          candidate.anchorInode !== null
+          && candidate.anchorInode === file.anchorInode
+          && (candidate.foldedTail === file.foldedTail || pathsEquivalentOnPlatform(candidate.tail, file.tail))
+        ),
     );
   const targetBases = expandDatabaseBases(normalizedTarget, false);
   for (const base of targetBases) {
