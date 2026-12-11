@@ -38,6 +38,141 @@ private func visionFrame(
     )
 }
 
+@MainActor
+func runPadBridgeLogicTests() throws {
+    let start = checks
+    func wav(rate: UInt32 = 16_000, channels: UInt16 = 1, frames: Int = 1_600, extraChunk: Bool = false) -> Data {
+        let blockAlign = channels * 2
+        let dataBytes = frames * Int(blockAlign)
+        let extraBytes = extraChunk ? 12 : 0
+        var wav = Data()
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var value = value.littleEndian
+            withUnsafeBytes(of: &value) { wav.append(contentsOf: $0) }
+        }
+        wav.append(contentsOf: "RIFF".utf8)
+        appendLE(UInt32(36 + extraBytes + dataBytes))
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(channels)
+        appendLE(rate)
+        appendLE(rate * UInt32(blockAlign))
+        appendLE(blockAlign)
+        appendLE(UInt16(16))
+        if extraChunk {
+            wav.append(contentsOf: "JUNK".utf8)
+            appendLE(UInt32(3))
+            wav.append(contentsOf: [1, 2, 3, 0])
+        }
+        wav.append(contentsOf: "data".utf8)
+        appendLE(UInt32(dataBytes))
+        appendLE(Int16.min)
+        appendLE(Int16.max)
+        wav.append(Data(count: dataBytes - 4))
+        return wav
+    }
+
+    let decoded = PadWavDecoder.decodePcm16Mono16k(wav(extraChunk: true))
+    expect(decoded?.count == 1_600, "Pad WAV decodes 100ms of PCM and skips a padded metadata chunk")
+    expect(decoded?[0] == -1 && decoded?[1] == Float(Int16.max) / 32_768 && decoded?[2] == 0,
+           "Pad WAV decodes signed little-endian samples into normalized floats")
+    expect(PadWavDecoder.decodePcm16Mono16k(wav(rate: 48_000)) == nil, "Pad WAV rejects a non-16kHz sample rate")
+    expect(PadWavDecoder.decodePcm16Mono16k(wav(channels: 2)) == nil, "Pad WAV rejects stereo")
+    expect(PadWavDecoder.decodePcm16Mono16k(wav(frames: 1_599)) == nil, "Pad WAV rejects less than 100ms")
+    expect(PadWavDecoder.decodePcm16Mono16k(wav(frames: 240_000))?.count == 240_000, "Pad WAV accepts exactly 15s")
+    expect(PadWavDecoder.decodePcm16Mono16k(wav(frames: 240_001)) == nil, "Pad WAV rejects more than 15s")
+    expect(PadWavDecoder.decodePcm16Mono16k(wav(frames: 524_288)) == nil, "Pad WAV rejects a payload over 1 MiB")
+    expect(PadWavDecoder.decodePcm16Mono16k(Data(wav().dropLast())) == nil, "Pad WAV rejects a truncated RIFF")
+    var invalidWav = wav()
+    invalidWav.replaceSubrange(40..<44, with: [0xFF, 0xFF, 0xFF, 0xFF])
+    expect(PadWavDecoder.decodePcm16Mono16k(invalidWav) == nil, "Pad WAV rejects an out-of-bounds chunk length")
+    invalidWav = wav()
+    invalidWav[0] = 0
+    expect(PadWavDecoder.decodePcm16Mono16k(invalidWav) == nil, "Pad WAV rejects an invalid RIFF signature")
+
+    let settingsJSON = try JSONEncoder().encode(VisionSettings.defaults)
+    var legacySettings = try JSONSerialization.jsonObject(with: settingsJSON) as? [String: Any] ?? [:]
+    legacySettings.removeValue(forKey: "activeSensorSource")
+    legacySettings.removeValue(forKey: "padCameraRotate180")
+    let decodedLegacy = try JSONDecoder().decode(VisionSettings.self, from: JSONSerialization.data(withJSONObject: legacySettings))
+    expect(decodedLegacy.activeSensorSource == .local && decodedLegacy.padCameraRotate180 == false,
+           "older vision settings use the local sensor with unrotated Pad capture")
+
+    let epoch = Date(timeIntervalSince1970: 1_700_000_000)
+    func now(_ seconds: Int) -> Date { epoch.addingTimeInterval(Double(seconds)) }
+    var engine = VisionEngine(settings: .current)
+    engine.notePermission(.denied)
+    _ = engine.setMode(.homework, at: now(0))
+    var padSettings = engine.settings
+    padSettings.activeSensorSource = .pad
+    engine.replaceSettings(padSettings, at: now(0))
+    var lease = PadLeaseSnapshot(status: .active, leaseId: "lease-test", deviceLabel: "Pad", claimedAt: nil,
+                                lastHeartbeatAt: nil, expiresAt: nil, recommendedIntervalMs: 500)
+    engine.notePadLease(lease, at: now(0))
+    expect(!engine.capturePlan.running && engine.permission == .granted, "Pad capture is independent of local camera permission")
+    expect(!VisionCapturePlan.resolve(mode: .homework, runtimeState: .active, previewActive: true,
+                                      activeSensorSource: .pad).running, "preview cannot start the UVC camera under Pad capture")
+    var posture = postureSample()
+    posture.seat = VisionSeatAnchor(centerX: 0.5, centerY: 0.5, shoulderWidth: 0.2)
+    let localBaseline = VisionCalibrationBaseline(mode: .homework, shoulderAngleDeg: 0, headTiltDeg: 0,
+                                                  headToShoulderRatio: 0.62, scaleMetric: 1, forwardLeanOffset: 0,
+                                                  calibratedAt: VisionTime.string(from: epoch), deviceName: "Brio",
+                                                  seat: VisionSeatAnchor(centerX: 0.1, centerY: 0.1, shoulderWidth: 0.2))
+    engine.replaceCalibrations(VisionCalibrationStore(homework: localBaseline))
+    _ = engine.beginCalibration(target: .homework, calibrationId: "pad-calibration", at: now(0))
+    for seconds in 0...3 {
+        _ = engine.ingest(visionFrame(at: now(seconds), posture: posture), monotonicAt: Double(seconds))
+    }
+    let report = engine.peekReport()
+    expect(report.sensorSource == .pad && report.padLeaseId == "lease-test" && report.completedCalibration?.source == .pad,
+           "Pad calibration reports carry the lease and source")
+    let roundTrip = try JSONDecoder().decode(VisionStateReportRequest.self, from: JSONEncoder().encode(report))
+    expect(roundTrip == report, "Pad calibration report preserves the lease and source through JSON")
+    let savedPad = VisionCalibrationStore(homework: report.completedCalibration)
+    expect(engine.confirmCalibrationPersistence(report, saved: savedPad) == "坐姿校准完成。",
+           "the engine confirms calibration after the Pad baseline is saved")
+    engine.acknowledge(report)
+    expect(engine.calibrations.homework == localBaseline && engine.padCalibrations == savedPad,
+           "Pad calibration persistence preserves the legacy local baseline")
+
+    for seconds in 4...12 {
+        _ = engine.ingest(visionFrame(at: now(seconds), posture: posture), monotonicAt: Double(seconds))
+    }
+    let before = engine.snapshot(at: now(12))
+    expect(before.presence == .present && before.seatedSeconds > 0 && (before.study?.focusedSeconds ?? 0) > 0,
+           "Pad observations use the Pad seat baseline and build confirmed focus time")
+    let unacknowledgedTiming = engine.peekReport()
+    expect(engine.tick(at: now(18)).changed, "six seconds without a usable Pad frame triggers suspension")
+    engine.notePadSuspended(at: now(18))
+    lease.status = .suspended
+    engine.notePadLease(lease, at: now(18))
+    _ = engine.tick(at: now(180))
+    _ = engine.ingest(visionFrame(at: now(181), posture: posture), monotonicAt: 181)
+    let suspended = engine.snapshot(at: now(181))
+    expect(suspended.presence == .unknown && suspended.postureState == .unknown && suspended.activeIssue == nil,
+           "suspension clears posture evidence and ignores frames with no active lease")
+    expect(suspended.seatedSeconds == before.seatedSeconds && suspended.awaySeconds == before.awaySeconds
+           && suspended.study?.focusedSeconds == before.study?.focusedSeconds,
+           "Pad suspension freezes seat, away, and study time")
+    expect(engine.nextReminder(at: 181) == nil, "suspension does not manufacture an away reminder")
+
+    lease.status = .active
+    engine.notePadLease(lease, at: now(182))
+    _ = engine.ingest(visionFrame(at: now(183), posture: posture), monotonicAt: 183)
+    let retriedTiming = engine.peekReport()
+    expect(unacknowledgedTiming.reportId == retriedTiming.reportId && retriedTiming.deltaPresentSec == unacknowledgedTiming.deltaPresentSec,
+           "a lost timing acknowledgement can be retried across suspension without double-counting")
+    expect(engine.seatedSeconds == before.seatedSeconds, "resuming a Pad lease does not credit the unobserved gap")
+    var localSettings = engine.settings
+    localSettings.activeSensorSource = .local
+    engine.replaceSettings(localSettings, at: now(184))
+    engine.notePermission(.granted)
+    expect(engine.capturePlan.running && engine.activePadLeaseId == nil && engine.calibrations.homework == localBaseline
+           && engine.padCalibrations == savedPad, "switching back to local capture preserves both calibration stores")
+    print("PadBridgeLogic: \(checks - start) checks passed (total \(checks))")
+}
+
 private func handSample(
     originX: Double,
     originY: Double,

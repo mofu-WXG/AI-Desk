@@ -4,13 +4,14 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import Vision
 
 // Video-only capture. This type never opens an audio device, never adds an audio
 // output, and never writes image or video files. `off` stops the session and
 // removes inputs so the hardware indicator can turn off.
 
-private final class VisionNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+final class LoopbackNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -469,6 +470,8 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
 }
 
 private enum VisionFrameAnalyzer {
+    static let maximumPadJpegBytes = 163_840
+
     static func observation(
         from sampleBuffer: CMSampleBuffer,
         detailed: Bool,
@@ -482,6 +485,41 @@ private enum VisionFrameAnalyzer {
         guard let luma = lumaStatistics(pixel) else {
             return VisionFrameAnalysis.failed(at: Date())
         }
+        return analyze(luma: luma, pixelWidth: CVPixelBufferGetWidth(pixel), pixelHeight: CVPixelBufferGetHeight(pixel),
+                       detailed: detailed, runHandPose: runHandPose, runBodyPose: runBodyPose, rotate180: rotate180) {
+            VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: $0, options: [:])
+        }
+    }
+
+    static func observation(
+        fromJpegData data: Data, detailed: Bool, runHandPose: Bool, runBodyPose: Bool, rotate180: Bool
+    ) -> VisionFrameObservation? {
+        guard data.count <= maximumPadJpegBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) == "public.jpeg" as CFString,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(width),
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(height) else { return nil }
+        let image: CGImage?
+        if max(width, height) > 2048 {
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                           kCGImageSourceThumbnailMaxPixelSize: 2048]
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        } else {
+            image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let image, let luma = lumaStatistics(image) else { return nil }
+        return analyze(luma: luma, pixelWidth: width, pixelHeight: height,
+                       detailed: detailed, runHandPose: runHandPose, runBodyPose: runBodyPose, rotate180: rotate180) {
+            VNImageRequestHandler(cgImage: image, orientation: $0, options: [:])
+        }
+    }
+
+    private static func analyze(
+        luma: (mean: Double, stdDev: Double), pixelWidth: Int, pixelHeight: Int, detailed: Bool,
+        runHandPose: Bool, runBodyPose: Bool, rotate180: Bool,
+        makeHandler: (CGImagePropertyOrientation) -> VNImageRequestHandler
+    ) -> VisionFrameObservation {
         let at = Date()
         if VisionOcclusionTracker.isDark(mean: luma.mean, stdDev: luma.stdDev) {
             return VisionFrameObservation(
@@ -511,14 +549,12 @@ private enum VisionFrameAnalyzer {
         let orientation = CGImagePropertyOrientation(
             rawValue: VisionFrameOrientation.resolve(rotate180: rotate180).rawValue
         ) ?? .up
-        let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: orientation, options: [:])
+        let handler = makeHandler(orientation)
         do {
             try handler.perform(requests)
         } catch {
             return VisionFrameAnalysis.failed(at: at)
         }
-        let pixelWidth = CVPixelBufferGetWidth(pixel)
-        let pixelHeight = CVPixelBufferGetHeight(pixel)
         let frameAspectRatio = pixelHeight > 0 ? Double(pixelWidth) / Double(pixelHeight) : 1.0
         let poseInputs = (poseRequest?.results ?? []).map { pose in
             VisionPoseMetricsInput(
@@ -613,8 +649,24 @@ private enum VisionFrameAnalyzer {
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        return lumaStatistics(base: base, width: width, height: height, bytesPerRow: bytesPerRow, step: 8)
+    }
+
+    private static func lumaStatistics(_ image: CGImage) -> (mean: Double, stdDev: Double)? {
+        let width = min(160, image.width)
+        let height = min(160, image.height)
+        let layout = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: layout) else { return nil }
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let base = bitmap.data else { return nil }
+        return lumaStatistics(base: base, width: width, height: height, bytesPerRow: bitmap.bytesPerRow, step: 2)
+    }
+
+    private static func lumaStatistics(
+        base: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int, step: Int
+    ) -> (mean: Double, stdDev: Double)? {
         guard width > 0, height > 0, bytesPerRow >= width * 4 else { return nil }
-        let step = 8
         var count = 0
         var sum = 0.0
         var sumSquares = 0.0
@@ -668,10 +720,15 @@ final class VisionController {
     private let origin: LoopbackOrigin
     private let tokenURL: URL
     private let session: URLSession
-    private let sessionDelegate = VisionNoRedirectDelegate()
+    private let sessionDelegate = LoopbackNoRedirectDelegate()
     private let capture = VisionCaptureSession()
+    private let inferenceQueue = DispatchQueue(label: "com.mofu-wxg.ai-desk.vision.pad-inference")
     private var engine = VisionEngine(settings: .current)
     private let gate = VisionControlGate()
+    private var nativePadSource: VisionSensorSource?
+    private var padInferenceInFlight = false
+    private var lastPadBodyPoseAt = Date.distantPast
+    private var padCalibrationPrompt: VisionCalibrationProgress?
     private var previewUploadInFlight = false
     private var sleepHeld = false
     private var isShutDown = false
@@ -693,6 +750,7 @@ final class VisionController {
     var onStateChanged: (() -> Void)?
     var onVoicePrompt: ((String) -> Void)?
     var onReminder: ((String, @escaping (Bool) -> Void) -> Bool)?
+    var onPadSpeech: ((String, String, String) -> Void)?
     var onWorkVoiceMuteChanged: ((Bool) -> Void)?
     var onGestureEffect: ((VisionGestureSideEffect) -> Void)?
     var shouldHoldVoiceCalibration: (() -> Bool)?
@@ -701,6 +759,7 @@ final class VisionController {
     var runtimeState: VisionRuntimeState { engine.runtimeState }
     var isPaused: Bool { engine.isPaused }
     var gesturesEnabled: Bool { engine.settings.gesturesEnabled }
+    var usesPadSensor: Bool { engine.activeSensorSource == .pad }
     var statusMenuTitle: String {
         VisionStatusCopy.menuTitle(mode: engine.mode, runtimeState: engine.runtimeState)
     }
@@ -817,7 +876,7 @@ final class VisionController {
     func prepareForSleep() {
         guard !isShutDown else { return }
         sleepHeld = true
-        engine.forgetClockGap(at: Date())
+        if usesPadSensor { engine.notePadSuspended(at: Date()) } else { engine.forgetClockGap(at: Date()) }
         currentCaptureGeneration = capture.stopAndRemoveInputs()
     }
 
@@ -892,14 +951,25 @@ final class VisionController {
 
     @discardableResult
     func beginCalibration(target: VisionActiveMode?, source: String = "shell") -> String {
-        guard let target = target ?? engine.activeMode else { return "请先打开电脑模式或写作业模式。" }
+        guard let target = target ?? engine.activeMode else {
+            let message = "请先打开电脑模式或写作业模式。"
+            if usesPadSensor {
+                speak(message, kind: .calibration)
+                return ""
+            }
+            return message
+        }
+        let sensor = engine.activeSensorSource
+        let padLeaseId = engine.activePadLeaseId
+        guard sensor == .local || padLeaseId != nil else { return "" }
         refreshPermission()
         let now = Date()
         let calibrationId = UUID().uuidString
         let epoch = gate.begin(.calibrate(target), at: now)
         enqueueMutation { [weak self] in
             guard let self else { return }
-            guard self.gate.epoch == epoch else {
+            guard self.gate.epoch == epoch, self.engine.activeSensorSource == sensor,
+                  self.engine.activePadLeaseId == padLeaseId else {
                 self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: false)
                 return
             }
@@ -911,16 +981,17 @@ final class VisionController {
             }
             let ok = delivery == .accepted && reply?.ok == true
             self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: ok)
-            guard self.gate.epoch == epoch else { return } // A stream command or newer local request already won.
+            guard self.gate.epoch == epoch, self.engine.activeSensorSource == sensor,
+                  self.engine.activePadLeaseId == padLeaseId else { return }
             if ok, let snapshot = reply?.snapshot {
-                if self.gate.apply(snapshot: snapshot, requestedAt: epoch, to: &self.engine, at: Date()) {
+                if self.applySnapshot(snapshot, requestedAt: epoch, at: Date()) {
                     self.publish(forceReport: true)
                 }
             } else {
-                self.onVoicePrompt?("暂时无法开始校准，请再试一次。")
+                self.speak("暂时无法开始校准，请再试一次。", kind: .calibration)
             }
         }
-        return VisionSpeech.confirmation(for: .calibrate(target), engine: engine)
+        return sensor == .pad ? "" : VisionSpeech.confirmation(for: .calibrate(target), engine: engine)
     }
 
     @discardableResult
@@ -966,16 +1037,21 @@ final class VisionController {
         }
     }
 
-    func apply(_ command: VisionCommandEvent) {
+    func apply(_ incoming: VisionCommandEvent) {
+        guard !isShutDown else { return }
+        var command = incoming
+        if let nativePadSource, command.settings != nil {
+            command.settings?.activeSensorSource = nativePadSource
+        }
         refreshPermission()
         let now = Date()
-        let holdUntil: Date? = (command.action == .calibrate && shouldHoldVoiceCalibration?() == true)
+        let holdUntil: Date? = (!usesPadSensor && command.action == .calibrate && shouldHoldVoiceCalibration?() == true)
             ? now.addingTimeInterval(6.0)
             : nil
         let changed = gate.apply(command: command, holdSamplingUntil: holdUntil, to: &engine, at: now)
         if changed {
             if command.action == .testVoice {
-                onVoicePrompt?("坐姿语音提醒测试正常，如果姿势偏移，我会这样提醒你。")
+                speak("坐姿语音提醒测试正常，如果姿势偏移，我会这样提醒你。", kind: .posture)
             }
             publish(forceReport: command.action != .testVoice)
         }
@@ -1003,9 +1079,66 @@ final class VisionController {
         }
     }
 
-    private func ingest(_ frame: VisionFrameObservation) {
+    func applyPadLeaseState(_ lease: PadLeaseSnapshot?, activeSensorSource: VisionSensorSource) {
+        guard !isShutDown else { return }
+        nativePadSource = activeSensorSource
+        let sourceChanged = engine.activeSensorSource != activeSensorSource
+        let previousLease = engine.padLease
+        let now = Date()
+        if sourceChanged {
+            var settings = engine.settings
+            settings.activeSensorSource = activeSensorSource
+            engine.replaceSettings(settings, at: now)
+        }
+        engine.notePadLease(lease, at: now)
+        if sourceChanged || previousLease?.status != lease?.status || previousLease?.leaseId != lease?.leaseId
+            || previousLease?.deviceLabel != lease?.deviceLabel {
+            lastPadBodyPoseAt = .distantPast
+            publish(forceReport: true)
+        }
+    }
+
+    func padBridgeDisconnected() {
+        nativePadSource = nil
+        guard !isShutDown, usesPadSensor, engine.padLease != nil else { return }
+        engine.notePadLease(nil, at: Date())
+        publish(forceReport: true)
+    }
+
+    func ingestPadJpegFrame(_ frame: PadVisionFrame) {
+        let arrival = Date()
+        guard !isShutDown, !sleepHeld, !padInferenceInFlight, !engine.isPaused,
+              nativePadSource == .pad, engine.activePadLeaseId == frame.leaseId,
+              let interval = engine.samplingInterval, frame.jpeg.count <= VisionFrameAnalyzer.maximumPadJpegBytes else { return }
+        if let capturedAt = VisionTime.date(from: frame.capturedAt),
+           arrival.timeIntervalSince(capturedAt) >= VisionSampling.staleFloor { return }
+        let epoch = engine.captureEpoch
+        let runHandPose = engine.shouldRunHandPose
+        let runBodyPose = !runHandPose || arrival.timeIntervalSince(lastPadBodyPoseAt) >= 0.5
+        if runBodyPose { lastPadBodyPoseAt = arrival }
+        let detailed = interval <= VisionSampling.presentInterval || engine.usesReminderLevels
+        let rotate180 = engine.settings.padCameraRotate180 ?? false
+        padInferenceInFlight = true
+        inferenceQueue.async { [weak self, jpeg = frame.jpeg, leaseId = frame.leaseId] in
+            var result = VisionFrameAnalyzer.observation(fromJpegData: jpeg, detailed: detailed, runHandPose: runHandPose,
+                                                         runBodyPose: runBodyPose, rotate180: rotate180)
+            // Measure observed time at native ingress, before inference.
+            result?.at = arrival
+            Task { @MainActor [weak self, result] in
+                guard let self else { return }
+                self.padInferenceInFlight = false
+                guard !self.sleepHeld, self.engine.captureEpoch == epoch, self.engine.activePadLeaseId == leaseId,
+                      Date().timeIntervalSince(arrival) < VisionSampling.staleFloor, let result else { return }
+                self.ingest(result, source: .pad)
+            }
+        }
+    }
+
+    private func ingest(_ frame: VisionFrameObservation, source: VisionSensorSource = .local) {
+        let rotate180 = source == .pad ? (engine.settings.padCameraRotate180 ?? false) : engine.settings.cameraRotate180
         guard !isShutDown,
-              frame.cameraRotate180 == nil || frame.cameraRotate180 == engine.settings.cameraRotate180 else { return }
+              engine.activeSensorSource == source,
+              frame.cameraRotate180 == nil || frame.cameraRotate180 == rotate180 else { return }
         let intervalBefore = engine.samplingInterval
         let runtimeBefore = engine.runtimeState
         let effect = engine.ingest(frame, monotonicAt: ProcessInfo.processInfo.systemUptime)
@@ -1017,7 +1150,7 @@ final class VisionController {
 
     private func handleEngineEffect(_ effect: VisionEngineEffect) {
         if let prompt = effect.voicePrompt {
-            onVoicePrompt?(prompt)
+            speak(prompt, kind: effect.speechKind)
         }
         if effect.gesture?.kind != .okSign && effect.gesture?.kind != .openPalm { deliverReminderIfReady() }
         guard let side = effect.gestureSideEffect else { return }
@@ -1037,14 +1170,41 @@ final class VisionController {
                 }
                 self.gate.complete(epoch: epoch, kind: .pause(minutes: posted), succeeded: ok)
             }
+        case .speak(let text) where usesPadSensor:
+            speak(text, kind: .voicePrompt)
         case .stopAlarmAndSpeech, .toggleVoiceMute, .speak:
             onGestureEffect?(side)
         }
     }
 
+    private func speak(_ text: String, kind: PadSpeechKind) {
+        if usesPadSensor {
+            if let leaseId = engine.activePadLeaseId { onPadSpeech?(leaseId, kind.rawValue, text) }
+        } else {
+            onVoicePrompt?(text)
+        }
+    }
+
     private func deliverReminderIfReady() {
-        guard let intent = engine.nextReminder(at: ProcessInfo.processInfo.systemUptime),
-              let onReminder else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !sleepHeld, let intent = engine.nextReminder(at: now) else { return }
+        if usesPadSensor {
+            guard let leaseId = engine.activePadLeaseId, let onPadSpeech else { return }
+            let kind: PadSpeechKind
+            switch intent.kind {
+            case .away: kind = .away
+            case .study: kind = .studyBreak
+            case .posture: kind = .posture
+            case .sedentary: kind = .sedentary
+            }
+            let token = engine.reserveReminder(intent)
+            engine.reminderStarted(intent, at: Date())
+            onPadSpeech(leaseId, kind.rawValue, intent.message)
+            engine.reminderFinished(token, played: true, at: now)
+            publish(forceReport: true)
+            return
+        }
+        guard let onReminder else { return }
         let token = engine.reserveReminder(intent)
         let accepted = onReminder(intent.message) { [weak self] played in
             guard let self, !self.isShutDown else { return }
@@ -1061,6 +1221,14 @@ final class VisionController {
 
     private func publish(forceReport: Bool) {
         syncCapture()
+        if let calibration = engine.calibration, usesPadSensor, engine.activePadLeaseId != nil {
+            if padCalibrationPrompt?.calibrationId != calibration.calibrationId || padCalibrationPrompt?.mode != calibration.mode {
+                padCalibrationPrompt = calibration
+                speak(VisionSpeech.confirmation(for: .calibrate(calibration.mode), engine: engine), kind: .calibration)
+            }
+        } else {
+            padCalibrationPrompt = nil
+        }
         let mute = engine.mutesWorkVoice
         if mute != lastMute {
             lastMute = mute
@@ -1074,6 +1242,10 @@ final class VisionController {
         guard !syncingCapture else { return }
         syncingCapture = true
         defer { syncingCapture = false }
+        if usesPadSensor {
+            currentCaptureGeneration = capture.stopAndRemoveInputs()
+            return
+        }
         refreshPermission()
         let recovering = VisionDeviceRecovery.shouldReconcile(
             mode: engine.mode,
@@ -1151,6 +1323,7 @@ final class VisionController {
         DispatchQueue.main.async { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, !self.isShutDown else { return }
+                guard !self.usesPadSensor else { return }
                 guard VisionCaptureRace.shouldAcceptFrame(token: generation, generation: self.currentCaptureGeneration) else { return }
                 body(self)
             }
@@ -1244,15 +1417,28 @@ final class VisionController {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
             let snapshot = try JSONDecoder().decode(VisionSnapshot.self, from: data)
             refreshPermission()
-            let now = Date()
-            let holdUntil: Date? = (snapshot.calibration?.active == true && shouldHoldVoiceCalibration?() == true)
-                ? now.addingTimeInterval(6.0)
-                : nil
-            let changed = gate.apply(snapshot: snapshot, requestedAt: requestedAt, holdSamplingUntil: holdUntil, to: &engine, at: now)
-            if changed { publish(forceReport: true) }
+            if applySnapshot(snapshot, requestedAt: requestedAt, at: Date()) { publish(forceReport: true) }
         } catch {
             return
         }
+    }
+
+    private func applySnapshot(_ incoming: VisionSnapshot, requestedAt: UInt64, at now: Date) -> Bool {
+        var snapshot = incoming
+        if let nativePadSource {
+            let source = incoming.activeSensorSource ?? incoming.settings.activeSensorSource ?? .local
+            if source != nativePadSource || (source == .pad && incoming.padLease?.leaseId != engine.padLease?.leaseId) {
+                snapshot.calibration = nil
+            }
+            snapshot.activeSensorSource = nativePadSource
+            snapshot.settings.activeSensorSource = nativePadSource
+        }
+        // A polled lease cannot make buffered frames admissible after the native socket disconnects.
+        snapshot.padLease = nativePadSource == nil ? nil : engine.padLease
+        let source = snapshot.activeSensorSource ?? snapshot.settings.activeSensorSource
+        let holdUntil = source != .pad && snapshot.calibration?.active == true && shouldHoldVoiceCalibration?() == true
+            ? now.addingTimeInterval(6.0) : nil
+        return gate.apply(snapshot: snapshot, requestedAt: requestedAt, holdSamplingUntil: holdUntil, to: &engine, at: now)
     }
 
     private func startStream() {
@@ -1309,21 +1495,10 @@ final class VisionController {
         guard !isShutDown else { return }
         switch VisionStreamDecoder.decode(data) {
         case .command(let command):
-            refreshPermission()
-            let now = Date()
-            let holdUntil: Date? = (command.action == .calibrate && shouldHoldVoiceCalibration?() == true)
-                ? now.addingTimeInterval(6.0)
-                : nil
-            let changed = gate.apply(command: command, holdSamplingUntil: holdUntil, to: &engine, at: now)
-            if changed { publish(forceReport: true) }
+            apply(command)
         case .snapshot(let snapshot):
             refreshPermission()
-            let now = Date()
-            let holdUntil: Date? = (snapshot.calibration?.active == true && shouldHoldVoiceCalibration?() == true)
-                ? now.addingTimeInterval(6.0)
-                : nil
-            let changed = gate.apply(snapshot: snapshot, requestedAt: gate.epoch, holdSamplingUntil: holdUntil, to: &engine, at: now)
-            if changed { publish(forceReport: true) }
+            if applySnapshot(snapshot, requestedAt: gate.epoch, at: Date()) { publish(forceReport: true) }
         case .ignored:
             break
         }
@@ -1349,7 +1524,7 @@ final class VisionController {
     }
 
     private func sendReport() async {
-        guard gate.canReport(engineMode: engine.mode) else { return }
+        guard gate.canReport(engineMode: engine.mode), !usesPadSensor || engine.activePadLeaseId != nil else { return }
         let payload = engine.peekReport()
         await finishStatePost(payload, rejectStaleReason: true)
     }
@@ -1360,15 +1535,19 @@ final class VisionController {
     }
 
     private func finishStatePost(_ payload: VisionStateReportRequest, rejectStaleReason: Bool) async {
+        guard (payload.sensorSource ?? .local) == engine.activeSensorSource,
+              payload.padLeaseId == engine.activePadLeaseId else { return }
         var saved: VisionCalibrationStore?
-        switch await deliver(rejectStaleReason: rejectStaleReason, onAction: { saved = $0.snapshot?.calibrations }, { token in
+        switch await deliver(rejectStaleReason: rejectStaleReason, onAction: {
+            saved = payload.sensorSource == .pad ? $0.snapshot?.padCalibrations : $0.snapshot?.calibrations
+        }, { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
         }) {
         case .accepted:
-            if let prompt = engine.confirmCalibrationPersistence(payload, saved: saved) { onVoicePrompt?(prompt) }
+            if let prompt = engine.confirmCalibrationPersistence(payload, saved: saved) { speak(prompt, kind: .calibration) }
             engine.acknowledge(payload)
         case .permanentRejection:
-            if let prompt = engine.confirmCalibrationPersistence(payload, saved: nil) { onVoicePrompt?(prompt) }
+            if let prompt = engine.confirmCalibrationPersistence(payload, saved: nil) { speak(prompt, kind: .calibration) }
             engine.dropRejectedOneShot(payload)
         case .retryable:
             break
