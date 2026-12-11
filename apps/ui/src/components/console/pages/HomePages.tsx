@@ -138,7 +138,7 @@ export function HomeAllowlistPage({ stream, shared }: HomePageProps) {
           控制白名单
         </h2>
         <p className="text-xs text-[#5b6864] leading-relaxed">
-          只有加入白名单的设备才能被语音指令、场景编排与自动联动触达；手动在上方设备面板点击不受白名单限制。
+          只有加入控制白名单且通过 L1/L2 安全校验的设备，才能被控制台、语音指令与场景编排控制；L4 门锁、安防、燃气阀与高风险电热设备由服务端硬禁止。
           修改白名单需要本机管理员会话（{shared.isLanTls ? "局域网加密会话" : "钥匙串令牌"}）。
         </p>
         {home?.configuredCount != null && home.configuredCount > 0 && (

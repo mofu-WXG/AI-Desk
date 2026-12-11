@@ -21,10 +21,13 @@ import { ConsoleNotificationReview } from "../../ConsoleNotificationReview";
 import { sendTestNotification } from "../../../lib/api";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
 import {
+  eventTypeLabel,
   formatGiB,
   formatPercent,
   formatTimeWithSeconds,
+  freshnessStatusLabel,
   healthStatusLabel,
+  resolveSourceAppPresentation,
 } from "../../../lib/format";
 import { useDeskStream } from "../../../lib/useDeskStream";
 
@@ -38,10 +41,30 @@ interface SystemPageProps {
 const card = "rounded-2xl border border-[#d6dbd3] bg-[#fffefa]";
 const subCard = "rounded-xl border border-[#e4e7df] bg-[#fafbf7]";
 
+function statusPill(status: string | undefined) {
+  const ok = status === "healthy";
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+        ok
+          ? "bg-[#eaf1e6] text-[#29492f] border-[#c6d1c3]"
+          : "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]"
+      }`}
+    >
+      <span className={`h-1.5 w-1.5 rounded-full ${ok ? "bg-[#4f8652]" : "bg-[#d47539]"}`} />
+      {status ? healthStatusLabel(status as Parameters<typeof healthStatusLabel>[0]) : "未知"}
+    </span>
+  );
+}
+
 export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
   const { adminToken } = shared;
   const { state, refreshSnapshot } = stream;
-  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    text: string;
+    diagnosticId?: string;
+  } | null>(null);
   const [testing, setTesting] = useState(false);
   const [notifyConfirmed, setNotifyConfirmed] = useState(false);
 
@@ -54,12 +77,17 @@ export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
       if (result.ok) {
         setTestResult({
           ok: true,
-          text: `${result.message}（状态：${result.status}${result.diagnosticId ? `，诊断号：${result.diagnosticId.slice(0, 8)}` : ""}）`,
+          text: `${result.message}（状态：${result.status}）`,
+          diagnosticId: result.diagnosticId,
         });
       } else {
         const retryText =
           result.retryAfterSec !== undefined ? `（请 ${result.retryAfterSec} 秒后再试）` : "";
-        setTestResult({ ok: false, text: `发送失败：${result.message}${retryText}` });
+        setTestResult({
+          ok: false,
+          text: `发送失败：${result.message}${retryText}`,
+          diagnosticId: result.diagnosticId,
+        });
       }
     } catch (error) {
       setTestResult({
@@ -72,75 +100,90 @@ export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
     }
   }
 
-  const recentEvents = state.events.slice(-8).reverse();
+  // state.events 已经按 seq 降序排列，最新事件位于数组头部
+  const recentEvents = state.events.slice(0, 8);
   const uncertainCount = state.snapshot?.health?.notifier?.uncertainCount;
 
   return (
     <div className="grid gap-4 lg:grid-cols-[1.2fr_1fr]">
-      <section className={`${card} p-5`}>
-        <h2 className="flex items-center gap-2 text-sm font-semibold text-stone-800">
-          <Bell className="h-4 w-4 text-emerald-600" /> 推送测试（system/notify）
-        </h2>
-        <p className="mt-2 text-xs leading-relaxed text-stone-500">
-          通过单一已授权推送通道发送测试摘要，用于验证「任务终态 → 手机锁屏可见」链路。仅限本地控制台
-          确认后触发，不计入任务验收。
-        </p>
-        <label className="mt-4 flex items-center gap-2 text-xs text-stone-600">
-          <input
-            type="checkbox"
-            checked={notifyConfirmed}
-            onChange={(e) => setNotifyConfirmed(e.target.checked)}
-            className="h-3.5 w-3.5 rounded border-stone-300"
-          />
-          我已确认，在本地环境下发送测试通知
-        </label>
-        <button
-          type="button"
-          disabled={!notifyConfirmed || testing || !adminToken.trim()}
-          onClick={() => void onTestNotify()}
-          className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <Send className="h-3.5 w-3.5" />
-          {testing ? "发送中…" : "发送测试通知"}
-        </button>
-        {testResult && (
-          <p
-            className={`mt-3 rounded-lg border px-3 py-2 text-xs leading-relaxed ${
-              testResult.ok
-                ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]"
-                : "border-[#e3c9c4] bg-[#faf0ee] text-[#7a2e22]"
-            }`}
-          >
-            {testResult.text}
+      <section className={`${card} p-5 space-y-5`}>
+        <div className="space-y-3">
+          <h2 className="flex items-center gap-2 text-sm font-bold text-[#1f2b27]">
+            <Bell className="h-4 w-4 text-[#385243]" />
+            飞书通知通道诊断
+          </h2>
+          <p className="text-xs leading-relaxed text-[#5b6864]">
+            通过单一已授权飞书推送通道发送带“测试”标记的诊断摘要，受 10 秒限流保护，不计入任务验收。
           </p>
-        )}
-        <div className="mt-5">
-          <ConsoleNotificationReview
-            key={adminToken}
-            adminToken={adminToken}
-            count={uncertainCount}
-            onReviewed={refreshSnapshot}
-          />
+          <label className="flex items-start gap-2 text-xs text-[#3b4741] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={notifyConfirmed}
+              onChange={(e) => setNotifyConfirmed(e.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 rounded border-[#b8c1b6]"
+            />
+            <span>确认发起带“测试”标记的通道诊断（受 10 秒限流，不计入任务验收）</span>
+          </label>
+          <button
+            type="button"
+            disabled={!notifyConfirmed || testing || !adminToken.trim()}
+            onClick={() => void onTestNotify()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#26382f] px-3.5 py-2 text-xs font-medium text-[#ecf8e4] transition hover:bg-[#1e2d25] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+          >
+            <Send className="h-3.5 w-3.5" />
+            {testing ? "发送中…" : "发送测试通知"}
+          </button>
+          {!adminToken.trim() && (
+            <p className="text-[11px] text-[#7a644b]">
+              请先在「系统与通知 → 健康与安全会话」填写本机管理员令牌后发起诊断。
+            </p>
+          )}
+          {testResult && (
+            <div
+              className={`rounded-lg border px-3 py-2 text-xs space-y-1 ${
+                testResult.ok
+                  ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]"
+                  : "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"
+              }`}
+            >
+              <p className="font-medium">{testResult.text}</p>
+              {testResult.diagnosticId && (
+                <p className="font-mono-tabular text-[11px] opacity-80 break-all">
+                  诊断号：{testResult.diagnosticId}
+                </p>
+              )}
+            </div>
+          )}
         </div>
+
+        <ConsoleNotificationReview
+          key={adminToken}
+          adminToken={adminToken.trim()}
+          count={uncertainCount}
+          onReviewed={refreshSnapshot}
+        />
       </section>
 
       <section className={`${card} p-5`}>
-        <h2 className="flex items-center gap-2 text-sm font-semibold text-stone-800">
-          <Activity className="h-4 w-4 text-sky-600" /> 最近事件
+        <h2 className="flex items-center gap-2 text-sm font-bold text-[#1f2b27]">
+          <Activity className="h-4 w-4 text-[#385243]" />
+          最新事件动态
         </h2>
         <ul className="mt-3 space-y-2">
           {recentEvents.length === 0 ? (
-            <li className="rounded-lg border border-dashed border-[#d6dbd3] px-3 py-4 text-center text-xs text-stone-400">
-              暂无事件
+            <li className="rounded-lg border border-dashed border-[#d6dbd3] px-3 py-4 text-center text-xs text-[#5b6864]">
+              当前窗口暂无增量事件
             </li>
           ) : (
             recentEvents.map((event) => (
               <li key={`${event.seq}-${event.eventKey}`} className={`${subCard} px-3 py-2`}>
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-stone-700">{event.type}</span>
-                  <span className="text-stone-400">#{event.seq}</span>
+                  <span className="font-medium text-[#202928]">{eventTypeLabel(event.type)}</span>
+                  <span className="font-mono-tabular text-[#5b6864]">
+                    #{event.seq} · {formatTimeWithSeconds(event.observedAt)}
+                  </span>
                 </div>
-                <p className="mt-0.5 truncate text-[11px] text-stone-500">{event.summary}</p>
+                <p className="mt-0.5 truncate text-[11px] text-[#5b6864]">{event.summary}</p>
               </li>
             ))
           )}
@@ -155,8 +198,23 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
   const snapshot = state.snapshot;
   const health = snapshot?.health;
   const metrics = snapshot?.metrics;
+  const freshness = snapshot?.freshness;
   const connected = state.connectionStatus === "live";
   const [loggingOut, setLoggingOut] = useState(false);
+
+  const sourceApp = resolveSourceAppPresentation(health?.sourceApp, connected);
+  const sourceAppPillCls =
+    sourceApp.state === "running"
+      ? "bg-[#eaf1e6] text-[#29492f] border-[#c6d1c3]"
+      : sourceApp.state === "stopped"
+        ? "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]"
+        : "bg-[#f3f3ea] text-[#556157] border-[#d6dbd3]";
+  const sourceAppDotCls =
+    sourceApp.state === "running"
+      ? "bg-[#4f8652]"
+      : sourceApp.state === "stopped"
+        ? "bg-[#d47539]"
+        : "bg-[#8a968e]";
 
   async function onLogout() {
     if (loggingOut) return;
@@ -172,189 +230,252 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
     <div className="grid gap-4">
       <section className={`${card} p-5`}>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-stone-800">
-            <Activity className="h-4 w-4 text-emerald-600" /> 健康与新鲜度（system/health）
+          <h2 className="flex items-center gap-2 text-sm font-bold text-[#1f2b27]">
+            <Activity className="h-4 w-4 text-[#385243]" />
+            系统分项健康与新鲜度
           </h2>
           <button
             type="button"
-            onClick={refreshSnapshot}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6dbd3] bg-white px-3 py-1.5 text-xs text-stone-600 transition hover:bg-stone-50"
+            onClick={() => void refreshSnapshot()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-1.5 text-xs font-medium text-[#27362d] transition hover:bg-[#eef0e8] cursor-pointer"
           >
             <RefreshCw className="h-3.5 w-3.5" /> 刷新快照
           </button>
         </div>
+
         {!health ? (
-          <p className="mt-3 rounded-lg border border-dashed border-[#d6dbd3] px-3 py-4 text-center text-xs text-stone-400">
+          <p className="mt-3 rounded-lg border border-dashed border-[#d6dbd3] px-3 py-4 text-center text-xs text-[#5b6864]">
             暂无健康快照数据
           </p>
         ) : (
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <div className={`${subCard} p-3`}>
-              <p className="text-[11px] uppercase tracking-wide text-stone-400">采集器（watcher）</p>
-              <p className="mt-1 text-sm font-medium text-stone-700">
-                {healthStatusLabel(health.watcher.status)}
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <div className={`${subCard} p-3.5 space-y-1.5`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#202928]">
+                  <Server className="h-3.5 w-3.5 text-[#4a6154]" />
+                  核心服务
+                </span>
+                {statusPill(health.server.status)}
+              </div>
+              <p className="text-xs font-mono-tabular text-[#5b6864]">
+                上次正常：{formatTimeWithSeconds(health.server.lastOkAt)}
               </p>
-              <p className="mt-0.5 text-xs text-stone-500">
-                上次成功：{health.watcher.lastOkAt ? formatTimeWithSeconds(health.watcher.lastOkAt) : "—"}
+              <p className="text-xs text-[#5b6864] flex items-center gap-1.5">
+                {connected ? (
+                  <Wifi className="h-3.5 w-3.5 text-[#4f8652] shrink-0" />
+                ) : (
+                  <WifiOff className="h-3.5 w-3.5 text-[#d47539] shrink-0" />
+                )}
+                <span>
+                  {connected ? "实时流已连接" : state.connectionStatus === "connecting" ? "连接中…" : "断开重连中"} · seq #
+                  {snapshot?.seq ?? 0}
+                </span>
               </p>
-              {health.watcher.reason && (
-                <p className="mt-0.5 text-xs text-amber-600">{health.watcher.reason}</p>
-              )}
             </div>
-            <div className={`${subCard} p-3`}>
-              <p className="text-[11px] uppercase tracking-wide text-stone-400">推送通道（notifier）</p>
-              <p className="mt-1 text-sm font-medium text-stone-700">
-                {healthStatusLabel(health.notifier.status)} · 通道 {health.notifier.channel}
+
+            <div className={`${subCard} p-3.5 space-y-1.5`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#202928]">
+                  <Database className="h-3.5 w-3.5 text-[#4a6154]" />
+                  SQLite 存储
+                </span>
+                {statusPill(health.storage.status)}
+              </div>
+              <p className="text-xs font-mono-tabular text-[#5b6864]">
+                上次正常：{formatTimeWithSeconds(health.storage.lastOkAt)}
               </p>
-              <p className="mt-0.5 text-xs text-stone-500">
-                上次成功：{health.notifier.lastOkAt ? formatTimeWithSeconds(health.notifier.lastOkAt) : "—"} ·
-                待发 {health.notifier.pendingCount}
+              <p className="text-xs text-[#5b6864]">
+                {health.storage.reason ? `原因：${health.storage.reason}` : "四表 WAL 同事务一致"}
               </p>
-              {health.notifier.uncertainCount > 0 && (
-                <p className="mt-0.5 flex items-center gap-1 text-xs text-amber-600">
-                  <AlertTriangle className="h-3 w-3" /> {health.notifier.uncertainCount} 条投递结果不确定
+            </div>
+
+            <div className={`${subCard} p-3.5 space-y-1.5`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#202928]">
+                  <Activity className="h-3.5 w-3.5 text-[#4a6154]" />
+                  T3 Code 采集
+                </span>
+                {statusPill(health.watcher.status)}
+              </div>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-[#5b6864]">T3 Code 进程</span>
+                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${sourceAppPillCls}`}>
+                  <span className={`h-1.5 w-1.5 rounded-full ${sourceAppDotCls}`} />
+                  {sourceApp.consoleLabel}
+                </span>
+              </div>
+              <p className="text-xs text-[#5b6864]">
+                新鲜度：{freshness ? freshnessStatusLabel(freshness.status) : "未知"} · 活动任务{" "}
+                {snapshot?.activeCount ?? 0}
+              </p>
+            </div>
+
+            <div className={`${subCard} p-3.5 space-y-1.5`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#202928]">
+                  <Bell className="h-3.5 w-3.5 text-[#4a6154]" />
+                  飞书通知通道
+                </span>
+                {statusPill(health.notifier.status)}
+              </div>
+              <p className="text-xs font-mono-tabular text-[#5b6864]">
+                待发：{health.notifier.pendingCount} · 待核对：{health.notifier.uncertainCount}
+              </p>
+              {health.notifier.uncertainCount > 0 ? (
+                <p className="flex items-center gap-1 text-xs text-[#8a3f19]">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  {health.notifier.uncertainCount} 条待人工核对
+                </p>
+              ) : (
+                <p className="text-xs text-[#5b6864]">
+                  {health.notifier.reason ?? "Webhook + HMAC-SHA256 签名校验"}
                 </p>
               )}
-            </div>
-            <div className={`${subCard} p-3`}>
-              <p className="text-[11px] uppercase tracking-wide text-stone-400">存储（storage）</p>
-              <p className="mt-1 text-sm font-medium text-stone-700">
-                {healthStatusLabel(health.storage.status)}
-              </p>
-              <p className="mt-0.5 text-xs text-stone-500">
-                上次成功：{health.storage.lastOkAt ? formatTimeWithSeconds(health.storage.lastOkAt) : "—"}
-              </p>
-              {health.storage.reason && (
-                <p className="mt-0.5 text-xs text-amber-600">{health.storage.reason}</p>
-              )}
-            </div>
-            <div className={`${subCard} p-3`}>
-              <p className="text-[11px] uppercase tracking-wide text-stone-400">实时流（stream）</p>
-              <p className="mt-1 flex items-center gap-1.5 text-sm font-medium text-stone-700">
-                {connected ? (
-                  <Wifi className="h-3.5 w-3.5 text-emerald-600" />
-                ) : (
-                  <WifiOff className="h-3.5 w-3.5 text-amber-500" />
-                )}
-                {connected ? "已连接" : state.connectionStatus === "connecting" ? "连接中…" : "断开（等待重连）"}
-              </p>
-              <p className="mt-0.5 text-xs text-stone-500">
-                事件游标 seq={snapshot?.seq ?? state.events[state.events.length - 1]?.seq ?? 0}
-                {state.needsResync ? " · 需要重新同步" : ""}
-              </p>
             </div>
           </div>
         )}
       </section>
 
       <section className={`${card} p-5`}>
-        <h2 className="flex items-center gap-2 text-sm font-semibold text-stone-800">
-          <Server className="h-4 w-4 text-sky-600" /> 主机指标
+        <h2 className="flex items-center gap-2 text-sm font-bold text-[#1f2b27]">
+          <Cpu className="h-4 w-4 text-[#385243]" />
+          主机指标
           {metrics?.hostLabel && (
-            <span className="rounded-full border border-[#e4e7df] bg-[#fafbf7] px-2 py-0.5 text-[11px] font-normal text-stone-500">
+            <span className="rounded-full border border-[#e4e7df] bg-[#fafbf7] px-2 py-0.5 text-[11px] font-normal text-[#5b6864]">
               {metrics.hostLabel}
             </span>
           )}
         </h2>
         {!metrics ? (
-          <p className="mt-3 rounded-lg border border-dashed border-[#d6dbd3] px-3 py-4 text-center text-xs text-stone-400">
+          <p className="mt-3 rounded-lg border border-dashed border-[#d6dbd3] px-3 py-4 text-center text-xs text-[#5b6864]">
             暂无主机指标采样
           </p>
         ) : (
           <div className="mt-4 grid gap-3 sm:grid-cols-3">
-            <div className={`${subCard} p-3`}>
-              <p className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-stone-400">
+            <div className={`${subCard} p-3.5`}>
+              <p className="flex items-center gap-1.5 text-[11px] font-medium text-[#5b6864]">
                 <Cpu className="h-3.5 w-3.5" /> CPU
               </p>
-              <p className="mt-1 text-lg font-semibold text-stone-800">
+              <p className="mt-1 text-lg font-bold font-mono-tabular text-[#1f2b27]">
                 {formatPercent(metrics.cpu.percent)}
               </p>
-              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-stone-200">
+              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#e3e7de]">
                 <div
-                  className="h-full rounded-full bg-emerald-500"
+                  className="h-full rounded-full bg-[#4f8652]"
                   style={{ width: `${Math.min(100, metrics.cpu.percent ?? 0)}%` }}
                 />
               </div>
               {metrics.cpu.reason && (
-                <p className="mt-1 text-[11px] text-amber-600">{metrics.cpu.reason}</p>
+                <p className="mt-1 text-[11px] text-[#8a3f19]">{metrics.cpu.reason}</p>
               )}
             </div>
-            <div className={`${subCard} p-3`}>
-              <p className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-stone-400">
+
+            <div className={`${subCard} p-3.5`}>
+              <p className="flex items-center gap-1.5 text-[11px] font-medium text-[#5b6864]">
                 <Activity className="h-3.5 w-3.5" /> 内存
               </p>
-              <p className="mt-1 text-lg font-semibold text-stone-800">
-                {formatGiB(metrics.memory.usedBytes)} / {formatGiB(metrics.memory.totalBytes)}
+              <p className="mt-1 text-lg font-bold font-mono-tabular text-[#1f2b27]">
+                {formatGiB(metrics.memory.usedBytes, 1)} / {formatGiB(metrics.memory.totalBytes, 0)} GB
               </p>
-              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-stone-200">
+              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#e3e7de]">
                 <div
-                  className="h-full rounded-full bg-sky-500"
+                  className="h-full rounded-full bg-[#2f6c66]"
                   style={{ width: `${Math.min(100, metrics.memory.usedPercent ?? 0)}%` }}
                 />
               </div>
               {metrics.memory.reason && (
-                <p className="mt-1 text-[11px] text-amber-600">{metrics.memory.reason}</p>
+                <p className="mt-1 text-[11px] text-[#8a3f19]">{metrics.memory.reason}</p>
               )}
             </div>
-            <div className={`${subCard} p-3`}>
-              <p className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-stone-400">
+
+            <div className={`${subCard} p-3.5`}>
+              <p className="flex items-center gap-1.5 text-[11px] font-medium text-[#5b6864]">
                 <HardDrive className="h-3.5 w-3.5" /> 磁盘（{metrics.disk.volume}）
               </p>
-              <p className="mt-1 text-lg font-semibold text-stone-800">
-                {formatGiB(metrics.disk.usedBytes)} / {formatGiB(metrics.disk.totalBytes)}
+              <p className="mt-1 text-lg font-bold font-mono-tabular text-[#1f2b27]">
+                {formatGiB(metrics.disk.usedBytes, 0)} / {formatGiB(metrics.disk.totalBytes, 0)} GB
               </p>
-              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-stone-200">
+              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#e3e7de]">
                 <div
-                  className="h-full rounded-full bg-amber-500"
+                  className="h-full rounded-full bg-[#5c8d64]"
                   style={{ width: `${Math.min(100, metrics.disk.usedPercent ?? 0)}%` }}
                 />
               </div>
               {metrics.disk.reason && (
-                <p className="mt-1 text-[11px] text-amber-600">{metrics.disk.reason}</p>
+                <p className="mt-1 text-[11px] text-[#8a3f19]">{metrics.disk.reason}</p>
               )}
             </div>
           </div>
         )}
-        {snapshot?.freshness && (
-          <p className="mt-4 text-xs text-stone-500">
-            数据新鲜度状态：{snapshot.freshness.status}（离线阈值 {Math.round(snapshot.freshness.offlineAfterMs / 1000)}s）
+        {freshness && (
+          <p className="mt-3 text-xs text-[#5b6864]">
+            数据新鲜度：{freshnessStatusLabel(freshness.status)}（上次观测{" "}
+            {formatTimeWithSeconds(freshness.lastObservedAt)} · 离线阈值{" "}
+            {Math.round(freshness.offlineAfterMs / 1000)}s）
           </p>
         )}
       </section>
 
-      <section className={`${card} p-5`}>
-        <h2 className="flex items-center gap-2 text-sm font-semibold text-stone-800">
-          <Lock className="h-4 w-4 text-stone-600" /> 本地会话
+      <section className={`${card} p-5 space-y-3`}>
+        <h2 className="flex items-center gap-2 text-sm font-bold text-[#1f2b27]">
+          <Lock className="h-4 w-4 text-[#385243]" />
+          {shared.isLanTls ? "局域网加密会话" : "本地管理会话"}
         </h2>
-        <div className="mt-3 flex flex-wrap items-center gap-3">
-          <p className="text-xs text-stone-500">
-            管理令牌仅保留在当前会话内存/本地存储中，服务默认只监听回环地址（127.0.0.1）。
+
+        {shared.isLanTls ? (
+          <div className="space-y-2.5">
+            <p className="rounded-lg border border-[#c6d1c3] bg-[#eaf1e6] px-3 py-2 text-xs text-[#28482f] leading-relaxed">
+              已通过局域网 TLS 会话认证（HttpOnly 安全 Cookie，未在浏览器存储明文令牌）。
+            </p>
+            {shared.onLanLogout && (
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => void onLogout()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d5b597] bg-[#fff5ec] px-3 py-1.5 text-xs font-medium text-[#7c3b16] transition hover:bg-[#fde8d5] disabled:opacity-50 cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                {loggingOut ? "退出中…" : "退出当前局域网会话"}
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2.5 max-w-lg">
+            <p className="text-xs text-[#5b6864] leading-relaxed">
+              更改语音、家居、视觉设置或发起通知诊断需要本机管理员会话。请输入 macOS 钥匙串中的控制台令牌，或服务启动时配置的{" "}
+              <code>AI_DESK_ADMIN_TOKEN</code>。令牌仅保存在当前标签页 sessionStorage。
+            </p>
+            <input
+              type="password"
+              value={shared.storedAdminToken}
+              onChange={(event) => shared.onSaveToken(event.target.value)}
+              placeholder="输入本机管理员会话令牌"
+              autoComplete="off"
+              aria-label="本机管理员会话令牌"
+              className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#26382f]/30"
+            />
+            {shared.tokenSavedNotice && (
+              <p className="text-[11px] text-[#5b6864]">{shared.tokenSavedNotice}</p>
+            )}
+          </div>
+        )}
+
+        <div className="border-t border-[#e4e7df] pt-3 space-y-1.5 text-xs text-[#5b6864]">
+          <p className="flex items-center gap-1.5">
+            <KeyRound className="h-3.5 w-3.5 text-[#4a6154]" />
+            推送、家居与大模型凭据均仅存 macOS Keychain，绝不回显给浏览器。
           </p>
-          {shared.onLanLogout && (
-            <button
-              type="button"
-              disabled={loggingOut}
-              onClick={() => void onLogout()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d6dbd3] bg-white px-3 py-1.5 text-xs text-stone-600 transition hover:bg-stone-50 disabled:opacity-50"
-            >
-              <LogOut className="h-3.5 w-3.5" /> {loggingOut ? "退出中…" : "退出本地会话"}
-            </button>
+          <p className="flex items-center gap-1.5">
+            <ShieldCheck className="h-3.5 w-3.5 text-[#4a6154]" />
+            原始文件路径、提示词、源码与命令输出均已在服务端脱敏边界拦截。
+          </p>
+          {nowMs !== undefined && (
+            <p className="font-mono-tabular text-[11px] text-[#66756d]">
+              页面时钟基准：{formatTimeWithSeconds(nowMs)}
+            </p>
           )}
         </div>
-        <p className="mt-3 flex items-center gap-1.5 text-xs text-stone-400">
-          <Database className="h-3.5 w-3.5" /> SQLite 事务与 outbox 状态由服务端维护，副屏仅做只读展示。
-        </p>
-        <p className="mt-2 flex items-center gap-1.5 text-xs text-stone-400">
-          <KeyRound className="h-3.5 w-3.5" /> 推送密钥仅存 macOS Keychain，不会出现在任何响应中。
-        </p>
-        <p className="mt-2 flex items-center gap-1.5 text-xs text-stone-400">
-          <ShieldCheck className="h-3.5 w-3.5" /> 原始路径 / 提示词 / 源码 / 凭据均已被脱敏边界拦截。
-        </p>
-        {nowMs !== undefined && (
-          <p className="mt-2 text-[11px] text-stone-400">快照刷新时间基准：{formatTimeWithSeconds(nowMs)}</p>
-        )}
       </section>
     </div>
   );
 }
-

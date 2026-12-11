@@ -182,7 +182,7 @@ export function DevRunsPage({
                     />
                   )}
                   <span className="text-xs font-mono-tabular text-[#5b6864]">
-                    {run.source} / {run.projectId} · run {run.runId} · attempt #{run.attempt} ·{" "}
+                    #{run.runId.slice(0, 12)} · attempt #{run.attempt} ·{" "}
                     {formatTimeWithSeconds(run.sourceTime)}
                   </span>
                   {run.acknowledged && (
@@ -192,7 +192,7 @@ export function DevRunsPage({
                   )}
                 </div>
                 <p className="text-sm font-medium mt-1 truncate">
-                  {run.taskTitle ?? run.summary}
+                  {run.summary}
                 </p>
                 {isUnackedFailed && (
                   <div className="mt-2">
@@ -235,7 +235,10 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
   }, [modelUsage]);
 
   const unavailableQuotas = useMemo(
-    () => (modelUsage?.quotas ?? []).filter((quota) => quota.status === "unavailable"),
+    () =>
+      (modelUsage?.quotas ?? []).filter(
+        (quota) => quota.status === "unavailable" || quota.windows.length === 0,
+      ),
     [modelUsage],
   );
 
@@ -485,25 +488,41 @@ export function DevTimelinePage({ stream }: { stream: DeskStream }) {
         ) : (
           filteredEvents.map((event) => (
             <li
-              key={event.eventKey}
+              key={`${event.seq}-${event.eventKey}`}
               className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] px-4 py-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-semibold">
-                  <span className="mr-2 font-mono-tabular text-xs text-[#5b6864]">#{event.seq}</span>
-                  {eventTypeLabel(event.type)}
-                </span>
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="font-mono-tabular text-xs text-[#5b6864]">#{event.seq}</span>
+                  <span className="text-xs font-semibold text-[#202928]">
+                    {eventTypeLabel(event.type)}
+                  </span>
+                  {hasModelMetadata(event.modelId, event.modelProvider) && (
+                    <ModelBrandBadge
+                      modelId={event.modelId}
+                      modelProvider={event.modelProvider}
+                      tone="light"
+                      size="console-sm"
+                    />
+                  )}
+                  {event.delayed && (
+                    <span className="shrink-0 rounded bg-[#fff0e4] text-[#8a3f19] px-1.5 py-0.5 text-[10px] font-medium">
+                      延迟通知
+                    </span>
+                  )}
+                </div>
                 <span className="font-mono-tabular text-xs text-[#5b6864]">
                   {formatTimeWithSeconds(event.observedAt)}
                 </span>
               </div>
-              <p className="mt-1 text-xs text-[#5b6864]">
+              {event.summary && (
+                <p className="mt-1 text-xs text-[#202928] leading-relaxed">{event.summary}</p>
+              )}
+              <p className="mt-0.5 text-[11px] font-mono-tabular text-[#66756d]">
                 {event.source}
-                {event.projectId ? ` / ${event.projectId}` : ""}
-                {event.runId ? ` · run ${event.runId}` : ""}
+                {event.runId ? ` · #${event.runId.slice(0, 12)}` : ""}
                 {event.state ? ` · ${runStateLabel(event.state)}` : ""}
               </p>
-              {event.summary && <p className="mt-1 text-xs text-[#45554d]">{event.summary}</p>}
             </li>
           ))
         )}

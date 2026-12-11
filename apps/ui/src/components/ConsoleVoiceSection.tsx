@@ -246,9 +246,11 @@ export function ConsoleVoiceSection({
   const slimSectionTitle =
     sectionMode === "reminders"
       ? "闹钟与提醒"
-      : sectionMode === "prefs"
-        ? "唤醒与副屏偏好"
-        : null;
+      : sectionMode === "memory"
+        ? "记忆与备忘"
+        : sectionMode === "prefs"
+          ? "唤醒与副屏偏好"
+          : null;
   // 仅在需要展示/使用记忆库的模式下拉取长期记忆，避免无关子页发起多余请求。
   const memoryLoadEnabled = sectionMode === "all" || sectionMode === "memory";
 
