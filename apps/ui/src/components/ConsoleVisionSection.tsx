@@ -369,6 +369,8 @@ function GestureSignManager({
   );
 }
 
+export type ConsoleVisionSectionMode = "all" | "posture" | "camera" | "gestures";
+
 export function ConsoleVisionSection({
   vision,
   voiceInputDeviceName,
@@ -376,6 +378,7 @@ export function ConsoleVisionSection({
   nowMs,
   connected,
   onUpdated,
+  sectionMode = "all",
 }: {
   vision?: VisionSnapshot;
   voiceInputDeviceName?: string | null;
@@ -383,6 +386,8 @@ export function ConsoleVisionSection({
   nowMs: number;
   connected: boolean;
   onUpdated: () => Promise<unknown> | void;
+  /** 经典单页看板用 "all"（默认，保持既有全量渲染）；新版分页面按需裁剪为坐姿 / 摄像头 / 手势子页。 */
+  sectionMode?: ConsoleVisionSectionMode;
 }) {
   const token = adminToken.trim();
   const lock = useRef(false);
@@ -432,6 +437,18 @@ export function ConsoleVisionSection({
 
   const disabled = busy !== null || !token;
   const hasSnapshot = Boolean(vision);
+  const showPostureBlock = sectionMode === "all" || sectionMode === "posture";
+  const showCameraTester = sectionMode === "all" || sectionMode === "camera";
+  const showGesturesBlock = sectionMode === "all" || sectionMode === "gestures";
+  const standaloneGestureToggle = sectionMode === "gestures";
+  const sectionAriaLabel =
+    sectionMode === "camera"
+      ? "书桌视觉 · 摄像头机位自检"
+      : sectionMode === "gestures"
+        ? "书桌视觉 · 静默手势与手语"
+        : sectionMode === "posture"
+          ? "书桌视觉 · 坐姿护航与统计"
+          : "书桌视觉感知（双模式与坐姿护航）";
   const calibration = vision?.calibration?.active ? vision.calibration : null;
   const remaining = visionCalibrationRemainingSec(calibration, nowMs, connected);
   const runtimeTone =
@@ -445,22 +462,41 @@ export function ConsoleVisionSection({
         : "border-[#d6dbd3] bg-[#f3f4ef] text-[#556157]";
 
   return (
-    <section aria-label="书桌视觉感知（双模式与坐姿护航）" className="space-y-4 rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Camera className="h-4 w-4 text-[#385243]" />
-          <h2 className="text-base font-bold">书桌视觉感知（双模式与坐姿护航）</h2>
-          <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${runtimeTone}`}>
-            {vision ? visionRuntimeStateLabel(vision.runtimeState) : "未连接"}
+    <section aria-label={sectionAriaLabel} className="space-y-4 rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5">
+      {showPostureBlock ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Camera className="h-4 w-4 text-[#385243]" />
+            <h2 className="text-base font-bold">书桌视觉感知（双模式与坐姿护航）</h2>
+            <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${runtimeTone}`}>
+              {vision ? visionRuntimeStateLabel(vision.runtimeState) : "未连接"}
+            </span>
+          </div>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#d5dfd4] bg-[#f4f7f2] px-2.5 py-0.5 text-xs text-[#2d4536]">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            纯本地内存推理 · 零录像零上传
           </span>
         </div>
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#d5dfd4] bg-[#f4f7f2] px-2.5 py-0.5 text-xs text-[#2d4536]">
-          <ShieldCheck className="h-3.5 w-3.5" />
-          纯本地内存推理 · 零录像零上传
-        </span>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Camera className="h-4 w-4 text-[#385243]" />
+            <h2 className="text-base font-bold">
+              {sectionMode === "camera" ? "书桌视觉 · 摄像头机位自检" : "书桌视觉 · 静默手势与手语"}
+            </h2>
+            <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${runtimeTone}`}>
+              {vision ? visionRuntimeStateLabel(vision.runtimeState) : "未连接"}
+            </span>
+          </div>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#d5dfd4] bg-[#f4f7f2] px-2.5 py-0.5 text-xs text-[#2d4536]">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            纯本地内存推理 · 零录像零上传
+          </span>
+        </div>
+      )}
 
-      <div className="grid grid-cols-2 gap-2 text-xs min-[880px]:grid-cols-3 min-[1200px]:grid-cols-6">
+      {showPostureBlock && (
+        <div className="grid grid-cols-2 gap-2 text-xs min-[880px]:grid-cols-3 min-[1200px]:grid-cols-6">
         <StatusChip label="模式" value={vision ? visionModeLabel(vision.mode) : "—"} />
         <StatusChip label="运行态" value={vision ? visionRuntimeStateLabel(vision.runtimeState) : "—"} />
         <StatusChip
@@ -485,8 +521,11 @@ export function ConsoleVisionSection({
               : "—"
           }
         />
-      </div>
+        </div>
+      )}
 
+      {showPostureBlock && (
+        <>
       <div className="flex flex-wrap gap-2">
         <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("off", () => setVisionMode({ mode: "off", source: "console" }, token))}>
           {busy === "off" ? "处理中..." : "关闭监控"}
@@ -511,7 +550,10 @@ export function ConsoleVisionSection({
       {!token && <p className="text-xs text-[#8a4d16]">这些操作需要当前标签页里的管理员会话令牌。</p>}
 
       <ConsolePostureDashboard vision={vision} />
+        </>
+      )}
 
+      {showCameraTester && (
       <ConsoleCameraTester
         vision={vision}
         adminToken={adminToken}
@@ -533,7 +575,10 @@ export function ConsoleVisionSection({
           });
         }}
       />
+      )}
 
+      {showPostureBlock && (
+        <>
       <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
         {(["computer", "homework"] as const).map((mode) => {
           const baseline = vision?.calibrations[mode];
@@ -617,7 +662,23 @@ export function ConsoleVisionSection({
           {busy === "settings" ? "保存中..." : "保存双模式设置"}
         </button>
       </form>
+        </>
+      )}
 
+      {standaloneGestureToggle && (
+        <div className="grid grid-cols-1 gap-2 min-[880px]:grid-cols-2">
+          <Toggle
+            label="启用本地手势控制（21 点手部骨骼 · 零录像）"
+            checked={vision?.settings.gesturesEnabled ?? false}
+            disabled={disabled || !hasSnapshot}
+            onChange={(checked) => {
+              void run("gestures", () => updateVisionSettings({ gesturesEnabled: checked }, token));
+            }}
+          />
+        </div>
+      )}
+
+      {showGesturesBlock && (
       <GestureSignManager
         vision={vision}
         disabled={disabled}
@@ -628,11 +689,14 @@ export function ConsoleVisionSection({
         onToggle={(sign) => void run(`sign-${sign.id}`, () => updateVisionSign(sign.id, { enabled: !sign.enabled }, token))}
         onDelete={(sign) => void run(`sign-delete-${sign.id}`, () => deleteVisionSign(sign.id, token))}
       />
+      )}
 
-      <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
-        <TodayStats mode="computer" stats={vision?.todayStats.computer} />
-        <TodayStats mode="homework" stats={vision?.todayStats.homework} />
-      </div>
+      {showPostureBlock && (
+        <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
+          <TodayStats mode="computer" stats={vision?.todayStats.computer} />
+          <TodayStats mode="homework" stats={vision?.todayStats.homework} />
+        </div>
+      )}
 
       {feedback && (
         <p role="status" className={`rounded-lg border px-3 py-2 text-xs ${feedback.ok ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]" : "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"}`}>
