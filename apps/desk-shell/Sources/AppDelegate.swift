@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let page: DeskPage
     private let voice: VoiceController
     private let vision: VisionController
+    private let padBridge: PadNativeBridge
     private let window: DeskWindow
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusMenu = NSMenu()
@@ -91,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         page = DeskPage(configuration: configuration)
         voice = VoiceController(origin: configuration.origin)
         vision = VisionController(origin: configuration.origin)
+        padBridge = PadNativeBridge(origin: configuration.origin, vision: vision)
         window = DeskWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
             styleMask: Self.windowStyle,
@@ -122,12 +124,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self?.vision.apply(command)
             self?.refreshVisionMenu()
         }
+        voice.shouldRouteVisionCalibrationToPad = { [weak self] in self?.vision.usesPadSensor == true }
         voice.offlineVisionReply = { [weak self] action in
             self?.vision.applyOffline(action) ?? ""
         }
         voice.offlineVisionHandler = { [weak self] action in
             guard let self else { return ("", nil) }
-            if case .calibrate(let target) = action {
+            if case .calibrate(let target) = action, !self.vision.usesPadSensor {
                 let prepared = self.vision.prepareOfflineCalibration(target: target)
                 guard let resolved = prepared.resolvedTarget else {
                     return (prepared.speech, nil)
@@ -156,6 +159,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         vision.onReminder = { [weak self] text, completion in
             self?.voice.trySpeakVisionReminder(text, completion: completion) ?? false
+        }
+        vision.onPadSpeech = { [weak self] leaseId, kind, text in
+            self?.padBridge.sendPadSpeech(leaseId: leaseId, kind: kind, text: text)
         }
         vision.onWorkVoiceMuteChanged = { [weak self] muted in
             self?.voice.setHomeworkWorkVoiceMuted(muted)
@@ -236,10 +242,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         page.reload()
         voice.start()
         vision.start()
+        padBridge.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         vision.shutdownAndWait()
+        padBridge.shutdown()
         voice.shutdown()
         releaseDisplaySleepAssertion()
         if let keyMonitor {

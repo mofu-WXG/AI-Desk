@@ -21,6 +21,7 @@ enum VoicePermissionState: String, Codable, Equatable, Sendable {
 enum VoiceTriggerSource: String, Codable, Equatable, Sendable {
     case wakeWord = "wake_word"
     case hotkey = "hotkey"
+    case pad
 }
 
 enum VoiceTtsVoice: String, CaseIterable, Codable, Equatable, Sendable {
