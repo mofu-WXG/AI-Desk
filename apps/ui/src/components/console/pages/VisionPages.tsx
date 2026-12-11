@@ -1,4 +1,4 @@
-import { Camera, HandMetal, PersonStanding, Settings2 } from "lucide-react";
+import { BarChart3, Camera, HandMetal, Settings2 } from "lucide-react";
 
 import { ConsoleVisionSection } from "../../ConsoleVisionSection";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
@@ -23,9 +23,63 @@ interface VisionPageProps {
 }
 
 /**
- * vision/posture —— 坐姿监测：实时姿态、今日统计与久坐提醒设置。
+ * vision/posture —— 坐姿护航与机位：实时姿态图形仪、摄像头机位预览自检、3 秒校准与双模式设置。
  */
 export function VisionPosturePage({ stream, shared }: VisionPageProps) {
+  const { state, nowMs, refreshSnapshot } = stream;
+  const vision = state.snapshot?.vision;
+  const connected = state.connectionStatus === "live";
+  const previewExpiresMs = vision?.previewActiveUntil ? Date.parse(vision.previewActiveUntil) : NaN;
+  const isPreviewLive = Number.isFinite(previewExpiresMs) && previewExpiresMs > nowMs;
+
+  return (
+    <div className="space-y-5">
+      <ConsoleVisionSection
+        sectionMode="posture"
+        vision={vision}
+        voiceInputDeviceName={state.snapshot?.voice?.inputDeviceName}
+        adminToken={shared.adminToken}
+        nowMs={nowMs}
+        connected={connected}
+        onUpdated={refreshSnapshot}
+        hostPreviewCoordinator={shared.hostPreviewCoordinator}
+      />
+
+      <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-2">
+        <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
+          <Camera className="h-4 w-4 text-[#4a6154]" />
+          摄像头设备与权限信息
+        </h2>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
+            <p className="text-[11px] text-[#66756d]">摄像头设备</p>
+            <p className="font-medium text-[#202928] truncate">
+              {vision?.deviceName ?? "未识别"}
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
+            <p className="text-[11px] text-[#66756d]">权限状态</p>
+            <p className="font-medium text-[#202928]">{vision?.permission ?? "未知"}</p>
+          </div>
+          <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
+            <p className="text-[11px] text-[#66756d]">画面预览</p>
+            <p className="font-medium text-[#202928]">
+              {!vision ? "等待数据" : isPreviewLive ? "预览中" : "未开启"}
+            </p>
+          </div>
+        </div>
+        <p className="text-[11px] text-[#5b6864] leading-relaxed">
+          摄像头画面仅在本地处理，不上传任何图像；可对照上方实时姿态图形仪与机位画面微调角度并完成 3 秒个人坐姿校准。
+        </p>
+      </section>
+    </div>
+  );
+}
+
+/**
+ * vision/stats —— 坐姿统计：今日坐姿摘要、双模式统计明细与检测状态。
+ */
+export function VisionStatsPage({ stream, shared }: VisionPageProps) {
   const { state, nowMs, refreshSnapshot } = stream;
   const vision = state.snapshot?.vision;
   const connected = state.connectionStatus === "live";
@@ -38,19 +92,9 @@ export function VisionPosturePage({ stream, shared }: VisionPageProps) {
 
   return (
     <div className="space-y-5">
-      <ConsoleVisionSection
-        sectionMode="posture"
-        vision={vision}
-        voiceInputDeviceName={state.snapshot?.voice?.inputDeviceName}
-        adminToken={shared.adminToken}
-        nowMs={nowMs}
-        connected={connected}
-        onUpdated={refreshSnapshot}
-      />
-
       <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-3">
         <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
-          <PersonStanding className="h-4 w-4 text-[#4a6154]" />
+          <BarChart3 className="h-4 w-4 text-[#4a6154]" />
           今日坐姿摘要
         </h2>
         {todayStats ? (
@@ -85,6 +129,16 @@ export function VisionPosturePage({ stream, shared }: VisionPageProps) {
         )}
       </section>
 
+      <ConsoleVisionSection
+        sectionMode="stats"
+        vision={vision}
+        voiceInputDeviceName={state.snapshot?.voice?.inputDeviceName}
+        adminToken={shared.adminToken}
+        nowMs={nowMs}
+        connected={connected}
+        onUpdated={refreshSnapshot}
+      />
+
       <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-2">
         <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
           <Settings2 className="h-4 w-4 text-[#4a6154]" />
@@ -115,60 +169,6 @@ export function VisionPosturePage({ stream, shared }: VisionPageProps) {
           视觉链路：{connected ? "实时连接中" : "连接断开，展示最后一次观测"} · 当前模式：
           {vision ? visionModeLabel(vision.mode) : "暂无数据"} · 数据更新：
           {vision?.lastUpdatedAt ? formatTimeWithSeconds(vision.lastUpdatedAt) : "暂无更新"}
-        </p>
-      </section>
-    </div>
-  );
-}
-
-/**
- * vision/camera —— 摄像头机位：摄像头自检与画面预览。
- */
-export function VisionCameraPage({ stream, shared }: VisionPageProps) {
-  const { state, nowMs, refreshSnapshot } = stream;
-  const vision = state.snapshot?.vision;
-  const connected = state.connectionStatus === "live";
-  const previewExpiresMs = vision?.previewActiveUntil ? Date.parse(vision.previewActiveUntil) : NaN;
-  const isPreviewLive = Number.isFinite(previewExpiresMs) && previewExpiresMs > nowMs;
-
-  return (
-    <div className="space-y-5">
-      <ConsoleVisionSection
-        sectionMode="camera"
-        vision={vision}
-        voiceInputDeviceName={state.snapshot?.voice?.inputDeviceName}
-        adminToken={shared.adminToken}
-        nowMs={nowMs}
-        connected={connected}
-        onUpdated={refreshSnapshot}
-        hostPreviewCoordinator={shared.hostPreviewCoordinator}
-      />
-
-      <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-2">
-        <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
-          <Camera className="h-4 w-4 text-[#4a6154]" />
-          摄像头信息
-        </h2>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-          <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
-            <p className="text-[11px] text-[#66756d]">摄像头设备</p>
-            <p className="font-medium text-[#202928] truncate">
-              {vision?.deviceName ?? "未识别"}
-            </p>
-          </div>
-          <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
-            <p className="text-[11px] text-[#66756d]">权限状态</p>
-            <p className="font-medium text-[#202928]">{vision?.permission ?? "未知"}</p>
-          </div>
-          <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
-            <p className="text-[11px] text-[#66756d]">画面预览</p>
-            <p className="font-medium text-[#202928]">
-              {!vision ? "等待数据" : isPreviewLive ? "预览中" : "未开启"}
-            </p>
-          </div>
-        </div>
-        <p className="text-[11px] text-[#5b6864] leading-relaxed">
-          摄像头画面仅在本地处理，不上传任何图像；机位自检与预览请在上方「书桌视觉 · 摄像头机位自检」面板中操作。
         </p>
       </section>
     </div>

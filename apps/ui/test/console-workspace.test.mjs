@@ -41,7 +41,7 @@ const PAGE_IDS = [
   "home/scenes",
   "home/allowlist",
   "vision/posture",
-  "vision/camera",
+  "vision/stats",
   "vision/gestures",
   "system/notify",
   "system/health",
@@ -108,6 +108,10 @@ test("parseConsoleHash accepts #, bare, slash-prefixed and casing variants", () 
   assert.equal(parseConsoleHash("/dev/runs"), "dev/runs");
   assert.equal(parseConsoleHash("#/DEV/RUNS"), "dev/runs");
   assert.equal(parseConsoleHash("#/system/notify/"), "system/notify");
+  // Legacy bookmark alias: #/vision/camera now routes into the merged vision/posture page.
+  assert.equal(parseConsoleHash("#/vision/camera"), "vision/posture");
+  assert.equal(hasExplicitConsoleHash("#/vision/camera"), true);
+  assert.equal(parseConsoleHash("#/vision/stats"), "vision/stats");
 });
 
 test("parseConsoleHash falls back to dashboard for unknown or empty input", () => {

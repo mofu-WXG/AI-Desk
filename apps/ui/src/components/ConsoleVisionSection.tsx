@@ -568,7 +568,7 @@ function GestureSignManager({
   );
 }
 
-export type ConsoleVisionSectionMode = "all" | "posture" | "camera" | "gestures";
+export type ConsoleVisionSectionMode = "all" | "posture" | "stats" | "gestures";
 
 export function ConsoleVisionSection({
   vision,
@@ -660,16 +660,17 @@ export function ConsoleVisionSection({
   const disabled = busy !== null || !token;
   const hasSnapshot = Boolean(vision);
   const showPostureBlock = sectionMode === "all" || sectionMode === "posture";
-  const showCameraTester = sectionMode === "all" || sectionMode === "camera";
+  const showCameraTester = sectionMode === "all" || sectionMode === "posture";
+  const showStatsBlock = sectionMode === "all" || sectionMode === "stats";
   const showGesturesBlock = sectionMode === "all" || sectionMode === "gestures";
   const standaloneGestureToggle = sectionMode === "gestures";
   const sectionAriaLabel =
-    sectionMode === "camera"
-      ? "书桌视觉 · 摄像头机位自检"
+    sectionMode === "stats"
+      ? "书桌视觉 · 坐姿统计"
       : sectionMode === "gestures"
         ? "书桌视觉 · 静默手势与手语"
         : sectionMode === "posture"
-          ? "书桌视觉 · 坐姿护航与统计"
+          ? "书桌视觉 · 坐姿护航与机位"
           : "书桌视觉感知（双模式与坐姿护航）";
   const calibration = vision?.calibration?.active ? vision.calibration : null;
   const remaining = visionCalibrationRemainingSec(calibration, nowMs, connected);
@@ -695,7 +696,11 @@ export function ConsoleVisionSection({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Camera className="h-4 w-4 text-[#385243]" />
-            <h2 className="text-base font-bold">书桌视觉感知（双模式与坐姿护航）</h2>
+            <h2 className="text-base font-bold">
+              {sectionMode === "posture"
+                ? "书桌视觉感知（实时姿态与机位自检）"
+                : "书桌视觉感知（双模式与坐姿护航）"}
+            </h2>
             <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${runtimeTone}`}>
               {vision ? visionRuntimeStateLabel(vision.runtimeState) : "未连接"}
             </span>
@@ -710,7 +715,7 @@ export function ConsoleVisionSection({
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Camera className="h-4 w-4 text-[#385243]" />
             <h2 className="text-base font-bold">
-              {sectionMode === "camera" ? "书桌视觉 · 摄像头机位自检" : "书桌视觉 · 静默手势与手语"}
+              {sectionMode === "stats" ? "书桌视觉 · 今日双模式明细统计" : "书桌视觉 · 静默手势与手语"}
             </h2>
             <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${runtimeTone}`}>
               {vision ? visionRuntimeStateLabel(vision.runtimeState) : "未连接"}
@@ -1050,7 +1055,7 @@ export function ConsoleVisionSection({
       />
       )}
 
-      {showPostureBlock && (
+      {showStatsBlock && (
         <div className="grid grid-cols-1 gap-3 min-[880px]:grid-cols-2">
           <TodayStats mode="computer" stats={vision?.todayStats.computer} />
           <TodayStats mode="homework" stats={vision?.todayStats.homework} />

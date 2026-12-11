@@ -562,10 +562,10 @@ export function ConsoleDashboardView({
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() => onSelectPage("vision/camera")}
+              onClick={() => onSelectPage("vision/posture")}
               className="rounded-lg border border-[#cdd2c9] bg-[#fafbf7] px-2.5 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#eef2ea] cursor-pointer"
             >
-              摄像头自检
+              坐姿与机位
             </button>
             <button
               type="button"

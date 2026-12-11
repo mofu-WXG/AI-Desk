@@ -25,7 +25,7 @@ export type ConsolePageId =
   | "home/scenes"
   | "home/allowlist"
   | "vision/posture"
-  | "vision/camera"
+  | "vision/stats"
   | "vision/gestures"
   | "system/notify"
   | "system/health";
@@ -40,7 +40,7 @@ export type ConsoleVoiceSectionMode =
 export type ConsoleVisionSectionMode =
   | "all"
   | "posture"
-  | "camera"
+  | "stats"
   | "gestures";
 
 export interface ConsoleNavChildItem {
