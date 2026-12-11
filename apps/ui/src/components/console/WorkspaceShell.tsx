@@ -16,6 +16,7 @@ import {
   Radio,
   RefreshCw,
   Settings2,
+  Tablet,
   X,
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
@@ -498,6 +499,19 @@ export function WorkspaceShell({
 
               <button
                 type="button"
+                aria-label="打开平板终端 /pad"
+                title="打开平板终端 /pad"
+                onClick={() => shared.onNavigateApp("/pad")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] text-[#27362d] px-2.5 py-1.5 text-xs font-medium hover:bg-[#eef0e8] transition-colors cursor-pointer"
+              >
+                <Tablet className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">平板 /pad</span>
+              </button>
+
+              <button
+                type="button"
+                aria-label="打开副屏 /desk"
+                title="打开副屏 /desk"
                 onClick={() => shared.onNavigateApp("/desk")}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#26382f] text-[#ecf8e4] px-3 py-1.5 text-xs font-medium hover:bg-[#1e2d25] transition-colors cursor-pointer"
               >

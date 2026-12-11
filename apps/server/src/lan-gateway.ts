@@ -860,7 +860,11 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       let upstreamWs: WebSocket;
       try {
         upstreamWs = new WebSocket(upstreamUrl, {
-          headers: { origin: `http://127.0.0.1:${options.upstreamPort}` },
+          headers: {
+            origin: `http://127.0.0.1:${options.upstreamPort}`,
+            ...(options.lanGatewaySecret ? { [lanGatewayInternalHeader]: options.lanGatewaySecret } : {}),
+            [lanGatewaySessionHashHeader]: session.sessionHash,
+          },
           maxPayload: maxWsBufferedBytes,
         });
       } catch {

@@ -786,6 +786,51 @@ export function ConsoleVisionSection({
 
       {showPostureBlock && (
         <>
+      {/* 视觉输入源切换（Mac mini 本机 vs 平板无线终端） */}
+      <div className="rounded-xl border border-[#dce2d8] bg-[#f8faf5] px-3.5 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-0.5 text-xs">
+          <div className="font-semibold text-[#23322a]">
+            视觉输入源：
+            {vision?.activeSensorSource === "pad" ? "平板无线终端（Pad）" : "Mac mini 本机摄像头"}
+          </div>
+          <div className="text-[11px] text-[#56665d]">
+            {vision?.padLease?.status === "active"
+              ? `当前在线平板：${vision.padLease.deviceLabel ?? "平板终端"}${
+                  vision.padLease.frameWidth && vision.padLease.frameHeight
+                    ? ` · ${vision.padLease.frameWidth}×${vision.padLease.frameHeight}`
+                    : ""
+                }`
+              : vision?.padLease?.status === "suspended"
+                ? `平板已挂起（${vision.padLease.deviceLabel ?? "平板终端"}），计时已冻结`
+                : "平板未接入时由 Mac mini 本机摄像头采集；接管后本机摄像头自动停止并熄灯。"}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className={(vision?.activeSensorSource ?? "local") === "local" ? PRIMARY : BUTTON}
+            disabled={disabled}
+            onClick={() => void run("sensor-local", () => updateVisionSettings({ activeSensorSource: "local" }, token))}
+          >
+            {busy === "sensor-local" ? "切换中..." : "Mac mini 本机"}
+          </button>
+          <button
+            type="button"
+            className={vision?.activeSensorSource === "pad" ? PRIMARY : BUTTON}
+            disabled={disabled}
+            onClick={() => void run("sensor-pad", () => updateVisionSettings({ activeSensorSource: "pad" }, token))}
+          >
+            {busy === "sensor-pad" ? "切换中..." : "平板无线终端"}
+          </button>
+          <a
+            href="/pad"
+            className={BUTTON}
+          >
+            打开 /pad
+          </a>
+        </div>
+      </div>
+
       <div className="flex flex-wrap gap-2">
         <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("off", () => setVisionMode({ mode: "off", source: "console" }, token))}>
           {busy === "off" ? "处理中..." : "关闭监控"}

@@ -451,3 +451,51 @@ test("Pad JPEG framing, speech broadcasts, study suspension, ASR voice turns and
   native.ws.close();
   await once(native.ws, "close");
 });
+
+test("PadLeaseManager rolls back atomically on persistence failure and enforces owner isolation", async () => {
+  const { PadLeaseManager } = await import("../dist/pad-terminal.js");
+  let failOnce = true;
+  const manager = new PadLeaseManager(() => 1_700_000_000_000, () => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("sqlite_write_failed");
+    }
+  });
+
+  assert.throws(() => manager.claim({ deviceLabel: "iPad" }, "lan:session-a"), /sqlite_write_failed/);
+  assert.equal(manager.snapshot().status, "inactive");
+  assert.equal(manager.ownerKey, null);
+
+  // Retry immediately succeeds with no phantom lease_conflict
+  const claimed = manager.claim({ deviceLabel: "iPad" }, "lan:session-a");
+  assert.equal(claimed.ok, true);
+  assert.equal(manager.ownerKey, "lan:session-a");
+
+  // Another session cannot heartbeat, suspend, release, or upload frames using the broadcast leaseId
+  assert.equal(manager.isActive(claimed.lease.leaseId, "lan:session-a"), true);
+  assert.equal(manager.isActive(claimed.lease.leaseId, "lan:session-b"), false);
+  assert.equal(manager.heartbeat(claimed.lease.leaseId, {}, "lan:session-b").ok, false);
+  assert.equal(manager.suspend(claimed.lease.leaseId, "lan:session-b").ok, false);
+  assert.equal(manager.release(claimed.lease.leaseId, "lan:session-b").ok, false);
+
+  // Explicit force takeover transfers ownership cleanly
+  const taken = manager.claim({ deviceLabel: "Android Pad", force: true }, "lan:session-b");
+  assert.equal(taken.ok, true);
+  assert.equal(manager.ownerKey, "lan:session-b");
+  assert.equal(manager.isActive(taken.lease.leaseId, "lan:session-b"), true);
+
+  // Out-of-order clientSeq: late heartbeat cannot reactivate a newer suspend,
+  // and late suspend cannot pause a newer foreground heartbeat.
+  const id = taken.lease.leaseId;
+  assert.equal(manager.suspend(id, "lan:session-b", 2).lease.status, "suspended");
+  const lateHeartbeat = manager.heartbeat(id, {}, "lan:session-b", 1);
+  assert.equal(lateHeartbeat.ok, false);
+  assert.equal(lateHeartbeat.reason, "lease_stale_seq");
+  assert.equal(manager.snapshot().status, "suspended");
+
+  assert.equal(manager.heartbeat(id, {}, "lan:session-b", 3).lease.status, "active");
+  const lateSuspend = manager.suspend(id, "lan:session-b", 2);
+  assert.equal(lateSuspend.ok, false);
+  assert.equal(lateSuspend.reason, "lease_stale_seq");
+  assert.equal(manager.snapshot().status, "active");
+});

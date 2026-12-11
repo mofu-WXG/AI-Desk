@@ -12,6 +12,11 @@ import type {
   HomeSceneId,
   HomeSceneResult,
   NotifyTestResponse,
+  PadLeaseActionRequest,
+  PadLeaseSnapshot,
+  PadLeaseStatus,
+  PadSpeechEvent,
+  PadVoiceTurnResponse,
   PermissionLevel,
   PostureIssueKind,
   SmartHomeDevice,
@@ -68,6 +73,7 @@ import type {
   VisionReminderLevel,
   VisionRuntimeState,
   VisionSeatState,
+  VisionSensorSource,
   VisionSettings,
   VisionSettingsUpdateRequest,
   VisionSignRecordingProgress,
@@ -663,7 +669,7 @@ const VALID_VOICE_PERMISSIONS = new Set<VoicePermissionState>([
   "not_determined",
   "unavailable",
 ]);
-const VALID_VOICE_SOURCES = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console"]);
+const VALID_VOICE_SOURCES = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console", "pad"]);
 const VALID_VOICE_LLM_STATUSES = new Set<VoiceLlmStatus>([
   "configured",
   "unconfigured",
@@ -1707,6 +1713,58 @@ function isVisionForwardDirection(value: unknown): value is VisionForwardDirecti
   return isEnumMember(VISION_FORWARD_DIRECTIONS, value);
 }
 
+const VISION_SENSOR_SOURCES = new Set<VisionSensorSource>(["local", "pad"]);
+const PAD_LEASE_STATUSES = new Set<PadLeaseStatus>(["inactive", "active", "suspended"]);
+const PAD_SPEECH_KINDS = new Set<PadSpeechEvent["kind"]>([
+  "posture",
+  "sedentary",
+  "away",
+  "study_break",
+  "calibration",
+  "voice_prompt",
+]);
+const PAD_SPEECH_VOICES = new Set<NonNullable<PadSpeechEvent["voice"]>>([
+  "macos",
+  "zh-CN-XiaoxiaoNeural",
+  "zh-CN-YunxiNeural",
+]);
+
+function isVisionSensorSource(value: unknown): value is VisionSensorSource {
+  return isEnumMember(VISION_SENSOR_SOURCES, value);
+}
+
+export function isPadLeaseSnapshot(value: unknown): value is PadLeaseSnapshot {
+  if (!isPlainObject(value)) return false;
+  return (
+    isEnumMember(PAD_LEASE_STATUSES, value.status) &&
+    isStringOrNull(value.leaseId) &&
+    isStringOrNull(value.deviceLabel) &&
+    (value.claimedAt === null || isParseableTimestamp(value.claimedAt)) &&
+    (value.lastHeartbeatAt === null || isParseableTimestamp(value.lastHeartbeatAt)) &&
+    (value.expiresAt === null || isParseableTimestamp(value.expiresAt)) &&
+    (value.frameWidth === undefined || isFiniteNonNegative(value.frameWidth)) &&
+    (value.frameHeight === undefined || isFiniteNonNegative(value.frameHeight)) &&
+    (value.orientationAngle === undefined || isFiniteNumber(value.orientationAngle)) &&
+    (value.recommendedIntervalMs === undefined || isFiniteNonNegative(value.recommendedIntervalMs))
+  );
+}
+
+export function isPadSpeechEvent(value: unknown): value is PadSpeechEvent {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    value.id.trim().length > 0 &&
+    typeof value.leaseId === "string" &&
+    value.leaseId.trim().length > 0 &&
+    isEnumMember(PAD_SPEECH_KINDS, value.kind) &&
+    typeof value.text === "string" &&
+    value.text.trim().length > 0 &&
+    (value.voice === undefined || isEnumMember(PAD_SPEECH_VOICES, value.voice)) &&
+    isParseableTimestamp(value.issuedAt) &&
+    isParseableTimestamp(value.expiresAt)
+  );
+}
+
 export function isVisionSettings(value: unknown): value is VisionSettings {
   if (!isPlainObject(value)) return false;
   return (
@@ -1718,6 +1776,8 @@ export function isVisionSettings(value: unknown): value is VisionSettings {
     (value.autoNightLightOffMinutes === null || isFiniteNonNegative(value.autoNightLightOffMinutes)) &&
     typeof value.gesturesEnabled === "boolean" &&
     (value.cameraRotate180 === undefined || typeof value.cameraRotate180 === "boolean") &&
+    (value.activeSensorSource === undefined || isVisionSensorSource(value.activeSensorSource)) &&
+    (value.padCameraRotate180 === undefined || typeof value.padCameraRotate180 === "boolean") &&
     (value.reminderLevels === undefined || isModeKeyedRecord(value.reminderLevels, isVisionReminderLevel)) &&
     (value.forwardDirections === undefined || isModeKeyedRecord(value.forwardDirections, isVisionForwardDirection))
   );
@@ -1778,6 +1838,7 @@ function isVisionCalibrationBaseline(value: unknown, mode?: VisionActiveMode): v
     isFiniteNumber(value.forwardLeanOffset) &&
     isParseableTimestamp(value.calibratedAt) &&
     isStringOrNull(value.deviceName) &&
+    (value.source === undefined || isVisionSensorSource(value.source)) &&
     (value.seat === undefined || isVisionCalibrationSeat(value.seat))
   );
 }
@@ -1984,6 +2045,9 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     (value.lastGesture === undefined || value.lastGesture === null || isVisionGestureEvent(value.lastGesture)) &&
     (value.calibration === null || isVisionCalibrationProgress(value.calibration)) &&
     isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline) &&
+    (value.padCalibrations === undefined || isModeKeyedRecord(value.padCalibrations, isVisionCalibrationBaseline)) &&
+    (value.activeSensorSource === undefined || isVisionSensorSource(value.activeSensorSource)) &&
+    (value.padLease === undefined || value.padLease === null || isPadLeaseSnapshot(value.padLease)) &&
     (value.customSigns === undefined || isVisionCustomSignList(value.customSigns)) &&
     (value.signRecording === undefined || value.signRecording === null || isVisionSignRecordingProgress(value.signRecording)) &&
     isStringOrNull(value.pauseUntil) &&
@@ -2013,6 +2077,15 @@ export function isVisionCommandEvent(value: unknown): value is VisionCommandEven
   if (value.previewSeconds !== undefined && !isIntegerInRange(value.previewSeconds, 15, 300)) return false;
   if (value.settings !== undefined && !isVisionSettings(value.settings)) return false;
   if (value.calibrations !== undefined && !isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline)) {
+    return false;
+  }
+  if (value.padCalibrations !== undefined && !isModeKeyedRecord(value.padCalibrations, isVisionCalibrationBaseline)) {
+    return false;
+  }
+  if (value.sensorSource !== undefined && !isVisionSensorSource(value.sensorSource)) {
+    return false;
+  }
+  if (value.padLeaseId !== undefined && value.padLeaseId !== null && typeof value.padLeaseId !== "string") {
     return false;
   }
   if (value.customSigns !== undefined && !isVisionCustomSignList(value.customSigns)) return false;
@@ -2301,6 +2374,8 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "panel_command" ||
       kind === "vision" ||
       kind === "vision_command" ||
+      kind === "pad_lease" ||
+      kind === "pad_speech" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
@@ -2335,6 +2410,14 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       if (kind === "vision_command") {
         const command = parseVisionCommand("command" in parsed ? parsed.command : undefined);
         return command ? { kind, command } : null;
+      }
+      if (kind === "pad_lease") {
+        const lease = "lease" in parsed && isPadLeaseSnapshot(parsed.lease) ? parsed.lease : null;
+        return lease ? { kind, lease } : null;
+      }
+      if (kind === "pad_speech") {
+        const speech = "speech" in parsed && isPadSpeechEvent(parsed.speech) ? parsed.speech : null;
+        return speech ? { kind, speech } : null;
       }
       return parsed as StreamServerMessage;
     }
@@ -2515,4 +2598,220 @@ export function isLanTlsOrigin(): boolean {
     && window.location.hostname !== "127.0.0.1"
     && window.location.hostname !== "localhost"
   );
+}
+
+export interface PadLeaseCallResult {
+  ok: boolean;
+  status: number;
+  lease?: PadLeaseSnapshot;
+  vision?: VisionSnapshot;
+  reason?: string;
+  message?: string;
+}
+
+export async function postPadLease(
+  payload: PadLeaseActionRequest,
+  adminToken = "",
+  signal?: AbortSignal,
+): Promise<PadLeaseCallResult> {
+  try {
+    const res = await apiFetch("/api/v1/pad/lease", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const lease = isPadLeaseSnapshot(body.lease) ? body.lease : undefined;
+    const vision = parseVisionSnapshot(body.vision);
+    const reason = extractSafeReason(body);
+    if (res.ok && body.ok === true && lease) {
+      return { ok: true, status: res.status, lease, ...(vision ? { vision } : {}) };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      ...(lease ? { lease } : {}),
+      ...(vision ? { vision } : {}),
+      reason: reason ?? `http_${res.status}`,
+      message:
+        reason === "lease_conflict"
+          ? "已有另一台平板正在占用视觉通道，可确认后强制接管。"
+          : reason === "lease_invalid"
+            ? "当前平板租约已失效或已被其他设备接管。"
+            : res.status === 401
+              ? "需要有效的本机令牌或局域网登录会话。"
+              : "平板租约请求失败，请稍后重试。",
+    };
+  } catch {
+    return { ok: false, status: 0, reason: "network_error", message: "无法连接 Mac mini 后端服务。" };
+  }
+}
+
+export interface PadVisionFrameCallResult {
+  ok: boolean;
+  status: number;
+  recommendedIntervalMs?: number;
+  reason?: string;
+}
+
+export async function uploadPadVisionFrame(
+  jpeg: Blob,
+  options: {
+    leaseId: string;
+    width: number;
+    height: number;
+    orientationAngle: number;
+    adminToken?: string;
+    signal?: AbortSignal;
+  },
+): Promise<PadVisionFrameCallResult> {
+  try {
+    const res = await apiFetch("/api/v1/pad/vision-frame", {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/jpeg",
+        "X-AI-Desk-Pad-Lease": options.leaseId,
+        "X-AI-Desk-Pad-Width": String(Math.max(1, Math.round(options.width))),
+        "X-AI-Desk-Pad-Height": String(Math.max(1, Math.round(options.height))),
+        "X-AI-Desk-Pad-Orientation": String(Math.round(options.orientationAngle)),
+        ...(options.adminToken ? { Authorization: `Bearer ${options.adminToken}` } : {}),
+      },
+      body: jpeg,
+      signal: options.signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const recommendedIntervalMs =
+      typeof body.recommendedIntervalMs === "number" && Number.isFinite(body.recommendedIntervalMs)
+        ? body.recommendedIntervalMs
+        : undefined;
+    const reason = extractSafeReason(body);
+    return {
+      ok: res.ok && body.ok === true,
+      status: res.status,
+      ...(recommendedIntervalMs !== undefined ? { recommendedIntervalMs } : {}),
+      ...(reason ? { reason } : {}),
+    };
+  } catch {
+    return { ok: false, status: 0, reason: "network_error" };
+  }
+}
+
+export async function submitPadVoiceTurn(
+  wav: Uint8Array,
+  adminToken = "",
+  signal?: AbortSignal,
+): Promise<PadVoiceTurnResponse & { status: number }> {
+  try {
+    const blob = new Blob([wav.slice()], { type: "audio/wav" });
+    const res = await apiFetch("/api/v1/pad/voice-turn", {
+      method: "POST",
+      headers: {
+        "Content-Type": "audio/wav",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: blob,
+      signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const replyText =
+      typeof body.replyText === "string" && body.replyText.trim()
+        ? body.replyText
+        : res.ok
+          ? "已收到。"
+          : res.status === 401
+            ? "需要重新登录平板终端或输入本机令牌。"
+            : res.status === 409
+              ? "Mac mini 正在处理上一条语音，请稍候。"
+              : res.status === 422
+                ? "没有听清，请靠近麦克风再说一次。"
+                : "暂时无法处理平板语音请求，请稍后再试。";
+    const speechText = typeof body.speechText === "string" && body.speechText.trim() ? body.speechText : replyText;
+    const reason = extractSafeReason(body);
+    const homeReceiptIds = Array.isArray(body.homeReceiptIds)
+      ? body.homeReceiptIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      : undefined;
+    return {
+      status: res.status,
+      ok: res.ok && body.ok === true,
+      replyText,
+      speechText,
+      ...(typeof body.transcript === "string" ? { transcript: body.transcript } : {}),
+      ...(typeof body.turn === "object" && body.turn !== null && isVoiceTurnRecord(body.turn)
+        ? { turn: body.turn }
+        : {}),
+      ...(homeReceiptIds && homeReceiptIds.length > 0 ? { homeReceiptIds } : {}),
+      ...(reason ? { reason } : {}),
+    };
+  } catch {
+    return {
+      status: 0,
+      ok: false,
+      replyText: "无法连接 Mac mini 后端，请检查局域网连接。",
+      speechText: "无法连接 Mac mini 后端，请检查局域网连接。",
+      reason: "network_error",
+    };
+  }
+}
+
+export interface PadHomeReceiptResult {
+  status: "pending" | "confirmed" | "expired" | "transient_error" | "auth_error";
+  text?: string;
+}
+
+export async function fetchPadHomeReceipt(
+  id: string,
+  adminToken = "",
+  signal?: AbortSignal,
+): Promise<PadHomeReceiptResult> {
+  const trimmed = id.trim();
+  if (!trimmed) return { status: "expired" };
+  try {
+    const res = await apiFetch(`/api/v1/pad/home-receipts/${encodeURIComponent(trimmed)}`, {
+      cache: "no-store",
+      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
+      signal,
+    });
+    if (res.status === 401 || res.status === 403) return { status: "auth_error" };
+    if (!res.ok) return { status: "transient_error" };
+    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || (body.status !== "pending" && body.status !== "confirmed" && body.status !== "expired")) {
+      return { status: "transient_error" };
+    }
+    return {
+      status: body.status,
+      ...(typeof body.text === "string" && body.text.trim() ? { text: body.text } : {}),
+    };
+  } catch {
+    return { status: "transient_error" };
+  }
+}
+
+export async function fetchVoiceTtsAudio(
+  text: string,
+  voice?: string,
+  adminToken = "",
+  signal?: AbortSignal,
+): Promise<ArrayBuffer | null> {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const safeVoice = voice && isVoiceTtsVoiceId(voice) ? voice : undefined;
+  try {
+    const res = await apiFetch("/api/v1/voice/tts", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify({ text: trimmed, ...(safeVoice ? { voice: safeVoice } : {}) }),
+      signal,
+    });
+    if (!res.ok) return null;
+    return await res.arrayBuffer();
+  } catch {
+    return null;
+  }
 }

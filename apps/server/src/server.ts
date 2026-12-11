@@ -637,6 +637,17 @@ export function createServer(
     if (!digest || !timingSafeEqual(voiceBridgeDigest, digest)) return 401;
   }
 
+  function padOwnerKey(request: FastifyRequest): string {
+    if (isViaLanGateway(request)) {
+      const sessionHash = request.headers[lanGatewaySessionHashHeader];
+      if (typeof sessionHash === "string" && sessionHash.length > 0) {
+        return `lan:${sessionHash}`;
+      }
+      return "lan:unknown";
+    }
+    return "loopback";
+  }
+
   function padAccess(request: FastifyRequest): 403 | 401 | undefined {
     if (!isLoopbackIp(request.raw.socket.remoteAddress)) return 403;
     // Same-origin browser GET requests commonly omit Origin.
@@ -1156,7 +1167,17 @@ export function createServer(
     ));
 
     routes.post<{ Body: unknown }>("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.updateSettings(request.body))
+      runVisionAction(reply, () => {
+        const result = visionEngine.updateSettings(request.body);
+        if (result.ok && visionEngine.activeSensorSource === "local") {
+          const leaseId = padLeases.snapshot().leaseId;
+          if (leaseId) {
+            padLeases.release(leaseId);
+            return { ...result, snapshot: visionEngine.snapshot() };
+          }
+        }
+        return result;
+      })
     ));
 
     routes.post<{ Body: unknown }>("/api/v1/vision/break", { onRequest: guardVisionWrite }, (request, reply) => (
@@ -1249,10 +1270,16 @@ export function createServer(
       const body = parsePadLeaseAction(request.body);
       if (!body) return reply.code(400).send({ ok: false, reason: "invalid_pad_lease" });
       padLeases.expireIfNeeded();
-      const result = body.action === "claim" ? padLeases.claim(body)
-        : body.action === "suspend" ? padLeases.suspend(body.leaseId)
-        : body.action === "release" ? padLeases.release(body.leaseId)
-        : padLeases.heartbeat(body.leaseId, body.orientationAngle === undefined ? {} : { orientationAngle: body.orientationAngle });
+      const ownerKey = padOwnerKey(request);
+      const result = body.action === "claim" ? padLeases.claim(body, ownerKey)
+        : body.action === "suspend" ? padLeases.suspend(body.leaseId, ownerKey, body.clientSeq)
+        : body.action === "release" ? padLeases.release(body.leaseId, ownerKey, body.clientSeq)
+        : padLeases.heartbeat(
+            body.leaseId,
+            body.orientationAngle === undefined ? {} : { orientationAngle: body.orientationAngle },
+            ownerKey,
+            body.clientSeq,
+          );
       return reply.code(result.ok ? 200 : 409).send({ ...result, vision: visionEngine.snapshot() });
     });
 
@@ -1260,7 +1287,8 @@ export function createServer(
       onRequest: guardPadFrame, bodyLimit: maxPadJpegBytes,
     }, (request, reply) => {
       const leaseId = request.headers["x-ai-desk-pad-lease"];
-      if (typeof leaseId !== "string" || !padLeases.isActive(leaseId) || visionEngine.activeSensorSource !== "pad") {
+      const ownerKey = padOwnerKey(request);
+      if (typeof leaseId !== "string" || !padLeases.isActive(leaseId, ownerKey) || visionEngine.activeSensorSource !== "pad") {
         return reply.code(409).send({ ok: false, reason: "lease_inactive" });
       }
       if (request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "image/jpeg") {
@@ -1293,7 +1321,7 @@ export function createServer(
         ...(height ? { frameHeight: height } : {}),
         orientationAngle: orientation,
         recommendedIntervalMs,
-      });
+      }, ownerKey);
       return { ok: true, recommendedIntervalMs };
     });
 
@@ -1376,8 +1404,15 @@ export function createServer(
           return { kind: "pad_lease", lease: padLeases.snapshot() };
         },
         onPadMessage: (listener) => {
-          padBus.on("message", listener);
-          return () => padBus.off("message", listener);
+          const streamOwnerKey = padOwnerKey(request);
+          const filtered = (message: Extract<StreamServerMessage, { kind: "pad_lease" | "pad_speech" }>) => {
+            if (message.kind === "pad_speech") {
+              if (!padLeases.isActive(message.speech.leaseId, streamOwnerKey)) return;
+            }
+            listener(message);
+          };
+          padBus.on("message", filtered);
+          return () => padBus.off("message", filtered);
         },
       });
     });

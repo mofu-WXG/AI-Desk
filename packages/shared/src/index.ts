@@ -708,6 +708,7 @@ export interface PadLeaseActionRequest {
   deviceLabel?: string;
   force?: boolean;
   orientationAngle?: number;
+  clientSeq?: number;
 }
 
 export interface PadLeaseActionResponse {
@@ -998,6 +999,8 @@ export interface VisionSettingsUpdateRequest {
   autoNightLightOffMinutes?: number | null;
   gesturesEnabled?: boolean;
   cameraRotate180?: boolean;
+  activeSensorSource?: VisionSensorSource;
+  padCameraRotate180?: boolean;
   reminderLevels?: Partial<Record<VisionActiveMode, VisionReminderLevel>>;
   forwardDirections?: Partial<Record<VisionActiveMode, VisionForwardDirection>>;
 }

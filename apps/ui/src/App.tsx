@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { ConsolePage } from "./pages/ConsolePage";
 import { DeskPage } from "./pages/DeskPage";
+import { PadPage } from "./pages/PadPage";
 
-type RoutePath = "/desk" | "/console";
+type RoutePath = "/desk" | "/console" | "/pad";
 
 function normalizeRoute(pathname: string): RoutePath {
-  return pathname.startsWith("/console") ? "/console" : "/desk";
+  if (pathname.startsWith("/console")) return "/console";
+  if (pathname.startsWith("/pad")) return "/pad";
+  return "/desk";
 }
 
 export function App() {
@@ -32,6 +35,9 @@ export function App() {
 
   if (route === "/console") {
     return <ConsolePage onNavigate={navigate} />;
+  }
+  if (route === "/pad") {
+    return <PadPage onNavigate={navigate} />;
   }
   return <DeskPage onNavigate={navigate} />;
 }

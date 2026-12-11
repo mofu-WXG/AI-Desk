@@ -1,4 +1,4 @@
-import { KeyRound, LogOut } from "lucide-react";
+import { Download, KeyRound, LogOut, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   fetchLanCredentialsStatus,
@@ -181,6 +181,28 @@ export function LanCredentialsPanel({
             {lanCredFeedback.text}
           </p>
         )}
+        <div className="rounded-xl border border-[#dce1d8] bg-[#fafaf6] p-3 space-y-2 text-xs text-[#314138]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#23322a]">
+              <ShieldCheck className="h-3.5 w-3.5 text-[#376b44]" />
+              平板无线终端 Root CA 证书
+            </span>
+            <a
+              href="/api/v1/lan/ca.crt"
+              download="ai-desk-root-ca.crt"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#27362d] hover:bg-[#eef0e8]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              下载 Root CA (.crt)
+            </a>
+          </div>
+          <p className="text-[11px] leading-relaxed text-[#56665d]">
+            <strong>iPad (Safari / Chrome)</strong>：用 Safari 下载证书 → 设置 → 通用 → VPN 与设备管理安装描述文件 → 设置 → 通用 → 关于本机 → 证书信任设置中开启完全信任。
+          </p>
+          <p className="text-[11px] leading-relaxed text-[#56665d]">
+            <strong>Android 平板 (Chrome)</strong>：下载证书 → 设置 → 安全 → 加密与凭据 → 安装证书 → CA 证书，然后通过 HTTPS 打开 <code>/pad</code>。
+          </p>
+        </div>
       </div>
     );
   }
@@ -243,6 +265,19 @@ export function LanCredentialsPanel({
           {lanCredFeedback.text}
         </p>
       )}
+      <div className="rounded-xl border border-[#dce1d8] bg-[#fafaf6] p-3 space-y-1.5 text-[11px] leading-relaxed text-[#4f5f56]">
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#23322a]">
+          <ShieldCheck className="h-3.5 w-3.5 text-[#376b44]" />
+          平板首次信任 Root CA 指引（iPad / Android Pad）
+        </div>
+        <p>
+          首次接入平板时，可在 Mac mini 将本地根证书（位于用户配置目录的 <code>tls/ca.crt</code>）通过隔空投送发给平板，或在平板浏览器先访问局域网网关 <code>/api/v1/lan/ca.crt</code> 下载安装。
+        </p>
+        <p>
+          <strong>iPad</strong>：安装描述文件后前往「设置 → 通用 → 关于本机 → 证书信任设置」开启完全信任；
+          <strong>Android</strong>：前往「设置 → 安全 → 加密与凭据 → 安装 CA 证书」，完成后打开 <code>/pad</code> 即可正常授权摄像头与麦克风。
+        </p>
+      </div>
     </div>
   );
 }

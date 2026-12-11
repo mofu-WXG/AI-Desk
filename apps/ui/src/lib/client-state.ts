@@ -4,6 +4,8 @@ import type {
   DeskSnapshotResponse,
   DeskVisualState,
   HostMetricsSnapshot,
+  PadLeaseSnapshot,
+  PadSpeechEvent,
   RunState,
   StoredEvent,
   StreamServerMessage,
@@ -43,6 +45,8 @@ export interface DeskClientState {
   needsResync: boolean;
   latestPanelCommand: DeskPanelCommandEvent | null;
   latestVisionCommand: VisionCommandEvent | null;
+  padLease: PadLeaseSnapshot | null;
+  latestPadSpeech: PadSpeechEvent | null;
   /** Alert ids already cleared because their expiry passed. They must not reappear. */
   expiredVisionAlertIds: readonly string[];
   /** Gesture toast ids already cleared because their expiry passed. They must not reappear. */
@@ -73,6 +77,8 @@ export function createInitialDeskClientState(): DeskClientState {
     needsResync: false,
     latestPanelCommand: null,
     latestVisionCommand: null,
+    padLease: null,
+    latestPadSpeech: null,
     expiredVisionAlertIds: [],
     expiredVisionGestureIds: [],
     expiredVisionGestureTimes: {},
@@ -440,6 +446,7 @@ export function applyDeskSnapshot(
     expiredVisionGestureTimes: settledVision?.expiredGestureTimes ?? state.expiredVisionGestureTimes,
     expiredVisionGestureFloorMs: settledVision?.expiredGestureFloorMs ?? state.expiredVisionGestureFloorMs,
     snapshot: effectiveSnapshot,
+    padLease: effectiveSnapshot.vision?.padLease ?? state.padLease,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
       : state.deskVoice,
@@ -551,6 +558,16 @@ export function applyStreamMessage(
     if (message.kind === "vision_command") {
       return { ...state, latestVisionCommand: message.command };
     }
+    if (message.kind === "pad_lease") {
+      return { ...state, padLease: message.lease };
+    }
+    if (message.kind === "pad_speech") {
+      const expiresMs = Date.parse(message.speech.expiresAt);
+      if (Number.isFinite(expiresMs) && expiresMs > nowMs) {
+        return { ...state, latestPadSpeech: message.speech };
+      }
+      return state;
+    }
     return state;
   }
 
@@ -636,6 +653,7 @@ export function applyStreamMessage(
       expiredVisionGestureIds: settled.expiredGestureIds,
       expiredVisionGestureTimes: settled.expiredGestureTimes,
       expiredVisionGestureFloorMs: settled.expiredGestureFloorMs,
+      padLease: settled.vision.padLease ?? state.padLease,
       snapshot: {
         ...state.snapshot,
         vision: settled.vision,
@@ -647,6 +665,31 @@ export function applyStreamMessage(
     return {
       ...state,
       latestVisionCommand: message.command,
+    };
+  }
+
+  if (message.kind === "pad_lease") {
+    return {
+      ...state,
+      padLease: message.lease,
+      snapshot: state.snapshot.vision
+        ? {
+            ...state.snapshot,
+            vision: {
+              ...state.snapshot.vision,
+              padLease: message.lease,
+            },
+          }
+        : state.snapshot,
+    };
+  }
+
+  if (message.kind === "pad_speech") {
+    const expiresMs = Date.parse(message.speech.expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return state;
+    return {
+      ...state,
+      latestPadSpeech: message.speech,
     };
   }
 

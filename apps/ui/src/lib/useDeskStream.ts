@@ -1,3 +1,4 @@
+import type { PadSpeechEvent } from "@ai-desk/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   buildStreamUrl,
@@ -25,12 +26,15 @@ export interface UseDeskStreamOptions {
   loadInitialTimeline?: boolean;
   onLanSessionExpired?: () => void;
   onStreamDisconnected?: () => void;
+  onPadSpeech?: (speech: PadSpeechEvent) => void;
 }
 
 export function useDeskStream(options: UseDeskStreamOptions = {}) {
-  const { loadInitialTimeline = false, onLanSessionExpired, onStreamDisconnected } = options;
+  const { loadInitialTimeline = false, onLanSessionExpired, onStreamDisconnected, onPadSpeech } = options;
   const onDisconnectRef = useRef(onStreamDisconnected);
   onDisconnectRef.current = onStreamDisconnected;
+  const onPadSpeechRef = useRef(onPadSpeech);
+  onPadSpeechRef.current = onPadSpeech;
   const [state, setState] = useState<DeskClientState>(createInitialDeskClientState);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [initialTimelineError, setInitialTimelineError] = useState<string | null>(null);
@@ -188,6 +192,12 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
             const resetAllowed = msg.reason === "cursor_ahead_of_store";
             void startSession(true, resetAllowed);
             return;
+          }
+          if (msg.kind === "pad_speech") {
+            const expiresMs = Date.parse(msg.speech.expiresAt);
+            if (Number.isFinite(expiresMs) && expiresMs > Date.now()) {
+              onPadSpeechRef.current?.(msg.speech);
+            }
           }
           setState((prev) => applyStreamMessage(prev, msg, Date.now()));
         });

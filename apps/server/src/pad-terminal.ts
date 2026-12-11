@@ -12,7 +12,7 @@ type PadFrameMetadata = Pick<PadLeaseSnapshot, "frameWidth" | "frameHeight" | "o
 type LeaseAction = PadLeaseActionRequest["action"];
 type PadLeaseAction =
   | { action: "claim"; deviceLabel?: string; force?: boolean; orientationAngle?: number }
-  | { action: Exclude<LeaseAction, "claim">; leaseId: string; orientationAngle?: number };
+  | { action: Exclude<LeaseAction, "claim">; leaseId: string; orientationAngle?: number; clientSeq?: number };
 
 function inactiveLease(): PadLeaseSnapshot {
   return {
@@ -27,21 +27,24 @@ export function padOrientation(value: unknown): value is number {
 
 export function parsePadLeaseAction(value: unknown): PadLeaseAction | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
-  const { action, leaseId, deviceLabel, force, orientationAngle, ...extra } = value as Record<string, unknown>;
+  const { action, leaseId, deviceLabel, force, orientationAngle, clientSeq, ...extra } = value as Record<string, unknown>;
   if (Object.keys(extra).length || (orientationAngle !== undefined && !padOrientation(orientationAngle))) return;
   if (action === "claim") {
-    if (leaseId !== undefined || (force !== undefined && typeof force !== "boolean")) return;
+    if (leaseId !== undefined || clientSeq !== undefined || (force !== undefined && typeof force !== "boolean")) return;
     const label = deviceLabel === undefined ? undefined : safeVisionSummary(deviceLabel);
     if (deviceLabel !== undefined && (typeof deviceLabel !== "string" || deviceLabel.length > 64 || !label)) return;
     return { action, deviceLabel: label, force, orientationAngle };
   }
   if ((action !== "heartbeat" && action !== "suspend" && action !== "release") || deviceLabel !== undefined
     || force !== undefined || typeof leaseId !== "string" || !/^[0-9a-f-]{36}$/.test(leaseId)) return;
-  return { action, leaseId, orientationAngle };
+  if (clientSeq !== undefined && (typeof clientSeq !== "number" || !Number.isSafeInteger(clientSeq) || clientSeq < 1)) return;
+  return { action, leaseId, orientationAngle, ...(clientSeq !== undefined ? { clientSeq } : {}) };
 }
 
 export class PadLeaseManager {
   #lease = inactiveLease();
+  #ownerKey: string | null = null;
+  #lastClientSeq = 0;
 
   constructor(
     private readonly now: () => number = Date.now,
@@ -52,7 +55,14 @@ export class PadLeaseManager {
     return { ...this.#lease };
   }
 
-  claim({ deviceLabel, force, orientationAngle }: Omit<PadLeaseActionRequest, "action" | "leaseId"> = {}): PadLeaseActionResponse {
+  get ownerKey(): string | null {
+    return this.#ownerKey;
+  }
+
+  claim(
+    { deviceLabel, force, orientationAngle }: Omit<PadLeaseActionRequest, "action" | "leaseId"> = {},
+    ownerKey = "loopback",
+  ): PadLeaseActionResponse {
     const nowMs = this.now();
     this.expireIfNeeded(nowMs);
     if (this.#lease.status === "active" && !force) return this.#reject("lease_conflict");
@@ -61,54 +71,86 @@ export class PadLeaseManager {
       ...inactiveLease(), status: "active", leaseId: randomUUID(), deviceLabel: deviceLabel ?? null,
       claimedAt, lastHeartbeatAt: claimedAt, expiresAt: new Date(nowMs + padLeaseDurationMs).toISOString(),
       ...(orientationAngle !== undefined ? { orientationAngle } : {}),
-    }, "claim");
+    }, "claim", ownerKey, 0);
   }
 
-  heartbeat(leaseId: string, metadata: Partial<PadFrameMetadata> = {}): PadLeaseActionResponse {
+  heartbeat(
+    leaseId: string,
+    metadata: Partial<PadFrameMetadata> = {},
+    ownerKey?: string,
+    clientSeq?: number,
+  ): PadLeaseActionResponse {
     const nowMs = this.now();
     this.expireIfNeeded(nowMs);
-    if (!this.#matches(leaseId)) return this.#reject("lease_invalid");
+    if (!this.#matches(leaseId, ownerKey)) return this.#reject("lease_invalid");
+    if (clientSeq !== undefined && clientSeq <= this.#lastClientSeq) return this.#reject("lease_stale_seq");
+    const nextSeq = clientSeq !== undefined ? clientSeq : this.#lastClientSeq;
     return this.#change({
       ...this.#lease, ...metadata, status: "active",
       lastHeartbeatAt: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + padLeaseDurationMs).toISOString(),
-    }, "heartbeat");
+    }, "heartbeat", this.#ownerKey, nextSeq);
   }
 
-  suspend(leaseId: string): PadLeaseActionResponse {
-    if (!this.#matches(leaseId)) return this.#reject("lease_invalid");
-    if (this.#lease.status === "suspended") return { ok: true, lease: this.snapshot() };
-    return this.#change({ ...this.#lease, status: "suspended" }, "suspend");
+  suspend(leaseId: string, ownerKey?: string, clientSeq?: number): PadLeaseActionResponse {
+    if (!this.#matches(leaseId, ownerKey)) return this.#reject("lease_invalid");
+    if (clientSeq !== undefined && clientSeq <= this.#lastClientSeq) return this.#reject("lease_stale_seq");
+    const nextSeq = clientSeq !== undefined ? clientSeq : this.#lastClientSeq;
+    if (this.#lease.status === "suspended") {
+      this.#lastClientSeq = nextSeq;
+      return { ok: true, lease: this.snapshot() };
+    }
+    return this.#change({ ...this.#lease, status: "suspended" }, "suspend", this.#ownerKey, nextSeq);
   }
 
-  release(leaseId: string): PadLeaseActionResponse {
-    if (!this.#matches(leaseId)) return this.#reject("lease_invalid");
-    return this.#change(inactiveLease(), "release");
+  release(leaseId: string, ownerKey?: string, clientSeq?: number): PadLeaseActionResponse {
+    if (!this.#matches(leaseId, ownerKey)) return this.#reject("lease_invalid");
+    if (clientSeq !== undefined && clientSeq <= this.#lastClientSeq) return this.#reject("lease_stale_seq");
+    return this.#change(inactiveLease(), "release", null, 0);
   }
 
   expireIfNeeded(nowMs = this.now()): boolean {
     const { status, expiresAt } = this.#lease;
     if (status !== "active" || !expiresAt || nowMs < Date.parse(expiresAt)) return false;
-    this.#change({ ...this.#lease, status: "suspended" }, "expire");
+    this.#change({ ...this.#lease, status: "suspended" }, "expire", this.#ownerKey, this.#lastClientSeq);
     return true;
   }
 
-  isActive(leaseId: unknown): boolean {
+  isActive(leaseId: unknown, ownerKey?: string): boolean {
     this.expireIfNeeded();
-    return this.#lease.status === "active" && leaseId === this.#lease.leaseId;
+    return this.#lease.status === "active" && leaseId === this.#lease.leaseId
+      && (ownerKey === undefined || this.#ownerKey === ownerKey);
   }
 
-  #matches(leaseId: string): boolean {
-    return this.#lease.leaseId !== null && leaseId === this.#lease.leaseId;
+  #matches(leaseId: string, ownerKey?: string): boolean {
+    return this.#lease.leaseId !== null && leaseId === this.#lease.leaseId
+      && (ownerKey === undefined || this.#ownerKey === ownerKey);
   }
 
   #reject(reason: string): PadLeaseActionResponse {
     return { ok: false, lease: this.snapshot(), reason };
   }
 
-  #change(lease: PadLeaseSnapshot, action: LeaseAction | "expire"): PadLeaseActionResponse {
-    this.apply?.({ ...lease }, action);
+  #change(
+    lease: PadLeaseSnapshot,
+    action: LeaseAction | "expire",
+    nextOwnerKey: string | null,
+    nextClientSeq: number,
+  ): PadLeaseActionResponse {
+    const previousLease = this.#lease;
+    const previousOwnerKey = this.#ownerKey;
+    const previousClientSeq = this.#lastClientSeq;
     this.#lease = lease;
+    this.#ownerKey = nextOwnerKey;
+    this.#lastClientSeq = nextClientSeq;
+    try {
+      this.apply?.({ ...lease }, action);
+    } catch (error) {
+      this.#lease = previousLease;
+      this.#ownerKey = previousOwnerKey;
+      this.#lastClientSeq = previousClientSeq;
+      throw error;
+    }
     return { ok: true, lease: this.snapshot() };
   }
 }
