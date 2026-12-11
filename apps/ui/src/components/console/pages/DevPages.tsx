@@ -433,13 +433,14 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
  * dev/timeline —— 事件时间线：分类过滤 + 向前分页加载（loadOlderEvents）。
  */
 export function DevTimelinePage({ stream }: { stream: DeskStream }) {
-  const { state, loadOlderEvents } = stream;
+  const { state, initialTimelineError, loadOlderEvents } = stream;
   const [category, setCategory] = useState<TimelineCategoryFilter>("all");
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const events = state.events;
   const hasReliableCursor = Boolean(state.snapshot) || events.length > 0;
+  const visibleError = loadError ?? initialTimelineError;
   const filteredEvents = useMemo(() => filterTimelineEvents(events, category), [events, category]);
 
   async function handleLoadEarlier(): Promise<void> {
@@ -490,19 +491,19 @@ export function DevTimelinePage({ stream }: { stream: DeskStream }) {
               ? "等待初始快照…"
               : loadingEarlier
                 ? "加载中…"
-                : loadError
+                : visibleError
                   ? "重试加载更早事件"
                   : "加载更早事件"}
           </button>
         )}
       </section>
 
-      {loadError && (
+      {visibleError && (
         <div
           role="alert"
           className="rounded-xl border border-[#e8bf98] bg-[#fff0e4] px-3.5 py-2 text-xs text-[#8a3f19] flex items-center justify-between gap-2"
         >
-          <span>{loadError}</span>
+          <span>{visibleError}</span>
           <button
             type="button"
             disabled={loadingEarlier || !hasReliableCursor}

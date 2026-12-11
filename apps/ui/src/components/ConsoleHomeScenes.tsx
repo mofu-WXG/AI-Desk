@@ -41,7 +41,7 @@ export function ConsoleHomeScenes({
 
   const active = sharedSceneState ? sharedSceneState.activeScene : localActive;
   const result = sharedSceneState ? sharedSceneState.result : localResult;
-  const feedback = availabilityError || (sharedSceneState ? sharedSceneState.feedback : localFeedback);
+  const executionFeedback = sharedSceneState ? sharedSceneState.feedback : localFeedback;
 
   async function run(scene: HomeSceneId) {
     if (sharedSceneState) {
@@ -78,7 +78,16 @@ export function ConsoleHomeScenes({
           </button>
         ))}
       </div>
-      {feedback && <p role="status" className="text-xs">{feedback}</p>}
+      {availabilityError && (
+        <p role="alert" className="text-xs text-[#8a3f19]">
+          {availabilityError}
+        </p>
+      )}
+      {executionFeedback && (
+        <p role="status" className="text-xs font-medium text-[#7c3715]">
+          {executionFeedback}
+        </p>
+      )}
       {result?.status === "finished" ? (
         <ol aria-label="场景执行结果" className="list-decimal pl-5 space-y-1 text-sm">
           {result.steps.map(({ step, message, device }) => {

@@ -203,12 +203,16 @@ export function ConsoleDashboardView({
             )}
           </div>
           <div className="text-xl font-bold font-mono-tabular tracking-tight text-[#1f2b27]">
-            {snapshot ? `${snapshot.activeCount} 运行中` : "—"}
+            {!snapshot
+              ? "—"
+              : isLive
+                ? `${snapshot.activeCount} 运行中`
+                : `${snapshot.activeCount} 上次运行中`}
           </div>
           <div className="text-xs text-[#5b6864] truncate">
             {!snapshot
               ? "等待服务快照同步..."
-              : `近期记录 ${snapshot.runs.length} 条 · 飞书待核对 ${badges.uncertainNotify} 条`}
+              : `${isLive ? "" : "上次观测 · "}近期记录 ${snapshot.runs.length} 条 · 飞书待核对 ${badges.uncertainNotify} 条`}
           </div>
         </button>
 
@@ -222,7 +226,9 @@ export function ConsoleDashboardView({
               <Cpu className="h-3.5 w-3.5" />
               {metrics?.hostLabel ?? "Mac mini M4"}
             </span>
-            <span className="font-mono-tabular text-[11px] text-[#66756d]">实时指标</span>
+            <span className="font-mono-tabular text-[11px] text-[#66756d]">
+              {!metrics ? "等待数据" : isLive ? "实时指标" : "上次观测"}
+            </span>
           </div>
           <div className="text-xl font-bold font-mono-tabular tracking-tight text-[#1f2b27]">
             CPU {formatPercent(metrics?.cpu.percent ?? null)}

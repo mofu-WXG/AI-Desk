@@ -1,4 +1,5 @@
 import type { HomeSceneId, HomeSceneResult } from "@ai-desk/shared";
+import type { HostVisionPreviewCoordinator } from "./camera-test.js";
 
 export type ConsoleLayoutMode = "workspace" | "classic";
 
@@ -104,5 +105,5 @@ export interface ConsoleSharedActionContext {
   onChangeLayoutMode: (mode: ConsoleLayoutMode) => void;
   testNotify: ConsoleTestNotifyState;
   homeScene: ConsoleHomeSceneState;
-  registerBeforeLogout?: (cleanup: () => Promise<void>) => () => void;
+  hostPreviewCoordinator?: HostVisionPreviewCoordinator;
 }

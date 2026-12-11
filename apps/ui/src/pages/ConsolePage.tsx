@@ -32,7 +32,13 @@ import {
   logoutLanSession,
   runHomeScene,
   sendTestNotification,
+  startVisionPreview,
+  stopVisionPreview,
 } from "../lib/api";
+import {
+  createHostVisionPreviewCoordinator,
+  type HostVisionPreviewCoordinator,
+} from "../lib/camera-test";
 import type {
   ConsoleLayoutMode,
   ConsolePageId,
@@ -86,28 +92,41 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
-  const beforeLogoutCleanupsRef = useRef<Set<() => Promise<void>>>(new Set());
+  const [authSessionEpoch, setAuthSessionEpoch] = useState(1);
+  const authSessionEpochRef = useRef(1);
+  const hostPreviewCoordinatorRef = useRef<HostVisionPreviewCoordinator | null>(null);
+  if (!hostPreviewCoordinatorRef.current) {
+    hostPreviewCoordinatorRef.current = createHostVisionPreviewCoordinator({
+      startPreview: startVisionPreview,
+      stopPreview: stopVisionPreview,
+    });
+  }
 
-  const registerBeforeLogout = useCallback((cleanup: () => Promise<void>) => {
-    beforeLogoutCleanupsRef.current.add(cleanup);
-    return () => {
-      beforeLogoutCleanupsRef.current.delete(cleanup);
-    };
-  }, []);
-
-  const handleLanSessionExpired = useCallback(() => {
-    if (!isLanTls) return;
-    setLogoutError(null);
-    setLoginError("局域网加密会话已失效或已在其他标签页退出，请重新登录。");
-    setLanAuthState("required");
-  }, [isLanTls]);
+  const handleLanSessionExpiredForEpoch = useCallback(
+    (expiredEpoch: number) => {
+      if (!isLanTls) return;
+      if (expiredEpoch !== authSessionEpochRef.current) return;
+      authSessionEpochRef.current += 1;
+      setAuthSessionEpoch(authSessionEpochRef.current);
+      setLogoutError(null);
+      setLoginError("局域网加密会话已失效或已在其他标签页退出，请重新登录。");
+      setLanAuthState("required");
+    },
+    [isLanTls],
+  );
 
   useEffect(() => {
     if (!isLanTls) return;
     const controller = new AbortController();
     void fetchLanSession(controller.signal).then((session) => {
       if (controller.signal.aborted) return;
-      setLanAuthState(session?.authenticated ? "authenticated" : "required");
+      if (session?.authenticated) {
+        authSessionEpochRef.current += 1;
+        setAuthSessionEpoch(authSessionEpochRef.current);
+        setLanAuthState("authenticated");
+      } else {
+        setLanAuthState("required");
+      }
     });
     return () => controller.abort();
   }, [isLanTls]);
@@ -121,6 +140,12 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     try {
       const result = await loginLanSession(trimmed);
       if (result.ok) {
+        hostPreviewCoordinatorRef.current = createHostVisionPreviewCoordinator({
+          startPreview: startVisionPreview,
+          stopPreview: stopVisionPreview,
+        });
+        authSessionEpochRef.current += 1;
+        setAuthSessionEpoch(authSessionEpochRef.current);
         setLoginToken("");
         setLogoutError(null);
         setLanAuthState("authenticated");
@@ -134,16 +159,15 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 
   async function handleLanLogout(): Promise<boolean> {
     setLogoutError(null);
-    const cleanups = Array.from(beforeLogoutCleanupsRef.current);
-    if (cleanups.length > 0) {
-      // 在撤销 HttpOnly Cookie 前先停止本会话开启的主机摄像头预览等资源
-      await Promise.race([
-        Promise.allSettled(cleanups.map((fn) => fn())),
-        new Promise<void>((resolve) => window.setTimeout(resolve, BEFORE_LOGOUT_TIMEOUT_MS)),
-      ]);
-    }
+    // 跨页面等待在途启动结算并在撤销 HttpOnly Cookie 前完成主机摄像头预览停止
+    await Promise.race([
+      hostPreviewCoordinatorRef.current?.stopBeforeLogout().catch(() => undefined) ?? Promise.resolve(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, BEFORE_LOGOUT_TIMEOUT_MS)),
+    ]);
     const ok = await logoutLanSession();
     if (ok) {
+      authSessionEpochRef.current += 1;
+      setAuthSessionEpoch(authSessionEpochRef.current);
       setLoginError(null);
       setLanAuthState("required");
       return true;
@@ -220,12 +244,15 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 
   return (
     <ConsoleDashboard
+      key={authSessionEpoch}
       onNavigate={onNavigate}
       isLanTls={isLanTls}
       logoutError={logoutError}
       onLanLogout={isLanTls ? handleLanLogout : undefined}
-      onLanSessionExpired={isLanTls ? handleLanSessionExpired : undefined}
-      registerBeforeLogout={registerBeforeLogout}
+      onLanSessionExpired={
+        isLanTls ? () => handleLanSessionExpiredForEpoch(authSessionEpoch) : undefined
+      }
+      hostPreviewCoordinator={hostPreviewCoordinatorRef.current}
     />
   );
 }
@@ -240,14 +267,14 @@ function ConsoleDashboard({
   logoutError,
   onLanLogout,
   onLanSessionExpired,
-  registerBeforeLogout,
+  hostPreviewCoordinator,
 }: {
   onNavigate: (path: string) => void;
   isLanTls: boolean;
   logoutError: string | null;
   onLanLogout?: () => Promise<boolean>;
   onLanSessionExpired?: () => void;
-  registerBeforeLogout: (cleanup: () => Promise<void>) => () => void;
+  hostPreviewCoordinator: HostVisionPreviewCoordinator;
 }) {
   const stream = useDeskStream({
     loadInitialTimeline: true,
@@ -430,7 +457,7 @@ function ConsoleDashboard({
       feedback: sceneFeedback,
       runScene: executeHomeScene,
     },
-    registerBeforeLogout,
+    hostPreviewCoordinator,
   };
 
   const badges = computeConsoleBadges(state.snapshot);

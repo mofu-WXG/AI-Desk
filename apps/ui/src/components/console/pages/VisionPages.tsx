@@ -141,7 +141,7 @@ export function VisionCameraPage({ stream, shared }: VisionPageProps) {
         nowMs={nowMs}
         connected={connected}
         onUpdated={refreshSnapshot}
-        registerBeforeLogout={shared.registerBeforeLogout}
+        hostPreviewCoordinator={shared.hostPreviewCoordinator}
       />
 
       <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-2">

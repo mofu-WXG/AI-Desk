@@ -281,3 +281,161 @@ export function classifyCameraError(
     detail: "请刷新设备列表后重试；如仍失败请重新插拔摄像头或检查浏览器权限。",
   };
 }
+
+export interface HostPreviewStartOutcome {
+  ok: boolean;
+  message?: string;
+}
+
+export interface HostVisionPreviewCoordinator {
+  start(
+    seconds: number,
+    token: string,
+  ): Promise<{ outcome: HostPreviewStartOutcome; cancelled: boolean }>;
+  stop(token?: string): Promise<void>;
+  cancelOnUnmount(token?: string): Promise<void>;
+  stopBeforeLogout(): Promise<void>;
+  isActive(): boolean;
+}
+
+/**
+ * 跨页面/组件存活的主机摄像头预览协调器：
+ * - 序列化 start -> stop 顺序，避免启动请求在途时先发 stop 被服务端晚到的 start 覆盖；
+ * - 即使组件因切页卸载，在途启动及补停 Promise 仍被会话级协调器持有，
+ *   登出前调用 stopBeforeLogout() 会在撤销 HttpOnly Cookie 前等待其收尾并完成停止。
+ */
+export function createHostVisionPreviewCoordinator(deps: {
+  startPreview: (seconds: number, token: string) => Promise<HostPreviewStartOutcome>;
+  stopPreview: (token: string) => Promise<unknown>;
+}): HostVisionPreviewCoordinator {
+  let epoch = 0;
+  let active = false;
+  let activeToken: string | null = null;
+  let inFlightStart: {
+    epoch: number;
+    token: string;
+    promise: Promise<HostPreviewStartOutcome>;
+  } | null = null;
+  let pendingCleanup: Promise<void> | null = null;
+
+  async function runSerializedStop(fallbackToken?: string): Promise<void> {
+    epoch += 1;
+    const stopEpoch = epoch;
+    const prevStart = inFlightStart;
+    const knownToken = activeToken ?? prevStart?.token ?? fallbackToken ?? null;
+    let shouldStop = active;
+    active = false;
+    activeToken = null;
+
+    if (prevStart) {
+      try {
+        const outcome = await prevStart.promise;
+        if (outcome.ok) {
+          shouldStop = true;
+        }
+      } catch {
+        // 启动本身失败，无需因这次启动补停
+      } finally {
+        if (inFlightStart === prevStart) {
+          inFlightStart = null;
+        }
+      }
+    }
+
+    // 仅当期间没有重新发起新的成功 start 且确实有需要停止的会话时才调用 stopPreview
+    if (shouldStop && knownToken && epoch === stopEpoch) {
+      try {
+        await deps.stopPreview(knownToken);
+      } catch {
+        // 忽略网络异常，由服务端 TTL 兜底
+      }
+    }
+  }
+
+  function scheduleStop(fallbackToken?: string): Promise<void> {
+    const prev = pendingCleanup;
+    const task = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(() =>
+      runSerializedStop(fallbackToken),
+    );
+    pendingCleanup = task.finally(() => {
+      if (pendingCleanup === task) {
+        pendingCleanup = null;
+      }
+    });
+    return pendingCleanup;
+  }
+
+  return {
+    async start(seconds: number, token: string) {
+      const trimmed = token.trim();
+      if (!trimmed) {
+        return { outcome: { ok: false, message: "缺少管理员会话令牌" }, cancelled: true };
+      }
+      if (pendingCleanup) {
+        await pendingCleanup.catch(() => undefined);
+      }
+      epoch += 1;
+      const myEpoch = epoch;
+      activeToken = trimmed;
+
+      const promise = deps.startPreview(seconds, trimmed);
+      inFlightStart = { epoch: myEpoch, token: trimmed, promise };
+
+      try {
+        const outcome = await promise;
+        if (inFlightStart?.epoch === myEpoch) {
+          inFlightStart = null;
+        }
+        if (epoch !== myEpoch) {
+          // 期间已触发 stop/unmount/logout，由对应的 scheduleStop 统一完成 stopPreview
+          return { outcome, cancelled: true };
+        }
+        if (outcome.ok) {
+          active = true;
+          activeToken = trimmed;
+        } else {
+          active = false;
+          activeToken = null;
+        }
+        return { outcome, cancelled: false };
+      } catch (error) {
+        if (inFlightStart?.epoch === myEpoch) {
+          inFlightStart = null;
+        }
+        if (epoch === myEpoch) {
+          active = false;
+          activeToken = null;
+        }
+        return {
+          outcome: {
+            ok: false,
+            message: error instanceof Error ? error.message : "开启摄像头预览失败",
+          },
+          cancelled: epoch !== myEpoch,
+        };
+      }
+    },
+
+    stop(token?: string) {
+      return scheduleStop(token);
+    },
+
+    cancelOnUnmount(token?: string) {
+      if (!active && !inFlightStart) {
+        return pendingCleanup ?? Promise.resolve();
+      }
+      return scheduleStop(token);
+    },
+
+    stopBeforeLogout() {
+      if (!active && !inFlightStart) {
+        return pendingCleanup ?? Promise.resolve();
+      }
+      return scheduleStop();
+    },
+
+    isActive() {
+      return active;
+    },
+  };
+}

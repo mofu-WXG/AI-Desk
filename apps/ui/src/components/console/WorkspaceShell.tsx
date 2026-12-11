@@ -114,6 +114,15 @@ export function WorkspaceShell({
       }
       return;
     }
+    const desktopMedia =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(min-width: 1024px)")
+        : null;
+    if (desktopMedia?.matches) {
+      setMobileOpen(false);
+      return;
+    }
+
     wasMobileOpenRef.current = true;
     const container = drawerContainerRef.current;
     const focusables = () =>
@@ -127,7 +136,14 @@ export function WorkspaceShell({
     const list = focusables();
     list[0]?.focus();
 
+    const onMediaChange = (event: MediaQueryListEvent) => {
+      if (event.matches) {
+        setMobileOpen(false);
+      }
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
+      if (desktopMedia?.matches) return;
       if (event.key === "Escape") {
         event.preventDefault();
         setMobileOpen(false);
@@ -150,8 +166,12 @@ export function WorkspaceShell({
         }
       }
     };
+    desktopMedia?.addEventListener("change", onMediaChange);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      desktopMedia?.removeEventListener("change", onMediaChange);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [mobileOpen]);
 
   function handleSelectPage(pageId: ConsolePageId) {

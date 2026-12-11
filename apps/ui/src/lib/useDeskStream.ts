@@ -30,10 +30,12 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   const { loadInitialTimeline = false, onLanSessionExpired } = options;
   const [state, setState] = useState<DeskClientState>(createInitialDeskClientState);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [initialTimelineError, setInitialTimelineError] = useState<string | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
   const onLanSessionExpiredRef = useRef(onLanSessionExpired);
   onLanSessionExpiredRef.current = onLanSessionExpired;
+  const mountedRef = useRef(true);
 
   const reconnectTimerRef = useRef<number | undefined>(undefined);
   const wsRef = useRef<WebSocket | null>(null);
@@ -144,11 +146,16 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
           try {
             const initialAfter = Math.max(0, snapshot.seq - 50);
             await loadTimelineRange(initialAfter, 50, null, false, ac.signal);
+            if (generation === generationRef.current && mountedRef.current) {
+              setInitialTimelineError(null);
+            }
           } catch (timelineErr) {
             if (isLanSessionExpiredError(timelineErr)) {
               throw timelineErr;
             }
-            // Non-fatal: timeline can be retried manually from /console.
+            if (generation === generationRef.current && mountedRef.current) {
+              setInitialTimelineError("初始事件时间线加载失败，可点击重试补齐历史事件");
+            }
           }
           if (generation !== generationRef.current) return;
         }
@@ -195,7 +202,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
           scheduleReconnect(generation, false);
         });
       } catch (err) {
-        if (generation !== generationRef.current) return;
+        if (!mountedRef.current || generation !== generationRef.current) return;
         if (isLanSessionExpiredError(err)) {
           generationRef.current += 1;
           window.clearTimeout(reconnectTimerRef.current);
@@ -229,7 +236,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     const previousVoice = stateRef.current.snapshot?.voice;
     try {
       const snapshot = await fetchDesk();
-      if (generation !== generationRef.current) return false;
+      if (!mountedRef.current || generation !== generationRef.current) return false;
       setState((prev) => {
         const currentVoice = prev.snapshot?.voice;
         const sameRevision = currentVoice?.lastUpdatedAt === snapshot.voice?.lastUpdatedAt;
@@ -241,6 +248,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
       });
       return true;
     } catch (err) {
+      if (!mountedRef.current || generation !== generationRef.current) return false;
       if (isLanSessionExpiredError(err)) {
         generationRef.current += 1;
         window.clearTimeout(reconnectTimerRef.current);
@@ -268,6 +276,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   }, []);
 
   const loadOlderEvents = useCallback(async () => {
+    const generation = generationRef.current;
     const current = stateRef.current;
     if (current.events.length === 0 && !current.snapshot) {
       return { eventsAdded: 0, floorReached: false, ok: false, error: "正在等待初始快照，暂无法加载历史事件" };
@@ -278,13 +287,21 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
         : (current.snapshot?.seq ?? 0);
     if (oldestSeq <= 1) {
       setState((prev) => applyEventsPage(prev, [], { expandLimit: true, floorReached: true }));
+      setInitialTimelineError(null);
       return { eventsAdded: 0, floorReached: true, ok: true };
     }
     const requestedAfter = Math.max(0, oldestSeq - 51);
     try {
       const page = await loadTimelineRange(requestedAfter, 50, oldestSeq, true);
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return { eventsAdded: 0, floorReached: false, ok: false };
+      }
+      setInitialTimelineError(null);
       return { ...page, ok: true };
     } catch (err) {
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return { eventsAdded: 0, floorReached: false, ok: false };
+      }
       if (isLanSessionExpiredError(err)) {
         generationRef.current += 1;
         window.clearTimeout(reconnectTimerRef.current);
@@ -299,6 +316,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   }, [loadTimelineRange]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void startSession(false, false);
 
     const tick = window.setInterval(() => {
@@ -308,6 +326,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     }, 1_000);
 
     return () => {
+      mountedRef.current = false;
       generationRef.current += 1;
       window.clearInterval(tick);
       window.clearTimeout(reconnectTimerRef.current);
@@ -322,6 +341,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   return {
     state,
     nowMs,
+    initialTimelineError,
     refreshSnapshot,
     controlDeskDetail,
     loadOlderEvents,

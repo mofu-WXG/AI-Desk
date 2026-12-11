@@ -81,7 +81,7 @@ export function ClassicConsoleView({
     onChangeLayoutMode,
     testNotify,
     homeScene,
-    registerBeforeLogout,
+    hostPreviewCoordinator,
   } = shared;
   const {
     confirmed: confirmTestNotify,
@@ -768,7 +768,7 @@ export function ClassicConsoleView({
           nowMs={nowMs}
           connected={state.connectionStatus === "live"}
           onUpdated={refreshSnapshot}
-          registerBeforeLogout={registerBeforeLogout}
+          hostPreviewCoordinator={hostPreviewCoordinator}
         />
 
         {/* Event Timeline */}

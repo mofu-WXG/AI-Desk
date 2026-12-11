@@ -6,6 +6,7 @@ import {
   fetchEvents,
   isLanSessionExpiredError,
 } from "../dist-test/src/lib/api.js";
+import { createHostVisionPreviewCoordinator } from "../dist-test/src/lib/camera-test.js";
 import {
   CONSOLE_LAYOUT_STORAGE_KEY,
   CONSOLE_NAV_GROUPS,
@@ -360,4 +361,75 @@ test("fetchDesk and fetchEvents raise LanSessionExpiredError only on 401 lan_ses
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("HostVisionPreviewCoordinator serializes in-flight start -> stop across unmount and logout", async () => {
+  const order = [];
+  let resolveStart;
+  const startPromise = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+
+  const coordinator = createHostVisionPreviewCoordinator({
+    async startPreview(_seconds, token) {
+      order.push(`start:begin:${token}`);
+      const res = await startPromise;
+      order.push(`start:end:${token}`);
+      return res;
+    },
+    async stopPreview(token) {
+      order.push(`stop:${token}`);
+      return { ok: true };
+    },
+  });
+
+  // 1. Start preview, then immediately navigate away (unmount), then trigger logout before start finishes.
+  const startCall = coordinator.start(120, "tok-1");
+  const unmountCall = coordinator.cancelOnUnmount("tok-1");
+  const logoutWait = coordinator.stopBeforeLogout().then(() => {
+    order.push("logout:revoke-cookie");
+  });
+
+  // Stop must NOT fire before start completes.
+  await Promise.resolve();
+  assert.deepEqual(order, ["start:begin:tok-1"]);
+
+  // Now the server finishes accepting start.
+  resolveStart({ ok: true, message: "started" });
+  const [startRes] = await Promise.all([startCall, unmountCall, logoutWait]);
+
+  assert.equal(startRes.cancelled, true);
+  assert.equal(coordinator.isActive(), false);
+  assert.deepEqual(order, [
+    "start:begin:tok-1",
+    "start:end:tok-1",
+    "stop:tok-1",
+    "logout:revoke-cookie",
+  ]);
+});
+
+test("HostVisionPreviewCoordinator skips stop when an in-flight start fails before logout", async () => {
+  const stops = [];
+  let resolveStart;
+  const startPromise = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+
+  const coordinator = createHostVisionPreviewCoordinator({
+    async startPreview() {
+      return startPromise;
+    },
+    async stopPreview(token) {
+      stops.push(token);
+      return { ok: true };
+    },
+  });
+
+  const startCall = coordinator.start(120, "tok-2");
+  const logoutCall = coordinator.stopBeforeLogout();
+  resolveStart({ ok: false, message: "busy" });
+  await Promise.all([startCall, logoutCall]);
+
+  assert.deepEqual(stops, []);
+  assert.equal(coordinator.isActive(), false);
 });
