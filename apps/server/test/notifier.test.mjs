@@ -73,7 +73,20 @@ test("new terminal replaces only an unsent obsolete delivery", async (t) => {
       const completed = task("retried-root", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000),
         { attempt: priorState === "pending" ? 1 : 2 });
       store.commitBatch(batch(cursor, [completed]));
-      const [delivery, ...extra] = outboxRows(db);
+      const rows = outboxRows(db);
+      if (priorState === "uncertain") {
+        // NOTIFY-02: failed/uncertain on an earlier attempt keeps its audit row and releases 1 completed delivery.
+        equal(rows.length, 2);
+        equal(rows[0].event_key, failed.eventKey);
+        equal(rows[0].state, "uncertain");
+        equal(rows[1].event_key, completed.eventKey);
+        equal(rows[1].state, "pending");
+        equal(rows[1].attempts, 0);
+        equal(rows[1].next_try_at, at);
+        equal(store.claimNextOutbox(at)?.terminalState, "completed");
+        return;
+      }
+      const [delivery, ...extra] = rows;
       equal(extra.length, 0);
       const replace = priorState === "pending" || priorState === "failed_retryable";
       equal(delivery.event_key, replace ? completed.eventKey : failed.eventKey);
@@ -85,6 +98,130 @@ test("new terminal replaces only an unsent obsolete delivery", async (t) => {
       }
     });
   }
+});
+
+test("NOTIFY-02: failed uncertain allows one higher-attempt completed notification while blocking other retries", async (t) => {
+  await t.test("crash-recovered failed uncertain allows one completed retry and blocks further retries", (subtest) => {
+    const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+    const at = dateAt(fixedTime);
+    let cursor = store.readCheckpoint().cursor;
+    const failed1 = task("crash-reversal", "failed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [failed1]));
+    ok(store.claimNextOutbox(at));
+    // Simulate process crash while sending -> restart marks attempt 1 uncertain (process_interrupted).
+    store.recoverSendingOutbox();
+    equal(store.readHealth().uncertainCount, 1);
+
+    // Same-terminal retry (attempt 2 failed) must still be blocked.
+    cursor = store.readCheckpoint().cursor;
+    const failed2 = task("crash-reversal", "failed", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 2 });
+    store.commitBatch(batch(cursor, [failed2]));
+    equal(outboxRows(db).length, 1);
+    equal(store.claimNextOutbox(at), undefined);
+
+    // Reversal to completed on a higher attempt (attempt 3) enqueues exactly 1 completion notification.
+    cursor = store.readCheckpoint().cursor;
+    const completed3 = task("crash-reversal", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 3 });
+    store.commitBatch(batch(cursor, [completed3]));
+    equal(outboxRows(db).length, 2);
+    const claimed = store.claimNextOutbox(at);
+    ok(claimed);
+    equal(claimed.eventKey, completed3.eventKey);
+    equal(claimed.terminalState, "completed");
+    store.completeOutboxDelivery(claimed, { state: "accepted", at });
+    equal(store.readHealth().uncertainCount, 1);
+
+    // Another completed attempt (attempt 4) after the 1 allowed completion must be blocked.
+    cursor = store.readCheckpoint().cursor;
+    const completed4 = task("crash-reversal", "completed", cursor.sequence + 1, dateAt(fixedTime - 500), { attempt: 4 });
+    store.commitBatch(batch(cursor, [completed4]));
+    equal(outboxRows(db).length, 2);
+    equal(store.claimNextOutbox(at), undefined);
+  });
+
+  await t.test("reviewed failed uncertain still allows higher-attempt completed reversal", (subtest) => {
+    const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+    const at = dateAt(fixedTime);
+    let cursor = store.readCheckpoint().cursor;
+    const failed1 = task("reviewed-reversal", "failed", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [failed1]));
+    const row = store.claimNextOutbox(at);
+    ok(row);
+    store.completeOutboxDelivery(row, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+    ok(store.reviewUncertainNotification(failed1.eventKey));
+    equal(store.readHealth().uncertainCount, 0);
+
+    cursor = store.readCheckpoint().cursor;
+    const completed2 = task("reviewed-reversal", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 2 });
+    store.commitBatch(batch(cursor, [completed2]));
+    const rows = outboxRows(db);
+    equal(rows.length, 2);
+    equal(rows[0].event_key, failed1.eventKey);
+    equal(rows[0].state, "uncertain");
+    equal(rows[1].event_key, completed2.eventKey);
+    equal(rows[1].state, "pending");
+    equal(store.readHealth().uncertainCount, 0);
+  });
+
+  await t.test("completed uncertain and same-attempt completed stay blocked", (subtest) => {
+    const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+    const at = dateAt(fixedTime);
+    let cursor = store.readCheckpoint().cursor;
+    const completed1 = task("completed-uncertain", "completed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [completed1]));
+    const row1 = store.claimNextOutbox(at);
+    ok(row1);
+    store.completeOutboxDelivery(row1, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+    cursor = store.readCheckpoint().cursor;
+    const completed2 = task("completed-uncertain", "completed", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 2 });
+    store.commitBatch(batch(cursor, [completed2]));
+    equal(outboxRows(db).length, 1);
+
+    // Same-attempt (attempt 1) failed -> completed cannot bypass attempt < @attempt guard.
+    cursor = store.readCheckpoint().cursor;
+    const sameAttemptFailed = task("same-attempt", "failed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [sameAttemptFailed]));
+    const row2 = store.claimNextOutbox(at);
+    ok(row2);
+    store.completeOutboxDelivery(row2, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+    cursor = store.readCheckpoint().cursor;
+    const sameAttemptCompleted = task("same-attempt", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [sameAttemptCompleted]));
+    equal(outboxRows(db).filter((r) => r.run_id === sameAttemptFailed.runId).length, 1);
+  });
+
+  await t.test("superseded unsent completion after failed uncertain allows newer attempt completion", (subtest) => {
+    const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+    const at = dateAt(fixedTime);
+    let cursor = store.readCheckpoint().cursor;
+    const failed1 = task("superseded-reversal", "failed", cursor.sequence + 1, dateAt(fixedTime - 4_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [failed1]));
+    const row = store.claimNextOutbox(at);
+    ok(row);
+    store.completeOutboxDelivery(row, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+    cursor = store.readCheckpoint().cursor;
+    const completed2 = task("superseded-reversal", "completed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 2 });
+    store.commitBatch(batch(cursor, [completed2]));
+    equal(outboxRows(db).length, 2);
+
+    // Attempt 3 starts before attempt 2 is claimed -> drops unsent attempt 2, preserves attempt 1 uncertain.
+    cursor = store.readCheckpoint().cursor;
+    const running3 = task("superseded-reversal", "running", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 3 });
+    store.commitBatch(batch(cursor, [running3]));
+    equal(outboxRows(db).length, 1);
+    equal(outboxRows(db)[0].event_key, failed1.eventKey);
+
+    cursor = store.readCheckpoint().cursor;
+    const completed3 = task("superseded-reversal", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 3 });
+    store.commitBatch(batch(cursor, [completed3]));
+    const rows = outboxRows(db);
+    equal(rows.length, 2);
+    equal(rows[1].event_key, completed3.eventKey);
+    equal(rows[1].state, "pending");
+  });
 });
 
 test("a newer attempt that is already running cancels an older pending result", (t) => {

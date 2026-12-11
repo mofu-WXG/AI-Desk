@@ -536,6 +536,12 @@ export class DeskStore {
         WHERE NOT EXISTS (
           SELECT 1 FROM outbox
           WHERE source = @source AND project_id = @projectId AND run_id = @runId AND channel = 'feishu'
+            AND NOT (
+              @state = 'completed'
+              AND terminal_state = 'failed'
+              AND state = 'uncertain'
+              AND attempt < @attempt
+            )
         )
         ON CONFLICT DO NOTHING
       `);
