@@ -488,6 +488,74 @@ test("NOTIFY-02: failed uncertain allows one higher-attempt completed notificati
       }
     }
   });
+
+  await t.test("higher-attempt interrupted discards older unsent delivery, and same-attempt terminal reversal drops retryable sending", (subtest) => {
+    // Higher attempt directly enters interrupted -> discards older pending completion.
+    const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+    const at = dateAt(fixedTime);
+    let cursor = store.readCheckpoint().cursor;
+    const failed1 = task("interrupted-supersede", "failed", cursor.sequence + 1, dateAt(fixedTime - 4_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [failed1]));
+    const row1 = store.claimNextOutbox(at);
+    ok(row1);
+    store.completeOutboxDelivery(row1, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+    cursor = store.readCheckpoint().cursor;
+    const completed2 = task("interrupted-supersede", "completed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 2 });
+    store.commitBatch(batch(cursor, [completed2]));
+    equal(outboxRows(db).length, 2);
+
+    cursor = store.readCheckpoint().cursor;
+    const interrupted3 = {
+      ...task("interrupted-supersede", "failed", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 3 }),
+      type: "task.updated",
+      state: "interrupted",
+      shouldNotify: false,
+      summary: "任务已中断",
+    };
+    store.commitBatch(batch(cursor, [interrupted3]));
+    const afterInterrupted = outboxRows(db);
+    equal(afterInterrupted.length, 1);
+    equal(afterInterrupted[0].event_key, failed1.eventKey);
+    equal(store.claimNextOutbox(at), undefined);
+
+    // Same-attempt terminal reversal in resync while sending -> failed_retryable drops stale completion.
+    cursor = store.readCheckpoint().cursor;
+    const completedSame = task("same-attempt-reversal", "completed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 2 });
+    store.commitBatch(batch(cursor, [completedSame]));
+    const claimedSame = store.claimNextOutbox(at);
+    ok(claimedSame);
+    equal(claimedSame.eventKey, completedSame.eventKey);
+
+    const resyncCursor = {
+      ...store.readCheckpoint().cursor,
+      sequence: store.readCheckpoint().cursor.sequence + 1,
+    };
+    const failedSame = task("same-attempt-reversal", "failed", resyncCursor.sequence, dateAt(fixedTime - 1_000), { attempt: 2 });
+    store.writeSnapshot({
+      observedAt: at,
+      cursor: resyncCursor,
+      runs: [{
+        source: failedSame.source,
+        projectId: failedSame.projectId,
+        runId: failedSame.runId,
+        attempt: failedSame.attempt,
+        state: failedSame.state,
+        sourceTime: failedSame.sourceTime,
+        observedAt: at,
+        summary: failedSame.summary,
+      }],
+    }, "history_pruned");
+
+    store.completeOutboxDelivery(claimedSame, {
+      state: "failed_retryable",
+      at,
+      nextTryAt: dateAt(fixedTime + 1_000),
+      errorClass: "retryable",
+    });
+    equal(outboxRows(db).filter((r) => r.run_id === completedSame.runId).length, 0);
+    equal(store.claimNextOutbox(dateAt(fixedTime + 5_000)), undefined);
+  });
 });
 
 test("a newer attempt that is already running cancels an older pending result", (t) => {

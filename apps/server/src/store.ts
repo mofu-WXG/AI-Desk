@@ -610,8 +610,9 @@ export class DeskStore {
           updatedAt,
         });
         // Keep the audit events. An unclaimed or explicitly retryable delivery can
-        // be superseded, but a request in flight or possibly received cannot.
-        if (notifiable || task.type === "task.started") discardSupersededDelivery.run(run);
+        // be superseded by any newer attempt or terminal reversal, but a request in
+        // flight or possibly received cannot.
+        discardSupersededDelivery.run(run);
         if (notifiable && !this.#hasHigherObservedAttempt(run.projectId, run.runId, run.attempt, batch.cursor, priorCursor)) {
           const counts = task.subtaskCounts;
           const subtaskCounts = counts && [counts.completed, counts.failed, counts.other]
@@ -1930,11 +1931,22 @@ export class DeskStore {
     }
   }
 
+  #isSupersededDelivery(row: ClaimedOutbox, storedCursor?: WatchCursor): boolean {
+    if (this.#hasHigherObservedAttempt(row.projectId, row.runId, row.attempt, storedCursor)) return true;
+    const reversedSameAttempt = this.#db.prepare<[string, string, string, number, string], { ok: number }>(`
+      SELECT 1 AS ok FROM runs
+      WHERE source = ? AND project_id = ? AND run_id = ? AND attempt = ?
+        AND state IN ('completed', 'failed') AND state <> ?
+      LIMIT 1
+    `).get(source, row.projectId, row.runId, row.attempt, row.terminalState);
+    return Boolean(reversedSameAttempt);
+  }
+
   #completeOutbox(row: ClaimedOutbox, completion: OutboxCompletion): StoredEvent | undefined {
     if (completion.state === "failed_retryable") {
       const storedOffset = this.#offset();
       const storedCursor = storedOffset ? decodeCursor(storedOffset.cursorJson) : undefined;
-      if (this.#hasHigherObservedAttempt(row.projectId, row.runId, row.attempt, storedCursor)) {
+      if (this.#isSupersededDelivery(row, storedCursor)) {
         this.#db.prepare(`
           DELETE FROM outbox
           WHERE event_key = @eventKey AND channel = @channel AND state = 'sending' AND attempts = @attempts
