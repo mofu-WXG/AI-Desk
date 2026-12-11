@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { fileURLToPath } from "node:url";
@@ -1342,17 +1342,19 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.equal(outboxRow?.state, "sending");
   assert.equal(outboxRow?.error_class ?? null, null);
 
-  // 13. Cross-process store lock enforces canonical DB ownership across different ports,
-  //     trailing whitespace, symlinked parent directories, and symlinked DB files without mutating outbox
-  //     (and never touches the live user ~/.ai-desk lock).
+  // 13. Cross-process real server CLI (`dist/cli.js`) enforces canonical DB ownership across different
+  //     ports, raw & post-normalization trailing whitespace, symlinked parent dirs, symlinked DB files,
+  //     and hard-linked DB files without ever mutating an active instance's `sending` outbox rows.
   const storeLockModuleUrl = new URL("../dist/store-lock.js", import.meta.url).href;
   const serverModuleUrl = new URL("../dist/server.js", import.meta.url).href;
+  const serverCliScript = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
   const cliStoreDir = join(realpathSync(dir), "cli-store");
   mkdirSync(cliStoreDir, { mode: 0o700 });
   const cliStorePath = join(cliStoreDir, "desk.sqlite");
   const cliSymlinkDir = join(realpathSync(dir), "cli-store-dir-link");
   symlinkSync(cliStoreDir, cliSymlinkDir);
   const cliSymlinkFile = join(cliStoreDir, "desk-link.sqlite");
+  const cliHardlinkFile = join(cliStoreDir, "desk-hardlink.sqlite");
 
   const holderScript = `
     import { acquireStoreProcessLock } from ${JSON.stringify(storeLockModuleUrl)};
@@ -1371,23 +1373,6 @@ test("LAN password auth persists remember sessions across restarts, fails closed
       lock.release();
       process.exit(0);
     });
-  `;
-  const contenderScript = `
-    import { acquireStoreProcessLock } from ${JSON.stringify(storeLockModuleUrl)};
-    import { startServer } from ${JSON.stringify(serverModuleUrl)};
-    const lock = acquireStoreProcessLock(process.env.TEST_STORE);
-    try {
-      const app = await startServer({
-        port: 0,
-        storePath: lock.canonicalStorePath,
-        watcherOptions: { databasePath: ${JSON.stringify(join(dir, "missing.sqlite"))} },
-        adminToken: ${JSON.stringify(adminToken)},
-        uiDistDir: ${JSON.stringify(dir)},
-      });
-      await app.close();
-    } finally {
-      lock.release();
-    }
   `;
 
   const proc1 = spawn(process.execPath, ["--input-type=module", "-e", holderScript], {
@@ -1425,23 +1410,44 @@ test("LAN password auth persists remember sessions across restarts, fails closed
      VALUES (?, 'feishu', 't3-code', 'proj', 'cli1', 1, 'completed', 'sending', 1, '{}')`,
   ).run(cliEvKey);
 
-  // Duplicate process on a different port via trailing whitespace, symlinked parent dir, and symlinked DB file.
-  for (const variantStore of [
-    `${cliStorePath}   `,
-    join(cliSymlinkDir, "desk.sqlite"),
-    cliSymlinkFile,
-  ]) {
-    const dup = await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, ["--input-type=module", "-e", contenderScript], {
-        env: { ...process.env, TEST_STORE: variantStore },
-      });
-      let stderr = "";
-      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
-      child.once("error", reject);
-      child.once("close", (code) => resolve({ code, stderr }));
+  // Exercise the REAL `dist/cli.js` entrypoint against all 5 bypass vectors on a different port (`0`):
+  // storeProcessLock runs BEFORE lan-auth-lock and BEFORE startServer, so none of these touch ~/.ai-desk or outbox!
+  const runDuplicateCli = (storeValue) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [serverCliScript], {
+      env: {
+        ...process.env,
+        AI_DESK_PORT: "0",
+        AI_DESK_STORE: storeValue,
+        AI_DESK_SOURCE_DB: join(dir, "missing.sqlite"),
+        AI_DESK_VOICE_BRIDGE_TOKEN: join(dir, "bridge.token"),
+        AI_DESK_UI_DIST: dir,
+        AI_DESK_ADMIN_TOKEN: adminToken,
+        AI_DESK_LAN_HOST: "",
+        AI_DESK_LAN_INTERFACE: "",
+      },
     });
-    assert.notEqual(dup.code, 0, `expected duplicate process to fail for ${variantStore}`);
+    let stderr = "";
+    child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, stderr }));
+  });
+
+  const cliBypassCases = [
+    { label: "raw trailing space", store: `${cliStorePath}   `, expectPattern: /已有另一个 AI Desk 实例正在运行/ },
+    { label: "symlinked parent dir", store: join(cliSymlinkDir, "desk.sqlite"), expectPattern: /已有另一个 AI Desk 实例正在运行/ },
+    { label: "post-normalize trailing space", store: `${cliStorePath} /.`, expectPattern: /AI Desk 启动失败/ },
+    { label: "symlinked DB file", store: cliSymlinkFile, expectPattern: /AI Desk 启动失败/ },
+  ];
+  for (const testCase of cliBypassCases) {
+    const dup = await runDuplicateCli(testCase.store);
+    assert.equal(dup.code, 1, `expected real cli.js to reject ${testCase.label}`);
+    assert.match(dup.stderr, testCase.expectPattern, `unexpected stderr for ${testCase.label}: ${dup.stderr}`);
   }
+  // Create a hard link to the active DB file and verify real cli.js rejects nlink > 1 too.
+  linkSync(cliStorePath, cliHardlinkFile);
+  const hardlinkDup = await runDuplicateCli(cliHardlinkFile);
+  assert.equal(hardlinkDup.code, 1, "expected real cli.js to reject hard-linked DB file");
+  assert.match(hardlinkDup.stderr, /AI Desk 启动失败/);
   const cliOutboxRow = cliDb.prepare("SELECT state, error_class FROM outbox WHERE event_key = ?").get(cliEvKey);
   assert.equal(cliOutboxRow?.state, "sending");
   assert.equal(cliOutboxRow?.error_class ?? null, null);

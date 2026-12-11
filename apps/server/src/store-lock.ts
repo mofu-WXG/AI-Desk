@@ -13,40 +13,57 @@ export interface StoreProcessLock {
   release(): void;
 }
 
+function assertSafeRegularFile(target: string, requireExists: boolean): { dev: number; ino: number } | null {
+  let st;
+  try {
+    st = lstatSync(target);
+  } catch (err) {
+    if (!requireExists && (err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error("store_lock_invalid_file");
+  }
+  // Reject hard-linked database or lock files so two distinct filenames can never open the same SQLite inode.
+  if (st.nlink !== 1) {
+    throw new Error("store_lock_hardlink_rejected");
+  }
+  const uid = process.getuid?.();
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error("store_lock_owner_mismatch");
+  }
+  return { dev: st.dev, ino: st.ino };
+}
+
 /**
- * Canonicalizes `rawStorePath` (trimmed, realpath parent directory, non-symlink regular file)
- * and acquires a kernel-enforced exclusive lock on `${canonicalStorePath}.lock` so two server
- * processes can never open the same SQLite database file simultaneously, even via symlinks,
- * trailing spaces, or different listening ports.
+ * Canonicalizes `rawStorePath` (trimmed, realpath parent directory, zero trailing whitespace
+ * after normalization so better-sqlite3's internal `trim()` is a no-op, non-symlink single-link
+ * regular file) and acquires a kernel-enforced exclusive lock on `${canonicalStorePath}.lock`.
  */
 export function acquireStoreProcessLock(rawStorePath: string): StoreProcessLock {
   const trimmed = rawStorePath.trim();
-  if (!trimmed) {
+  if (!trimmed || trimmed.includes("\0")) {
     throw new Error("store_lock_invalid_path");
   }
   const absPath = resolve(trimmed);
   const rawDir = dirname(absPath);
   const name = basename(absPath);
-  if (!name || name === "." || name === "..") {
+  if (!name || name === "." || name === ".." || name !== name.trim()) {
     throw new Error("store_lock_invalid_path");
   }
   mkdirSync(rawDir, { recursive: true, mode: 0o700 });
   const realDir = realpathSync(rawDir);
   const canonicalStorePath = join(realDir, name);
+  if (canonicalStorePath !== canonicalStorePath.trim()) {
+    throw new Error("store_lock_invalid_path");
+  }
   const lockPath = `${canonicalStorePath}.lock`;
 
-  const assertNotSymlinkFile = (target: string) => {
-    try {
-      const st = lstatSync(target);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        throw new Error("store_lock_invalid_file");
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    }
-  };
-  assertNotSymlinkFile(canonicalStorePath);
-  assertNotSymlinkFile(lockPath);
+  assertSafeRegularFile(canonicalStorePath, false);
+  const preOpenLockIdentity = assertSafeRegularFile(lockPath, false);
+  assertSafeRegularFile(`${lockPath}-journal`, false);
 
   let db: Database.Database | undefined;
   try {
@@ -61,8 +78,17 @@ export function acquireStoreProcessLock(rawStorePath: string): StoreProcessLock 
       + "COMMIT;",
     );
     chmodSync(lockPath, 0o600);
-    // Re-check store file identity after acquiring the exclusive lock.
-    assertNotSymlinkFile(canonicalStorePath);
+    // Re-verify BOTH store file and lock file identity after acquiring the exclusive lock.
+    assertSafeRegularFile(canonicalStorePath, false);
+    const postLockIdentity = assertSafeRegularFile(lockPath, true);
+    if (
+      preOpenLockIdentity
+      && postLockIdentity
+      && (preOpenLockIdentity.dev !== postLockIdentity.dev || preOpenLockIdentity.ino !== postLockIdentity.ino)
+    ) {
+      throw new Error("store_lock_replaced");
+    }
+    assertSafeRegularFile(`${lockPath}-journal`, false);
   } catch (error) {
     try { db?.close(); } catch { /* ignore */ }
     const code = (error as { code?: unknown } | null)?.code;

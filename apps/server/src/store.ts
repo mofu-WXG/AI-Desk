@@ -421,15 +421,16 @@ export class DeskStore {
   #visionCommitFault = false;
 
   constructor(path: string, options: StoreOptions = {}) {
-    assertPrivateDatabase(path, options.sourceDatabasePath);
+    const normalizedPath = path.trim();
+    assertPrivateDatabase(normalizedPath, options.sourceDatabasePath);
     this.#now = options.now ?? Date.now;
     for (const [projectId, alias] of options.projectAliases ?? []) {
       this.#aliases.set(isDigest(projectId) ? projectId : opaqueId("project", projectId), alias);
     }
-    this.#db = new Database(path, { timeout: 250 });
+    this.#db = new Database(normalizedPath, { timeout: 250 });
     try {
       const journalMode = this.#db.pragma("journal_mode = WAL", { simple: true });
-      if (journalMode !== (path === ":memory:" ? "memory" : "wal")) throw new Error("wal_unavailable");
+      if (journalMode !== (normalizedPath === ":memory:" ? "memory" : "wal")) throw new Error("wal_unavailable");
       this.#db.pragma("synchronous = FULL");
       this.#db.pragma("foreign_keys = ON");
       this.#db.exec(schema);
