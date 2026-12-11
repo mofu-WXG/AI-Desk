@@ -433,15 +433,29 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
  * dev/timeline —— 事件时间线：分类过滤 + 向前分页加载（loadOlderEvents）。
  */
 export function DevTimelinePage({ stream }: { stream: DeskStream }) {
-  const { state, initialTimelineError, loadOlderEvents } = stream;
+  const { state, initialTimelineError, retryInitialTimeline, loadOlderEvents } = stream;
   const [category, setCategory] = useState<TimelineCategoryFilter>("all");
   const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [retryingInitial, setRetryingInitial] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const events = state.events;
   const hasReliableCursor = Boolean(state.snapshot) || events.length > 0;
   const visibleError = loadError ?? initialTimelineError;
   const filteredEvents = useMemo(() => filterTimelineEvents(events, category), [events, category]);
+
+  async function handleRetryInitial(): Promise<void> {
+    if (retryingInitial || !state.snapshot) return;
+    setRetryingInitial(true);
+    try {
+      const result = await retryInitialTimeline();
+      if (result.ok) {
+        setLoadError(null);
+      }
+    } finally {
+      setRetryingInitial(false);
+    }
+  }
 
   async function handleLoadEarlier(): Promise<void> {
     if (!hasReliableCursor || loadingEarlier || state.timelineFloorReached) return;
@@ -506,11 +520,17 @@ export function DevTimelinePage({ stream }: { stream: DeskStream }) {
           <span>{visibleError}</span>
           <button
             type="button"
-            disabled={loadingEarlier || !hasReliableCursor}
-            onClick={() => void handleLoadEarlier()}
+            disabled={
+              initialTimelineError && !loadError
+                ? retryingInitial || !state.snapshot
+                : loadingEarlier || !hasReliableCursor || state.timelineFloorReached
+            }
+            onClick={() =>
+              void (initialTimelineError && !loadError ? handleRetryInitial() : handleLoadEarlier())
+            }
             className="shrink-0 underline underline-offset-2 font-medium cursor-pointer disabled:opacity-50"
           >
-            立即重试
+            {retryingInitial || loadingEarlier ? "重试中…" : "立即重试"}
           </button>
         </div>
       )}

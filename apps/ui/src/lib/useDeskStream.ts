@@ -275,6 +275,39 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     });
   }, []);
 
+  const retryInitialTimeline = useCallback(async () => {
+    const generation = generationRef.current;
+    const snapshot = stateRef.current.snapshot;
+    if (!snapshot) {
+      return { ok: false, error: "正在等待初始快照，暂无法重试事件加载" };
+    }
+    try {
+      const initialAfter = Math.max(0, snapshot.seq - 50);
+      await loadTimelineRange(initialAfter, 50, null, false);
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return { ok: false };
+      }
+      setInitialTimelineError(null);
+      return { ok: true };
+    } catch (err) {
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return { ok: false };
+      }
+      if (isLanSessionExpiredError(err)) {
+        generationRef.current += 1;
+        window.clearTimeout(reconnectTimerRef.current);
+        const active = wsRef.current;
+        wsRef.current = null;
+        active?.close();
+        onLanSessionExpiredRef.current?.();
+        return { ok: false, error: "局域网会话已失效，请重新登录" };
+      }
+      const msg = "初始事件时间线加载失败，请检查网络后重试";
+      setInitialTimelineError(msg);
+      return { ok: false, error: msg };
+    }
+  }, [loadTimelineRange]);
+
   const loadOlderEvents = useCallback(async () => {
     const generation = generationRef.current;
     const current = stateRef.current;
@@ -344,6 +377,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     initialTimelineError,
     refreshSnapshot,
     controlDeskDetail,
+    retryInitialTimeline,
     loadOlderEvents,
   };
 }

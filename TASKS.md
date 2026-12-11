@@ -253,6 +253,6 @@
 | `LAN-UI-02` | Wave 1 | 实现 `console-navigation.ts`（菜单树/Hash 路由/徽标/持久化）、无损抽出 `ClassicConsoleView`、为语音/视觉/家居 3 组件加受控 `sectionMode` / `showAllowlist` | OpenCode · Qwen4-35B-A3B Strata LAN（Local `max=1`） | 已完成 ✅（`5ce0eab` / `c722e25`） |
 | `LAN-UI-03` | Wave 2 | 组装 5 大域 15 个二级功能页（+ 1 首页看板）、整合 `ConsolePage.tsx` 双模式共享实时流容器并补齐前端单测（`console-workspace.test.mjs`） | OpenCode · Qwen4-35B-A3B Strata LAN（Local 串行接续） | 已完成 ✅（`323e699`） |
 | `LAN-UI-04` | Wave 2 | 核验 `lan-gateway.ts` / `ui-static.ts` 在 Hash 子路由下的安全边界无退化并补齐服务端回归测试 | Codex 6.2 Sol（Cloud） | 已完成 ✅（`f67f4eb`，Server 166/166 绿） |
-| `LAN-UI-05` | Wave 3 | 异厂只读终审新版框架、首页看板与 `ConsolePage` 状态流/安全边界（首轮 `Request Changes` 0 P0 / 4 P1 / 5 P2 → 全量修复后发起复审） | Codex 6.2 Sol（只读） | 修复完成，待 R2 复审 |
+| `LAN-UI-05` | Wave 3 | 异厂只读终审新版框架、首页看板与 `ConsolePage` 状态流/安全边界（Codex R1/R2/R3 累计 0 P0，全部 9 项 P1 与 10 项 P2 均已代码修复并补齐并发回归单测） | Codex 6.2 Sol（只读） | R1～R3 缺陷全量修复 ✅ |
 | `LAN-UI-06` | Wave 3 | 异厂只读审查 Local Worker 产出（发现并闭环 4 项 P1 + 1 项 P2：本机令牌输入框/核心服务与 T3 进程卡、事件倒序切片、白名单安全文案、模型配额与时间线徽章、记忆页精简标题） | Antigravity · Gemini 4 Neon | 已完成 ✅ |
-| `LAN-UI-07` | Wave 4 | 全仓 `typecheck` / `build` / 6 工作区全量测试（UI 65/65 + Server 163/163 + Adapters/Host-metrics 全绿）与提交收口；待 Codex 恢复补完跨厂终审及实机上线确认 | 主控 + Qwen4-35B | 软件就绪（待终审与上线确认） |
+| `LAN-UI-07` | Wave 4 | 全仓 `typecheck` / `build` / 6 工作区全量测试（UI 70/70 + Server 166/166 + Adapters/Host-metrics 全绿）与提交收口；分支就绪待项目负责人验收确认与上线 | 主控 + Qwen4-35B + Codex 6.2 Sol | 全仓绿灯就绪 ✅ |

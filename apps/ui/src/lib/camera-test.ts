@@ -311,6 +311,7 @@ export function createHostVisionPreviewCoordinator(deps: {
   let epoch = 0;
   let active = false;
   let activeToken: string | null = null;
+  let waitingStart = false;
   let inFlightStart: {
     epoch: number;
     token: string;
@@ -371,11 +372,18 @@ export function createHostVisionPreviewCoordinator(deps: {
       if (!trimmed) {
         return { outcome: { ok: false, message: "缺少管理员会话令牌" }, cancelled: true };
       }
+      epoch += 1;
+      const myEpoch = epoch;
+      waitingStart = true;
+
       if (pendingCleanup) {
         await pendingCleanup.catch(() => undefined);
       }
-      epoch += 1;
-      const myEpoch = epoch;
+      if (epoch !== myEpoch) {
+        waitingStart = false;
+        return { outcome: { ok: false, message: "预览启动已取消" }, cancelled: true };
+      }
+      waitingStart = false;
       activeToken = trimmed;
 
       const promise = deps.startPreview(seconds, trimmed);
@@ -421,6 +429,10 @@ export function createHostVisionPreviewCoordinator(deps: {
     },
 
     cancelOnUnmount(token?: string) {
+      if (waitingStart) {
+        epoch += 1;
+        waitingStart = false;
+      }
       if (!active && !inFlightStart) {
         return pendingCleanup ?? Promise.resolve();
       }
@@ -428,6 +440,10 @@ export function createHostVisionPreviewCoordinator(deps: {
     },
 
     stopBeforeLogout() {
+      if (waitingStart) {
+        epoch += 1;
+        waitingStart = false;
+      }
       if (!active && !inFlightStart) {
         return pendingCleanup ?? Promise.resolve();
       }

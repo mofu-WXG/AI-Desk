@@ -65,7 +65,6 @@ interface ConsolePageProps {
 
 const SESSION_TOKEN_KEY = "ai_desk_admin_session_token";
 const LAN_COOKIE_TOKEN_SENTINEL = "lan-cookie-session";
-const BEFORE_LOGOUT_TIMEOUT_MS = 2_000;
 
 function isLanTlsOrigin(): boolean {
   return (
@@ -94,6 +93,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [authSessionEpoch, setAuthSessionEpoch] = useState(1);
   const authSessionEpochRef = useRef(1);
+  const logoutBusyRef = useRef(false);
   const hostPreviewCoordinatorRef = useRef<HostVisionPreviewCoordinator | null>(null);
   if (!hostPreviewCoordinatorRef.current) {
     hostPreviewCoordinatorRef.current = createHostVisionPreviewCoordinator({
@@ -158,22 +158,33 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   }
 
   async function handleLanLogout(): Promise<boolean> {
+    if (logoutBusyRef.current) return false;
+    logoutBusyRef.current = true;
+    const logoutEpoch = authSessionEpochRef.current;
     setLogoutError(null);
-    // 跨页面等待在途启动结算并在撤销 HttpOnly Cookie 前完成主机摄像头预览停止
-    await Promise.race([
-      hostPreviewCoordinatorRef.current?.stopBeforeLogout().catch(() => undefined) ?? Promise.resolve(),
-      new Promise<void>((resolve) => window.setTimeout(resolve, BEFORE_LOGOUT_TIMEOUT_MS)),
-    ]);
-    const ok = await logoutLanSession();
-    if (ok) {
-      authSessionEpochRef.current += 1;
-      setAuthSessionEpoch(authSessionEpochRef.current);
-      setLoginError(null);
-      setLanAuthState("required");
-      return true;
+    try {
+      // 完整等待主机摄像头预览序列化停止，不抢先撤销 Cookie
+      await hostPreviewCoordinatorRef.current?.stopBeforeLogout().catch(() => undefined);
+      // 等待清理期间若旧会话已失效且用户已重新登录，严禁撤销新会话的 Cookie
+      if (logoutEpoch !== authSessionEpochRef.current) {
+        return false;
+      }
+      const ok = await logoutLanSession();
+      if (logoutEpoch !== authSessionEpochRef.current) {
+        return false;
+      }
+      if (ok) {
+        authSessionEpochRef.current += 1;
+        setAuthSessionEpoch(authSessionEpochRef.current);
+        setLoginError(null);
+        setLanAuthState("required");
+        return true;
+      }
+      setLogoutError("退出局域网会话失败，当前登录态可能仍有效，请检查网络连接后重试。");
+      return false;
+    } finally {
+      logoutBusyRef.current = false;
     }
-    setLogoutError("退出局域网会话失败，当前登录态可能仍有效，请检查网络连接后重试。");
-    return false;
   }
 
   if (isLanTls && lanAuthState === "checking") {

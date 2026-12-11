@@ -433,3 +433,40 @@ test("HostVisionPreviewCoordinator skips stop when an in-flight start fails befo
   assert.deepEqual(stops, []);
   assert.equal(coordinator.isActive(), false);
 });
+
+test("HostVisionPreviewCoordinator cancels queued start if unmounted while awaiting prior stop", async () => {
+  const starts = [];
+  let resolveFirstStop;
+  const firstStopPromise = new Promise((resolve) => {
+    resolveFirstStop = resolve;
+  });
+
+  const coordinator = createHostVisionPreviewCoordinator({
+    async startPreview(_seconds, token) {
+      starts.push(token);
+      return { ok: true, message: "started" };
+    },
+    async stopPreview() {
+      await firstStopPromise;
+      return { ok: true };
+    },
+  });
+
+  // 1. Start and become active, then leave page so stop is in flight.
+  const firstStart = await coordinator.start(120, "tok-a");
+  assert.equal(firstStart.cancelled, false);
+  assert.equal(coordinator.isActive(), true);
+  const unmount1 = coordinator.cancelOnUnmount("tok-a");
+
+  // 2. Re-enter and click start while first stop is still pending, then immediately leave again.
+  const secondStart = coordinator.start(120, "tok-b");
+  const unmount2 = coordinator.cancelOnUnmount("tok-b");
+
+  // 3. First stop finishes; queued second start MUST be aborted without calling startPreview("tok-b").
+  resolveFirstStop();
+  const [res2] = await Promise.all([secondStart, unmount1, unmount2]);
+
+  assert.equal(res2.cancelled, true);
+  assert.deepEqual(starts, ["tok-a"]);
+  assert.equal(coordinator.isActive(), false);
+});
