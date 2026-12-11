@@ -500,6 +500,7 @@ export class DeskStore {
           updatedAt: snapshot.observedAt,
         });
       }
+      this.#discardSupersededOutbox(snapshot.cursor);
       this.#saveOffset(snapshot.cursor, snapshot.observedAt, snapshot.observedAt);
       return audit;
     });
@@ -563,6 +564,8 @@ export class DeskStore {
         SELECT state, source_time AS sourceTime FROM runs
         WHERE source = ? AND project_id = ? AND run_id = ? AND attempt = ?
       `);
+      const priorOffset = this.#offset();
+      const priorCursor = priorOffset ? decodeCursor(priorOffset.cursorJson) : undefined;
       const updatedAt = new Date(this.#now()).toISOString();
 
       for (const task of batch.events) {
@@ -609,7 +612,7 @@ export class DeskStore {
         // Keep the audit events. An unclaimed or explicitly retryable delivery can
         // be superseded, but a request in flight or possibly received cannot.
         if (notifiable || task.type === "task.started") discardSupersededDelivery.run(run);
-        if (notifiable) {
+        if (notifiable && !this.#hasHigherObservedAttempt(run.projectId, run.runId, run.attempt, batch.cursor, priorCursor)) {
           const counts = task.subtaskCounts;
           const subtaskCounts = counts && [counts.completed, counts.failed, counts.other]
             .every((count) => Number.isSafeInteger(count) && count >= 0)
@@ -1860,7 +1863,85 @@ export class DeskStore {
     };
   }
 
+  #maxCursorAttempt(cursor: WatchCursor | undefined, projectId: string, runId: string): number {
+    if (!cursor) return 0;
+    const prefix = `${source}:${projectId}:${runId}:`;
+    let max = 0;
+    for (const key of Object.keys(cursor.attempts)) {
+      if (!key.startsWith(prefix)) continue;
+      const attempt = Number(key.slice(prefix.length));
+      if (Number.isSafeInteger(attempt) && attempt > max) max = attempt;
+    }
+    return max;
+  }
+
+  #hasHigherObservedAttempt(
+    projectId: string,
+    runId: string,
+    attempt: number,
+    ...cursors: Array<WatchCursor | undefined>
+  ): boolean {
+    for (const cursor of cursors) {
+      if (this.#maxCursorAttempt(cursor, projectId, runId) > attempt) return true;
+    }
+    const inRuns = this.#db.prepare<[string, string, string, number], { ok: number }>(`
+      SELECT 1 AS ok FROM runs
+      WHERE source = ? AND project_id = ? AND run_id = ? AND attempt > ? LIMIT 1
+    `).get(source, projectId, runId, attempt);
+    if (inRuns) return true;
+    const inEvents = this.#db.prepare<[string, string, string, number], { ok: number }>(`
+      SELECT 1 AS ok FROM events
+      WHERE source = ? AND project_id = ? AND run_id = ? AND attempt > ? LIMIT 1
+    `).get(source, projectId, runId, attempt);
+    return Boolean(inEvents);
+  }
+
+  #discardSupersededOutbox(cursor?: WatchCursor): void {
+    this.#db.prepare(`
+      DELETE FROM outbox
+      WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
+        AND (
+          EXISTS (
+            SELECT 1 FROM runs
+            WHERE runs.source = outbox.source AND runs.project_id = outbox.project_id
+              AND runs.run_id = outbox.run_id AND runs.attempt > outbox.attempt
+          )
+          OR EXISTS (
+            SELECT 1 FROM runs
+            WHERE runs.source = outbox.source AND runs.project_id = outbox.project_id
+              AND runs.run_id = outbox.run_id AND runs.attempt = outbox.attempt
+              AND runs.state IN ('completed', 'failed') AND runs.state <> outbox.terminal_state
+          )
+        )
+    `).run();
+    if (!cursor) return;
+    const delByCursor = this.#db.prepare(`
+      DELETE FROM outbox
+      WHERE source = ? AND project_id = ? AND run_id = ? AND channel = 'feishu'
+        AND state IN ('pending', 'failed_retryable')
+        AND attempt < ?
+    `);
+    for (const key of Object.keys(cursor.attempts)) {
+      const [keySource, projectId, runId, attemptRaw] = key.split(":");
+      const attempt = Number(attemptRaw);
+      if (keySource === source && projectId && runId && Number.isSafeInteger(attempt) && attempt > 1) {
+        delByCursor.run(source, projectId, runId, attempt);
+      }
+    }
+  }
+
   #completeOutbox(row: ClaimedOutbox, completion: OutboxCompletion): StoredEvent | undefined {
+    if (completion.state === "failed_retryable") {
+      const storedOffset = this.#offset();
+      const storedCursor = storedOffset ? decodeCursor(storedOffset.cursorJson) : undefined;
+      if (this.#hasHigherObservedAttempt(row.projectId, row.runId, row.attempt, storedCursor)) {
+        this.#db.prepare(`
+          DELETE FROM outbox
+          WHERE event_key = @eventKey AND channel = @channel AND state = 'sending' AND attempts = @attempts
+        `).run({ eventKey: row.eventKey, channel: row.channel, attempts: row.attempts });
+        return;
+      }
+    }
     const accepted = completion.state === "accepted";
     const changed = this.#db.prepare(`
       UPDATE outbox SET state = @state, provider_ack_at = @providerAckAt, next_try_at = @nextTryAt, uncertain_at = @uncertainAt,

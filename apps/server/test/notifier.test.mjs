@@ -334,6 +334,160 @@ test("NOTIFY-02: failed uncertain allows one higher-attempt completed notificati
     equal(rows[1].event_key, completed3.eventKey);
     equal(rows[1].state, "pending");
   });
+
+  await t.test("writeSnapshot resync discards superseded pending and retryable deliveries while preserving uncertain", (subtest) => {
+    for (const unsentState of ["pending", "failed_retryable"]) {
+      const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+      const at = dateAt(fixedTime);
+      let cursor = store.readCheckpoint().cursor;
+      const failed1 = task(`resync-${unsentState}`, "failed", cursor.sequence + 1, dateAt(fixedTime - 4_000), { attempt: 1 });
+      store.commitBatch(batch(cursor, [failed1]));
+      const row1 = store.claimNextOutbox(at);
+      ok(row1);
+      store.completeOutboxDelivery(row1, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+      cursor = store.readCheckpoint().cursor;
+      const completed2 = task(`resync-${unsentState}`, "completed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 2 });
+      store.commitBatch(batch(cursor, [completed2]));
+      if (unsentState === "failed_retryable") {
+        const row2 = store.claimNextOutbox(at);
+        ok(row2);
+        store.completeOutboxDelivery(row2, {
+          state: "failed_retryable",
+          at,
+          nextTryAt: dateAt(fixedTime + 1_000),
+          errorClass: "retryable",
+        });
+      }
+      equal(outboxRows(db).length, 2);
+
+      // Resync snapshot observes attempt 3 running -> must discard superseded attempt 2 unsent delivery.
+      const resyncCursor = {
+        ...store.readCheckpoint().cursor,
+        sequence: store.readCheckpoint().cursor.sequence + 1,
+      };
+      const running3 = task(`resync-${unsentState}`, "running", resyncCursor.sequence, dateAt(fixedTime - 1_000), { attempt: 3 });
+      store.writeSnapshot({
+        observedAt: at,
+        cursor: resyncCursor,
+        runs: [{
+          source: running3.source,
+          projectId: running3.projectId,
+          runId: running3.runId,
+          attempt: running3.attempt,
+          state: running3.state,
+          sourceTime: running3.sourceTime,
+          observedAt: at,
+          summary: running3.summary,
+        }],
+      }, "history_pruned");
+
+      const rows = outboxRows(db);
+      equal(rows.length, 1);
+      equal(rows[0].event_key, failed1.eventKey);
+      equal(rows[0].state, "uncertain");
+      equal(store.claimNextOutbox(dateAt(fixedTime + 5_000)), undefined);
+    }
+  });
+
+  await t.test("database replacement cursor retaining higher attempt blocks stale lower-attempt completion", (subtest) => {
+    const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+    const at = dateAt(fixedTime);
+    let cursor = store.readCheckpoint().cursor;
+    const failed1 = task("replaced-db", "failed", cursor.sequence + 1, dateAt(fixedTime - 4_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [failed1]));
+    const row1 = store.claimNextOutbox(at);
+    ok(row1);
+    store.completeOutboxDelivery(row1, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+    // Source DB replaced: snapshot drops attempt 3 from runs, but cursor.attempts retains attempt 3.
+    const replacedCursor = {
+      ...store.readCheckpoint().cursor,
+      sequence: store.readCheckpoint().cursor.sequence + 1,
+      attempts: {
+        ...store.readCheckpoint().cursor.attempts,
+        [`${failed1.source}:${failed1.projectId}:${failed1.runId}:3`]: {
+          state: "failed",
+          terminalTimes: { failed: dateAt(fixedTime - 2_000) },
+        },
+      },
+    };
+    store.writeSnapshot({ observedAt: at, cursor: replacedCursor, runs: [] }, "database_replaced");
+
+    cursor = store.readCheckpoint().cursor;
+    const staleCompleted2 = task("replaced-db", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 2 });
+    store.commitBatch(batch(cursor, [staleCompleted2]));
+    const rows = outboxRows(db);
+    equal(rows.length, 1);
+    equal(rows[0].event_key, failed1.eventKey);
+    equal(rows[0].state, "uncertain");
+    equal(store.claimNextOutbox(at), undefined);
+  });
+
+  await t.test("superseded in-flight sending drops retryable settlement but preserves uncertain settlement", (subtest) => {
+    for (const settlement of ["failed_retryable", "uncertain"]) {
+      const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+      const at = dateAt(fixedTime);
+      let cursor = store.readCheckpoint().cursor;
+      const failed1 = task(`inflight-${settlement}`, "failed", cursor.sequence + 1, dateAt(fixedTime - 4_000), { attempt: 1 });
+      store.commitBatch(batch(cursor, [failed1]));
+      const row1 = store.claimNextOutbox(at);
+      ok(row1);
+      store.completeOutboxDelivery(row1, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+      cursor = store.readCheckpoint().cursor;
+      const completed2 = task(`inflight-${settlement}`, "completed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 2 });
+      store.commitBatch(batch(cursor, [completed2]));
+      const row2 = store.claimNextOutbox(at);
+      ok(row2);
+      equal(row2.eventKey, completed2.eventKey);
+
+      // Attempt 3 starts while attempt 2 is in flight (sending).
+      cursor = store.readCheckpoint().cursor;
+      const running3 = task(`inflight-${settlement}`, "running", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 3 });
+      store.commitBatch(batch(cursor, [running3]));
+      equal(outboxRows(db).length, 2);
+
+      if (settlement === "failed_retryable") {
+        store.completeOutboxDelivery(row2, {
+          state: "failed_retryable",
+          at,
+          nextTryAt: dateAt(fixedTime + 1_000),
+          errorClass: "retryable",
+        });
+        // Superseded retryable attempt 2 must be dropped so it is never claimed again.
+        const afterSettle = outboxRows(db);
+        equal(afterSettle.length, 1);
+        equal(afterSettle[0].event_key, failed1.eventKey);
+        equal(store.claimNextOutbox(dateAt(fixedTime + 5_000)), undefined);
+
+        // Attempt 3 completion can now enqueue cleanly (still only 1 completion delivered).
+        cursor = store.readCheckpoint().cursor;
+        const completed3 = task(`inflight-${settlement}`, "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 3 });
+        store.commitBatch(batch(cursor, [completed3]));
+        const claimed3 = store.claimNextOutbox(dateAt(fixedTime + 5_000));
+        ok(claimed3);
+        equal(claimed3.eventKey, completed3.eventKey);
+      } else {
+        store.completeOutboxDelivery(row2, {
+          state: "uncertain",
+          at,
+          errorClass: "delivery_uncertain",
+        });
+        // Uncertain settlement must be preserved and continue blocking attempt 3 completion.
+        const afterSettle = outboxRows(db);
+        equal(afterSettle.length, 2);
+        equal(afterSettle[1].event_key, completed2.eventKey);
+        equal(afterSettle[1].state, "uncertain");
+
+        cursor = store.readCheckpoint().cursor;
+        const completed3 = task(`inflight-${settlement}`, "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 3 });
+        store.commitBatch(batch(cursor, [completed3]));
+        equal(outboxRows(db).length, 2);
+        equal(store.claimNextOutbox(dateAt(fixedTime + 5_000)), undefined);
+      }
+    }
+  });
 });
 
 test("a newer attempt that is already running cancels an older pending result", (t) => {
