@@ -300,5 +300,5 @@
 | `PAD-05` | Wave 2 | `apps/ui`：`/pad` 全屏终端页（一键激活音视频/WakeLock、写作业专注护姿与校准视图、全屋语音+90s 家居回执）及 `/console` Root CA 下载/信任指引与输入源切换 | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅ |
 | `PAD-06` | Wave 3 | 多分支集成、全仓 `typecheck` / `build` / Node + UI + Swift 6 全量测试 | 主控 | 已完成 ✅ |
 | `PAD-07` | Wave 3 | 异厂交叉只读终审（Codex 6.2 Sol R1/R2/R3 ⇄ Antigravity）：闭环全部 P0/P1/P2（麦/摄像头异步代次守卫、租约原子回滚与会话归属隔离、单调 `clientSeq`、解码后过期校验、92s 回执总超时与单次请求超时、断线冻结与校准来源区分） | Codex 6.2 Sol ⇄ Antigravity | 已完成 ✅ |
-| `PAD-08` | Wave 4 | 升级本机两级 Root CA + 叶证书、签名打包 `AI Desk.app`、合入主干、重启本机服务与健康自检，交付双平板真机验收（`P01～P06`） | 主控 | 进行中 |
+| `PAD-08` | Wave 4 | 升级本机两级 Root CA + 叶证书、签名打包 `AI Desk.app`、合入主干、重启本机服务与健康自检，交付双平板真机验收（`P01～P06`） | 主控 | 已完成 ✅（待双平板真机走 `P01～P06`） |
 
