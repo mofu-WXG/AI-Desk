@@ -1,0 +1,472 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  LanSessionExpiredError,
+  fetchDesk,
+  fetchEvents,
+  isLanSessionExpiredError,
+} from "../dist-test/src/lib/api.js";
+import { createHostVisionPreviewCoordinator } from "../dist-test/src/lib/camera-test.js";
+import {
+  CONSOLE_LAYOUT_STORAGE_KEY,
+  CONSOLE_NAV_GROUPS,
+  CONSOLE_SIDEBAR_STORAGE_KEY,
+  DEFAULT_CONSOLE_PAGE,
+  computeConsoleBadges,
+  filterConsoleRuns,
+  filterTimelineEvents,
+  findGroupIdForPage,
+  formatConsoleHash,
+  getConsoleRouteMeta,
+  hasExplicitConsoleHash,
+  isConsoleNavGroupId,
+  parseConsoleHash,
+  readConsoleLayoutMode,
+  readSidebarCollapsed,
+  resolveInitialConsoleLayout,
+  writeConsoleLayoutMode,
+  writeSidebarCollapsed,
+} from "../dist-test/src/lib/console-navigation.js";
+
+const PAGE_IDS = [
+  "dashboard",
+  "dev/runs",
+  "dev/usage",
+  "dev/timeline",
+  "voice/dialogue",
+  "voice/reminders",
+  "voice/memory-memo",
+  "voice/desk-prefs",
+  "home/devices",
+  "home/scenes",
+  "home/allowlist",
+  "vision/posture",
+  "vision/camera",
+  "vision/gestures",
+  "system/notify",
+  "system/health",
+];
+
+function makeStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, value),
+    _map: map,
+  };
+}
+
+function makeRun(overrides = {}) {
+  return {
+    source: "t3-code",
+    projectId: "p1",
+    runId: "r1",
+    attempt: 1,
+    state: "running",
+    sourceTime: "2026-12-11T00:00:00.000Z",
+    observedAt: "2026-12-11T00:00:01.000Z",
+    summary: "test run",
+    ...overrides,
+  };
+}
+
+function makeEvent(overrides = {}) {
+  return {
+    schemaVersion: 1,
+    seq: 1,
+    eventKey: "e1",
+    runKey: null,
+    type: "task.running",
+    source: "t3-code",
+    projectId: "p1",
+    runId: "r1",
+    attempt: 1,
+    state: "running",
+    sourceTime: "2026-12-11T00:00:00.000Z",
+    observedAt: "2026-12-11T00:00:01.000Z",
+    summary: "test event",
+    ...overrides,
+  };
+}
+
+test("DEFAULT_CONSOLE_PAGE is dashboard and every nav child hash is stable", () => {
+  assert.equal(DEFAULT_CONSOLE_PAGE, "dashboard");
+  const childIds = CONSOLE_NAV_GROUPS.flatMap((group) =>
+    (group.children ?? []).map((child) => child.id),
+  );
+  assert.deepEqual(childIds.sort(), PAGE_IDS.filter((id) => id !== "dashboard").sort());
+  for (const group of CONSOLE_NAV_GROUPS) {
+    for (const child of group.children ?? []) {
+      assert.equal(child.hash, formatConsoleHash(child.id));
+    }
+  }
+});
+
+test("parseConsoleHash accepts #, bare, slash-prefixed and casing variants", () => {
+  assert.equal(parseConsoleHash("#/dev/runs"), "dev/runs");
+  assert.equal(parseConsoleHash("#dev/runs"), "dev/runs");
+  assert.equal(parseConsoleHash("/dev/runs"), "dev/runs");
+  assert.equal(parseConsoleHash("#/DEV/RUNS"), "dev/runs");
+  assert.equal(parseConsoleHash("#/system/notify/"), "system/notify");
+});
+
+test("parseConsoleHash falls back to dashboard for unknown or empty input", () => {
+  assert.equal(parseConsoleHash("#/nope"), "dashboard");
+  assert.equal(parseConsoleHash(""), "dashboard");
+  assert.equal(parseConsoleHash(null), "dashboard");
+  assert.equal(parseConsoleHash(undefined), "dashboard");
+  assert.equal(parseConsoleHash("#"), "dashboard");
+});
+
+test("formatConsoleHash round-trips every page id through parseConsoleHash", () => {
+  for (const pageId of PAGE_IDS) {
+    const hash = formatConsoleHash(pageId);
+    assert.equal(hash, `#/${pageId}`);
+    assert.equal(parseConsoleHash(hash), pageId);
+  }
+});
+
+test("getConsoleRouteMeta returns group + page labels for every page id", () => {
+  for (const pageId of PAGE_IDS) {
+    const meta = getConsoleRouteMeta(pageId);
+    assert.equal(meta.pageId, pageId);
+    assert.equal(meta.hash, formatConsoleHash(pageId));
+    assert.ok(meta.groupLabel.length > 0);
+    assert.ok(meta.pageLabel.length > 0);
+    assert.ok(meta.description.length > 0);
+    if (pageId !== "dashboard") {
+      assert.notEqual(meta.groupId, "dashboard");
+      assert.ok(isConsoleNavGroupId(meta.groupId));
+    } else {
+      assert.equal(meta.groupId, "dashboard");
+    }
+  }
+  assert.equal(getConsoleRouteMeta("totally-bogus").pageId, "dashboard");
+});
+
+test("findGroupIdForPage maps subpages to their nav group", () => {
+  assert.equal(findGroupIdForPage("dashboard"), "dashboard");
+  assert.equal(findGroupIdForPage("dev/runs"), "dev");
+  assert.equal(findGroupIdForPage("voice/reminders"), "voice");
+  assert.equal(findGroupIdForPage("home/allowlist"), "home");
+  assert.equal(findGroupIdForPage("vision/gestures"), "vision");
+  assert.equal(findGroupIdForPage("system/health"), "system");
+});
+
+test("computeConsoleBadges derives counts from a snapshot and is 0-safe", () => {
+  const snapshot = {
+    runs: [
+      makeRun({ runId: "a", state: "failed", acknowledged: false }),
+      makeRun({ runId: "b", state: "failed", acknowledged: true }),
+      makeRun({ runId: "c", state: "failed", acknowledged: false }),
+      makeRun({ runId: "d", state: "running" }),
+    ],
+    health: { notifier: { uncertainCount: 2 } },
+    voice: { ringingReminder: true },
+  };
+  assert.deepEqual(computeConsoleBadges(snapshot), {
+    failedRuns: 2,
+    uncertainNotify: 2,
+    ringingReminder: 1,
+  });
+  assert.deepEqual(computeConsoleBadges(null), {
+    failedRuns: 0,
+    uncertainNotify: 0,
+    ringingReminder: 0,
+  });
+  assert.deepEqual(computeConsoleBadges(undefined), {
+    failedRuns: 0,
+    uncertainNotify: 0,
+    ringingReminder: 0,
+  });
+  assert.equal(computeConsoleBadges({ runs: [] }).failedRuns, 0);
+});
+
+test("layout mode storage: only classic persists, everything else falls back to workspace", () => {
+  assert.equal(readConsoleLayoutMode(makeStorage()), "workspace");
+  assert.equal(readConsoleLayoutMode(makeStorage({ [CONSOLE_LAYOUT_STORAGE_KEY]: "classic" })), "classic");
+  assert.equal(readConsoleLayoutMode(makeStorage({ [CONSOLE_LAYOUT_STORAGE_KEY]: "workspace" })), "workspace");
+  assert.equal(readConsoleLayoutMode(makeStorage({ [CONSOLE_LAYOUT_STORAGE_KEY]: "garbage" })), "workspace");
+  const store = makeStorage();
+  writeConsoleLayoutMode("classic", store);
+  assert.equal(store.getItem(CONSOLE_LAYOUT_STORAGE_KEY), "classic");
+  writeConsoleLayoutMode("workspace", store);
+  assert.equal(store.getItem(CONSOLE_LAYOUT_STORAGE_KEY), "workspace");
+  // A throwing storage must degrade silently.
+  const broken = {
+    getItem() {
+      throw new Error("nope");
+    },
+    setItem() {
+      throw new Error("nope");
+    },
+  };
+  assert.equal(readConsoleLayoutMode(broken), "workspace");
+  assert.doesNotThrow(() => writeConsoleLayoutMode("classic", broken));
+});
+
+test("sidebar collapsed storage accepts 1/true and rejects anything else", () => {
+  assert.equal(readSidebarCollapsed(makeStorage()), false);
+  assert.equal(readSidebarCollapsed(makeStorage({ [CONSOLE_SIDEBAR_STORAGE_KEY]: "1" })), true);
+  assert.equal(readSidebarCollapsed(makeStorage({ [CONSOLE_SIDEBAR_STORAGE_KEY]: "true" })), true);
+  assert.equal(readSidebarCollapsed(makeStorage({ [CONSOLE_SIDEBAR_STORAGE_KEY]: "0" })), false);
+  assert.equal(readSidebarCollapsed(makeStorage({ [CONSOLE_SIDEBAR_STORAGE_KEY]: "yes" })), false);
+  const store = makeStorage();
+  writeSidebarCollapsed(true, store);
+  assert.equal(store.getItem(CONSOLE_SIDEBAR_STORAGE_KEY), "1");
+  writeSidebarCollapsed(false, store);
+  assert.equal(store.getItem(CONSOLE_SIDEBAR_STORAGE_KEY), "0");
+  assert.equal(readSidebarCollapsed(makeStorage()), false);
+});
+
+test("filterConsoleRuns covers every filter mode without mutating input", () => {
+  const runs = [
+    makeRun({ runId: "run-1", state: "running" }),
+    makeRun({ runId: "run-2", state: "pending" }),
+    makeRun({ runId: "run-3", state: "failed", acknowledged: false }),
+    makeRun({ runId: "run-4", state: "failed", acknowledged: true }),
+    makeRun({ runId: "run-5", state: "completed" }),
+  ];
+  const before = [...runs];
+  assert.deepEqual(
+    filterConsoleRuns(runs, "all").map((r) => r.runId),
+    ["run-1", "run-2", "run-3", "run-4", "run-5"],
+  );
+  assert.deepEqual(
+    filterConsoleRuns(runs, "running").map((r) => r.runId),
+    ["run-1", "run-2"],
+  );
+  assert.deepEqual(
+    filterConsoleRuns(runs, "failed_unacked").map((r) => r.runId),
+    ["run-3"],
+  );
+  assert.deepEqual(
+    filterConsoleRuns(runs, "failed").map((r) => r.runId),
+    ["run-3", "run-4"],
+  );
+  assert.deepEqual(
+    filterConsoleRuns(runs, "completed").map((r) => r.runId),
+    ["run-5"],
+  );
+  assert.deepEqual(runs, before);
+  assert.deepEqual(filterConsoleRuns([], "failed"), []);
+});
+
+test("filterTimelineEvents buckets by event type prefix and system events", () => {
+  const events = [
+    makeEvent({ type: "task.running" }),
+    makeEvent({ type: "task.completed" }),
+    makeEvent({ type: "home.action" }),
+    makeEvent({ type: "home.health" }),
+    makeEvent({ type: "voice.turn" }),
+    makeEvent({ type: "vision.event" }),
+    makeEvent({ type: "source.health" }),
+    makeEvent({ type: "notify.delivery" }),
+  ];
+  assert.equal(filterTimelineEvents(events, "all").length, events.length);
+  assert.deepEqual(
+    filterTimelineEvents(events, "task").map((e) => e.type),
+    ["task.running", "task.completed"],
+  );
+  assert.deepEqual(
+    filterTimelineEvents(events, "home").map((e) => e.type),
+    ["home.action", "home.health"],
+  );
+  assert.deepEqual(
+    filterTimelineEvents(events, "voice").map((e) => e.type),
+    ["voice.turn"],
+  );
+  assert.deepEqual(
+    filterTimelineEvents(events, "vision").map((e) => e.type),
+    ["vision.event"],
+  );
+  assert.deepEqual(
+    filterTimelineEvents(events, "system").map((e) => e.type),
+    ["source.health", "notify.delivery"],
+  );
+  assert.deepEqual(filterTimelineEvents([], "task"), []);
+});
+
+test("isConsoleNavGroupId guards all six group ids and rejects unknown ids", () => {
+  for (const group of CONSOLE_NAV_GROUPS) {
+    assert.equal(isConsoleNavGroupId(group.id), true);
+  }
+  assert.equal(CONSOLE_NAV_GROUPS.length, 6);
+  const subpageCount = CONSOLE_NAV_GROUPS.reduce(
+    (sum, group) => sum + (group.children?.length ?? 0),
+    0,
+  );
+  assert.equal(subpageCount, 15);
+  assert.equal(isConsoleNavGroupId("dev/runs"), false);
+  assert.equal(isConsoleNavGroupId("unknown"), false);
+  assert.equal(isConsoleNavGroupId(""), false);
+});
+
+test("explicit workspace hash deep-link overrides stored classic preference", () => {
+  assert.equal(hasExplicitConsoleHash("#/system/notify"), true);
+  assert.equal(hasExplicitConsoleHash("#/dashboard"), true);
+  assert.equal(hasExplicitConsoleHash("  #/DEV/RUNS/  "), true);
+  assert.equal(hasExplicitConsoleHash(""), false);
+  assert.equal(hasExplicitConsoleHash("#"), false);
+  assert.equal(hasExplicitConsoleHash("#/"), false);
+  assert.equal(hasExplicitConsoleHash("#/unknown/page"), false);
+
+  // Saved classic preference is honored when no explicit workspace deep-link is present.
+  assert.equal(resolveInitialConsoleLayout("classic", ""), "classic");
+  assert.equal(resolveInitialConsoleLayout("classic", "#"), "classic");
+  assert.equal(resolveInitialConsoleLayout("classic", "#/invalid"), "classic");
+  // Valid workspace deep-link forces workspace mode so URL and rendered view stay aligned.
+  assert.equal(resolveInitialConsoleLayout("classic", "#/system/notify"), "workspace");
+  assert.equal(resolveInitialConsoleLayout("classic", "#/dashboard"), "workspace");
+  assert.equal(resolveInitialConsoleLayout("workspace", ""), "workspace");
+});
+
+test("fetchDesk and fetchEvents raise LanSessionExpiredError only on 401 lan_session_required", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error: "lan_session_required" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    await assert.rejects(() => fetchDesk(), (err) => {
+      assert.equal(isLanSessionExpiredError(err), true);
+      assert.equal(err instanceof LanSessionExpiredError, true);
+      return true;
+    });
+    await assert.rejects(() => fetchEvents(0, 20), (err) => {
+      assert.equal(isLanSessionExpiredError(err), true);
+      return true;
+    });
+
+    // Other 401 errors or 503 network errors must NOT be classified as LAN session expiration.
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error: "invalid_admin_token" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    await assert.rejects(() => fetchDesk(), (err) => {
+      assert.equal(isLanSessionExpiredError(err), false);
+      assert.equal(err instanceof Error && err.message === "desk_http_401", true);
+      return true;
+    });
+
+    globalThis.fetch = async () => new Response("upstream down", { status: 503 });
+    await assert.rejects(() => fetchEvents(0, 20), (err) => {
+      assert.equal(isLanSessionExpiredError(err), false);
+      assert.equal(err instanceof Error && err.message === "events_http_503", true);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("HostVisionPreviewCoordinator serializes in-flight start -> stop across unmount and logout", async () => {
+  const order = [];
+  let resolveStart;
+  const startPromise = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+
+  const coordinator = createHostVisionPreviewCoordinator({
+    async startPreview(_seconds, token) {
+      order.push(`start:begin:${token}`);
+      const res = await startPromise;
+      order.push(`start:end:${token}`);
+      return res;
+    },
+    async stopPreview(token) {
+      order.push(`stop:${token}`);
+      return { ok: true };
+    },
+  });
+
+  // 1. Start preview, then immediately navigate away (unmount), then trigger logout before start finishes.
+  const startCall = coordinator.start(120, "tok-1");
+  const unmountCall = coordinator.cancelOnUnmount("tok-1");
+  const logoutWait = coordinator.stopBeforeLogout().then(() => {
+    order.push("logout:revoke-cookie");
+  });
+
+  // Stop must NOT fire before start completes.
+  await Promise.resolve();
+  assert.deepEqual(order, ["start:begin:tok-1"]);
+
+  // Now the server finishes accepting start.
+  resolveStart({ ok: true, message: "started" });
+  const [startRes] = await Promise.all([startCall, unmountCall, logoutWait]);
+
+  assert.equal(startRes.cancelled, true);
+  assert.equal(coordinator.isActive(), false);
+  assert.deepEqual(order, [
+    "start:begin:tok-1",
+    "start:end:tok-1",
+    "stop:tok-1",
+    "logout:revoke-cookie",
+  ]);
+});
+
+test("HostVisionPreviewCoordinator skips stop when an in-flight start fails before logout", async () => {
+  const stops = [];
+  let resolveStart;
+  const startPromise = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+
+  const coordinator = createHostVisionPreviewCoordinator({
+    async startPreview() {
+      return startPromise;
+    },
+    async stopPreview(token) {
+      stops.push(token);
+      return { ok: true };
+    },
+  });
+
+  const startCall = coordinator.start(120, "tok-2");
+  const logoutCall = coordinator.stopBeforeLogout();
+  resolveStart({ ok: false, message: "busy" });
+  await Promise.all([startCall, logoutCall]);
+
+  assert.deepEqual(stops, []);
+  assert.equal(coordinator.isActive(), false);
+});
+
+test("HostVisionPreviewCoordinator cancels queued start if unmounted while awaiting prior stop", async () => {
+  const starts = [];
+  let resolveFirstStop;
+  const firstStopPromise = new Promise((resolve) => {
+    resolveFirstStop = resolve;
+  });
+
+  const coordinator = createHostVisionPreviewCoordinator({
+    async startPreview(_seconds, token) {
+      starts.push(token);
+      return { ok: true, message: "started" };
+    },
+    async stopPreview() {
+      await firstStopPromise;
+      return { ok: true };
+    },
+  });
+
+  // 1. Start and become active, then leave page so stop is in flight.
+  const firstStart = await coordinator.start(120, "tok-a");
+  assert.equal(firstStart.cancelled, false);
+  assert.equal(coordinator.isActive(), true);
+  const unmount1 = coordinator.cancelOnUnmount("tok-a");
+
+  // 2. Re-enter and click start while first stop is still pending, then immediately leave again.
+  const secondStart = coordinator.start(120, "tok-b");
+  const unmount2 = coordinator.cancelOnUnmount("tok-b");
+
+  // 3. First stop finishes; queued second start MUST be aborted without calling startPreview("tok-b").
+  resolveFirstStop();
+  const [res2] = await Promise.all([secondStart, unmount1, unmount2]);
+
+  assert.equal(res2.cancelled, true);
+  assert.deepEqual(starts, ["tok-a"]);
+  assert.equal(coordinator.isActive(), false);
+});

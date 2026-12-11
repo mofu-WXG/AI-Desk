@@ -12,8 +12,23 @@ export interface HomeVoiceResult {
   summary: string;
   detail?: Detail;
   context?: HomeVoiceContext;
+  climateEntityId?: string;
 }
 export const homeInventoryQueryDomains = [...homeInventoryDomains, "sensors"] as const;
+
+export function matchSpokenClimatePower(text: string) {
+  const spoken = text.normalize("NFKC").trim()
+    .replace(/^(?:(?:你好小桌|小桌|请帮我|帮我|请)[,，\s]*)+/u, "")
+    .replace(/[。!！]+$/u, "").trim();
+  const prefix = /^(打开|开启|开|关闭|关掉|关上|关)\s*(?:一下\s*)?([\p{L}\p{N} ]*?空调)(?:一下|吧)?$/u.exec(spoken);
+  const objectFirst = prefix ? null
+    : /^把\s*([\p{L}\p{N} ]*?空调)\s*(?:都\s*)?(打开|开启|开|关闭|关掉|关上|关)(?:一下|吧)?$/u.exec(spoken);
+  const verb = prefix?.[1] ?? objectFirst?.[2];
+  const target = prefix?.[2] ?? objectFirst?.[1];
+  if (!verb || !target) return;
+  const action = (verb.startsWith("开") || verb === "打开") ? "turn_on" : "turn_off";
+  return { action, target: target.trim() } as const;
+}
 
 const stateNames: Record<HomeInventoryEntity["state"], string> = {
   on: "开启", off: "关闭", open: "打开", opening: "正在打开", closed: "已关闭", closing: "正在关闭",
@@ -56,12 +71,89 @@ const allDeviceDataQuestion = new RegExp(
   `^${deviceReference}(?:还?有(?:哪些|什么)(?:数据|信息|读数|参数)|的?(?:全部|所有|完整)(?:数据|信息|详情|读数|参数))(?:呢|吗)?$`, "u",
 );
 const activityNames = { idle: "空闲", working: "工作中", fault: "故障" };
+const hvacActionNames: Record<NonNullable<HomeInventoryEntity["hvacAction"]>, string> = {
+  off: "工作已停止", idle: "待机中", cooling: "正在制冷", defrosting: "正在除霜",
+  drying: "正在除湿", fan: "正在送风", heating: "正在制热", preheating: "正在预热",
+};
+const climateSubject = /^(?<target>.*?空调\d*)(?:的)?(?<question>.+)$/u;
+const climatePowerQuestion = /^(?:是开着还是关的|开着还是关着|是不是开着|开着吗|关着吗|开了吗|关了吗|关闭了吗|是否已关闭|是否开机|是否关机)$/u;
+const climateActivityQuestion = /^(?:(?:真的)?(?:在|正在)(?:运行|工作|制冷|制热|除湿|送风)吗|在做什么|在干什么|详细状态|详情|明细)$/u;
+const climateModeQuestion = /^(?:(?:是)?什么(?:模式|状态)|(?:状态|模式)(?:(?:分别|各自)?是什么|怎么样|如何)?)$/u;
+const allClimates = /^(?:(?:家里|家中)(?:的)?)?(?:(?:所有|全部|每台|(?:\d+|[一二两三四五六七八九十百]+)[台个])(?:的)?)?空调$/u;
+
+function climateQuestionKind(question: string): "power" | "activity" | "mode" | undefined {
+  const kind = question.replace(/^(?:(?:现在|当前|刚才|都|分别)的?)+/u, "");
+  if (climatePowerQuestion.test(kind)) return "power";
+  if (climateActivityQuestion.test(kind)) return "activity";
+  if (climateModeQuestion.test(kind)) return "mode";
+}
+
+function matchClimateStatusQuestion(question: string, inventory: Inventory | undefined): Record<string, unknown> | undefined {
+  if (/[，,；;。！？!?]/u.test(question)) return;
+  const normalized = normalize(question).replace(/^(?:查询|检索)?(?:一下)?(?:现在|当前|刚才)?/u, "");
+  const followup = climateQuestionKind(normalized.replace(/^它/u, ""));
+  if (followup === "power" || (followup === "activity" && /^(?:它|(?:真的)?(?:在|正在))/u.test(normalized))) {
+    return { domain: "climate", climateStatus: followup, climateFollowup: true };
+  }
+  const match = climateSubject.exec(normalized)?.groups;
+  if (!match || actionOrCompound.test(match.target!)) return;
+  const climateStatus = climateQuestionKind(match.question!);
+  if (!climateStatus) return;
+  const args = { domain: "climate", climateStatus };
+  const target = match.target!;
+  if (allClimates.test(target)) return { ...args, climateOverview: true };
+  const area = inventory?.areas.filter((value) => target.startsWith(normalize(value)))
+    .sort((a, b) => normalize(b).length - normalize(a).length)[0];
+  const name = area ? target.slice(normalize(area).length).replace(/^(?:里)?的?/u, "") : target;
+  return { ...args, ...(area && { area }), ...(name !== "空调" && { name }) };
+}
 
 export function isHomeInventoryRead(text: string): boolean {
   const question = text.trim().replace(/[。！？!?]+$/u, "");
+  const climateStatus = climateSubject.exec(normalize(question).replace(/[呢吧呀]$/u, ""))?.groups;
+  if (climateStatus && !/[，,；;。！？!?]/u.test(question) && !actionOrCompound.test(climateStatus.target!)
+    && climateQuestionKind(climateStatus.question!)) return true;
+  const climateRead = /空调/u.test(question)
+    && /(?:状态(?:怎么样|如何)?|在线吗|开着吗|关着吗|什么模式|(?:当前|设定|目标)温度(?:是多少)?|正在(?:运行|工作|制冷|制热|除湿|送风)吗)$/u.test(question);
   return !actionOrCompound.test(question)
-    && /智能家居|home\s*assistant|家里.*(?:设备|实体)|打印机|墨粉|碳粉|卡纸/iu.test(question)
-    && /几台|多少|哪些|有没有|还有|查|看|在线|离线|可用|状态|详情|了吗|如何|怎么样|呢/iu.test(question);
+    && (/智能家居|home\s*assistant|家里.*(?:设备|实体)|打印机|墨粉|碳粉|卡纸/iu.test(question)
+      && /几台|多少|哪些|有没有|还有|查|看|在线|离线|可用|状态|详情|了吗|如何|怎么样|呢/iu.test(question)
+      || climateRead);
+}
+
+const homeControlDevice = /空调|窗帘|百叶|灯|照明/u;
+const homeControlVerb = /打开|开启|开到|启动|关闭|关掉|关上|关了|拉开|拉上|拉到|暂停|停止|停一下|调到|调成|调高|调低|调亮|调暗|调节|调整|设为|设成|设置|改成|切到|切换到/u;
+const climateControlMode = "(?:制暖|制热|制冷|暖风|冷风|除湿|送风)";
+const climateSetting = new RegExp(
+  `^(?:[^，,]*空调)?(?:打开|开启|开|切到|切换到|设为|设成|改成)?(?:到)?${climateControlMode}(?:模式)?(?:到|设到|调到)?(?:[\\d.零一二两三四五六七八九十]+(?:度|°c))?(?:吧)?$`, "u",
+);
+
+export function isSpokenHomeControlRequest(
+  text: string, devices: readonly { alias: string }[], hasHomeContext: boolean,
+): boolean {
+  const command = text.normalize("NFKC").toLowerCase().replace(/\s+/gu, "")
+    .replace(/^(?:(?:你好小桌|小桌|请帮我|帮我|请|麻烦你|现在|能不能|可以帮我)[,，]*)+/u, "")
+    .replace(/[。！？!?]+$/u, "");
+  const nonControl = /^(?:告诉我|查|看一下|解释|翻译|写|举例|提醒|记住|忘掉|忘记|删除|如果|不要|不用|别)/u;
+  if (isHomeInventoryRead(text) || nonControl.test(command)) return false;
+  return command.split(/[,，。;；!?]+/u).some((clause) => {
+    const asksForInformation = /怎么|如何|怎样|为什么|(?:了吗|了没|过吗|成功吗|多少度|几度|好不好|对不对|是什么|什么意思|省电吗|费电吗|好吗|可以吗|行吗)$/u;
+    if (nonControl.test(clause) || asksForInformation.test(clause) || /提醒|翻译|造句/u.test(clause)) {
+      return false;
+    }
+    const searchTerm = normalize(clause);
+    const device = homeControlDevice.test(clause) || devices.some(({ alias }) => {
+      const name = normalize(alias);
+      return name.length >= 2 && searchTerm.includes(name);
+    });
+    if (device && (homeControlVerb.test(clause)
+      || /^(?:先|再|把)?[开关](?:一下)?[^开关]{1,18}$/u.test(clause)
+      || /[开关](?:一下|吧)$/u.test(clause)
+      || /(?:空调|窗帘|百叶|灯)(?:都)?[开关]$/u.test(clause)
+      || /^(?:把|先|再)[^开关]{1,18}[开关]$/u.test(clause))) return true;
+    return climateSetting.test(clause)
+      || (hasHomeContext && /^(?:把)?(?:它|这台|那台|刚才那台)(?:开|关|拉|调|设|切|改|停)/u.test(clause));
+  });
 }
 
 function normalize(text: string): string {
@@ -145,6 +237,16 @@ function matchInventoryOverview(question: string, inventory: Inventory | undefin
   };
 }
 
+export function matchHomeAllowlistQuestion(text: string): Record<string, unknown> | undefined {
+  const question = text.normalize("NFKC").trim().replace(/[。！？!?]+$/u, "").replace(/\s+/gu, "");
+  const match = /^(?:请问|请确认|确认一下|确认|查一下|看看)?(?:当前|现在)?(?:智能家居)?(?:控制)?白名单(?:里|中|上)?(?:现在|当前)?(?:有|增加了|加入了|新增了)?(多少(?:个|台)?|几个|几台|哪些|哪几个|哪几台)(?:可控)?(?:实体|设备|窗帘|空调|灯光)?(?:呢|吗)?$/u.exec(question);
+  if (!match) return;
+  const countOnly = /^(?:多少|几)/u.test(match[1]!);
+  const domain = /窗帘(?:呢|吗)?$/u.test(question) ? "cover"
+    : /空调(?:呢|吗)?$/u.test(question) ? "climate" : /灯光(?:呢|吗)?$/u.test(question) ? "light" : undefined;
+  return { scope: "controllable", ...(domain ? { domain } : { reportTotal: true }), ...(countOnly ? { countOnly } : { listDevices: true }) };
+}
+
 export function matchHomeInventoryQuestion(text: string, inventory: Inventory | undefined): Record<string, unknown> | undefined {
   const question = text.trim().replace(/[。！？!?]+$/u, "")
     .replace(/^(?:请问|给我查一下|帮我查一下|帮我看一下|查一下|看一下|看看)\s*/u, "")
@@ -153,7 +255,7 @@ export function matchHomeInventoryQuestion(text: string, inventory: Inventory | 
   if (actionOrCompound.test(question)) return;
   const normalized = normalize(question);
   if (areaQuestion.test(normalized)) return { listAreas: true };
-  const overview = matchInventoryOverview(normalized, inventory);
+  const overview = matchHomeAllowlistQuestion(question) ?? matchInventoryOverview(normalized, inventory);
   if (overview) return overview;
   if (homeOverview.test(normalized) || homeDeviceOverview.test(normalized)) {
     return { ...availabilityFilter(normalized), ...(normalized.includes("传感器") && { domain: "sensors" }) };
@@ -199,8 +301,17 @@ export function matchPhysicalHomeQuestion(
   text: string, inventory: Inventory | undefined, previous: HomeVoiceContext | undefined,
 ): Record<string, unknown> | undefined {
   const question = text.normalize("NFKC").trim().replace(/[。！？!?]+$/u, "")
-    .replace(/^(?:(?:请帮我|请问|帮我|请)\s*)?(?:查一下|看一下|看看|查看|显示)?\s*/u, "")
+    .replace(/^(?:(?:请帮我|请问|帮我|请)\s*)?(?:查一下|查一查|查询|看一下|看看|查看|显示)?\s*/u, "")
     .replace(/^那\s*(?=它)/u, "");
+  const climate = matchClimateStatusQuestion(question, inventory);
+  if (climate?.climateFollowup && previous?.deviceId) {
+    const previousDevice = inventory?.devices?.find(({ id }) => id === previous.deviceId);
+    if (previousDevice?.entityIds.some((entityId) => entityId.startsWith("climate."))) {
+      return { ...climate, deviceId: previous.deviceId };
+    }
+  }
+  if (climate?.climateFollowup && !previous?.deviceId) return { ...climate, needsClimateTarget: true };
+  if (climate && !climate.climateFollowup) return climate;
   if (actionOrCompound.test(question)) return;
   const normalized = normalize(question).replace(/(?:还)?有多少(墨粉|碳粉|墨水)$/u, "$1");
   if (allDeviceDataQuestion.test(question.replace(/\s+/gu, ""))) {
@@ -316,6 +427,27 @@ function deviceActivity(device: HomeInventoryDevice, unknown: boolean): string {
   return device.activity ? activityNames[device.activity] : "状态待确认";
 }
 
+function climateState(entity: HomeInventoryEntity, requested: unknown): string {
+  if (!entity.available) return stateNames[entity.state];
+  if (entity.state === "off") {
+    if (requested === "activity" && entity.hvacAction && entity.hvacAction !== "off" && entity.hvacAction !== "idle") {
+      return "已关闭，运行回报与开关状态不一致";
+    }
+    return "已关闭";
+  }
+  const mode = `${stateNames[entity.state]}模式`;
+  if (requested === "activity") {
+    const activity = entity.hvacAction ? hvacActionNames[entity.hvacAction] : "实际运行状态暂未上报";
+    return `${mode}，${activity}`;
+  }
+  return requested === "power" ? `已开启，${mode}` : mode;
+}
+
+function singleClimate(members: HomeInventoryEntity[]): HomeInventoryEntity | undefined {
+  const climates = members.filter(({ domain }) => domain === "climate");
+  return climates.length === 1 ? climates[0] : undefined;
+}
+
 function matchesConnection(connected: boolean | undefined, args: Record<string, unknown>): boolean {
   if (args.connection === "online") return connected === true;
   if (args.connection === "offline") return connected === false;
@@ -380,18 +512,24 @@ const deviceReadingKinds: Partial<Record<string, MeasurementKind[]>> = {
     开度: ["position"], 功率: ["power"], 电量: ["battery"], 电池: ["battery"], 音量: ["volume"], 速度: ["speed"],
 };
 
+function deviceMeasurementKind(entity: HomeInventoryEntity, kind: MeasurementKind): MeasurementKind {
+  if (kind !== "reading") return kind;
+  if (/目标温度|设定温度|target[_. -]*temp/i.test(`${entity.alias} ${entity.entityId}`)) return "target_temperature";
+  return readings.find((reading) => hasReading(entity, reading)) ?? kind;
+}
+
 function deviceReadings(entities: HomeInventoryEntity[], selectedKinds: MeasurementKind[]) {
   const values: Detail["rows"] = [];
   const seen = new Set<string>();
-  for (const entity of entities) {
+  const climate = singleClimate(entities);
+  const primaryKinds = new Set(climate?.available ? climate.measurements.map(({ kind }) => kind) : []);
+  const sources = climate?.available ? [climate, ...entities.filter((entity) => entity !== climate)] : entities;
+  for (const entity of sources) {
     if (!entity.available) continue;
     for (const measurement of entity.measurements) {
       if (entity.domain === "light" && entity.state === "off" && measurement.kind === "brightness") continue;
-      let kind = measurement.kind;
-      if (kind === "reading") {
-        const standalone = readings.find((reading) => hasReading(entity, reading));
-        if (standalone) kind = standalone;
-      }
+      const kind = deviceMeasurementKind(entity, measurement.kind);
+      if (entity !== climate && primaryKinds.has(kind)) continue;
       if (selectedKinds.length ? !selectedKinds.includes(kind) : kind === "reading") continue;
       const label = measurementNames[kind];
       const value = displayMeasurement(measurement);
@@ -411,7 +549,7 @@ function deviceReadings(entities: HomeInventoryEntity[], selectedKinds: Measurem
 }
 
 function describeDevice(
-  title: string, state: string, entities: HomeInventoryEntity[], field: unknown, sampledAt: string | null,
+  title: string, state: string, entities: HomeInventoryEntity[], field: unknown, sampledAt: string | null, stateLabel = "工作状态",
 ): HomeVoiceResult {
   const selectedKinds = typeof field === "string" && Object.hasOwn(deviceReadingKinds, field) ? deviceReadingKinds[field]! : [];
   const printerField = field === "碳粉" || field === "墨水" ? "墨粉" : field;
@@ -419,15 +557,29 @@ function describeDevice(
   const values = printer ? printerReadings(entities, printerField) : deviceReadings(entities, selectedKinds);
   const summaryRows = [...new Map(values.map((row) => [row.label, row])).values()].slice(0, 3);
   const summary = [`${title}${state}`, ...summaryRows.map(({ label, value }) => `${label} ${value}`)].join("，") + "。";
-  const rows = [{ label: "工作状态", value: state }];
+  const rows = [{ label: stateLabel, value: state }];
   if (printer || selectedKinds.length) rows.push(...values);
-  else rows.push(...entities.map((entity) => ({ label: entity.alias, value: displayEntity(entity) })));
+  else {
+    const climate = singleClimate(entities);
+    const preferredTemperatures = new Set(climate?.available ? climate.measurements
+      .map(({ kind }) => kind).filter((kind) => kind === "temperature" || kind === "target_temperature") : []);
+    for (const entity of entities) {
+      const measurements = entity !== climate && entity.available && preferredTemperatures.size
+        ? entity.measurements.filter(({ kind }) => {
+          const normalized = deviceMeasurementKind(entity, kind);
+          return (normalized !== "temperature" && normalized !== "target_temperature") || !preferredTemperatures.has(normalized);
+        }) : entity.measurements;
+      if (entity.state === "measured" && entity.measurements.length && !measurements.length) continue;
+      rows.push({ label: entity.alias, value: displayEntity({ ...entity, measurements }) });
+    }
+  }
   return { summary, detail: { title, rows, sampledAt } };
 }
 
 export function describePhysicalHome(
   inventory: Inventory | undefined, args: Record<string, unknown>, sampledAt: string | null,
 ): HomeVoiceResult | undefined {
+  if (args.needsClimateTarget === true) return { summary: "你想查哪台空调？可以说出房间或设备名。" };
   if (args.scope === "entities" || args.scope === "controllable" || args.listAreas === true
     || (args.reading && !args.name && !args.deviceId && !args.domain) || args.domain === "sensors"
     || args.domain === "sensor" || args.domain === "binary_sensor") return;
@@ -459,7 +611,9 @@ export function describePhysicalHome(
     }
     if (climates.length) return; // Use the entity listing when a single unit cannot be identified.
   }
-  if (!inventory.devices) return args.scope === "devices" ? { summary: "当前没有读到 Home Assistant 的整机目录。" } : undefined;
+  if (!inventory.devices && args.climateOverview !== true && !args.climateStatus) {
+    return args.scope === "devices" ? { summary: "当前没有读到 Home Assistant 的整机目录。" } : undefined;
+  }
   const candidates = devices.map((device) => {
     const members = device.entityIds.flatMap((id) => byId.get(id) ?? []);
     const online = members.some(({ available, connected }) => available && connected === true);
@@ -473,6 +627,27 @@ export function describePhysicalHome(
   const matching = candidates.filter(({ available, connected, unknown }) => matchesConnection(connected, args)
     && (args.availability === "available" ? available : args.availability !== "unavailable" || (!available && !unknown)));
   const connectionStatus = args.connectionStatus === true || args.connection === "online" || args.connection === "offline";
+  if (args.climateOverview === true) {
+    const deviceLabels = new Map(matching.flatMap(({ device, members }) => {
+      const climate = singleClimate(members);
+      return climate ? [[climate.entityId, withArea(device.area, device.alias)] as const] : [];
+    }));
+    const climates = inventory.entities.filter((entity) => entity.domain === "climate"
+      && (!area || deviceLabels.has(entity.entityId) || (entity.area && areas.includes(entity.area))));
+    if (!climates.length) return { summary: "没有读到匹配的空调状态。" };
+    const rows = climates.map((entity) => ({ label: deviceLabels.get(entity.entityId) ?? withArea(entity.area, entity.alias),
+      value: climateState(entity, args.climateStatus) }));
+    let summary = "";
+    for (const [index, { label, value }] of rows.entries()) {
+      const sentence = `${label}${value}。`;
+      if (summary.length + sentence.length > 650) {
+        summary += `其余 ${rows.length - index} 台已显示在副屏。`;
+        break;
+      }
+      summary += sentence;
+    }
+    return { summary, detail: { title: "空调状态", sampledAt, rows } };
+  }
   if (matching.length > 1 && (name || field) && args.countOnly !== true && args.listDevices !== true) {
     const options = matching.map(({ device }) => device);
     const candidateAreas = [...new Set(options.flatMap(({ area }) => area ? [area] : []))];
@@ -505,13 +680,26 @@ export function describePhysicalHome(
   if (match) {
     const { device, connected, members, unknown } = match;
     const title = withArea(device.area, device.alias);
-    const result = describeDevice(title, deviceActivity(device, unknown), members, field, sampledAt);
+    const climate = singleClimate(members);
+    const requestedStatus = args.climateStatus ?? (field === "状态" ? "mode" : !field ? "activity" : undefined);
+    const state = climate && !connectionStatus && requestedStatus ? climateState(climate, requestedStatus) : undefined;
+    const result = describeDevice(title, state ?? deviceActivity(device, unknown), members, field, sampledAt, state ? "空调状态" : undefined);
     if (connectionStatus) {
       const status = describeConnection(connected);
       result.summary = `${title}，${status}${device.available ? "，有可用数据" : ""}。`;
       result.detail?.rows.unshift({ label: "在线状态", value: status });
     }
-    return { ...result, context: { deviceId: device.id } };
+    return { ...result, context: { deviceId: device.id }, ...(climate && { climateEntityId: climate.entityId }) };
+  }
+  if (!devices.length && args.climateStatus && !args.deviceId) {
+    const climates = inventory.entities.filter((entity) => entity.domain === "climate" && (!area || (entity.area && areas.includes(entity.area)))
+      && (!name || normalize(entity.alias) === name || normalize(withArea(entity.area, entity.alias)) === name));
+    if (climates.length === 1) {
+      const climate = climates[0]!;
+      return { ...describeDevice(withArea(climate.area, climate.alias), climateState(climate, args.climateStatus),
+        [climate], field, sampledAt, "空调状态"), climateEntityId: climate.entityId };
+    }
+    return { summary: "没有读到唯一匹配的空调状态。请说出空调名称或所在区域。" };
   }
   if (!devices.length && (name || args.deviceId) && args.countOnly !== true) {
     if (args.scope === "devices" || args.deviceId) return { summary: "Home Assistant 整机目录中没有匹配的设备记录。" };

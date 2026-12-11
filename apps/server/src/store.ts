@@ -16,7 +16,8 @@ import type {
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
 import { FeishuQueryInbox } from "./feishu-query/inbox.js";
-import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
+import type { LanSessionRecord, LanSessionStore } from "./lan-auth.js";
+import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionHeadForward, visionSeatZone, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { deskRoleVoice, mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
@@ -134,7 +135,9 @@ const schema = `
     scale_metric REAL NOT NULL,
     forward_lean_offset REAL NOT NULL,
     calibrated_at TEXT NOT NULL,
-    device_name TEXT
+    device_name TEXT,
+    seat_json TEXT,
+    head_forward_json TEXT
   );
 
   CREATE TABLE IF NOT EXISTS vision_daily_stats (
@@ -165,6 +168,16 @@ const schema = `
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS lan_sessions (
+    session_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    credential_version TEXT NOT NULL DEFAULT '',
+    remember INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS lan_sessions_expires_at ON lan_sessions (expires_at);
 `;
 
 const eventColumns = `seq, event_key AS eventKey, run_key AS runKey, type, source, project_id AS projectId,
@@ -212,7 +225,7 @@ const deliverySummaries = {
   process_interrupted: "服务中断，飞书通知受理结果未知",
 };
 const homeActionLabels: Record<HomeActionRequest["action"] | "invalid", string> = {
-  turn_on: "开灯", turn_off: "关灯", set_brightness: "调节灯光亮度",
+  turn_on: "开启设备", turn_off: "关闭设备", set_brightness: "调节灯光亮度",
   set_hvac_mode: "设置空调模式", set_temperature: "设置空调温度",
   open: "打开窗帘", close: "关闭窗帘", stop: "停止窗帘", set_position: "设置窗帘位置",
   invalid: "家居动作",
@@ -277,48 +290,189 @@ interface StoreOptions {
   sourceDatabasePath?: string;
   projectAliases?: ReadonlyMap<string, string>;
   now?: () => number;
+  isLockHeld?: () => boolean;
 }
 
-function canonicalPath(path: string, hops = 0): string {
+const isCaseInsensitivePlatform = process.platform === "darwin" || process.platform === "win32";
+
+function foldComparablePath(path: string): string {
+  if (!isCaseInsensitivePlatform) return path;
+  // Fixed-point Unicode full case + compatibility fold (covers APFS equivalences such as
+  // ß/ẞ <-> ss, ſ <-> s, ς <-> σ, K <-> k, Å <-> å, NFC <-> NFD, and ignorable code points).
+  let current = path;
+  for (let i = 0; i < 4; i += 1) {
+    const next = current
+      .normalize("NFKD")
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+      .toLowerCase()
+      .toUpperCase()
+      .toLowerCase()
+      .normalize("NFC");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function pathsEquivalentOnPlatform(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!isCaseInsensitivePlatform) return false;
+  if (foldComparablePath(a) === foldComparablePath(b)) return true;
+  // Also check V8's full Unicode CaseFolding table on NFD forms for any 1:1 folds outside NFKD.
+  try {
+    return new RegExp(`^${escapeRegExp(a.normalize("NFD"))}$`, "iu").test(b.normalize("NFD"));
+  } catch {
+    return false;
+  }
+}
+
+function canonicalPath(path: string, hops = 0, mayBeInaccessible = false): string {
   if (hops > 32) throw new TypeError("invalid_store_path");
   try {
     return realpathSync(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") {
+      if (mayBeInaccessible && (code === "EACCES" || code === "EPERM")) {
+        const parent = dirname(path);
+        return parent === path ? path : resolve(canonicalPath(parent, hops + 1, true), basename(path));
+      }
+      throw error;
+    }
   }
   let link: string | undefined;
   try {
     link = readlinkSync(path);
   } catch (error) {
-    if (!["ENOENT", "EINVAL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    const allowed = mayBeInaccessible ? ["ENOENT", "EINVAL", "EACCES", "EPERM"] : ["ENOENT", "EINVAL"];
+    if (!allowed.includes(code)) throw error;
   }
   const parent = dirname(path);
-  if (link) return canonicalPath(resolve(parent, link), hops + 1);
-  return resolve(canonicalPath(parent, hops + 1), basename(path));
+  if (link) return canonicalPath(resolve(parent, link), hops + 1, mayBeInaccessible);
+  if (parent === path) return path;
+  return resolve(canonicalPath(parent, hops + 1, mayBeInaccessible), basename(path));
+}
+
+function resolveNearestAncestorAnchor(path: string, mayBeInaccessible: boolean): { anchorInode: string | null; tail: string } {
+  const tailSegments: string[] = [];
+  let current = path;
+  while (true) {
+    try {
+      const { dev, ino } = statSync(current, { bigint: true });
+      return { anchorInode: `${dev}:${ino}`, tail: tailSegments.join("/") };
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      const recoverable = code === "ENOENT" || code === "ENOTDIR"
+        || (mayBeInaccessible && (code === "EACCES" || code === "EPERM"));
+      if (!recoverable) throw error;
+      const parent = dirname(current);
+      if (parent === current) {
+        return { anchorInode: null, tail: tailSegments.join("/") };
+      }
+      tailSegments.unshift(basename(current));
+      current = parent;
+    }
+  }
 }
 
 function fileIdentity(path: string, mayBeInaccessible = false) {
   let canonical = resolve(path);
   try {
-    canonical = canonicalPath(canonical);
+    canonical = canonicalPath(canonical, 0, mayBeInaccessible);
     const { dev, ino } = statSync(canonical, { bigint: true });
-    return { path: canonical, inode: `${dev}:${ino}` };
+    return {
+      path: canonical,
+      foldedPath: foldComparablePath(canonical),
+      inode: `${dev}:${ino}`,
+      anchorInode: `${dev}:${ino}`,
+      tail: "",
+      foldedTail: "",
+    };
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
-    if (code !== "ENOENT" && !(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) throw error;
-    return { path: canonical, inode: null };
+    if (code !== "ENOENT" && code !== "ENOTDIR" && !(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) {
+      throw error;
+    }
+    const { anchorInode, tail } = resolveNearestAncestorAnchor(canonical, mayBeInaccessible);
+    return {
+      path: canonical,
+      foldedPath: foldComparablePath(canonical),
+      inode: null,
+      anchorInode,
+      tail,
+      foldedTail: foldComparablePath(tail),
+    };
   }
 }
 
-function assertPrivateDatabase(path: string, sourcePath?: string): void {
-  if (path === ":memory:") return;
+function expandDatabaseBases(rawPath: string, mayBeInaccessible = false): string[] {
+  const candidates = new Set<string>();
+  for (const variant of [rawPath, rawPath.trim()]) {
+    if (!variant || variant === ":memory:") continue;
+    const resolved = resolve(variant);
+    for (const base of [resolved, resolved.trim()]) {
+      if (!base) continue;
+      candidates.add(base);
+      try {
+        candidates.add(canonicalPath(base, 0, mayBeInaccessible));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) throw error;
+      }
+    }
+  }
+  return [...candidates];
+}
+
+function listAncestors(path: string): string[] {
+  const ancestors: string[] = [];
+  let current = dirname(path);
+  while (true) {
+    ancestors.push(current);
+    const next = dirname(current);
+    if (next === current) break;
+    current = next;
+  }
+  return ancestors;
+}
+
+export function assertPrivateDatabase(path: string, sourcePath?: string): void {
+  const normalizedTarget = path.trim();
+  if (!normalizedTarget || normalizedTarget === ":memory:") return;
   const suffixes = ["", "-wal", "-shm", "-journal"];
-  const protectedFiles = [...new Set([defaultDatabasePath, sourcePath ?? defaultDatabasePath])]
-    .flatMap((file) => suffixes.map((suffix) => fileIdentity(file + suffix, true)));
-  for (const suffix of suffixes) {
-    const target = fileIdentity(path + suffix);
-    if (protectedFiles.some((file) => target.path === file.path || (target.inode && target.inode === file.inode))) {
-      throw new TypeError("store_overlaps_source");
+  const protectedSources = [defaultDatabasePath, ...(sourcePath ? [sourcePath] : [])];
+  const protectedFiles = [...new Set(protectedSources.flatMap((file) => expandDatabaseBases(file, true)))]
+    .flatMap((base) => suffixes.map((suffix) => fileIdentity(base + suffix, true)));
+  const overlapsProtected = (candidate: ReturnType<typeof fileIdentity>) =>
+    protectedFiles.some(
+      (file) =>
+        candidate.foldedPath === file.foldedPath
+        || pathsEquivalentOnPlatform(candidate.path, file.path)
+        || (candidate.inode !== null && candidate.inode === file.inode)
+        || (
+          candidate.anchorInode !== null
+          && candidate.anchorInode === file.anchorInode
+          && (candidate.foldedTail === file.foldedTail || pathsEquivalentOnPlatform(candidate.tail, file.tail))
+        ),
+    );
+  const targetBases = expandDatabaseBases(normalizedTarget, false);
+  for (const base of targetBases) {
+    for (const suffix of suffixes) {
+      if (overlapsProtected(fileIdentity(base + suffix))) {
+        throw new TypeError("store_overlaps_source");
+      }
+    }
+    // Also reject any target whose ancestor directory would collide with a protected source DB or
+    // not-yet-created sidecar, so recursive mkdir can never plant a directory in T3's DB path.
+    for (const ancestor of listAncestors(base)) {
+      if (overlapsProtected(fileIdentity(ancestor))) {
+        throw new TypeError("store_overlaps_source");
+      }
     }
   }
 }
@@ -404,25 +558,31 @@ export class DeskStore {
   readonly #aliases = new Map<string, string>();
   #health: ComponentStatusDetail = { status: "unknown", lastOkAt: null };
   #writeFailed = false;
+  #closed = false;
   #suppressTerminalNotify?: () => boolean;
   #visionCommitFault = false;
 
   constructor(path: string, options: StoreOptions = {}) {
-    assertPrivateDatabase(path, options.sourceDatabasePath);
+    const normalizedPath = path.trim();
+    assertPrivateDatabase(normalizedPath, options.sourceDatabasePath);
+    if (options.isLockHeld && !options.isLockHeld()) {
+      throw new Error("store_lock_lost");
+    }
     this.#now = options.now ?? Date.now;
     for (const [projectId, alias] of options.projectAliases ?? []) {
       this.#aliases.set(isDigest(projectId) ? projectId : opaqueId("project", projectId), alias);
     }
-    this.#db = new Database(path, { timeout: 250 });
+    this.#db = new Database(normalizedPath, { timeout: 250 });
     try {
       const journalMode = this.#db.pragma("journal_mode = WAL", { simple: true });
-      if (journalMode !== (path === ":memory:" ? "memory" : "wal")) throw new Error("wal_unavailable");
+      if (journalMode !== (normalizedPath === ":memory:" ? "memory" : "wal")) throw new Error("wal_unavailable");
       this.#db.pragma("synchronous = FULL");
       this.#db.pragma("foreign_keys = ON");
       this.#db.exec(schema);
       this.#migrateColumns();
       this.#markHealthy();
     } catch (error) {
+      this.#closed = true;
       this.#db.close();
       throw error;
     }
@@ -433,6 +593,8 @@ export class DeskStore {
   }
 
   close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
     this.#db.close();
   }
 
@@ -821,7 +983,7 @@ export class DeskStore {
     });
   }
 
-  writeVisionSettings(settings: VisionSettings): void {
+  writeVisionSettings(settings: VisionSettings, options: { clearCalibrations?: boolean } = {}): void {
     const valid = visionSettingsFromUnknown(settings);
     if (!valid) throw new TypeError("invalid_vision_settings");
     const json = JSON.stringify(valid);
@@ -831,21 +993,44 @@ export class DeskStore {
         INSERT INTO vision_settings (id, settings_json, updated_at) VALUES (1, ?, ?)
         ON CONFLICT (id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at
       `).run(json, new Date(this.#now()).toISOString());
+      // A rotated camera invalidates every seat zone and posture baseline in the same
+      // transaction as the setting flip, so no window exists where old geometry survives.
+      if (options.clearCalibrations) this.#db.prepare("DELETE FROM vision_calibrations").run();
     });
   }
 
   readVisionCalibrations(): VisionCalibrationBaseline[] {
-    return this.#access(() => this.#db.prepare<[], VisionCalibrationBaseline>(`
+    type CalibrationRow = Omit<VisionCalibrationBaseline, "seat" | "headForward"> & {
+      seatJson: string | null;
+      headForwardJson: string | null;
+    };
+    function readJson(value: string | null): unknown {
+      if (value === null) return undefined;
+      try {
+        return JSON.parse(value) as unknown;
+      } catch {
+        return undefined;
+      }
+    }
+    return this.#access(() => this.#db.prepare<[], CalibrationRow>(`
       SELECT mode, shoulder_angle_deg AS shoulderAngleDeg, head_tilt_deg AS headTiltDeg,
         head_to_shoulder_ratio AS headToShoulderRatio, scale_metric AS scaleMetric,
-        forward_lean_offset AS forwardLeanOffset, calibrated_at AS calibratedAt, device_name AS deviceName
+        forward_lean_offset AS forwardLeanOffset, calibrated_at AS calibratedAt, device_name AS deviceName,
+        seat_json AS seatJson, head_forward_json AS headForwardJson
       FROM vision_calibrations
-    `).all().map((row) => ({
-      ...row,
-      deviceName: row.deviceName === null || row.deviceName === undefined
-        ? null
-        : canonicalVisionDeviceName(String(row.deviceName)),
-    })));
+    `).all().map((row) => {
+      const { seatJson, headForwardJson, ...baseline } = row;
+      const seat = visionSeatZone(readJson(seatJson));
+      const headForward = seat ? visionHeadForward(readJson(headForwardJson)) : undefined;
+      return {
+        ...baseline,
+        deviceName: baseline.deviceName === null || baseline.deviceName === undefined
+          ? null
+          : canonicalVisionDeviceName(String(baseline.deviceName)),
+        ...(seat ? { seat } : {}),
+        ...(headForward ? { headForward } : {}),
+      };
+    }));
   }
 
   writeVisionCalibration(baseline: VisionCalibrationBaseline): void {
@@ -1638,6 +1823,8 @@ export class DeskStore {
       const displayColumns = ["project_name", "task_title", "model_provider", "model_id"];
       for (const [table, columns] of [
         ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at", "uncertain_at"]],
+        ["vision_calibrations", ["seat_json", "head_forward_json"]],
+        ["lan_sessions", ["credential_version"]],
       ] as const) {
         const existing = new Set(
           (this.#db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()).map((col) => col.name),
@@ -1751,21 +1938,25 @@ export class DeskStore {
 
   #visionCalibration(baseline: VisionCalibrationBaseline): VisionCalibrationBaseline {
     const deviceName = baseline.deviceName === null ? null : canonicalVisionDeviceName(String(baseline.deviceName ?? ""));
+    const seat = baseline.seat === undefined ? undefined : visionSeatZone(baseline.seat);
+    const headForward = baseline.headForward === undefined ? undefined : visionHeadForward(baseline.headForward);
     if ((baseline.mode !== "computer" && baseline.mode !== "homework")
       || !Number.isFinite(baseline.shoulderAngleDeg) || !Number.isFinite(baseline.headTiltDeg)
       || !Number.isFinite(baseline.headToShoulderRatio) || !Number.isFinite(baseline.scaleMetric)
-      || !Number.isFinite(baseline.forwardLeanOffset) || !isTimestamp(baseline.calibratedAt)) {
+      || !Number.isFinite(baseline.forwardLeanOffset) || !isTimestamp(baseline.calibratedAt)
+      || (baseline.seat !== undefined && !seat)
+      || (baseline.headForward !== undefined && (!headForward || !seat))) {
       throw new TypeError("invalid_vision_calibration");
     }
-    return { ...baseline, deviceName };
+    return { ...baseline, deviceName, ...(seat ? { seat } : {}), ...(headForward ? { headForward } : {}) };
   }
 
   #upsertVisionCalibration(baseline: VisionCalibrationBaseline): void {
     this.#db.prepare(`
       INSERT INTO vision_calibrations (mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
-        scale_metric, forward_lean_offset, calibrated_at, device_name)
+        scale_metric, forward_lean_offset, calibrated_at, device_name, seat_json, head_forward_json)
       VALUES (@mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
-        @forwardLeanOffset, @calibratedAt, @deviceName)
+        @forwardLeanOffset, @calibratedAt, @deviceName, @seatJson, @headForwardJson)
       ON CONFLICT (mode) DO UPDATE SET
         shoulder_angle_deg = excluded.shoulder_angle_deg,
         head_tilt_deg = excluded.head_tilt_deg,
@@ -1773,8 +1964,14 @@ export class DeskStore {
         scale_metric = excluded.scale_metric,
         forward_lean_offset = excluded.forward_lean_offset,
         calibrated_at = excluded.calibrated_at,
-        device_name = excluded.device_name
-    `).run(baseline);
+        device_name = excluded.device_name,
+        seat_json = excluded.seat_json,
+        head_forward_json = excluded.head_forward_json
+    `).run({
+      ...baseline,
+      seatJson: baseline.seat ? JSON.stringify(baseline.seat) : null,
+      headForwardJson: baseline.headForward ? JSON.stringify(baseline.headForward) : null,
+    });
   }
 
   #visionStats(stats: NonNullable<VisionObservationCommit["stats"]>) {
@@ -2009,6 +2206,87 @@ export class DeskStore {
     return {
       ...counts, testAcceptedAt: test?.at ?? null,
       authPaused: this.#latestAuthChange()?.summary === deliverySummaries.auth_failed,
+    };
+  }
+
+  createLanSessionStore(): LanSessionStore {
+    return {
+      get: (sessionHash, nowMs) => this.#access(() => {
+        const row = this.#db.prepare<[string], {
+          sessionHash: string;
+          username: string;
+          credentialVersion: string | null;
+          remember: number;
+          createdAt: number;
+          expiresAt: number;
+        }>(`
+          SELECT session_hash AS sessionHash, username, credential_version AS credentialVersion,
+            remember, created_at AS createdAt, expires_at AS expiresAt
+          FROM lan_sessions WHERE session_hash = ?
+        `).get(sessionHash);
+        if (!row) return undefined;
+        if (row.expiresAt <= nowMs) return undefined;
+        return {
+          sessionHash: row.sessionHash,
+          username: row.username,
+          credentialVersion: row.credentialVersion ?? "",
+          remember: row.remember !== 0,
+          createdAt: row.createdAt,
+          expiresAt: row.expiresAt,
+        };
+      }),
+      put: (record, maxActive, nowMs) => this.#write(() => {
+        const evicted: string[] = [];
+        const expiredRows = this.#db.prepare<[number], { sessionHash: string }>(
+          "SELECT session_hash AS sessionHash FROM lan_sessions WHERE expires_at <= ?",
+        ).all(nowMs);
+        for (const row of expiredRows) evicted.push(row.sessionHash);
+        if (expiredRows.length > 0) {
+          this.#db.prepare("DELETE FROM lan_sessions WHERE expires_at <= ?").run(nowMs);
+        }
+        const countRow = this.#db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM lan_sessions").get()!;
+        const overflow = countRow.count - maxActive + 1;
+        if (overflow > 0) {
+          const oldest = this.#db.prepare<[number], { sessionHash: string }>(
+            "SELECT session_hash AS sessionHash FROM lan_sessions ORDER BY created_at ASC, rowid ASC LIMIT ?",
+          ).all(overflow);
+          for (const row of oldest) {
+            this.#db.prepare("DELETE FROM lan_sessions WHERE session_hash = ?").run(row.sessionHash);
+            evicted.push(row.sessionHash);
+          }
+        }
+        this.#db.prepare(`
+          INSERT OR REPLACE INTO lan_sessions (session_hash, username, credential_version, remember, created_at, expires_at)
+          VALUES (@sessionHash, @username, @credentialVersion, @remember, @createdAt, @expiresAt)
+        `).run({
+          sessionHash: record.sessionHash,
+          username: record.username,
+          credentialVersion: record.credentialVersion,
+          remember: record.remember ? 1 : 0,
+          createdAt: record.createdAt,
+          expiresAt: record.expiresAt,
+        });
+        return evicted;
+      }),
+      delete: (sessionHash) => this.#write(() =>
+        this.#db.prepare("DELETE FROM lan_sessions WHERE session_hash = ?").run(sessionHash).changes > 0,
+      ),
+      deleteAll: () => this.#write(() => {
+        const rows = this.#db.prepare<[], { sessionHash: string }>(
+          "SELECT session_hash AS sessionHash FROM lan_sessions",
+        ).all();
+        this.#db.prepare("DELETE FROM lan_sessions").run();
+        return rows.map((row) => row.sessionHash);
+      }),
+      pruneExpired: (nowMs) => this.#write(() => {
+        const rows = this.#db.prepare<[number], { sessionHash: string }>(
+          "SELECT session_hash AS sessionHash FROM lan_sessions WHERE expires_at <= ?",
+        ).all(nowMs);
+        if (rows.length > 0) {
+          this.#db.prepare("DELETE FROM lan_sessions WHERE expires_at <= ?").run(nowMs);
+        }
+        return rows.map((row) => row.sessionHash);
+      }),
     };
   }
 

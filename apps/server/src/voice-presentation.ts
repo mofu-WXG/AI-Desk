@@ -16,6 +16,7 @@ export function turnRole(text: string, calls: readonly VoiceToolCallRecord[], pa
       case "get_model_usage": return "resources";
       case "get_smart_home_status":
       case "run_home_scene":
+      case "edit_home_allowlist":
       case "control_smart_home": return "home";
       case "unknown_tool":
       case "switch_desk_panel": continue;

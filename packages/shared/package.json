@@ -7,6 +7,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./vision-tiers": {
+      "types": "./src/vision-tiers.ts",
+      "default": "./dist/vision-tiers.js"
     }
   },
   "scripts": {

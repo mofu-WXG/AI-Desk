@@ -176,6 +176,7 @@ test("voice bridge token creates 0600 file, reuses across restarts, rejects syml
 
   for (const [state, reason] of [
     ["speaking", "voice_playback_paused"], ["speaking", "voice_playback_stopped"],
+    ["speaking", "voice_playback_take_turn"],
     ["listening", "voice_not_heard"], ["idle", "voice_reply_timeout"], ["idle", "voice_reply_failed"],
   ]) {
     const publishState = (payload) => app.inject({
@@ -795,17 +796,19 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   const bridgeTokenPath = join(fixture.directory, "voice-bridge.token");
   const bridgeToken = ensureVoiceBridgeToken(bridgeTokenPath);
   const requested = [];
-  let now = Date.now();
+  let now = Date.parse("2026-12-10T13:00:00Z");
   const app = await fixture.start({
     adminToken, voiceBridgeTokenPath: bridgeTokenPath,
     now: () => now,
+    readQWeatherCredentials: async () => null,
     voiceLlmCredentialProvider: { async read() { throw new Error("simple weather should stay local"); } },
     voiceFetch: async (url) => {
       const target = new URL(url);
       requested.push(target);
       if (target.pathname === "/city/like") return Response.json({ status: 200, data: { "1": "山东, 济南" } });
       if (target.pathname === "/weather/common") return Response.json({
-        status: 200, data: { observe: { degree: "16", weather: "多云" } },
+        status: 200, data: { observe: { degree: "16", weather: "多云" },
+          forecast_24h: { "4": { time: "2026-12-14", day_weather: "小雨", min_degree: "4", max_degree: "9" } } },
       });
       return new Response("not found", { status: 404 });
     },
@@ -831,12 +834,20 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
   match((await ask("会不会下雨")).replyText, /上海当前多云/);
   match((await ask("帮我看一下烟台的天气")).replyText, /烟台当前多云/);
   match((await ask("查看一下烟台的天气")).replyText, /烟台当前多云/);
-  match((await ask("请问山东省烟台市明天的天气")).replyText, /烟台当前多云/);
+  const tomorrow = await ask("请问山东省烟台市明天的天气");
+  equal(tomorrow.turn.toolCalls[0].ok, false);
+  match(tomorrow.replyText, /暂无|暂未取得烟台明天的天气预报/u);
   equal((await change("烟台", { ...headers, authorization: `Bearer ${bridgeToken}` })).statusCode, 401);
   equal((await change("烟台", { ...headers, origin: "http://example.test" })).statusCode, 403);
   equal((await change("虚构城")).statusCode, 422);
   deepEqual((await change("烟台市")).json(), { city: "烟台", province: "山东" });
   match((await ask("天气怎么样")).replyText, /烟台当前多云/);
+  const nextWeek = await ask("帮我查下下周天气");
+  equal(nextWeek.turn.toolCalls[0].ok, true);
+  match(nextWeek.replyText, /烟台下周（12月14日至12月20日）.*12月14日有雨/u);
+  const nextSevenDays = await ask("上海的未来一个星期的天气怎么样");
+  equal(nextSevenDays.turn.toolCalls[0].ok, true);
+  match(nextSevenDays.replyText, /上海未来 7 天（12月10日至12月16日）/u);
   match((await ask("浙江杭州今天的天气")).replyText, /杭州当前多云/);
   const missing = await ask("虚构城的天气");
   equal(missing.turn.toolCalls[0].ok, false);
@@ -845,20 +856,24 @@ test("weather uses the saved city, honors explicit cities, and handles empty cit
     u.searchParams.get("province"), u.searchParams.get("city"),
   ]), [
     ["上海", "上海"], ["上海", "上海"], ["上海", "上海"],
-    ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["浙江", "杭州"],
+    ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"], ["山东", "烟台"],
+    ["上海", "上海"], ["浙江", "杭州"],
   ]);
   equal(requested.filter((u) => u.pathname === "/city/like").length, 2);
-  ok(requested.every((u) => u.hostname === "wis.qq.com"));
+  const geoSearches = requested.filter((u) => u.hostname === "geocoding-api.open-meteo.com");
+  ok(geoSearches.some((u) => u.searchParams.get("name")?.startsWith("虚构城")));
   const saved = fixture.reader().prepare("SELECT value FROM voice_settings WHERE key = 'default_weather_location'").get();
   deepEqual(JSON.parse(saved.value), { city: "烟台", province: "山东" });
 });
 
-test("compound weather questions still reach the normal model turn", async (t) => {
+test("compound weather questions and ambiguous location or time phrases reach the normal model turn", async (t) => {
   const fixture = setup(t);
   const adminToken = "synthetic-admin-weather";
   const calls = [];
+  let now = Date.now();
   const app = await fixture.start({
     adminToken,
+    now: () => now,
     voiceLlmCredentialProvider: {
       async read() {
         return { apiKey: "sk-synthetic-weather", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
@@ -873,8 +888,10 @@ test("compound weather questions still reach the normal model turn", async (t) =
   const cases = [
     "关掉窗帘天气怎么样", "把空调调到26度天气怎么样", "锁定副屏看看上海天气",
     "半小时后叫我天气怎么样", "上海有哪些区域今天下雨", "客厅的空气质量",
+    "上海下周三下午的天气怎么样", "小区明天会下雨吗", "未来几天的天气怎么样",
   ];
   for (const text of cases) {
+    now += 10_001;
     const res = await app.inject({
       method: "POST", url: "/api/v1/voice/turn", headers, payload: { text, source: "console" },
     });

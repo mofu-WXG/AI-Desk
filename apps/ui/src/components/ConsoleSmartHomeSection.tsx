@@ -39,6 +39,8 @@ interface ConsoleSmartHomeSectionProps {
   home?: SmartHomeSnapshot;
   adminToken: string;
   onActionComplete: () => Promise<boolean> | void;
+  /** 经典单页看板保留白名单内嵌区；新版分页第 6 页关闭内嵌，false 时省略白名单区并指向其子页。默认 true。 */
+  showAllowlist?: boolean;
 }
 
 function outcomeBadgeStyle(outcome: HomeActionResponse["outcome"]): {
@@ -469,6 +471,7 @@ export function ConsoleSmartHomeSection({
   home,
   adminToken,
   onActionComplete,
+  showAllowlist = true,
 }: ConsoleSmartHomeSectionProps) {
   const [busyEntityId, setBusyEntityId] = useState<string | null>(null);
   const [latestFeedback, setLatestFeedback] = useState<HomeActionResponse | null>(null);
@@ -547,7 +550,9 @@ export function ConsoleSmartHomeSection({
         </p>
       </div>
 
-      <ConsoleHomeAllowlist home={home} adminToken={adminToken} onChange={onActionComplete} />
+      {showAllowlist && (
+        <ConsoleHomeAllowlist home={home} adminToken={adminToken} onChange={onActionComplete} />
+      )}
 
       {/* Unconfigured or Empty or Device Grid */}
       {isUnconfigured ? (
@@ -565,7 +570,9 @@ export function ConsoleSmartHomeSection({
         <div className="rounded-xl border border-[#e2e6de] bg-[#fafbf7] p-5 text-xs text-[#5b6864]">
           {status === "offline"
             ? "Home Assistant 当前离线，恢复连接后将自动同步白名单设备状态。"
-            : "当前暂无白名单设备，可在上方添加控制授权。"}
+            : showAllowlist
+              ? "当前暂无白名单设备，可在上方添加控制授权。"
+              : "当前暂无白名单设备，可前往「智能家居 → 控制白名单」添加控制授权。"}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

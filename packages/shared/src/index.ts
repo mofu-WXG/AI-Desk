@@ -191,6 +191,9 @@ export const homeInventoryStates = [
 export const homeInventoryMeasurements = [
   "reading", "brightness", "temperature", "target_temperature", "position", "humidity", "battery", "power", "volume", "speed",
 ] as const;
+export const homeHvacActions = [
+  "off", "idle", "cooling", "defrosting", "drying", "fan", "heating", "preheating",
+] as const;
 export const homeInventoryUnits = [
   "", "%", "°C", "°F", "W", "kW", "kWh", "Wh", "V", "A", "mA", "mV", "ppm", "µg/m³", "μg/m³", "hPa", "Pa",
   "lx", "dB", "s", "min", "h", "d", "L", "m³", "°", "mm", "cm", "m", "km", "g", "kg", "Hz", "kHz", "m/s", "km/h",
@@ -205,6 +208,7 @@ export interface HomeInventoryEntity {
   available: boolean;
   /** Only HA's explicit connectivity sensor, never inferred from availability. */
   connected?: boolean;
+  hvacAction?: (typeof homeHvacActions)[number];
   state: (typeof homeInventoryStates)[number];
   measurements: Array<{
     kind: (typeof homeInventoryMeasurements)[number];
@@ -252,6 +256,26 @@ export type HomeActionRequest = {
   entityId: string;
 } & HomeActionCommand;
 
+export function canConfirmHomeActionsTogether(first: HomeActionCommand, second: HomeActionCommand): boolean {
+  if (first.action === second.action) return false;
+  const actions = [first, second];
+  const settings = actions.every((command) => command.action === "turn_on" || command.action === "set_temperature"
+    || (command.action === "set_hvac_mode" && command.hvacMode !== "off"));
+  return settings || (actions.some((command) => command.action === "turn_on")
+    && actions.some((command) => command.action === "set_brightness" && command.brightnessPercent > 0));
+}
+
+export interface HomeActionConfirmation {
+  groupId: string;
+  confirmed(device: SmartHomeDevice): void;
+  cancelled(): void;
+}
+
+export interface HomeActionOptions {
+  confirmation?: HomeActionConfirmation;
+  beforeDispatch?(): void;
+}
+
 export interface HomeActionResponse {
   ok: boolean;
   actionId: string;
@@ -292,7 +316,7 @@ export interface HomeAllowlistEntry {
 
 export type HomeAllowlistChange =
   | { operation: "add"; entityId: string; alias: string; room: string; readback: HomeReadbackMode }
-  | { operation: "remove"; entityId: string };
+  | { operation: "remove"; entityId: string; expected?: Omit<HomeAllowlistEntry, "entityId" | "blocked"> };
 
 export type HomeAllowlistResult = { entries: HomeAllowlistEntry[] } | {
   reason: "home_busy" | "invalid_allowlist" | "allowlist_conflict" | "device_not_eligible" | "allowlist_unavailable";
@@ -303,7 +327,8 @@ export interface SmartHomeProvider {
   stop(): void;
   getSnapshot(): SmartHomeSnapshot;
   onUpdate(listener: (snapshot: SmartHomeSnapshot) => void): () => void;
-  executeAction(request: HomeActionRequest): Promise<HomeActionResponse>;
+  executeAction(request: HomeActionRequest, options?: HomeActionOptions): Promise<HomeActionResponse>;
+  refreshPendingDevice?(entityId: string): Promise<void>;
   getAllowlist?(): Promise<HomeAllowlistResult>;
   editAllowlist?(change: HomeAllowlistChange): Promise<HomeAllowlistResult>;
 }
@@ -520,6 +545,7 @@ export interface VoiceStateUpdateRequest {
 export interface VoiceTurnRequest {
   text: string;
   source: VoiceTriggerSource;
+  homeReceipts?: boolean;
 }
 
 export interface VoiceTurnResponse {
@@ -530,6 +556,7 @@ export interface VoiceTurnResponse {
   panelCommand?: DeskPanelCommandEvent;
   visionCommand?: VisionCommandEvent;
   roleVoice?: DeskRoleVoice;
+  homeReceiptIds?: string[];
   reason?: string;
 }
 
@@ -552,6 +579,19 @@ export type VisionPermissionState =
   | "restricted"
   | "unavailable";
 export type VisionPresenceState = "present" | "away" | "unknown";
+export type VisionSeatState = "present" | "candidate_away" | "left_seat" | "out_of_frame" | "unknown";
+export type VisionReminderLevel = "free" | "relaxed" | "strict" | "hell";
+export type VisionForwardDirection = "left" | "right";
+export { VISION_REMINDER_INTERVALS, VISION_REMINDER_LABELS, VISION_POSTURE_PROFILES } from "./vision-tiers.js";
+export type VisionStudyPhase = "working" | "waiting" | "rest_ready" | "resting" | "rest_paused" | "complete" | "unknown";
+
+export interface VisionStudyProgress {
+  phase: VisionStudyPhase;
+  focusedSeconds: number;
+  remainingSeconds: number | null;
+  restTargetSeconds: 20 | 60 | null;
+  plannedBreak: boolean;
+}
 export type VisionPostureState = "good" | "warning" | "alert" | "unknown";
 export type PostureIssueKind =
   | "slouch"
@@ -645,6 +685,8 @@ export interface VisionCalibrationBaseline {
   forwardLeanOffset: number;
   calibratedAt: string;
   deviceName: string | null;
+  seat?: { centerX: number; centerY: number; shoulderWidth: number };
+  headForward?: { noseX: number; noseNeckOffset: number };
 }
 
 export interface VisionModeConfig {
@@ -664,6 +706,8 @@ export interface VisionSettings {
   autoNightLightOffMinutes: number | null;
   gesturesEnabled: boolean;
   cameraRotate180: boolean;
+  reminderLevels?: Partial<Record<VisionActiveMode, VisionReminderLevel>>;
+  forwardDirections?: Partial<Record<VisionActiveMode, VisionForwardDirection>>;
 }
 
 export const VISION_SETTINGS_BOUNDS = {
@@ -696,11 +740,13 @@ export const DEFAULT_VISION_SETTINGS: VisionSettings = {
   autoNightLightOffMinutes: null,
   gesturesEnabled: false,
   cameraRotate180: false,
+  reminderLevels: { computer: "relaxed", homework: "relaxed" },
+  forwardDirections: {},
 };
 
 export interface VisionAlertBanner {
   id: string;
-  kind: "posture" | "sedentary" | "calibration";
+  kind: "posture" | "sedentary" | "calibration" | "away" | "study_break";
   issue?: PostureIssueKind;
   severity: VisionAlertSeverity;
   message: string;
@@ -721,6 +767,7 @@ export interface VisionDailySummary {
 }
 
 export interface VisionCalibrationProgress {
+  calibrationId?: string;
   active: boolean;
   mode: VisionActiveMode;
   remainingSec: number;
@@ -731,6 +778,7 @@ export interface VisionCalibrationProgress {
 export type VisionMissingKeypoint =
   | "person"
   | "nose"
+  | "neck"
   | "left_shoulder"
   | "right_shoulder"
   | "eyes"
@@ -754,6 +802,12 @@ export interface VisionLiveMetrics {
   hasHeadTilt: boolean;
   hasForwardLean: boolean;
   hasShoulderAngle: boolean;
+  shoulderWidth?: number;
+  hasReliableHead?: boolean;
+  appliedReminderLevel?: VisionReminderLevel;
+  partialPose?: boolean;
+  /** Signed forward displacement in calibrated shoulder widths. Only set for a partial pose. */
+  headForwardDelta?: number;
   missingKeypoints?: VisionMissingKeypoint[];
   issueDurationSec: number;
   visualThresholdSec: number;
@@ -769,6 +823,8 @@ export interface VisionSnapshot {
   permission: VisionPermissionState;
   deviceName: string | null;
   presence: VisionPresenceState;
+  seatState?: VisionSeatState;
+  study?: VisionStudyProgress | null;
   seatedSeconds: number;
   awaySeconds: number;
   postureState: VisionPostureState;
@@ -799,9 +855,11 @@ export interface VisionCommandEvent {
     | "record_sign"
     | "start_preview"
     | "stop_preview"
+    | "start_break"
     | "test_voice";
   mode?: VisionMode;
   targetMode?: VisionActiveMode;
+  calibrationId?: string;
   pauseMinutes?: number;
   previewSeconds?: number;
   settings?: VisionSettings;
@@ -822,13 +880,17 @@ export interface VisionStateReportRequest {
   permission: VisionPermissionState;
   deviceName?: string | null;
   presence: VisionPresenceState;
+  seatState?: VisionSeatState;
+  study?: VisionStudyProgress | null;
+  seatedSeconds?: number;
+  awaySeconds?: number;
   postureState: VisionPostureState;
   activeIssue?: PostureIssueKind | null;
   liveMetrics?: VisionLiveMetrics | null;
   calibration?: VisionCalibrationProgress | null;
   completedCalibration?: VisionCalibrationBaseline | null;
   alertEvent?: {
-    kind: "posture" | "sedentary";
+    kind: "posture" | "sedentary" | "away" | "study_break";
     issue?: PostureIssueKind;
     severity: VisionAlertSeverity;
     message: string;
@@ -877,6 +939,8 @@ export interface VisionSettingsUpdateRequest {
   autoNightLightOffMinutes?: number | null;
   gesturesEnabled?: boolean;
   cameraRotate180?: boolean;
+  reminderLevels?: Partial<Record<VisionActiveMode, VisionReminderLevel>>;
+  forwardDirections?: Partial<Record<VisionActiveMode, VisionForwardDirection>>;
 }
 
 export interface VisionActionResponse {

@@ -1,4 +1,4 @@
-import { homeInventoryDomains, homeInventoryUnits } from "@ai-desk/shared";
+import { homeHvacActions, homeInventoryDomains, homeInventoryUnits } from "@ai-desk/shared";
 import type { HomeInventoryDevice, HomeInventoryEntity, SmartHomeSnapshot } from "@ai-desk/shared";
 import { asRecord, cleanHomeLabel } from "./device.js";
 import type { TemperatureUnit } from "./device.js";
@@ -126,7 +126,7 @@ function deviceMeasurements(
 }
 
 const applianceDomains = new Set<string>(["light", "climate", "cover", "fan", "humidifier", "media_player", "vacuum"]);
-const hvacActiveActions = new Set<unknown>(["cooling", "defrosting", "drying", "fan", "heating", "preheating"]);
+const hvacActiveActions = new Set<unknown>(homeHvacActions.filter((action) => action !== "idle" && action !== "off"));
 
 function observeActivity(domain: Domain, state: State, hvacAction: unknown): Activity {
   switch (domain) {
@@ -174,6 +174,8 @@ export function observeHomeInventory(
     const state = raw.state === "unavailable" ? "unavailable" : reading ? "measured"
       : statesByDomain[domain].find((allowed) => allowed === raw.state) ?? "unknown";
     const available = state !== "unknown" && state !== "unavailable";
+    const hvacAction = available && domain === "climate"
+      ? homeHvacActions.find((action) => action === attributes.hvac_action) : undefined;
     const aliases = Array.isArray(attributes.ai_desk_aliases) ? attributes.ai_desk_aliases.slice(0, 8).flatMap((value) => {
       if (isPrivateHomeInventoryEntity(value) || isForbiddenHomeDevice(value)) return [];
       return cleanInventoryLabel(value, 48, accessToken) ?? [];
@@ -186,9 +188,10 @@ export function observeHomeInventory(
         measurements: reading ? [reading] : available ? deviceMeasurements(domain, state, attributes, temperatureUnit) : [],
         ...(domain === "binary_sensor" && attributes.device_class === "connectivity"
           && (state === "on" || state === "off") && { connected: state === "on" }),
+        ...(hvacAction && { hvacAction }),
       },
       aliases,
-      activity: available ? observeActivity(domain, state, attributes.hvac_action) : null,
+      activity: available ? observeActivity(domain, state, hvacAction) : null,
       outlet: domain === "switch" && attributes.device_class === "outlet",
     });
   }
@@ -201,7 +204,7 @@ export function projectHomeInventory(
   const visible = new Map([...observations].filter(([id]) => !isRestricted(id) && !excluded?.has(id)));
   const entities = [...visible.values()].map(({ entity }) => {
     if (!offline) return entity;
-    const { connected: _connected, ...lastKnown } = entity;
+    const { connected: _connected, hvacAction: _hvacAction, ...lastKnown } = entity;
     return { ...lastKnown, available: false };
   });
   if (!registry) return { areas: areas?.names ?? [], entities };

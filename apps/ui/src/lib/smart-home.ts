@@ -291,6 +291,7 @@ export function getDeskHomeDirectory(home?: SmartHomeSnapshot): {
   if (home.status === "offline") return { devices: [], totalCount };
 
   if (directory) {
+    const byId = new Map(home.inventory?.entities.map((entity) => [entity.entityId, entity]));
     const devices = directory
       .filter((device) => device.available)
       .sort((a, b) =>
@@ -299,12 +300,36 @@ export function getDeskHomeDirectory(home?: SmartHomeSnapshot): {
         a.alias.localeCompare(b.alias, "zh-CN") ||
         a.id.localeCompare(b.id),
       )
-      .map(({ id, alias, area, activity }) => ({
-        id,
-        alias,
-        area,
-        reading: activity === null ? "状态待确认" : ACTIVITY_LABELS[activity],
-      }));
+      .map(({ id, alias, area, activity, entityIds }) => {
+        const members = entityIds.flatMap((entityId) => {
+          const entity = byId.get(entityId);
+          return entity?.available ? [entity] : [];
+        });
+        const climates = members.filter(({ domain }) => domain === "climate");
+        if (climates.length === 1 && activity !== "fault") {
+          const state = climates[0]!.state;
+          return { id, alias, area, reading: state === "off" ? "已关闭" : `${hvacModeLabel(state)}模式` };
+        }
+        const covers = members.filter(({ domain }) => domain === "cover");
+        if (covers.length === 1 && activity !== "fault") {
+          const { state, measurements } = covers[0]!;
+          const position = measurements.find(({ kind, unit, value }) =>
+            kind === "position" && unit === "%" && value >= 0 && value <= 100);
+          const hasCoverState = ["open", "opening", "closed", "closing"].includes(state);
+          const label = state === "closed" ? "已关闭" : coverStateLabel(state);
+          const percent = position && `${Number(position.value.toFixed(2))}%`;
+          const reading = hasCoverState
+            ? [label, percent].filter(Boolean).join(" · ")
+            : percent ? `开合 ${percent}` : "状态待确认";
+          return { id, alias, area, reading };
+        }
+        const readings = members.flatMap(({ measurements }) => measurements);
+        const measurement = readings.find(({ unit }) => unit) ?? readings[0];
+        const reading = activity !== null ? ACTIVITY_LABELS[activity]
+          : measurement ? `读数 ${Number(measurement.value.toFixed(2))}${measurement.unit}`
+          : "有可用数据";
+        return { id, alias, area, reading };
+      });
     return { devices, totalCount };
   }
 

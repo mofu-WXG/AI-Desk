@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { buildStreamUrl, fetchDesk, fetchEvents, parseStreamMessage } from "./api";
+import {
+  buildStreamUrl,
+  fetchDesk,
+  fetchEvents,
+  isLanSessionExpiredError,
+  parseStreamMessage,
+} from "./api";
 import {
   applyConnectionState,
   applyDeskSnapshot,
@@ -17,14 +23,22 @@ import { deskBubbleDeadline, deskPreferencesFor } from "./desk-voice-presentatio
 
 export interface UseDeskStreamOptions {
   loadInitialTimeline?: boolean;
+  onLanSessionExpired?: () => void;
+  onStreamDisconnected?: () => void;
 }
 
 export function useDeskStream(options: UseDeskStreamOptions = {}) {
-  const { loadInitialTimeline = false } = options;
+  const { loadInitialTimeline = false, onLanSessionExpired, onStreamDisconnected } = options;
+  const onDisconnectRef = useRef(onStreamDisconnected);
+  onDisconnectRef.current = onStreamDisconnected;
   const [state, setState] = useState<DeskClientState>(createInitialDeskClientState);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [initialTimelineError, setInitialTimelineError] = useState<string | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const onLanSessionExpiredRef = useRef(onLanSessionExpired);
+  onLanSessionExpiredRef.current = onLanSessionExpired;
+  const mountedRef = useRef(true);
 
   const reconnectTimerRef = useRef<number | undefined>(undefined);
   const wsRef = useRef<WebSocket | null>(null);
@@ -135,8 +149,16 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
           try {
             const initialAfter = Math.max(0, snapshot.seq - 50);
             await loadTimelineRange(initialAfter, 50, null, false, ac.signal);
-          } catch {
-            // Non-fatal: timeline can be retried manually from /console.
+            if (generation === generationRef.current && mountedRef.current) {
+              setInitialTimelineError(null);
+            }
+          } catch (timelineErr) {
+            if (isLanSessionExpiredError(timelineErr)) {
+              throw timelineErr;
+            }
+            if (generation === generationRef.current && mountedRef.current) {
+              setInitialTimelineError("初始事件时间线加载失败，可点击重试补齐历史事件");
+            }
           }
           if (generation !== generationRef.current) return;
         }
@@ -180,10 +202,20 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
           setState((prev) =>
             applyConnectionState(prev, "disconnected", "实时流连接已中断，正在重连", Date.now()),
           );
+          onDisconnectRef.current?.();
           scheduleReconnect(generation, false);
         });
-      } catch {
-        if (generation !== generationRef.current) return;
+      } catch (err) {
+        if (!mountedRef.current || generation !== generationRef.current) return;
+        if (isLanSessionExpiredError(err)) {
+          generationRef.current += 1;
+          window.clearTimeout(reconnectTimerRef.current);
+          const active = wsRef.current;
+          wsRef.current = null;
+          active?.close();
+          onLanSessionExpiredRef.current?.();
+          return;
+        }
         setState((prev) =>
           applyConnectionState(
             prev,
@@ -192,6 +224,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
             Date.now(),
           ),
         );
+        onDisconnectRef.current?.();
         scheduleReconnect(generation, allowSeqReset);
       }
     },
@@ -208,7 +241,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     const previousVoice = stateRef.current.snapshot?.voice;
     try {
       const snapshot = await fetchDesk();
-      if (generation !== generationRef.current) return false;
+      if (!mountedRef.current || generation !== generationRef.current) return false;
       setState((prev) => {
         const currentVoice = prev.snapshot?.voice;
         const sameRevision = currentVoice?.lastUpdatedAt === snapshot.voice?.lastUpdatedAt;
@@ -219,7 +252,16 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
         );
       });
       return true;
-    } catch {
+    } catch (err) {
+      if (!mountedRef.current || generation !== generationRef.current) return false;
+      if (isLanSessionExpiredError(err)) {
+        generationRef.current += 1;
+        window.clearTimeout(reconnectTimerRef.current);
+        const active = wsRef.current;
+        wsRef.current = null;
+        active?.close();
+        onLanSessionExpiredRef.current?.();
+      }
       return false;
     }
   }, []);
@@ -238,21 +280,81 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     });
   }, []);
 
+  const retryInitialTimeline = useCallback(async () => {
+    const generation = generationRef.current;
+    const snapshot = stateRef.current.snapshot;
+    if (!snapshot) {
+      return { ok: false, error: "正在等待初始快照，暂无法重试事件加载" };
+    }
+    try {
+      const initialAfter = Math.max(0, snapshot.seq - 50);
+      await loadTimelineRange(initialAfter, 50, null, false);
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return { ok: false };
+      }
+      setInitialTimelineError(null);
+      return { ok: true };
+    } catch (err) {
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return { ok: false };
+      }
+      if (isLanSessionExpiredError(err)) {
+        generationRef.current += 1;
+        window.clearTimeout(reconnectTimerRef.current);
+        const active = wsRef.current;
+        wsRef.current = null;
+        active?.close();
+        onLanSessionExpiredRef.current?.();
+        return { ok: false, error: "局域网会话已失效，请重新登录" };
+      }
+      const msg = "初始事件时间线加载失败，请检查网络后重试";
+      setInitialTimelineError(msg);
+      return { ok: false, error: msg };
+    }
+  }, [loadTimelineRange]);
+
   const loadOlderEvents = useCallback(async () => {
+    const generation = generationRef.current;
     const current = stateRef.current;
+    if (current.events.length === 0 && !current.snapshot) {
+      return { eventsAdded: 0, floorReached: false, ok: false, error: "正在等待初始快照，暂无法加载历史事件" };
+    }
     const oldestSeq =
       current.events.length > 0
         ? Math.min(...current.events.map((e) => e.seq))
         : (current.snapshot?.seq ?? 0);
     if (oldestSeq <= 1) {
       setState((prev) => applyEventsPage(prev, [], { expandLimit: true, floorReached: true }));
-      return { eventsAdded: 0, floorReached: true };
+      setInitialTimelineError(null);
+      return { eventsAdded: 0, floorReached: true, ok: true };
     }
     const requestedAfter = Math.max(0, oldestSeq - 51);
-    return loadTimelineRange(requestedAfter, 50, oldestSeq, true);
+    try {
+      const page = await loadTimelineRange(requestedAfter, 50, oldestSeq, true);
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return { eventsAdded: 0, floorReached: false, ok: false };
+      }
+      setInitialTimelineError(null);
+      return { ...page, ok: true };
+    } catch (err) {
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return { eventsAdded: 0, floorReached: false, ok: false };
+      }
+      if (isLanSessionExpiredError(err)) {
+        generationRef.current += 1;
+        window.clearTimeout(reconnectTimerRef.current);
+        const active = wsRef.current;
+        wsRef.current = null;
+        active?.close();
+        onLanSessionExpiredRef.current?.();
+        return { eventsAdded: 0, floorReached: false, ok: false, error: "局域网会话已失效，请重新登录" };
+      }
+      return { eventsAdded: 0, floorReached: false, ok: false, error: "加载更早事件失败，请检查网络后重试" };
+    }
   }, [loadTimelineRange]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void startSession(false, false);
 
     const tick = window.setInterval(() => {
@@ -262,6 +364,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     }, 1_000);
 
     return () => {
+      mountedRef.current = false;
       generationRef.current += 1;
       window.clearInterval(tick);
       window.clearTimeout(reconnectTimerRef.current);
@@ -276,8 +379,10 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   return {
     state,
     nowMs,
+    initialTimelineError,
     refreshSnapshot,
     controlDeskDetail,
+    retryInitialTimeline,
     loadOlderEvents,
   };
 }

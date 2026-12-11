@@ -30,6 +30,15 @@ import { HomeScenes } from "./home-scenes.js";
 import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
+import {
+  createAsyncMutex, createLanUserCredential, createReadOnlyMacKeychainLanAuthStore, credentialVersion,
+  LanAuthStoreError, normalizeLanUsername, validateLanPassword, verifyLanPassword,
+} from "./lan-auth.js";
+import type { AsyncMutexRunner, LanAuthCredentialStore, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import {
+  computeCliConfirmProof, computeCliServerProof, decryptCliCredentialPayload, isValidCliNonce,
+} from "./lan-auth-cli-protocol.js";
+import { lanGatewayInternalHeader, lanGatewaySessionHashHeader } from "./lan-gateway.js";
 import { MemoDrafts, isMemoCommand, memoCleanupIntervalMs, memoPath, memoRequestLimit, parseMemoInput, voiceMemoPath } from "./memos.js";
 import type { MemoDirectories } from "./memos.js";
 import { FeishuNotifier } from "./notifier.js";
@@ -50,6 +59,8 @@ import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import type { VoiceTtsService, WakeAudioIndex } from "./voice-tts.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
 import { cleanWeatherCity, resolveWeatherLocation } from "./voice-weather.js";
+import { readQWeatherCredentials } from "./weather-keychain.js";
+import type { ReadQWeatherCredentials } from "./weather-keychain.js";
 
 const loopback = "127.0.0.1";
 const defaultPort = 4170;
@@ -101,6 +112,7 @@ export interface ServerOptions {
   voiceEnabled?: boolean;
   voiceBridgeTokenPath?: string;
   voiceLlmCredentialProvider?: VoiceLlmCredentialProvider;
+  readQWeatherCredentials?: ReadQWeatherCredentials;
   voiceFetch?: typeof fetch;
   voiceTimeoutMs?: number;
   voiceTtsService?: VoiceTtsService;
@@ -108,6 +120,15 @@ export interface ServerOptions {
   ttsCacheDir?: string;
   visionReportStaleAfterMs?: number;
   memoDirectories?: MemoDirectories;
+  lanAuthStore?: LanAuthCredentialStore;
+  lanAuthWritesDisabled?: boolean;
+  lanGatewaySecret?: string;
+  lanAuthCommitMutex?: AsyncMutexRunner;
+  onLanCredentialChanged?: (credential: LanUserCredential | null) => void;
+  onLanSessionStoreReady?: (sessionStore: LanSessionStore) => void;
+  onLanAuthBreakerReady?: (tripBreaker: () => void) => void;
+  isStoreLockHeld?: () => boolean;
+  onStoreHaltReady?: (haltStore: () => void) => void;
 }
 
 function localOrigin(request: FastifyRequest): string | undefined {
@@ -216,7 +237,10 @@ function rejectedVoiceTurn(reply: FastifyReply, code: number, reason: string, me
   return reply.code(code).send(response);
 }
 
-export function createServer(options: ServerOptions = {}): FastifyInstance {
+export function createServer(
+  options: ServerOptions = {},
+  internal?: { onBackgroundStarter?: (start: () => Promise<void>) => void },
+): FastifyInstance {
   const now = options.now ?? Date.now;
   const timing = timingOptions(options.timing);
   const storePath = options.storePath ?? defaultStorePath;
@@ -226,7 +250,34 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     sourceDatabasePath: options.watcherOptions?.databasePath,
     projectAliases: options.watcherOptions?.projectAliases,
     now,
+    isLockHeld: options.isStoreLockHeld,
   });
+  options.onStoreHaltReady?.(() => {
+    store.close();
+  });
+  const lanAuthStore = options.lanAuthStore ?? createReadOnlyMacKeychainLanAuthStore();
+  const lanSessionStore = store.createLanSessionStore();
+  options.onLanSessionStoreReady?.(lanSessionStore);
+  const lanGatewaySecretDigest = options.lanGatewaySecret ? tokenDigest(options.lanGatewaySecret) : undefined;
+  let lanCredWriteWindowStart = -Infinity;
+  let lanCredWriteCount = 0;
+  let lanAuthWriteUncertain = false;
+  const runSerializedLanAuth = createAsyncMutex();
+  const runLanAuthCommit = options.lanAuthCommitMutex ?? createAsyncMutex();
+  function pauseLanAuthAfterUncertainWrite(): void {
+    lanAuthWriteUncertain = true;
+    // Fail-closed: immediately clear gateway credential, revoke active sessions, and close all LAN WebSockets.
+    options.onLanCredentialChanged?.(null);
+    try {
+      lanSessionStore.deleteAll();
+    } catch {
+      // Gateway credential clearing already rejects all active sessions and new logins.
+    }
+  }
+  options.onLanAuthBreakerReady?.(pauseLanAuthAfterUncertainWrite);
+  const cliChallengeTtlMs = 15_000;
+  const maxPendingCliChallenges = 16;
+  const pendingCliChallenges = new Map<string, { clientNonce: string; expiresAt: number }>();
   const collector = new SourceCollector(store, watcher, timing.heartbeatMs, now);
   const notifier = new FeishuNotifier(store, {
     credentialProvider: options.feishuCredentialProvider ?? createMacKeychainFeishuCredentialProvider(),
@@ -284,7 +335,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
   }>().setMaxListeners(0);
   let lastKnownSeq = 0;
 
-  async function executeHomeAction(input: unknown, ownsSceneLock = false): Promise<{
+  async function executeHomeAction(
+    input: unknown, ownsSceneLock = false, confirmation?: NonNullable<Parameters<SmartHomeProvider["executeAction"]>[1]>["confirmation"],
+  ): Promise<{
     result: HomeActionResponse;
     invalid?: boolean;
     auditFailed?: boolean;
@@ -303,8 +356,14 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     } else {
       try {
         const provider = homeProvider;
-        const executed = ownsSceneLock ? await provider.executeAction(action)
-          : await homeScenes.runExclusive(() => provider.executeAction(action));
+        const send = async () => {
+          const invalidate = () => voiceEngine.invalidateHomeReceipts(action, confirmation?.groupId);
+          const value = await provider.executeAction(action, { confirmation, beforeDispatch: invalidate });
+          // Providers that do not expose a dispatch hook can still invalidate on acceptance.
+          if (value.haAcceptedAt) invalidate();
+          return value;
+        };
+        const executed = ownsSceneLock ? await send() : await homeScenes.runExclusive(send);
         result = executed ? safeHomeActionResponse({ ...executed, entityId: action.entityId })
           : rejectHomeAction(fallback, "home_busy");
       } catch {
@@ -358,16 +417,22 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     isForbidden: (entityId) => restrictedHomeIds.has(entityId),
   });
 
+  const qWeatherCredentials = options.readQWeatherCredentials ?? (options.voiceEnabled ? readQWeatherCredentials : undefined);
   const voiceEngine = new VoiceEngine({
     credentialProvider: options.voiceLlmCredentialProvider
       ?? (options.voiceEnabled ? createMacKeychainVoiceLlmCredentialProvider() : undefined),
     fetch: options.voiceFetch,
+    readQWeatherCredentials: qWeatherCredentials,
     timeoutMs: options.voiceTimeoutMs,
     now,
     extraSecrets: voiceSecrets,
     context: {
       getDefaultWeatherLocation: () => store.getDefaultWeatherLocation(),
       runHomeScene: (scene) => homeScenes.run(scene),
+      ...(homeProvider?.getAllowlist && homeProvider.editAllowlist && { homeAllowlist: {
+        read: () => homeProvider.getAllowlist!(),
+        edit: (change) => homeProvider.editAllowlist!(change),
+      } }),
       getDeskStatus() {
         const checkedAt = now();
         const freshness = deskFreshness(checkedAt, collector.lastObservedAt, collector.sourceKnown, timing);
@@ -394,8 +459,9 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       getHostMetrics: () => metrics,
       getModelUsage: () => modelUsage,
       getSmartHomeStatus: () => home,
-      executeSmartHomeAction: async (input) => {
-        const { result, auditFailed } = await executeHomeAction(input);
+      refreshPendingHomeDevice: (entityId) => homeProvider?.refreshPendingDevice?.(entityId),
+      executeSmartHomeAction: async (input, confirmation) => {
+        const { result, auditFailed } = await executeHomeAction(input, false, confirmation);
         if (auditFailed) {
           return {
             ...result,
@@ -424,6 +490,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         calibrate: (body) => visionEngine.calibrate(body),
         pause: (body) => visionEngine.pause(body),
         resume: () => visionEngine.resume(),
+        startBreak: (body) => visionEngine.startBreak(body),
         updateSettings: (body) => visionEngine.updateSettings(body),
         snapshot: () => visionEngine.snapshot(),
       },
@@ -488,6 +555,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       || reason === "vision_paused"
       || reason === "vision_unavailable"
       || reason === "vision_sign_limit"
+      || reason === "vision_not_homework"
     ) {
       return 409;
     }
@@ -662,7 +730,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     homeRevision++;
   }
 
-  app.addHook("onReady", async () => {
+  let backgroundStarted = false;
+  async function startBackgroundServices(): Promise<void> {
+    if (backgroundStarted) return;
+    backgroundStarted = true;
     const provider = options.metricsProvider;
     if (provider) {
       const update = (snapshot: ReturnType<HostMetricsProvider["getSnapshot"]>) => {
@@ -736,7 +807,13 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
     collector.start();
     await notifier.start();
     void feishuQuery?.start();
-  });
+  }
+
+  if (internal?.onBackgroundStarter) {
+    internal.onBackgroundStarter(startBackgroundServices);
+  } else {
+    app.addHook("onReady", startBackgroundServices);
+  }
 
   app.addHook("onClose", async () => {
     clearInterval(reminderTimer);
@@ -913,7 +990,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       if (!city) return reply.code(400).send({ reason: "invalid_weather_city" });
       let location;
       try {
-        location = await resolveWeatherLocation(city, options.voiceFetch);
+        location = await resolveWeatherLocation(city, options.voiceFetch, qWeatherCredentials);
       } catch {
         return reply.code(503).send({ reason: "weather_city_lookup_failed" });
       }
@@ -1001,6 +1078,10 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 
     routes.post<{ Body: unknown }>("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) => (
       runVisionAction(reply, () => visionEngine.updateSettings(request.body))
+    ));
+
+    routes.post<{ Body: unknown }>("/api/v1/vision/break", { onRequest: guardVisionWrite }, (request, reply) => (
+      runVisionAction(reply, () => visionEngine.startBreak(request.body))
     ));
 
     routes.post<{ Body: unknown }>("/api/v1/vision/preview/start", { onRequest: guardVisionWrite }, (request, reply) => (
@@ -1385,6 +1466,12 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       return { ok: true, ...result };
     });
 
+    routes.get<{ Params: { id: string } }>("/api/v1/voice/home-receipts/:id", (request, reply) => {
+      const denied = bridgeTokenAccess(request);
+      if (denied) return reply.code(denied).send({ error: denied === 403 ? "origin_rejected" : "session_required" });
+      return reply.header("Cache-Control", "no-store").send(voiceEngine.getHomeReceipt(request.params.id));
+    });
+
     routes.post<{ Body: unknown }>(voiceTurnPath, {
       onRequest: async (request, reply) => {
         const denied = voiceWriteAccess(request);
@@ -1425,7 +1512,8 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       }
 
       voiceTurnCount++;
-      const result = await voiceEngine.handleTurn({ text, source: triggerSource });
+      const native = triggerSource !== "console" && bridgeTokenAccess(request) === undefined;
+      const result = await voiceEngine.handleTurn({ text, source: triggerSource, homeReceipts: body?.homeReceipts === true }, native);
       if (!result.ok) {
         const statusCode = result.reason === "voice_busy" ? 409 : 400;
         return reply.code(statusCode).send(result);
@@ -1450,6 +1538,7 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
         replyText: result.replyText,
         speechText: result.speechText,
         ...(result.roleVoice ? { roleVoice: result.roleVoice } : {}),
+        ...(result.homeReceiptIds ? { homeReceiptIds: result.homeReceiptIds } : {}),
         ...(safeCommand ? { panelCommand: safeCommand } : {}),
         ...(result.visionCommand ? { visionCommand: result.visionCommand } : {}),
       };
@@ -1540,6 +1629,281 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
       return reply.code(result.ok ? 200 : 502).send(response);
     });
 
+    routes.get("/api/v1/lan/credentials", async (request, reply) => {
+      const denied = writeAccess(request, true);
+      reply.header("Cache-Control", "no-store");
+      if (denied) return reply.code(denied).send({ ok: false, error: denied === 403 ? "origin_rejected" : "session_required" });
+      try {
+        const current = await lanAuthStore.read();
+        return {
+          ok: true,
+          configured: Boolean(current),
+          username: current?.username ?? null,
+          updatedAt: current?.updatedAt ?? null,
+        };
+      } catch (error) {
+        const reason = error instanceof LanAuthStoreError ? error.reason : "keychain_unavailable";
+        return reply.code(503).send({ ok: false, error: reason });
+      }
+    });
+
+    routes.post<{ Body: { clientNonce?: unknown } }>(
+      "/api/v1/lan/credentials/cli/challenge",
+      async (request, reply) => {
+        reply.header("Cache-Control", "no-store");
+        // Strictly loopback-only mutual auth handshake: proves server holds adminToken BEFORE CLI sends credentials.
+        if (request.headers.origin !== undefined || !localOrigin(request)) {
+          return reply.code(403).send({ ok: false, error: "origin_rejected" });
+        }
+        const adminToken = options.adminToken;
+        if (!adminToken) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
+        const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+          ? request.body
+          : undefined;
+        if (!isValidCliNonce(body?.clientNonce)) {
+          return reply.code(400).send({ ok: false, error: "invalid_challenge" });
+        }
+        const issuedAt = now();
+        for (const [key, entry] of pendingCliChallenges) {
+          if (entry.expiresAt <= issuedAt) pendingCliChallenges.delete(key);
+        }
+        while (pendingCliChallenges.size >= maxPendingCliChallenges) {
+          const oldest = pendingCliChallenges.keys().next().value;
+          if (!oldest) break;
+          pendingCliChallenges.delete(oldest);
+        }
+        const serverNonce = randomBytes(16).toString("hex");
+        pendingCliChallenges.set(serverNonce, {
+          clientNonce: body.clientNonce,
+          expiresAt: issuedAt + cliChallengeTtlMs,
+        });
+        return {
+          ok: true,
+          serverNonce,
+          serverProof: computeCliServerProof(adminToken, body.clientNonce, serverNonce),
+        };
+      },
+    );
+
+    routes.post<{
+      Body: {
+        clientNonce?: unknown;
+        serverNonce?: unknown;
+        iv?: unknown;
+        ciphertext?: unknown;
+        authTag?: unknown;
+      };
+    }>(
+      "/api/v1/lan/credentials/cli",
+      async (request, reply) => {
+        reply.header("Cache-Control", "no-store");
+        // Strictly loopback-only CLI mutation endpoint protected by HKDF + AES-256-GCM AEAD bound to single-use nonces.
+        if (request.headers.origin !== undefined || !localOrigin(request)) {
+          return reply.code(403).send({ ok: false, error: "origin_rejected" });
+        }
+        const adminToken = options.adminToken;
+        if (!adminToken) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
+        const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+          ? request.body
+          : undefined;
+        const clientNonce = body?.clientNonce;
+        const serverNonce = body?.serverNonce;
+        if (!isValidCliNonce(clientNonce) || !isValidCliNonce(serverNonce)) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
+        const pending = pendingCliChallenges.get(serverNonce);
+        // Always consume single-use challenge immediately before decryption/validation.
+        pendingCliChallenges.delete(serverNonce);
+        if (!pending || pending.expiresAt <= now() || pending.clientNonce !== clientNonce) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
+        const decrypted = decryptCliCredentialPayload(adminToken, clientNonce, serverNonce, {
+          iv: body?.iv,
+          ciphertext: body?.ciphertext,
+          authTag: body?.authTag,
+        });
+        if (!decrypted) {
+          return reply.code(401).send({ ok: false, error: "session_required" });
+        }
+        const username = normalizeLanUsername(decrypted.username);
+        if (!username) return reply.code(400).send({ ok: false, error: "invalid_username" });
+        const password = validateLanPassword(decrypted.password);
+        if (!password) return reply.code(400).send({ ok: false, error: "invalid_password" });
+
+        // Shares the exact same serialized mutex and commit barrier as Web credential updates and logout.
+        return runSerializedLanAuth(async () => {
+          if (options.lanAuthWritesDisabled) {
+            return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+          }
+          if (lanAuthWriteUncertain) {
+            return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+          }
+          let next: LanUserCredential;
+          try {
+            next = await createLanUserCredential(username, password, now);
+          } catch {
+            return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+          }
+          return runLanAuthCommit(async () => {
+            if (lanAuthWriteUncertain) {
+              return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+            }
+            try {
+              await lanAuthStore.write(next);
+            } catch (error) {
+              if (error instanceof LanAuthStoreError && error.reason === "keychain_unavailable") {
+                return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+              }
+              pauseLanAuthAfterUncertainWrite();
+              return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+            }
+            options.onLanCredentialChanged?.(next);
+            try {
+              lanSessionStore.deleteAll();
+            } catch {
+              // credentialVersion rotation already invalidates all prior sessions.
+            }
+            return {
+              ok: true,
+              updatedAt: next.updatedAt,
+              confirmProof: computeCliConfirmProof(adminToken, clientNonce, serverNonce, next.username, next.updatedAt),
+            };
+          });
+        });
+      },
+    );
+
+    routes.post<{ Body: { username?: unknown; password?: unknown; currentPassword?: unknown } }>(
+      "/api/v1/lan/credentials",
+      {
+        onRequest: async (request, reply) => {
+          const denied = writeAccess(request);
+          if (denied) return reply.code(denied).send({ ok: false, error: denied === 403 ? "origin_rejected" : "session_required" });
+        },
+      },
+      async (request, reply) => {
+        reply.header("Cache-Control", "no-store");
+        const checkedAt = now();
+        if (checkedAt - lanCredWriteWindowStart >= 60_000 || checkedAt < lanCredWriteWindowStart) {
+          lanCredWriteWindowStart = checkedAt;
+          lanCredWriteCount = 0;
+        }
+        if (lanCredWriteCount >= 5) {
+          reply.header("Retry-After", String(Math.max(1, Math.ceil((lanCredWriteWindowStart + 60_000 - checkedAt) / 1_000))));
+          return reply.code(429).send({ ok: false, error: "rate_limited" });
+        }
+        lanCredWriteCount += 1;
+
+        const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
+          ? request.body
+          : undefined;
+        const username = normalizeLanUsername(body?.username);
+        if (!username) return reply.code(400).send({ ok: false, error: "invalid_username" });
+        const password = validateLanPassword(body?.password);
+        if (!password) return reply.code(400).send({ ok: false, error: "invalid_password" });
+
+        const rawLanHeader = request.headers[lanGatewayInternalHeader];
+        const lanHeaderValue = typeof rawLanHeader === "string" ? rawLanHeader : "";
+        const isLanRequest = Boolean(
+          lanGatewaySecretDigest
+          && lanHeaderValue
+          && timingSafeEqual(lanGatewaySecretDigest, tokenDigest(lanHeaderValue)),
+        );
+        const rawSessionHash = request.headers[lanGatewaySessionHashHeader];
+        const sessionHash = typeof rawSessionHash === "string" ? rawSessionHash : "";
+
+        return runSerializedLanAuth(async () => {
+          if (options.lanAuthWritesDisabled) {
+            return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+          }
+          if (lanAuthWriteUncertain) {
+            return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+          }
+          let existing: LanUserCredential | null;
+          try {
+            existing = await lanAuthStore.read();
+          } catch (error) {
+            const reason = error instanceof LanAuthStoreError ? error.reason : "keychain_unavailable";
+            return reply.code(503).send({ ok: false, error: reason });
+          }
+
+          let expectedVersion: string | undefined;
+          if (isLanRequest) {
+            // A LAN caller must NEVER bypass currentPassword validation when credential lookup is empty.
+            if (!existing) {
+              return reply.code(503).send({ ok: false, error: "lan_auth_not_configured" });
+            }
+            // Re-verify caller's session under the mutex so a concurrent rotation blocks a queued second write.
+            let activeSession;
+            try {
+              activeSession = sessionHash ? lanSessionStore.get(sessionHash, now()) : undefined;
+            } catch {
+              return reply.code(503).send({ ok: false, error: "session_store_unavailable" });
+            }
+            expectedVersion = credentialVersion(existing);
+            if (!activeSession || activeSession.credentialVersion !== expectedVersion) {
+              return reply.code(401).send({ ok: false, error: "session_required" });
+            }
+            const currentPassword = typeof body?.currentPassword === "string" ? body.currentPassword : "";
+            const matched = await verifyLanPassword(currentPassword, existing.passwordHash);
+            if (!matched) {
+              return reply.code(401).send({ ok: false, error: "invalid_current_password" });
+            }
+          }
+
+          let next: LanUserCredential;
+          try {
+            next = await createLanUserCredential(username, password, now);
+          } catch {
+            return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+          }
+
+          return runLanAuthCommit(async () => {
+            if (lanAuthWriteUncertain) {
+              return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+            }
+            if (isLanRequest) {
+              // Final session check inside commit barrier: aborts before Keychain write if session was logged out or expired during scrypt.
+              let stillValid;
+              try {
+                stillValid = sessionHash ? lanSessionStore.get(sessionHash, now()) : undefined;
+              } catch {
+                return reply.code(503).send({ ok: false, error: "session_store_unavailable" });
+              }
+              if (!stillValid || !expectedVersion || stillValid.credentialVersion !== expectedVersion) {
+                return reply.code(401).send({ ok: false, error: "session_required" });
+              }
+            }
+            try {
+              await lanAuthStore.write(next);
+            } catch (error) {
+              if (error instanceof LanAuthStoreError && error.reason === "keychain_unavailable") {
+                return reply.code(503).send({ ok: false, error: "keychain_unavailable" });
+              }
+              pauseLanAuthAfterUncertainWrite();
+              return reply.code(503).send({ ok: false, error: "keychain_write_uncertain" });
+            }
+            options.onLanCredentialChanged?.(next);
+            try {
+              lanSessionStore.deleteAll();
+            } catch {
+              // Even if SQLite cleanup fails, credentialVersion mismatch immediately invalidates old cookies.
+            }
+            return {
+              ok: true,
+              username: next.username,
+              updatedAt: next.updatedAt,
+              reloginRequired: isLanRequest,
+            };
+          });
+        });
+      },
+    );
+
     routes.post<{ Body: { runKey?: string } }>("/api/v1/runs/ack", {
       onRequest: async (request, reply) => {
         const denied = writeAccess(request);
@@ -1557,9 +1921,18 @@ export function createServer(options: ServerOptions = {}): FastifyInstance {
 }
 
 export async function startServer(options: ServerOptions = {}): Promise<FastifyInstance> {
-  const app = createServer(options);
+  let startBackground: (() => Promise<void>) | undefined;
+  const app = createServer(options, {
+    onBackgroundStarter: (fn) => { startBackground = fn; },
+  });
   try {
+    // Bind the loopback TCP port BEFORE running notifier/outbox recovery or background collectors so
+    // an EADDRINUSE collision never mutates an already-running instance's `sending` outbox rows.
     await app.listen({ host: loopback, port: options.port ?? defaultPort });
+    if (options.isStoreLockHeld && !options.isStoreLockHeld()) {
+      throw new Error("store_lock_lost");
+    }
+    await startBackground?.();
     return app;
   } catch (error) {
     await app.close();

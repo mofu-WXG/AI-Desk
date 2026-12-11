@@ -1,5 +1,6 @@
 import { deepEqual, equal, match, ok } from "node:assert/strict";
 import { readFile, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import { createHomeAssistantProvider, emptyHomeSnapshot } from "@ai-desk/ha-client";
 import WebSocket from "ws";
@@ -17,6 +18,199 @@ const response = (app, payload, requestHeaders = headers) => app.inject({
   method: "POST", url: `${homePath}/action`, payload, headers: requestHeaders,
 });
 const componentStatuses = ["healthy", "stale", "offline", "degraded", "unknown"];
+
+test("the native turn exposes dispatch before only the authenticated receipt can confirm the device", async (t) => {
+  const fixture = setup(t);
+  let switched = false;
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [{ ...entity("climate.living", "客厅空调", "climate"), room: "客厅" }],
+    states: [state("climate.living", "off")],
+    handle({ method, path, devices, send }) {
+      if (method === "POST" && path === "/api/services/climate/turn_on") {
+        send([]);
+        return true;
+      }
+      if (switched && method === "GET" && path === "/api/states/climate.living") {
+        devices.get("climate.living").state = "auto";
+      }
+    },
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, pollMs: 60_000,
+  });
+  const voiceBridgeTokenPath = join(fixture.directory, "voice-bridge.token");
+  const app = await fixture.start({ adminToken: token, homeProvider, voiceBridgeTokenPath });
+  const bridgeToken = (await readFile(voiceBridgeTokenPath, "utf8")).trim();
+  const nativeHeaders = { authorization: `Bearer ${bridgeToken}` };
+  await until(() => json(app, homePath), ({ onlineCount }) => onlineCount === 1);
+  const turn = await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers: nativeHeaders,
+    payload: { source: "wake_word", text: "打开客厅空调", homeReceipts: true },
+  });
+  equal(turn.statusCode, 200);
+  const payload = turn.json();
+  equal(payload.replyText, "客厅空调已下发。");
+  const [id] = payload.homeReceiptIds;
+  const url = `/api/v1/voice/home-receipts/${id}`;
+  const get = (requestHeaders) => app.inject({ method: "GET", url, headers: requestHeaders });
+  equal((await get(headers)).statusCode, 401);
+  equal((await get(nativeHeaders)).json().status, "pending");
+  switched = true;
+  await homeProvider.refreshPendingDevice("climate.living");
+  deepEqual((await get(nativeHeaders)).json(), { status: "confirmed", text: "客厅空调已开启。" });
+  deepEqual(ha.posts().map(({ path }) => path), ["/api/services/climate/turn_on"]);
+
+  switched = false;
+  const consoleOff = await response(app, { entityId: "climate.living", action: "turn_off" });
+  equal(consoleOff.json().outcome, "confirmed");
+  equal((await get(nativeHeaders)).json().status, "expired", "an old confirmed receipt cannot speak after a console write");
+
+  const nativeTurn = (text) => app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers: nativeHeaders,
+    payload: { source: "wake_word", text, homeReceipts: true },
+  });
+  const pending = (await nativeTurn("打开客厅空调")).json().homeReceiptIds[0];
+  const pendingUrl = `/api/v1/voice/home-receipts/${pending}`;
+  equal((await app.inject({ method: "GET", url: pendingUrl, headers: nativeHeaders })).json().status, "pending");
+  await nativeTurn("关闭客厅空调");
+  equal((await app.inject({ method: "GET", url: pendingUrl, headers: nativeHeaders })).json().status, "expired");
+});
+
+test("spoken AC power uses the allowlist and actual HA outcomes without the LLM", async (t) => {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [
+      { ...entity("climate.living", "客厅空调", "climate"), room: "客厅" },
+      { ...entity("climate.study", "书房空调", "climate"), room: "书房" },
+      { ...entity("climate.bedroom", "卧室空调", "climate", "unconfirmed_ir"), room: "卧室" },
+    ],
+    states: [state("climate.living", "off"), state("climate.bedroom", "off"),
+      state("climate.study", "unavailable"), state("climate.guest", "off")],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  let llmCalls = 0;
+  const app = await fixture.start({
+    adminToken: token, homeProvider,
+    voiceLlmCredentialProvider: {
+      async read() { return { apiKey: "synthetic-llm-key", baseUrl: "https://llm.example.com/v1", model: "test-model" }; },
+    },
+    voiceFetch: async () => {
+      llmCalls++;
+      return Response.json({ choices: [{ message: { content: "已发送开启指令。" } }] });
+    },
+  });
+  await until(() => json(app, homePath), ({ configuredCount }) => configuredCount === 3);
+  const turn = async (text) => {
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers, payload: { source: "console", text },
+    });
+    equal(response.statusCode, 200, response.body);
+    return response.json().turn;
+  };
+
+  match((await turn("打开空调")).replyText, /多台空调/);
+  match((await turn("打开客房空调")).replyText, /找不到已授权/);
+  equal(ha.posts().length, 0);
+
+  const named = await turn("小桌，打开客厅空调。");
+  match(named.replyText, /客厅空调：开启成功/);
+  equal(named.mode, "local_fallback");
+  deepEqual(ha.posts().map(({ path, body }) => [path, body]), [
+    ["/api/services/climate/turn_on", { entity_id: "climate.living" }],
+  ]);
+
+  const all = await turn("打开所有空调");
+  match(all.replyText, /客厅空调：开启成功/);
+  match(all.replyText, /卧室空调：已发送开启指令，设备状态尚未确认/);
+  match(all.replyText, /书房空调：.*不可用/);
+  deepEqual(all.toolCalls.map(({ name, ok }) => [name, ok]), [
+    ["control_smart_home", true], ["control_smart_home", false], ["control_smart_home", true],
+  ]);
+  deepEqual(ha.posts().map(({ body }) => body.entity_id), ["climate.living", "climate.living", "climate.bedroom"]);
+
+  match((await turn("把客厅的空调关掉")).replyText, /客厅空调：关闭成功/);
+  equal(ha.posts().at(-1).path, "/api/services/climate/turn_off");
+  equal(llmCalls, 0);
+  const { events } = await json(app, eventsPath);
+  const actions = events.filter(({ type }) => type === "home.action");
+  equal(actions.length, 5);
+  match(actions[0].summary, /开启设备/);
+});
+
+test("spoken AC batch stops sending after a device action cannot be audited", async (t) => {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [entity("climate.living", "客厅空调", "climate"), entity("climate.bedroom", "卧室空调", "climate"),
+      entity("climate.study", "书房空调", "climate")],
+    states: [state("climate.living", "off"), state("climate.bedroom", "off"), state("climate.study", "off")],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  const app = await fixture.start({ adminToken: token, homeProvider });
+  await until(() => json(app, homePath), ({ status }) => status === "healthy");
+  const db = fixture.reader();
+  db.exec(`CREATE TRIGGER fail_batch_audit BEFORE INSERT ON events
+    WHEN NEW.type = 'home.action' AND EXISTS (SELECT 1 FROM events WHERE type = 'home.action')
+    BEGIN SELECT RAISE(ABORT, 'synthetic_disk_failure'); END;`);
+
+  const response = await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers, payload: { text: "打开所有空调", source: "console" },
+  });
+  equal(response.statusCode, 200, response.body);
+  const { turn } = response.json();
+  match(turn.replyText, /客厅空调：开启成功/);
+  match(turn.replyText, /卧室空调：审计记录写入失败，状态未确认/);
+  match(turn.replyText, /剩余 1 台空调的指令未发送/);
+  deepEqual(turn.toolCalls.map(({ ok }) => ok), [true, false]);
+  deepEqual(ha.posts().map(({ body }) => body.entity_id), ["climate.living", "climate.bedroom"]);
+  equal(ha.devices.get("climate.study").state, "off");
+  equal(db.prepare("SELECT count(*) AS count FROM events WHERE type = 'home.action'").get().count, 1);
+});
+
+test("a voice power follow-up reads only the pending climate entity and keeps the full sample timestamp", async (t) => {
+  const fixture = setup(t);
+  const id = "climate.bedroom";
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [entity(id, "卧室空调", "climate")],
+    states: [state(id, "dry", { friendly_name: "卧室空调", hvac_modes: ["off", "dry"], hvac_action: "drying" })],
+    handle({ method, path, send }) {
+      if (method !== "POST" || path !== "/api/services/climate/turn_off") return false;
+      send([]);
+      return true;
+    },
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0, pollMs: 60_000,
+  });
+  const app = await fixture.start({ homeProvider, adminToken: token });
+  const initial = await until(() => json(app, homePath), ({ status }) => status === "healthy");
+  equal(initial.inventory.entities.find(({ entityId }) => entityId === id).hvacAction, "drying");
+  equal((await response(app, { entityId: id, action: "turn_off" })).json().outcome, "accepted_unconfirmed");
+  const turn = (text) => app.inject({ method: "POST", url: "/api/v1/voice/turn", headers, payload: { source: "console", text } });
+  const afterControl = ha.calls.length;
+  match((await turn("帮我查询卧室空调状态")).json().replyText, /卧室空调除湿模式/);
+  equal(ha.calls.length, afterControl);
+  const waiting = (await turn("卧室空调关了吗")).json();
+  match(waiting.replyText, /上次指令尚未回读确认/);
+  ok(waiting.turn.presentation.detail.rows.some(({ label, value }) => label === "指令回读" && value === "尚未确认"));
+  equal(ha.calls.length, afterControl + 1);
+  ha.devices.get(id).state = "off";
+  ha.devices.get(id).attributes.hvac_action = "off";
+  const followup = (await turn("卧室空调关了吗")).json();
+  match(followup.replyText, /卧室空调已关闭/);
+  deepEqual(followup.turn.toolCalls.map(({ name }) => name), ["get_smart_home_status"]);
+  deepEqual(ha.calls.slice(afterControl + 1).map(({ method, path }) => ({ method, path })),
+    [{ method: "GET", path: `/api/states/${id}` }]);
+  const refreshed = await json(app, homePath);
+  equal(refreshed.sampledAt, initial.sampledAt);
+  equal(refreshed.lastOkAt, initial.lastOkAt);
+  equal(refreshed.devices[0].unconfirmed, undefined);
+  await turn("卧室空调关了吗");
+  equal(ha.calls.length, afterControl + 2);
+});
 
 test("scene preflight makes zero writes for an unauthorized step and voice uses the same runner", async (t) => {
   const fixture = setup(t);
@@ -481,4 +675,108 @@ test("a failed audit transaction does not emit an event or hide HA acceptance", 
   deepEqual((await json(app, eventsPath)).events, []);
   equal(messages.some(({ kind }) => kind === "event"), false);
   equal((await json(app, healthPath)).components.storage.status, "degraded");
+});
+
+test("native voice allowlist changes require a separate matching confirmation and never actuate HA", async (t) => {
+  const fixture = setup(t);
+  const id = "cover.bedroom";
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [],
+    states: [
+      state(id, "closed", { friendly_name: "卧室窗帘", current_position: 0 }),
+      state("climate.bedroom", "off", { friendly_name: "卧室空调" }),
+      state("cover.front", "closed", { friendly_name: "门锁" }),
+      state("cover.office1", "closed", { friendly_name: "书房窗帘" }),
+      state("cover.office2", "closed", { friendly_name: "书房窗帘" }),
+    ],
+    areas: [{ area: "卧室", entityIds: [id] }],
+  });
+  let now = Date.now();
+  const voiceBridgeTokenPath = `${fixture.directory}/voice.token`;
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, pollMs: 60_000, now: () => now,
+  });
+  let llmReads = 0;
+  const app = await fixture.start({
+    adminToken: token, homeProvider, voiceBridgeTokenPath, now: () => now,
+    voiceLlmCredentialProvider: { async read() { llmReads++; return null; } },
+  });
+  await until(() => json(app, homePath), ({ inventory }) => inventory?.entities.some(({ entityId }) => entityId === id));
+  const initialLlmReads = llmReads;
+  const bridge = (await readFile(voiceBridgeTokenPath, "utf8")).trim();
+  const nativeHeaders = { authorization: `Bearer ${bridge}` };
+  const speak = async (text, inputHeaders = nativeHeaders, source = "wake_word") => {
+    now += 2_000;
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers: inputHeaders, payload: { text, source },
+    });
+    equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  const contents = async () => JSON.parse(await readFile(ha.entitiesPath, "utf8"));
+  const add = "把卧室窗帘加入白名单";
+  const remove = "把卧室窗帘从白名单移除";
+  const challenge = async (text) => {
+    const reply = await speak(text);
+    equal(reply.turn.toolCalls[0].ok, false);
+    const code = /确认数字是([零一二三四五六七八九、]+)。/u.exec(reply.replyText)?.[1];
+    ok(code, reply.replyText);
+    return `确认白名单，${code}`;
+  };
+
+  match((await speak(add, headers)).replyText, /通过小桌麦克风/);
+  match((await speak("把门锁加入白名单")).replyText, /没有找到/);
+  match((await speak("把书房窗帘加入白名单")).replyText, /多个同名/);
+  match((await speak(add + "，顺便打开它")).replyText, /请说/);
+
+  const addConfirmation = await challenge(add);
+  deepEqual(await contents(), []);
+  match((await speak(addConfirmation, headers)).replyText, /通过小桌麦克风/);
+  match((await speak(addConfirmation, nativeHeaders, "console")).replyText, /通过小桌麦克风/);
+  deepEqual(await contents(), []);
+  const added = await speak(addConfirmation);
+  match(added.replyText, /已加入控制白名单/);
+  deepEqual(added.turn.toolCalls.map(({ name, ok }) => ({ name, ok })), [{ name: "edit_home_allowlist", ok: true }]);
+  equal((await contents())[0].entityId, id);
+  match((await speak(addConfirmation)).replyText, /没有有效/);
+  await until(() => json(app, homePath), ({ devices }) => devices.some(({ entityId }) => entityId === id));
+  for (const [query, requestHeaders] of [
+    ["确认白名单里有多少个实体", nativeHeaders],
+    ["白名单里增加了哪些设备", headers],
+  ]) {
+    const read = await speak(query, requestHeaders);
+    deepEqual(read.turn.toolCalls.map(({ name }) => name), ["get_smart_home_status"]);
+    match(read.replyText, /控制白名单/);
+    equal((await contents()).length, 1);
+  }
+
+  const cancelled = await challenge(remove);
+  match((await speak("取消")).replyText, /已取消/);
+  match((await speak(cancelled)).replyText, /没有有效/);
+  equal((await contents()).length, 1);
+
+  const incorrect = await challenge(remove);
+  const wrong = incorrect.replace(/[零一二三四五六七八九]$/u, (digit) => digit === "零" ? "一" : "零");
+  match((await speak(wrong)).replyText, /确认内容不匹配/);
+  match((await speak(incorrect)).replyText, /没有有效/);
+  equal((await contents()).length, 1);
+
+  const expired = await challenge(remove);
+  now += 45_000;
+  match((await speak(expired)).replyText, /没有有效/);
+  equal((await contents()).length, 1);
+
+  const changed = await challenge(remove);
+  const original = (await contents())[0];
+  await writeFile(ha.entitiesPath, JSON.stringify([{ ...original, alias: "新版卧室窗帘" }]));
+  match((await speak(changed)).replyText, /白名单未修改/);
+  equal((await contents())[0].alias, "新版卧室窗帘");
+  const removed = await speak(await challenge("把新版卧室窗帘从白名单移除"));
+  match(removed.replyText, /已移出控制白名单/);
+  deepEqual(await contents(), []);
+  const climate = await speak(await challenge("添加卧室空调到白名单"));
+  match(climate.replyText, /已加入控制白名单/);
+  equal((await contents())[0].readback, "unconfirmed_ir");
+  equal(ha.posts().length, 0);
+  equal(llmReads, initialLlmReads);
 });

@@ -60,11 +60,15 @@ import {
   voiceTurnModeLabel,
 } from "../lib/voice";
 
+export type ConsoleVoiceSectionMode = "all" | "dialogue" | "reminders" | "memory" | "prefs";
+
 interface ConsoleVoiceSectionProps {
   voice?: VoiceSnapshot;
   adminToken: string;
   nowMs: number;
   onTurnComplete: () => Promise<boolean> | void;
+  /** 经典单页看板用 "all"（默认，保持既有全量渲染）；新版分页面按需裁剪为对话 / 提醒 / 记忆 / 偏好子页。 */
+  sectionMode?: ConsoleVoiceSectionMode;
 }
 
 function lifecycleBadgeStyle(state: VoiceLifecycleState): { pill: string; dot: string } {
@@ -171,6 +175,7 @@ export function ConsoleVoiceSection({
   adminToken,
   nowMs,
   onTurnComplete,
+  sectionMode = "all",
 }: ConsoleVoiceSectionProps) {
   const [inputText, setInputText] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -224,6 +229,31 @@ export function ConsoleVoiceSection({
 
   const visibleTurns = mergeVoiceTurns(voice?.turns, pendingTurn, 20);
 
+  const showDialogueSection = sectionMode === "all" || sectionMode === "dialogue";
+  const showRemindersSection = sectionMode === "all" || sectionMode === "reminders";
+  const showMemorySection = sectionMode === "all" || sectionMode === "memory";
+  const showPrefsSection = sectionMode === "all" || sectionMode === "prefs";
+  const sectionAriaLabel =
+    sectionMode === "dialogue"
+      ? "语音与效率 · 对话与音色"
+      : sectionMode === "reminders"
+        ? "语音与效率 · 闹钟与提醒"
+        : sectionMode === "memory"
+          ? "语音与效率 · 记忆与备忘"
+          : sectionMode === "prefs"
+            ? "语音与效率 · 唤醒与副屏偏好"
+            : "语音交互与大模型对话中枢";
+  const slimSectionTitle =
+    sectionMode === "reminders"
+      ? "闹钟与提醒"
+      : sectionMode === "memory"
+        ? "记忆与备忘"
+        : sectionMode === "prefs"
+          ? "唤醒与副屏偏好"
+          : null;
+  // 仅在需要展示/使用记忆库的模式下拉取长期记忆，避免无关子页发起多余请求。
+  const memoryLoadEnabled = sectionMode === "all" || sectionMode === "memory";
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -236,6 +266,7 @@ export function ConsoleVoiceSection({
   }, [voice?.ttsVoice]);
 
   const loadMemories = useCallback(async (signal?: AbortSignal) => {
+    if (!memoryLoadEnabled) return;
     const seq = ++memoryFetchSeqRef.current;
     setMemoriesLoading(true);
     setMemoriesError(null);
@@ -254,7 +285,7 @@ export function ConsoleVoiceSection({
         setMemoriesLoading(false);
       }
     }
-  }, []);
+  }, [memoryLoadEnabled]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -400,39 +431,67 @@ export function ConsoleVoiceSection({
 
   return (
     <section
-      aria-label="语音交互与大模型对话中枢"
+      aria-label={sectionAriaLabel}
       className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-4"
     >
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          {isMicActive ? (
-            <Mic className="h-4.5 w-4.5 text-[#2d5d4e]" />
-          ) : (
-            <MicOff className="h-4.5 w-4.5 text-[#5b6864]" />
-          )}
-          <h2 className="font-bold text-base">语音交互与大模型对话中枢</h2>
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badgeStyle.pill}`}
-          >
-            <span className={`h-1.5 w-1.5 rounded-full ${badgeStyle.dot}`} />
-            {voiceStateLabel(currentState)}
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3 text-xs font-mono-tabular text-[#5b6864]">
-          <span>唤醒词：{wakeWord}</span>
-          <span>上次更新：{formatTimeWithSeconds(voice?.lastUpdatedAt)}</span>
-          {voice?.reason && (
-            <span className="rounded border border-[#e3d2bd] bg-[#fff7ee] px-2 py-0.5 text-[#8a4d16]">
-              原因：{voice.reason}
+      {slimSectionTitle ? (
+        /* Header (slim variant for sub-pages) */
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {isMicActive ? (
+              <Mic className="h-4.5 w-4.5 text-[#2d5d4e]" />
+            ) : (
+              <MicOff className="h-4.5 w-4.5 text-[#5b6864]" />
+            )}
+            <h2 className="font-bold text-base">语音与效率 · {slimSectionTitle}</h2>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badgeStyle.pill}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${badgeStyle.dot}`} />
+              {voiceStateLabel(currentState)}
             </span>
-          )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs font-mono-tabular text-[#5b6864]">
+            <span>上次更新：{formatTimeWithSeconds(voice?.lastUpdatedAt)}</span>
+          </div>
         </div>
-      </div>
+      ) : (
+        /* Header */
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {isMicActive ? (
+              <Mic className="h-4.5 w-4.5 text-[#2d5d4e]" />
+            ) : (
+              <MicOff className="h-4.5 w-4.5 text-[#5b6864]" />
+            )}
+            <h2 className="font-bold text-base">语音交互与大模型对话中枢</h2>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badgeStyle.pill}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${badgeStyle.dot}`} />
+              {voiceStateLabel(currentState)}
+            </span>
+          </div>
 
-      <ConsoleVoiceReminders voice={voice} adminToken={adminToken} nowMs={nowMs} onTurnComplete={onTurnComplete} />
+          <div className="flex flex-wrap items-center gap-3 text-xs font-mono-tabular text-[#5b6864]">
+            <span>唤醒词：{wakeWord}</span>
+            <span>上次更新：{formatTimeWithSeconds(voice?.lastUpdatedAt)}</span>
+            {voice?.reason && (
+              <span className="rounded border border-[#e3d2bd] bg-[#fff7ee] px-2 py-0.5 text-[#8a4d16]">
+                原因：{voice.reason}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
+      {showRemindersSection && (
+        <ConsoleVoiceReminders voice={voice} adminToken={adminToken} nowMs={nowMs} onTurnComplete={onTurnComplete} />
+      )}
+
+      {showDialogueSection && (
+        <>
       {/* Hardware, Permissions & LLM Status Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {/* Wake Word & Listening */}
@@ -649,11 +708,19 @@ export function ConsoleVoiceSection({
           </div>
         )}
       </div>
+        </>
+      )}
 
+      {showPrefsSection && (
+        <>
       <ConsoleDeskPreferences voice={voice} adminToken={adminToken} />
       <ConsoleWakeWords adminToken={adminToken} />
       <ConsoleWeatherSettings adminToken={adminToken} />
+        </>
+      )}
 
+      {showDialogueSection && (
+        <>
       {/* Console Live Dialogue & Debugging Input */}
       <div className="rounded-xl border border-[#dfe4dc] bg-[#fafbf7] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -896,7 +963,11 @@ export function ConsoleVoiceSection({
           </div>
         )}
       </div>
+        </>
+      )}
 
+      {showMemorySection && (
+        <>
       {/* Long-Term Memory Bank (SQLite Persistent) */}
       <div
         aria-label="长期记忆库"
@@ -1100,6 +1171,8 @@ export function ConsoleVoiceSection({
           </div>
         ) : null}
       </div>
+        </>
+      )}
     </section>
   );
 }

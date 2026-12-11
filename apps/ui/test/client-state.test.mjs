@@ -87,6 +87,7 @@ import {
   isDeviceUnconfirmed,
   sortHomeDevicesForDesk,
 } from "../dist-test/src/lib/smart-home.js";
+import { deskCompanionPose, deskConversationCue } from "../dist-test/src/lib/desk-voice-presentation.js";
 import {
   formatReminderCountdown,
   formatReminderTime,
@@ -832,7 +833,7 @@ test("desk HTTP and WebSocket accept optional home inventory and reject malforme
 
 test("desk directory presents available physical devices and does not show inventory components", () => {
   const tablet = {
-    id: "device-a", alias: "平板", area: "书房", entityIds: ["sensor.battery", "sensor.display"],
+    id: "device-a", alias: "平板", area: "书房", entityIds: [inventorySensor.entityId],
     available: true, activity: null,
   };
   const vacuum = {
@@ -840,21 +841,57 @@ test("desk directory presents available physical devices and does not show inven
     available: true, activity: "working",
   };
   const disconnected = { ...tablet, id: "device-c", alias: "离线设备", available: false };
+  const climate = { ...inventorySensor, entityId: "climate.study", alias: "空调", domain: "climate", state: "dry", measurements: [] };
+  const airConditioner = {
+    id: "device-d", alias: "空调", area: "书房", entityIds: [climate.entityId], available: true, activity: null,
+  };
   const home = makeHomeSnapshot({
-    inventory: { areas: ["客厅", "书房"], entities: [inventorySensor], devices: [tablet, disconnected, vacuum] },
+    inventory: { areas: ["客厅", "书房"], entities: [inventorySensor, climate], devices: [tablet, disconnected, vacuum, airConditioner] },
   });
   const message = parseStreamMessage(JSON.stringify({ kind: "home", home }));
   assert.deepEqual(getDeskHomeDirectory(message.home), {
-    totalCount: 3,
+    totalCount: 4,
     devices: [
       { id: "device-b", alias: "扫地机器人", area: "客厅", reading: "工作中" },
-      { id: "device-a", alias: "平板", area: "书房", reading: "状态待确认" },
+      { id: "device-d", alias: "空调", area: "书房", reading: "除湿模式" },
+      { id: "device-a", alias: "平板", area: "书房", reading: "读数 23.4°C" },
     ],
   });
-  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 3, devices: [] });
+  assert.deepEqual(getDeskHomeDirectory({ ...home, status: "offline" }), { totalCount: 4, devices: [] });
   assert.deepEqual(getDeskHomeDirectory({ ...home, inventory: { ...home.inventory, devices: [] } }), {
     totalCount: 0, devices: [],
   });
+});
+
+test("desk directory reports the curtain's state and position ahead of generic activity", () => {
+  const entityId = "cover.curtain";
+  const position = (value) => ({ kind: "position", value, unit: "%" });
+  const cases = [
+    ["closed", [position(0)], "idle", "已关闭 · 0%"],
+    ["closed", [], "idle", "已关闭"],
+    ["closed", [position(-1)], "idle", "已关闭"],
+    ["open", [position(42.5)], "idle", "已开 · 42.5%"],
+    ["opening", [position(0)], "working", "开启中 · 0%"],
+    ["closing", [position(100)], "working", "关闭中 · 100%"],
+    ["idle", [position(36)], "idle", "开合 36%"],
+    ["idle", [], "idle", "状态待确认"],
+    ["idle", [position(101)], "idle", "状态待确认"],
+    ["closed", [position(0)], "fault", "故障"],
+  ];
+  for (const [state, measurements, activity, expected] of cases) {
+    const home = makeHomeSnapshot({
+      inventory: {
+        areas: ["书房"],
+        entities: [inventorySensor, { ...inventorySensor, entityId, alias: "窗帘", domain: "cover", state, measurements }],
+        devices: [{
+          id: "device-cover", alias: "窗帘", area: "书房", entityIds: [inventorySensor.entityId, entityId],
+          available: true, activity,
+        }],
+      },
+    });
+    const message = parseStreamMessage(JSON.stringify({ kind: "home", home }));
+    assert.equal(getDeskHomeDirectory(message.home).devices[0].reading, expected, state);
+  }
 });
 
 test("pre-feature desk directory falls back to the control allowlist without revealing sensor entities", () => {
@@ -1561,13 +1598,13 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
   assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "thinking" }), true), {
     tone: "thinking",
     label: "思考中",
-    micActive: true,
+    micActive: false,
     pulse: true,
   });
   assert.deepEqual(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "speaking" }), true), {
     tone: "speaking",
     label: "播报中",
-    micActive: true,
+    micActive: false,
     pulse: false,
   });
   assert.equal(
@@ -1594,6 +1631,21 @@ test("voice.ts labels, honest desk capsule states, live subtitle resolution, and
     "语音未启用",
   );
   assert.equal(resolveDeskVoiceCapsule(makeVoiceSnapshot({ state: "idle" }), false).label, "语音未启用");
+
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "listening" })), "正在听，可以直接说");
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "speaking" })), undefined);
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "speaking", reason: "voice_playback_take_turn" })),
+    "说「小桌，听我说」接话");
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "listening", speechPermission: "denied" })), undefined);
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "listening", ringingReminder: {} })), undefined);
+  assert.equal(deskConversationCue(makeVoiceSnapshot({ state: "idle", wakeWordEnabled: false })), undefined);
+  assert.equal(deskCompanionPose("alert", "listening", null), "listening");
+  assert.equal(deskCompanionPose("alert", "idle", null), "alert");
+  assert.equal(deskCompanionPose("idle", "idle", null), "idle");
+  assert.equal(deskCompanionPose("source_issue", "idle", { speech: "finished" }), "pleased");
+  assert.equal(deskCompanionPose("source_issue", "idle", null), "alert");
+  assert.equal(deskCompanionPose("completed", "idle", null), "pleased");
+  assert.equal(deskCompanionPose("running", "idle", null), "thinking");
 
   // Desk live subtitle bar resolution
   assert.equal(resolveDeskVoiceSubtitle(makeVoiceSnapshot({ state: "idle" }), true), null);

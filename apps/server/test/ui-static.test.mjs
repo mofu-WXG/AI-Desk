@@ -72,6 +72,19 @@ test("UI routes serve the SPA and static files on loopback with safe response he
   await assertNotFound(app, "/api/v1/unknown");
 });
 
+test("console hash navigation does not enable a static fallback for server subpaths", async (t) => {
+  const fixture = setup(t);
+  const { dist } = buildFixture(fixture.directory);
+  const app = await fixture.start({ uiDistDir: dist });
+
+  for (const path of ["/console/dashboard", "/console/dev/runs", "/console/..%2fetc/passwd"]) {
+    const response = await rawGet(app, path);
+    equal(response.statusCode, 404, path);
+    match(response.headers["content-type"], /^application\/json\b/);
+    deepEqual(JSON.parse(response.body), { error: "not_found" }, path);
+  }
+});
+
 test("UI assets reject traversal, malformed paths, non-files and symlinks outside the build", async (t) => {
   const fixture = setup(t);
   const { dist, assets } = buildFixture(fixture.directory);

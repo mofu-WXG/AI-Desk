@@ -13,12 +13,13 @@ import {
   Video,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { startVisionPreview, stopVisionPreview } from "../lib/api";
+import { apiFetch, startVisionPreview, stopVisionPreview } from "../lib/api";
 import {
   analyzeRgbaFrame,
   buildVideoOnlyConstraints,
   classifyCameraError,
   computeMeasuredFps,
+  createHostVisionPreviewCoordinator,
   formatCameraPresetLabel,
   isBrioAudioInputName,
   lightingAssessmentLabel,
@@ -29,6 +30,7 @@ import {
   type CameraDeviceOption,
   type CameraFrameDiagnostics,
   type CameraResolutionPreset,
+  type HostVisionPreviewCoordinator,
   type VideoFrameCounterSource,
 } from "../lib/camera-test";
 import { visionModeLabel } from "../lib/format";
@@ -150,6 +152,7 @@ export function ConsoleCameraTester({
   voiceInputDeviceName,
   rotateBusy = false,
   onToggleRotate180,
+  hostPreviewCoordinator,
 }: {
   vision?: VisionSnapshot;
   adminToken: string;
@@ -157,6 +160,7 @@ export function ConsoleCameraTester({
   voiceInputDeviceName?: string | null;
   rotateBusy?: boolean;
   onToggleRotate180?: (next: boolean) => void;
+  hostPreviewCoordinator?: HostVisionPreviewCoordinator;
 }) {
   const token = adminToken.trim();
   const cameraRotate180 = vision?.settings.cameraRotate180 === true;
@@ -174,7 +178,16 @@ export function ConsoleCameraTester({
   const [hostFeedback, setHostFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const hostObjectUrlRef = useRef<string | null>(null);
   const hostActiveRef = useRef(false);
+  const mountedRef = useRef(true);
   const hostAbortRef = useRef<AbortController | null>(null);
+  const fallbackCoordinatorRef = useRef<HostVisionPreviewCoordinator | null>(null);
+  if (!hostPreviewCoordinator && !fallbackCoordinatorRef.current) {
+    fallbackCoordinatorRef.current = createHostVisionPreviewCoordinator({
+      startPreview: startVisionPreview,
+      stopPreview: stopVisionPreview,
+    });
+  }
+  const coordinator = hostPreviewCoordinator ?? fallbackCoordinatorRef.current!;
 
   const serverPreviewRemainingSec = (() => {
     const raw = vision?.previewActiveUntil;
@@ -201,16 +214,18 @@ export function ConsoleCameraTester({
       if (token) {
         setHostBusy(true);
         try {
-          await stopVisionPreview(token);
+          await coordinator.stop(token);
         } finally {
-          setHostBusy(false);
+          if (mountedRef.current) {
+            setHostBusy(false);
+          }
         }
       }
-      if (reasonText) {
+      if (reasonText && mountedRef.current) {
         setHostFeedback({ ok: true, text: reasonText });
       }
     },
-    [revokeHostObjectUrl, token],
+    [coordinator, revokeHostObjectUrl, token],
   );
 
   const startHostPreview = useCallback(async () => {
@@ -219,18 +234,23 @@ export function ConsoleCameraTester({
     setHostFeedback(null);
     setHostFrameCount(0);
     try {
-      const result = await startVisionPreview(HOST_PREVIEW_SECONDS, token);
-      if (!result.ok) {
-        setHostFeedback({ ok: false, text: result.message });
+      const { outcome, cancelled } = await coordinator.start(HOST_PREVIEW_SECONDS, token);
+      if (cancelled || !mountedRef.current) {
+        return;
+      }
+      if (!outcome.ok) {
+        setHostFeedback({ ok: false, text: outcome.message ?? "开启摄像头预览失败" });
         return;
       }
       hostActiveRef.current = true;
       setHostPreviewRunning(true);
-      setHostFeedback({ ok: true, text: result.message ?? "已开启 Mac mini 本机 Brio 505 校准画面" });
+      setHostFeedback({ ok: true, text: outcome.message ?? "已开启 Mac mini 本机 Brio 505 校准画面" });
     } finally {
-      setHostBusy(false);
+      if (mountedRef.current) {
+        setHostBusy(false);
+      }
     }
-  }, [hostBusy, token]);
+  }, [coordinator, hostBusy, token]);
 
   useEffect(() => {
     if (!hostPreviewRunning || !token) return;
@@ -241,7 +261,7 @@ export function ConsoleCameraTester({
         const controller = new AbortController();
         hostAbortRef.current = controller;
         try {
-          const response = await fetch("/api/v1/vision/preview-frame", {
+          const response = await apiFetch("/api/v1/vision/preview-frame", {
             cache: "no-store",
             signal: controller.signal,
             headers: { Authorization: `Bearer ${token}` },
@@ -298,15 +318,16 @@ export function ConsoleCameraTester({
   }, [stopHostPreview]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (hostActiveRef.current && token) {
-        hostActiveRef.current = false;
-        hostAbortRef.current?.abort();
-        void stopVisionPreview(token);
-      }
+      mountedRef.current = false;
+      hostActiveRef.current = false;
+      hostAbortRef.current?.abort();
+      hostAbortRef.current = null;
+      void coordinator.cancelOnUnmount(token || undefined);
       revokeHostObjectUrl();
     };
-  }, [revokeHostObjectUrl, token]);
+  }, [coordinator, revokeHostObjectUrl, token]);
 
   // ---- Tab 2: Local Browser Camera Self-Test (getUserMedia on THIS browser device) ----
   const videoRef = useRef<HTMLVideoElement | null>(null);

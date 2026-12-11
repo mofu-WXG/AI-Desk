@@ -131,6 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         vision.onVoicePrompt = { [weak self] text in
             self?.voice.speakVisionPrompt(text)
         }
+        vision.onReminder = { [weak self] text, completion in
+            self?.voice.trySpeakVisionReminder(text, completion: completion) ?? false
+        }
         vision.onWorkVoiceMuteChanged = { [weak self] muted in
             self?.voice.setHomeworkWorkVoiceMuted(muted)
         }

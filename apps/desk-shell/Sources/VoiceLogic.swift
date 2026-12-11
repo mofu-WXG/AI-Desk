@@ -1,3 +1,4 @@
+import AVFoundation
 import Darwin
 import Foundation
 
@@ -46,7 +47,7 @@ enum VoiceEndpointTimings {
     static let silenceSubmitSeconds: TimeInterval = 1.55
     static let shortFragmentSubmitSeconds: TimeInterval = 2.0
     static let noSpeechTimeoutSeconds: TimeInterval = 8.0
-    static let followUpListeningSeconds: TimeInterval = 6.5
+    static let followUpListeningSeconds: TimeInterval = 8
     static let maxListeningSeconds: TimeInterval = 25.0
     static let wakeRolloverSeconds: TimeInterval = 45.0
     static let wakeCommandGraceMilliseconds = 280
@@ -80,6 +81,75 @@ enum VoiceSpeechHints {
         "闹钟", "提醒", "取消闹钟", "停止响铃", "备忘", "记住", "晓晓", "云希",
         "模型用量", "主机指标",
     ]
+}
+
+enum VoiceFollowUpAudio {
+    static let echoGuardSeconds = Double(VoiceEndpointTimings.postSpeechEchoGuardMilliseconds) / 1_000
+
+    static func skippedFrames(gapNanoseconds: UInt64, sampleRate: Double, frameCount: Int) -> Int {
+        guard sampleRate.isFinite, sampleRate > 0, frameCount > 0 else { return frameCount }
+        let frames = (Double(gapNanoseconds) * sampleRate / 1_000_000_000).rounded(.up)
+        return frames >= Double(frameCount) ? frameCount : Int(frames)
+    }
+
+    static func removePlaybackEcho(
+        from transcript: String,
+        tail: String,
+        segments: [(text: String, range: NSRange, start: TimeInterval, duration: TimeInterval)],
+        guardSeconds: TimeInterval
+    ) -> String? {
+        func compact(_ text: String) -> String {
+            text.precomposedStringWithCompatibilityMapping.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let echo = String(compact(tail).suffix(4))
+        let candidate = compact(transcript)
+        guard !echo.isEmpty, !candidate.isEmpty else { return transcript }
+
+        func matchesTail(_ text: String) -> Bool {
+            text.count >= 2 && echo.hasSuffix(text)
+        }
+        var opening = ""
+        var echoEnd: String.Index?
+        for segment in segments {
+            guard segment.start.isFinite, segment.duration > 0, segment.duration.isFinite,
+                  segment.start >= 0, segment.start + segment.duration <= guardSeconds,
+                  let range = Range(segment.range, in: transcript) else { break }
+            opening += compact(segment.text)
+            guard echo.contains(opening) else { break }
+            if matchesTail(opening) { echoEnd = range.upperBound }
+        }
+        if let echoEnd {
+            let remainder = VoiceTextCleaner.clean(String(transcript[echoEnd...]))
+                .trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
+            return remainder.isEmpty ? nil : remainder
+        }
+        // Some partial results have no usable timestamps. Hold an exact echo until ASR
+        // supplies timing or more text, but leave a user's differing opening intact.
+        let hasTimedSpeech = segments.contains { $0.start.isFinite && $0.start >= 0 && $0.duration > 0 && $0.duration.isFinite }
+        return !hasTimedSpeech && matchesTail(candidate) ? nil : transcript
+    }
+
+    static func copyPCMBuffer(_ source: AVAudioPCMBuffer, dropping skipped: Int = 0) -> AVAudioPCMBuffer? {
+        let sourceFrames = Int(source.frameLength)
+        guard skipped >= 0, skipped < sourceFrames else { return nil }
+        let kept = sourceFrames - skipped
+        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: AVAudioFrameCount(kept)) else { return nil }
+        copy.frameLength = AVAudioFrameCount(kept)
+        let sourceBuffers = UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList)
+        let targetBuffers = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        guard sourceBuffers.count == targetBuffers.count, !sourceBuffers.isEmpty else { return nil }
+        for index in sourceBuffers.indices {
+            let sourceBytes = Int(sourceBuffers[index].mDataByteSize)
+            guard sourceBytes > 0, sourceBytes.isMultiple(of: sourceFrames) else { return nil }
+            let bytesPerFrame = sourceBytes / sourceFrames
+            let copiedBytes = kept * bytesPerFrame
+            guard copiedBytes == Int(targetBuffers[index].mDataByteSize),
+                  let sourceData = sourceBuffers[index].mData,
+                  let targetData = targetBuffers[index].mData else { return nil }
+            memcpy(targetData, sourceData.advanced(by: skipped * bytesPerFrame), copiedBytes)
+        }
+        return copy
+    }
 }
 
 struct VoicePreRollQueue<Element> {
@@ -151,13 +221,17 @@ enum VoicePlaybackCommand: Equatable, Sendable {
     case stop
     case pause
     case resume
+    case takeTurn
 
+    private static let takeTurnAddresses = ["小桌", "小桌请", "小桌你", "小桌请你", "小桌你请"]
     private static let phrases: [String: Self] = [
         "闭嘴": .stop, "马上闭嘴": .stop, "立即闭嘴": .stop, "先闭嘴": .stop,
         "停": .stop, "停止说话": .stop, "停止播报": .stop, "别说": .stop, "别说了": .stop, "不要再说了": .stop,
         "暂停": .pause, "暂停一下": .pause, "暂停说话": .pause, "暂停播报": .pause, "暂停回复": .pause, "暂停回复说话": .pause,
         "继续": .resume, "继续说": .resume, "继续说话": .resume, "继续播报": .resume, "恢复播报": .resume,
+        "听我说": .takeTurn, "让我说": .takeTurn, "我来说": .takeTurn,
     ]
+    private static let takeTurnPhrases = phrases.compactMap { $0.value == .takeTurn ? $0.key : nil }
 
     static var hints: [String] { phrases.keys.sorted().map { "小桌" + $0 } }
 
@@ -175,14 +249,26 @@ enum VoicePlaybackCommand: Equatable, Sendable {
         return transcript
     }
 
-    static func match(_ transcript: String, audibleText: String = "") -> Self? {
-        let normalized = compact(transcript)
+    static func match(_ transcript: String, audibleText: String = "", replyText: String = "") -> Self? {
+        let compactText = compact(transcript)
+        let startsWithGreeting = compactText.hasPrefix("你好")
+        let normalized = startsWithGreeting ? String(compactText.dropFirst(2)) : compactText
         guard normalized.hasPrefix("小桌") else { return nil }
         var command = String(normalized.dropFirst(2))
         if command.hasPrefix("请") || command.hasPrefix("你") { command.removeFirst() }
         if command.hasSuffix("吧") { command.removeLast() }
         guard let match = phrases[command], !compact(audibleText).contains(normalized) else { return nil }
+        if startsWithGreeting && match != .takeTurn { return nil }
+        // The user can ask about the interruption itself. Its spoken examples must not interrupt it.
+        if match == .takeTurn && replyMentionsTakeTurn(replyText) { return nil }
         return match
+    }
+
+    static func replyMentionsTakeTurn(_ replyText: String) -> Bool {
+        let fullReply = compact(replyText)
+        return takeTurnAddresses.contains { address in
+            takeTurnPhrases.contains { fullReply.contains(address + $0) }
+        }
     }
 
     static func echoWindow(
@@ -882,6 +968,7 @@ struct VoiceCapturePrivacy {
 struct VoiceTurnRequest: Codable, Equatable, Sendable {
     let text: String
     let source: VoiceTriggerSource
+    var homeReceipts: Bool? = nil
 }
 
 struct VoicePanelCommand: Codable, Equatable, Sendable {
@@ -923,10 +1010,16 @@ struct VoiceTurnResponse: Codable, Equatable, Sendable {
     let reason: String?
     let roleVoice: String?
     let turn: VoiceTurnRecord?
+    let homeReceiptIds: [String]?
 
     var playbackVoice: VoiceTurnPlaybackVoice {
         VoiceTurnPlaybackVoice(id: roleVoice)
     }
+}
+
+struct VoiceHomeReceiptResponse: Decodable, Sendable {
+    let status: String
+    let text: String?
 }
 
 enum VoiceTurnPlaybackVoice: Equatable, Sendable {
@@ -1093,7 +1186,7 @@ enum VoiceAPIRequestBuilder {
         guard !cleaned.isEmpty else {
             throw VoiceAPIError.emptyText
         }
-        let sanitized = VoiceTurnRequest(text: cleaned, source: payload.source)
+        let sanitized = VoiceTurnRequest(text: cleaned, source: payload.source, homeReceipts: payload.homeReceipts)
         return try makePostRequest(
             origin: origin,
             path: "/api/v1/voice/turn",
@@ -1101,6 +1194,16 @@ enum VoiceAPIRequestBuilder {
             timeout: 35,
             body: JSONEncoder().encode(sanitized)
         )
+    }
+
+    static func buildHomeReceiptRequest(origin: LoopbackOrigin, id: UUID, token: String) throws -> URLRequest {
+        guard let validToken = VoiceBridgeToken.validate(token) else { throw VoiceAPIError.invalidToken }
+        var request = try makeGetRequest(
+            origin: origin, path: "/api/v1/voice/home-receipts/\(id.uuidString.lowercased())",
+            queryItems: nil, timeout: 2, accept: "application/json"
+        )
+        request.setValue("Bearer \(validToken)", forHTTPHeaderField: "Authorization")
+        return request
     }
 
     static func memoDraftRequest(origin: LoopbackOrigin, token: String, body: String) throws -> URLRequest {
