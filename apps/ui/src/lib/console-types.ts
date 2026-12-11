@@ -1,0 +1,84 @@
+export type ConsoleLayoutMode = "workspace" | "classic";
+
+export type ConsoleNavGroupId =
+  | "dashboard"
+  | "dev"
+  | "voice"
+  | "home"
+  | "vision"
+  | "system";
+
+export type ConsolePageId =
+  | "dashboard"
+  | "dev/runs"
+  | "dev/usage"
+  | "dev/timeline"
+  | "voice/dialogue"
+  | "voice/reminders"
+  | "voice/memory-memo"
+  | "voice/desk-prefs"
+  | "home/devices"
+  | "home/scenes"
+  | "home/allowlist"
+  | "vision/posture"
+  | "vision/camera"
+  | "vision/gestures"
+  | "system/notify"
+  | "system/health";
+
+export type ConsoleVoiceSectionMode =
+  | "all"
+  | "dialogue"
+  | "reminders"
+  | "memory"
+  | "prefs";
+
+export type ConsoleVisionSectionMode =
+  | "all"
+  | "posture"
+  | "camera"
+  | "gestures";
+
+export interface ConsoleNavChildItem {
+  id: Exclude<ConsolePageId, "dashboard">;
+  label: string;
+  shortLabel?: string;
+  description: string;
+  hash: string;
+  badgeKey?: "failedRuns" | "uncertainNotify" | "ringingReminder";
+}
+
+export interface ConsoleNavGroup {
+  id: ConsoleNavGroupId;
+  label: string;
+  directPageId?: "dashboard";
+  children?: readonly ConsoleNavChildItem[];
+}
+
+export interface ConsoleBadges {
+  failedRuns: number;
+  uncertainNotify: number;
+  ringingReminder: number;
+}
+
+export interface ConsoleRouteMeta {
+  pageId: ConsolePageId;
+  groupId: ConsoleNavGroupId;
+  groupLabel: string;
+  pageLabel: string;
+  description: string;
+  hash: string;
+}
+
+export interface ConsoleSharedActionContext {
+  isLanTls: boolean;
+  adminToken: string;
+  storedAdminToken: string;
+  tokenSavedNotice: string | null;
+  onSaveToken: (value: string) => void;
+  logoutError: string | null;
+  onLanLogout?: () => Promise<boolean>;
+  onNavigateApp: (path: string) => void;
+  layoutMode: ConsoleLayoutMode;
+  onChangeLayoutMode: (mode: ConsoleLayoutMode) => void;
+}

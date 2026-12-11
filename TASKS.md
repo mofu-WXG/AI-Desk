@@ -239,3 +239,20 @@
   - 从 `6453b07` 移植 Grok 审查通过的 `3005d13` 和 `e8c0433`。沿用现网播报控制和 H02-04 家居行为，H02-05 与 H02-06 留待各自审查。
   - 隔离候选通过类型检查、前后端构建、222 项 Node 测试、496 项 Swift 检查及 29 项部署测试。原生应用通过持久化代码签名验证及配置自检。两份 LaunchAgent 在临时目录渲染并通过 plist 校验，离线发布自检 9 项通过。
   - 待实机验证三种唤醒音色、冷缓存和断网、应答期间继续说话、USB 音频切换及解码中断。候选尚未部署。
+
+---
+
+### 局域网控制台 UI 升级（森屿纸墨 · 首页看板 + 2 级菜单 + 双界面风格切换 · 2026-12-11）
+
+> 分支：`feat/ui-lan-console-workspace`（基于 `main` / `4eff4b5`）；方案：单皮肤「森屿纸墨」（与既有 12 个控制台子组件原生同色系）+ 双界面风格自由切换（`workspace` 新版首页看板 & 2 级菜单 ⇄ `classic` 原单页长流版）+ `/console#/...` Hash 子路由零放宽局域网安全白名单。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `LAN-UI-00` | Wave 0 | 锁定前端路由/布局模式/受控解耦契约（`apps/ui/src/lib/console-types.ts`）并建立任务跟踪 | Antigravity · Gemini 4 Neon（主控） | 进行中 |
+| `LAN-UI-01` | Wave 1 | 实现「森屿纸墨」新版框架 `WorkspaceShell`（可折叠 2 级侧栏、移动端抽屉、顶栏面包屑与双模式切换）及首页看板 `ConsoleDashboardView` | Antigravity · Gemini 4 Neon（Cloud） | 待启动 |
+| `LAN-UI-02` | Wave 1 | 实现 `console-navigation.ts`（菜单树/Hash 路由/徽标/持久化）、无损抽出 `ClassicConsoleView`、为语音/视觉/家居 3 组件加受控 `sectionMode` / `showAllowlist` | OpenCode · Qwen4-35B-A3B Strata LAN（Local `max=1`） | 待启动 |
+| `LAN-UI-03` | Wave 2 | 组装 5 大域 13 个二级功能页、整合 `ConsolePage.tsx` 双模式共享实时流容器并补齐前端单测（`console-workspace.test.mjs`） | OpenCode · Qwen4-35B-A3B Strata LAN（Local 串行接续） | 待启动 |
+| `LAN-UI-04` | Wave 2 | 核验 `lan-gateway.ts` / `ui-static.ts` 在 Hash 子路由下的安全边界无退化并补齐服务端回归测试 | Codex 6.2 Sol（Cloud） | 待启动 |
+| `LAN-UI-05` | Wave 3 | 异厂只读终审新版框架、首页看板与 `ConsolePage` 状态流/安全边界 | Codex 6.2 Sol（只读） | 待启动 |
+| `LAN-UI-06` | Wave 3 | 异厂只读审查 Local Worker 产出并完成 3 视口（桌面/iPad/手机）× 双模式功能核验 | Antigravity · Gemini 4 Neon | 待启动 |
+| `LAN-UI-07` | Wave 4 | 关闭全部审查意见、跑通全仓 `typecheck` / `build` / Server + UI + Deploy 测试并汇总交付 | 主控 + Qwen4-35B + Codex 6.2 Sol | 待启动 |
