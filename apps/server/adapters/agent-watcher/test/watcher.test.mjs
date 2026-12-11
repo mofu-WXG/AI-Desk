@@ -77,6 +77,27 @@ test("probe and initial snapshot read live WAL without changing database or WAL 
   assertRedacted({ initial, probe }, [fixture.path]);
 });
 
+test("queued runs stay pending and the watcher continues through to running and completion", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  const queued = addRun(fixture.db, "queue-transition", "queued", { type: "run.created", startedAt: null });
+  const waiting = baseline(watcher);
+  assert.equal(waiting.cursor.sequence, queued);
+  assert.equal(waiting.activeCount, 0);
+  assert.deepEqual(waiting.runs.map(({ state }) => state), ["pending"]);
+
+  const running = addRun(fixture.db, "queue-transition", "running", { time: T1, startedAt: T1 });
+  const completed = addRun(fixture.db, "queue-transition", "completed", { time: T2, startedAt: T1 });
+  const page = await next(subscribe(t, watcher, initial.cursor), "changes");
+
+  assert.equal(page.cursor.sequence, completed);
+  assert.deepEqual(page.events.map(({ sourceSequence, state, shouldNotify }) => [sourceSequence, state, shouldNotify]), [
+    [running, "running", false], [completed, "completed", true],
+  ]);
+  assert.equal(baseline(watcher).activeCount, 0);
+});
+
 test("run models come from both supported run fields and never from the thread defaults", async (t) => {
   const fixture = makeSource(t);
   const watcher = createWatcher(fixture);
@@ -374,6 +395,39 @@ test("anchor deletion, rewrite and sequence rollback require a new baseline", as
       assert.equal(update.snapshot.complete, true);
     });
   }
+});
+
+test("an anchor lost to thread deletion resyncs past retained attempt rows", async (t) => {
+  const { db, path } = makeSource(t);
+  const anchor = addRun(db, "deleted-run", "completed");
+  const watcher = createWatcher({ path });
+  const before = baseline(watcher);
+  const checkpointKey = Object.keys(before.cursor.attempts)[0];
+  db.exec("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN deleted_at TEXT");
+  const head = addEvent(db, { type: "thread.deleted", time: T2 });
+  db.prepare("DELETE FROM orchestration_events WHERE sequence = ?").run(anchor);
+  db.exec("DELETE FROM orchestration_v2_projection_runs");
+  assert.equal(watcher.snapshot().reason, "projection_incomplete");
+
+  const updates = subscribe(t, watcher, before.cursor);
+  const pending = await next(updates, "resyncRequired");
+  assert.equal(pending.reason, "anchor_missing");
+  assert.equal(pending.snapshot.complete, false);
+  db.prepare("UPDATE orchestration_v2_projection_threads SET deleted_at = ?").run(T2);
+
+  const recovered = await next(updates, "resyncRequired");
+  assert.equal(recovered.snapshot.complete, true);
+  assert.equal(recovered.snapshot.cursor.sequence, head);
+  assert.deepEqual(recovered.snapshot.runs, []);
+  assert.equal(recovered.snapshot.cursor.attempts[checkpointKey].terminalTimes.completed, T1);
+
+  db.exec(`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id)
+    SELECT 'live-thread', project_id FROM projection_projects`);
+  db.prepare(`INSERT INTO orchestration_v2_projection_run_attempts
+    VALUES ('unresolved-attempt', 'live-thread', 'missing-run', 1, 'pending', ?)`).run(JSON.stringify({
+    id: "unresolved-attempt", runId: "missing-run", attemptOrdinal: 1, status: "pending",
+  }));
+  assert.equal(watcher.snapshot().reason, "projection_incomplete");
 });
 
 test("fully pruned source establishes an anchorless baseline and resumes above its watermark", async (t) => {

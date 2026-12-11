@@ -19,6 +19,7 @@
     "src/lib/model-brand.ts",
     "src/lib/panel-deck.ts",
     "src/lib/console-types.ts",
-    "src/lib/console-navigation.ts"
+    "src/lib/console-navigation.ts",
+    "src/lib/vision-desk.ts"
   ]
 }

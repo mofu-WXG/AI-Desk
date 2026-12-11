@@ -6,6 +6,12 @@ import type { Server as HttpsServer } from "node:https";
 import type { Duplex } from "node:stream";
 import WebSocket, { WebSocketServer } from "ws";
 import {
+  createMemoryLanSessionStore,
+  credentialVersion,
+  verifyLanCredentials,
+} from "./lan-auth.js";
+import type { AsyncMutexRunner, LanSessionRecord, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import {
   defaultLanPort,
   isLoopbackIp,
   isMdnsLocalHost,
@@ -16,7 +22,10 @@ import {
 
 const sessionCookieName = "ai_desk_lan_session";
 const defaultSessionTtlMs = 12 * 60 * 60 * 1_000;
+const defaultRememberSessionTtlMs = 30 * 24 * 60 * 60 * 1_000;
 const defaultSessionSweepIntervalMs = 30_000;
+export const lanGatewayInternalHeader = "x-ai-desk-lan-gateway";
+export const lanGatewaySessionHashHeader = "x-ai-desk-lan-session-hash";
 const maxActiveSessions = 32;
 const loginWindowMs = 60_000;
 const loginWindowLimit = 10;
@@ -26,12 +35,15 @@ const maxProxyBodyBytes = 4 * 1024 * 1024;
 const maxClientWsPayloadBytes = 4_096;
 const maxWsBufferedBytes = 1_048_576;
 
-// Internal native Swift bridge endpoints are strictly loopback-only and never reachable via LAN.
+// Internal native Swift bridge & CLI credential endpoints are strictly loopback-only and never reachable via LAN.
 const loopbackOnlyPaths = [
   "/api/v1/vision/state",
   "/api/v1/vision/preview-ingest",
   "/api/v1/voice/state",
+  "/api/v1/voice/home-receipts",
   "/api/v1/memos/voice",
+  "/api/v1/lan/credentials/cli",
+  "/api/v1/lan/credentials/cli/challenge",
 ] as const;
 
 const publicStaticExactPaths = new Set([
@@ -70,26 +82,28 @@ export interface LanGatewayOptions {
   port?: number;
   upstreamPort: number;
   adminToken: string;
+  userCredential: LanUserCredential | null;
+  sessionStore?: LanSessionStore;
+  lanGatewaySecret?: string;
   tlsCert: string | Buffer;
   tlsKey: string | Buffer;
   mdnsHost?: string;
   now?: () => number;
   sessionTtlMs?: number;
+  rememberSessionTtlMs?: number;
   sessionSweepIntervalMs?: number;
   allowLoopbackBindForTest?: boolean;
+  runWithAuthCommitLock?: AsyncMutexRunner;
+  verifyCredentials?: typeof verifyLanCredentials;
 }
 
 export interface LanGatewayHandle {
   server: HttpsServer;
   host: string;
   port: number;
+  reloadCredential(credential: LanUserCredential | null): void;
+  revokeAllSessions(): void;
   close(): Promise<void>;
-}
-
-interface SessionRecord {
-  id: string;
-  digest: Buffer;
-  expiresAt: number;
 }
 
 interface PeerRateBucket {
@@ -104,7 +118,7 @@ interface CanonicalRequestPath {
   search: string;
 }
 
-const sha256 = (value: string): Buffer => createHash("sha256").update(value).digest();
+const sha256Hex = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 function parseCookieHeader(header: string | undefined): string | undefined {
   if (!header) return;
@@ -195,7 +209,7 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraH
   res.end(payload);
 }
 
-function rejectUpgrade(socket: Duplex, statusCode: 400 | 401 | 403 | 404, statusText: string) {
+function rejectUpgrade(socket: Duplex, statusCode: 400 | 401 | 403 | 404 | 503, statusText: string) {
   socket.write(
     `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
   );
@@ -236,13 +250,26 @@ function readBoundedBodyBuffer(req: IncomingMessage, maxBytes: number): Promise<
 function buildUpstreamHeaders(
   incoming: IncomingHttpHeaders,
   upstreamPort: number,
-  options: { rewriteOrigin: boolean; injectAdminToken?: string; bodyLength?: number },
+  options: {
+    rewriteOrigin: boolean;
+    injectAdminToken?: string;
+    lanGatewaySecret?: string;
+    lanSessionHash?: string;
+    bodyLength?: number;
+  },
 ): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
   for (const [rawKey, value] of Object.entries(incoming)) {
     if (value === undefined) continue;
     const key = rawKey.toLowerCase();
-    if (hopByHopHeaders.has(key) || key === "host" || key === "origin" || key === "authorization") {
+    if (
+      hopByHopHeaders.has(key)
+      || key === "host"
+      || key === "origin"
+      || key === "authorization"
+      || key === lanGatewayInternalHeader
+      || key === lanGatewaySessionHashHeader
+    ) {
       continue;
     }
     out[key] = value;
@@ -253,6 +280,12 @@ function buildUpstreamHeaders(
   }
   if (options.injectAdminToken) {
     out.authorization = `Bearer ${options.injectAdminToken}`;
+  }
+  if (options.lanGatewaySecret) {
+    out[lanGatewayInternalHeader] = options.lanGatewaySecret;
+  }
+  if (options.lanSessionHash) {
+    out[lanGatewaySessionHashHeader] = options.lanSessionHash;
   }
   if (options.bodyLength !== undefined) {
     out["content-length"] = String(options.bodyLength);
@@ -285,16 +318,23 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
 
   const now = options.now ?? (() => Date.now());
   const sessionTtlMs = options.sessionTtlMs ?? defaultSessionTtlMs;
+  const rememberSessionTtlMs = options.rememberSessionTtlMs ?? defaultRememberSessionTtlMs;
   const sessionSweepIntervalMs = options.sessionSweepIntervalMs ?? defaultSessionSweepIntervalMs;
   if (!Number.isSafeInteger(sessionTtlMs) || sessionTtlMs < 10) {
     throw new RangeError("invalid_session_ttl");
+  }
+  if (!Number.isSafeInteger(rememberSessionTtlMs) || rememberSessionTtlMs < 10) {
+    throw new RangeError("invalid_remember_session_ttl");
   }
   if (!Number.isSafeInteger(sessionSweepIntervalMs) || sessionSweepIntervalMs < 10) {
     throw new RangeError("invalid_session_sweep_interval");
   }
 
-  const adminDigest = sha256(adminToken);
-  const sessions = new Map<string, SessionRecord>();
+  let currentCredential: LanUserCredential | null = options.userCredential;
+  let currentCredentialVersion: string | null = currentCredential ? credentialVersion(currentCredential) : null;
+  let closing = false;
+  const sessionStore: LanSessionStore = options.sessionStore ?? createMemoryLanSessionStore();
+  const lanGatewaySecret = options.lanGatewaySecret;
   const loginBuckets = new Map<string, PeerRateBucket>();
   let boundPort = requestedPort;
 
@@ -302,11 +342,19 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     noServer: true,
     maxPayload: maxClientWsPayloadBytes,
   });
-  const activeWsPairs = new Set<{ sessionId: string; client: WebSocket; upstream: WebSocket }>();
+  const activeWsPairs = new Set<{ sessionHash: string; expiresAt: number; client: WebSocket; upstream: WebSocket }>();
 
-  function terminateSessionSockets(sessionId: string) {
+  function terminateSessionSockets(sessionHash: string) {
     for (const pair of activeWsPairs) {
-      if (pair.sessionId !== sessionId) continue;
+      if (pair.sessionHash !== sessionHash) continue;
+      activeWsPairs.delete(pair);
+      pair.client.terminate();
+      pair.upstream.terminate();
+    }
+  }
+
+  function terminateAllSockets() {
+    for (const pair of activeWsPairs) {
       activeWsPairs.delete(pair);
       pair.client.terminate();
       pair.upstream.terminate();
@@ -314,16 +362,31 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
   }
 
   // Single revocation path used by logout, expiry sweeps, and capacity eviction.
-  function revokeSession(sessionId: string) {
-    sessions.delete(sessionId);
-    terminateSessionSockets(sessionId);
+  function revokeSession(sessionHash: string): boolean {
+    terminateSessionSockets(sessionHash);
+    try {
+      sessionStore.delete(sessionHash);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function pruneSessions(ts: number) {
-    for (const [key, session] of sessions) {
-      if (session.expiresAt <= ts) {
-        revokeSession(key);
+    // Always terminate expired WebSockets locally even if the SQLite store throws.
+    for (const pair of activeWsPairs) {
+      if (pair.expiresAt <= ts) {
+        activeWsPairs.delete(pair);
+        pair.client.terminate();
+        pair.upstream.terminate();
       }
+    }
+    try {
+      for (const expiredHash of sessionStore.pruneExpired(ts)) {
+        terminateSessionSockets(expiredHash);
+      }
+    } catch {
+      // Never crash background timer on transient SQLite failures.
     }
   }
 
@@ -355,34 +418,59 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     return { allowed: true };
   }
 
-  function findValidSession(req: IncomingMessage): SessionRecord | undefined {
+  type SessionLookup =
+    | { ok: true; session: LanSessionRecord | undefined }
+    | { ok: false };
+
+  function lookupValidSession(req: IncomingMessage): SessionLookup {
     const cookieId = parseCookieHeader(req.headers.cookie);
-    if (!cookieId) return;
+    if (!cookieId) return { ok: true, session: undefined };
     const ts = now();
-    pruneSessions(ts);
-    const candidateDigest = sha256(cookieId);
-    for (const session of sessions.values()) {
-      if (timingSafeEqual(session.digest, candidateDigest) && session.expiresAt > ts) {
-        return session;
-      }
+    const candidateHash = sha256Hex(cookieId);
+    let session: LanSessionRecord | undefined;
+    try {
+      session = sessionStore.get(candidateHash, ts);
+    } catch {
+      return { ok: false };
     }
+    if (!session || session.expiresAt <= ts) return { ok: true, session: undefined };
+    if (!currentCredential || !currentCredentialVersion) return { ok: true, session: undefined };
+    if (session.username !== currentCredential.username) return { ok: true, session: undefined };
+    const expectedBuf = Buffer.from(currentCredentialVersion, "utf8");
+    const actualBuf = Buffer.from(session.credentialVersion, "utf8");
+    if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+      return { ok: true, session: undefined };
+    }
+    return { ok: true, session };
   }
 
-  function createSession(): SessionRecord {
+  function createSession(
+    username: string,
+    credVersion: string,
+    remember: boolean,
+  ): { ok: true; id: string; record: LanSessionRecord } | { ok: false } {
     const ts = now();
-    pruneSessions(ts);
-    if (sessions.size >= maxActiveSessions) {
-      const oldestKey = sessions.keys().next().value;
-      if (oldestKey) revokeSession(oldestKey);
-    }
     const id = randomBytes(32).toString("base64url");
-    const record: SessionRecord = {
-      id,
-      digest: sha256(id),
-      expiresAt: ts + sessionTtlMs,
+    const sessionHash = sha256Hex(id);
+    const ttlMs = remember ? rememberSessionTtlMs : sessionTtlMs;
+    const record: LanSessionRecord = {
+      sessionHash,
+      username,
+      credentialVersion: credVersion,
+      remember,
+      createdAt: ts,
+      expiresAt: ts + ttlMs,
     };
-    sessions.set(id, record);
-    return record;
+    let evicted: string[];
+    try {
+      evicted = sessionStore.put(record, maxActiveSessions, ts);
+    } catch {
+      return { ok: false };
+    }
+    for (const evictedHash of evicted) {
+      terminateSessionSockets(evictedHash);
+    }
+    return { ok: true, id, record };
   }
 
   function resolveExpectedOrigin(req: IncomingMessage): string | undefined {
@@ -438,10 +526,27 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     // LAN session endpoints (over TLS only).
     if (canonicalPath === "/api/v1/lan/session") {
       if (method === "GET") {
-        const session = findValidSession(req);
-        sendJson(res, 200, {
-          authenticated: Boolean(session),
+        const lookup = lookupValidSession(req);
+        if (!lookup.ok) {
+          sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
+          return;
+        }
+        const session = lookup.session;
+        sendJson(res, 200, session ? {
+          authenticated: true,
           mode: "lan_tls",
+          authMethod: "password",
+          configured: true,
+          username: session.username,
+          remember: session.remember,
+          expiresAt: new Date(session.expiresAt).toISOString(),
+          host: boundHost,
+          port: boundPort,
+        } : {
+          authenticated: false,
+          mode: "lan_tls",
+          authMethod: "password",
+          configured: Boolean(currentCredential),
           host: boundHost,
           port: boundPort,
         });
@@ -468,23 +573,57 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
           sendJson(res, code, { ok: false, error: "invalid_login_payload" });
           return;
         }
-        const candidate =
-          body && typeof body === "object" && !Array.isArray(body) && typeof (body as { token?: unknown }).token === "string"
-            ? (body as { token: string }).token.trim()
-            : "";
-        if (!candidate || !timingSafeEqual(adminDigest, sha256(candidate))) {
-          sendJson(res, 401, { ok: false, error: "invalid_admin_token" });
+        const credentialSnapshot = currentCredential;
+        const versionSnapshot = currentCredentialVersion;
+        if (!credentialSnapshot || !versionSnapshot) {
+          sendJson(res, 503, { ok: false, error: "lan_auth_not_configured" });
+          return;
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { ok: false, error: "invalid_login_payload" });
+          return;
+        }
+        const payload = body as { username?: unknown; password?: unknown; remember?: unknown };
+        if (payload.remember !== undefined && typeof payload.remember !== "boolean") {
+          sendJson(res, 400, { ok: false, error: "invalid_login_payload" });
+          return;
+        }
+        const username = typeof payload.username === "string" ? payload.username : "";
+        const password = typeof payload.password === "string" ? payload.password : "";
+        const remember = payload.remember !== false;
+        const verifyFn = options.verifyCredentials ?? verifyLanCredentials;
+        const verified = await verifyFn(credentialSnapshot, username, password);
+        if (closing) {
+          sendJson(res, 503, { ok: false, error: "lan_gateway_closing" });
+          return;
+        }
+        if (!verified || currentCredential !== credentialSnapshot || currentCredentialVersion !== versionSnapshot) {
+          sendJson(res, 401, { ok: false, error: "invalid_credentials" });
           return;
         }
 
-        const session = createSession();
-        const maxAgeSec = Math.max(1, Math.floor(sessionTtlMs / 1_000));
+        const created = createSession(credentialSnapshot.username, versionSnapshot, remember);
+        if (!created.ok) {
+          sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
+          return;
+        }
+        const { id, record } = created;
+        const maxAgeSec = Math.max(1, Math.floor((record.expiresAt - record.createdAt) / 1_000));
         sendJson(
           res,
           200,
-          { ok: true, authenticated: true, mode: "lan_tls" },
           {
-            "Set-Cookie": `${sessionCookieName}=${session.id}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`,
+            ok: true,
+            authenticated: true,
+            mode: "lan_tls",
+            authMethod: "password",
+            configured: true,
+            username: record.username,
+            remember: record.remember,
+            expiresAt: new Date(record.expiresAt).toISOString(),
+          },
+          {
+            "Set-Cookie": `${sessionCookieName}=${id}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`,
           },
         );
         return;
@@ -502,18 +641,28 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         sendJson(res, 403, { ok: false, error: "origin_rejected" });
         return;
       }
-      const session = findValidSession(req);
-      if (session) {
-        revokeSession(session.id);
-      }
-      sendJson(
-        res,
-        200,
-        { ok: true, authenticated: false },
-        {
-          "Set-Cookie": `${sessionCookieName}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`,
-        },
-      );
+      const runCommit = options.runWithAuthCommitLock ?? (async <T>(fn: () => Promise<T>) => fn());
+      await runCommit(async () => {
+        const lookup = lookupValidSession(req);
+        if (!lookup.ok) {
+          sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
+          return;
+        }
+        if (lookup.session) {
+          if (!revokeSession(lookup.session.sessionHash)) {
+            sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
+            return;
+          }
+        }
+        sendJson(
+          res,
+          200,
+          { ok: true, authenticated: false },
+          {
+            "Set-Cookie": `${sessionCookieName}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`,
+          },
+        );
+      });
       return;
     }
 
@@ -534,7 +683,12 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     }
 
     // All /api/v1/* endpoints require an active authenticated LAN TLS session.
-    const session = findValidSession(req);
+    const lookup = lookupValidSession(req);
+    if (!lookup.ok) {
+      sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
+      return;
+    }
+    let session = lookup.session;
     if (!session) {
       sendJson(res, 401, { ok: false, error: "lan_session_required" });
       return;
@@ -558,15 +712,24 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         return;
       }
       // Revalidate after async body buffering so logout/expiry/eviction mid-upload cannot commit a write.
-      if (!findValidSession(req)) {
+      const recheck = lookupValidSession(req);
+      if (!recheck.ok) {
+        sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
+        return;
+      }
+      if (!recheck.session) {
         sendJson(res, 401, { ok: false, error: "lan_session_required" });
         return;
       }
+      session = recheck.session;
     }
 
     proxyHttp(req, res, forwardPath + search, bodyBuffer, {
       rewriteOrigin: req.headers.origin === expectedOrigin,
       injectAdminToken: adminToken,
+      lanGatewaySecret,
+      lanSessionHash: session.sessionHash,
+      clearCookieOnOk: method === "POST" && canonicalPath === "/api/v1/lan/credentials",
     });
   }
 
@@ -575,7 +738,13 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     res: ServerResponse,
     targetPath: string,
     bodyBuffer: Buffer | undefined,
-    proxyOpts: { rewriteOrigin: boolean; injectAdminToken?: string },
+    proxyOpts: {
+      rewriteOrigin: boolean;
+      injectAdminToken?: string;
+      lanGatewaySecret?: string;
+      lanSessionHash?: string;
+      clearCookieOnOk?: boolean;
+    },
   ) {
     const upstreamReq = httpRequest(
       {
@@ -595,6 +764,9 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
           const lower = k.toLowerCase();
           if (hopByHopHeaders.has(lower) && lower !== "content-length") continue;
           headers[k] = v;
+        }
+        if (proxyOpts.clearCookieOnOk && upstreamRes.statusCode === 200) {
+          headers["Set-Cookie"] = `${sessionCookieName}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`;
         }
         res.writeHead(upstreamRes.statusCode ?? 502, headers);
         upstreamRes.pipe(res);
@@ -630,7 +802,12 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       rejectUpgrade(socket, 403, "Forbidden");
       return;
     }
-    const session = findValidSession(req);
+    const lookup = lookupValidSession(req);
+    if (!lookup.ok) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+    const session = lookup.session;
     if (!session) {
       rejectUpgrade(socket, 401, "Unauthorized");
       return;
@@ -658,7 +835,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         clientWs.terminate();
         return;
       }
-      const pair = { sessionId: session.id, client: clientWs, upstream: upstreamWs };
+      const pair = { sessionHash: session.sessionHash, expiresAt: session.expiresAt, client: clientWs, upstream: upstreamWs };
       activeWsPairs.add(pair);
 
       const cleanup = () => {
@@ -672,6 +849,10 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       };
 
       upstreamWs.on("message", (data, isBinary) => {
+        if (pair.expiresAt <= now()) {
+          cleanup();
+          return;
+        }
         if (clientWs.readyState !== WebSocket.OPEN) return;
         if (clientWs.bufferedAmount >= maxWsBufferedBytes) {
           cleanup();
@@ -684,6 +865,10 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         }
       });
       clientWs.on("message", (data, isBinary) => {
+        if (pair.expiresAt <= now()) {
+          cleanup();
+          return;
+        }
         if (upstreamWs.readyState !== WebSocket.OPEN) return;
         if (upstreamWs.bufferedAmount >= maxWsBufferedBytes) {
           cleanup();
@@ -702,33 +887,53 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, boundHost, () => {
-      server.removeListener("error", reject);
-      const addr = server.address();
-      if (addr && typeof addr !== "string") {
-        boundPort = addr.port;
-      }
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(requestedPort, boundHost, () => {
+        server.removeListener("error", reject);
+        const addr = server.address();
+        if (addr && typeof addr !== "string") {
+          boundPort = addr.port;
+        }
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    clearInterval(sessionSweepTimer);
+    wss.close();
+    server.close();
+    throw error;
+  }
 
   return {
     server,
     host: boundHost,
     port: boundPort,
-    async close() {
-      clearInterval(sessionSweepTimer);
-      for (const pair of activeWsPairs) {
-        pair.client.terminate();
-        pair.upstream.terminate();
+    reloadCredential(credential: LanUserCredential | null) {
+      if (closing) return;
+      currentCredential = credential;
+      currentCredentialVersion = credential ? credentialVersion(credential) : null;
+    },
+    revokeAllSessions() {
+      terminateAllSockets();
+      try {
+        sessionStore.deleteAll();
+      } catch {
+        // Active WebSockets are already closed and credentialVersion mismatch invalidates old cookies.
       }
-      activeWsPairs.clear();
-      sessions.clear();
+    },
+    async close() {
+      // Synchronously stop all new and in-flight authentication BEFORE awaiting async socket teardown.
+      closing = true;
+      currentCredential = null;
+      currentCredentialVersion = null;
+      clearInterval(sessionSweepTimer);
+      terminateAllSockets();
       await new Promise<void>((resolve) => {
         wss.close(() => {
           server.close(() => resolve());
+          server.closeAllConnections();
         });
       });
     },

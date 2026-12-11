@@ -23,6 +23,10 @@ const actionReasons: Readonly<Record<string, string>> = {
   home_busy: "家居设备正在处理另一条指令",
 };
 
+export function homeActionReasonMessage(reason?: string): string | undefined {
+  return reason && Object.hasOwn(actionReasons, reason) ? actionReasons[reason] : undefined;
+}
+
 function homeUnavailable(home: SmartHomeSnapshot) {
   return home.status === "offline" || home.status === "unconfigured";
 }
@@ -130,7 +134,7 @@ export class HomeScenes {
       const { outcome, message, reason } = execution.result;
       const device = home.devices.find(({ entityId }) => entityId === action.entityId);
       const label = device?.alias ? `${device.alias}，` : "";
-      const resultMessage = reason && Object.hasOwn(actionReasons, reason) ? actionReasons[reason] : message;
+      const resultMessage = homeActionReasonMessage(reason) ?? message;
       steps.push({
         step, status: outcome === "rejected" ? "skipped" : outcome, outcome,
         reason: auditFailed ? "audit_unavailable" : reason,

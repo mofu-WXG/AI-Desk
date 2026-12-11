@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 var checks = 0
@@ -457,10 +458,20 @@ do {
 let turnURLReq = try VoiceAPIRequestBuilder.turnRequest(
     origin: defaults.origin,
     token: validHexToken,
-    payload: VoiceTurnRequest(text: "  你好\n世界  ", source: .hotkey)
+    payload: VoiceTurnRequest(text: "  你好\n世界  ", source: .hotkey, homeReceipts: true)
 )
 expect(turnURLReq.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/turn", "builds loopback voice turn URL")
 expect(turnURLReq.value(forHTTPHeaderField: "Origin") == nil, "omits Origin header for voice turn")
+let encodedTurn = try JSONDecoder().decode(VoiceTurnRequest.self, from: turnURLReq.httpBody!)
+expect(encodedTurn.homeReceipts == true, "voice turn keeps the separate home receipt capability")
+let homeReceiptID = UUID()
+let homeReceiptRequest = try VoiceAPIRequestBuilder.buildHomeReceiptRequest(
+    origin: defaults.origin, id: homeReceiptID, token: validHexToken
+)
+expect(homeReceiptRequest.url?.path == "/api/v1/voice/home-receipts/\(homeReceiptID.uuidString.lowercased())",
+       "home receipt lookup stays on the native loopback route")
+expect(homeReceiptRequest.value(forHTTPHeaderField: "Authorization") == "Bearer \(validHexToken)",
+       "home receipt lookup uses the local bridge token")
 var rejectedBadToken = false
 do {
     _ = try VoiceAPIRequestBuilder.turnRequest(
@@ -841,6 +852,24 @@ let playbackCommands: [(String, VoicePlaybackCommand)] = [
     ("小桌别说", .stop), ("小桌暂停", .pause), ("小桌暂停回复说话", .pause), ("小桌继续", .resume),
     ("小桌，你闭嘴", .stop), ("小桌别说了吧", .stop), ("小桌停", .stop),
 ]
+expect(VoiceEndpointTimings.followUpListeningSeconds >= 8, "default visible reply has a full follow-up listening window")
+expect(VoicePlaybackCommand.match("小桌，听我说") == .takeTurn, "explicit playback interruption opens a listening turn")
+expect(VoicePlaybackCommand.match("你好小桌，我来说") == .takeTurn, "greeted explicit playback interruption works")
+expect(VoicePlaybackCommand.match("小桌听我说现在几点") == nil, "an utterance mixed with a request does not trigger as a playback control")
+expect(VoicePlaybackCommand.match("小桌听我说", replyText: "播报期间可以说小桌，听我说。") == nil, "the assistant cannot interrupt itself with its instructions")
+expect(VoicePlaybackCommand.match("你好小桌听我说", replyText: "播报期间可以说小桌，听我说。") == nil, "greeting insertion cannot bypass reply echo protection")
+expect(VoicePlaybackCommand.match("小桌听我说", replyText: "第二段：小桌，请听我说。") == nil,
+       "a polite interruption in any reply segment is filtered")
+expect(VoicePlaybackCommand.match("小桌听我说", audibleText: "接下来是重点", replyText: "小桌你来听。小桌请你让我说。") == nil,
+       "a delayed callback after the current segment changes still checks the whole reply")
+let automaticFollowUpStart = ContinuousClock.now
+let automaticFollowUpDeadline = automaticFollowUpStart.advanced(by: .seconds(VoiceEndpointTimings.followUpListeningSeconds))
+expect(VoiceListeningInterruption.resolve(command: nil, wakeDeadline: automaticFollowUpDeadline,
+       now: automaticFollowUpDeadline.advanced(by: .milliseconds(-1))) == .resumeWakeCapture,
+       "empty recognition inside the follow-up window can recover")
+expect(VoiceListeningInterruption.resolve(command: nil, wakeDeadline: automaticFollowUpDeadline,
+       now: automaticFollowUpDeadline) == .finishWithoutCommand,
+       "empty recognition at the original follow-up deadline does not reopen capture")
 for (text, command) in playbackCommands {
     expect(VoicePlaybackCommand.match(text) == command, "handles playback command \(text)")
 }
@@ -1010,6 +1039,68 @@ expect(preRoll.drain().isEmpty, "disabling pre-roll during TTS clears and drops 
 preRoll.setEnabled(true)
 preRoll.append("speech-onset", duration: 0.2, capturedAt: preRollBase)
 expect(preRoll.drain() == ["speech-onset"], "re-enabling pre-roll captures fresh user speech onset")
+
+let followUpOverlap = VoiceFollowUpAudio.skippedFrames(gapNanoseconds: 5_000_000, sampleRate: 48_000, frameCount: 1_024)
+expect(followUpOverlap == 240, "cuts only the pre-boundary portion of a 48 kHz microphone buffer")
+expect(VoiceFollowUpAudio.skippedFrames(gapNanoseconds: 180_000_000, sampleRate: 48_000, frameCount: 1_024) == 1_024,
+       "does not retain a buffer entirely before the capture boundary")
+expect(VoiceFollowUpAudio.skippedFrames(gapNanoseconds: 1, sampleRate: 48_000, frameCount: 1_024) == 1,
+       "rounds a fractional sample toward the post-playback window")
+expect(VoiceFollowUpAudio.skippedFrames(gapNanoseconds: 0, sampleRate: 0, frameCount: 1_024) == 1_024,
+       "discards a buffer with an invalid sample format")
+
+for interleaved in [false, true] {
+    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                               channels: 2, interleaved: interleaved)!
+    let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 12)!
+    input.frameLength = 8
+    let inputs = UnsafeMutableAudioBufferListPointer(input.mutableAudioBufferList)
+    for index in inputs.indices {
+        let samples = inputs[index].mData!.assumingMemoryBound(to: Float.self)
+        for sample in 0..<(Int(inputs[index].mDataByteSize) / MemoryLayout<Float>.stride) {
+            samples[sample] = Float(index * 100 + sample)
+        }
+    }
+    let clipped = VoiceFollowUpAudio.copyPCMBuffer(input, dropping: 3)!
+    expect(clipped.frameLength == 5, "keeps exactly five post-boundary PCM frames")
+    let outputs = UnsafeMutableAudioBufferListPointer(clipped.mutableAudioBufferList)
+    let samplesPerFrame = interleaved ? 2 : 1
+    for index in outputs.indices {
+        let samples = outputs[index].mData!.assumingMemoryBound(to: Float.self)
+        let sampleCount = Int(outputs[index].mDataByteSize) / MemoryLayout<Float>.stride
+        let first = index * 100 + 3 * samplesPerFrame
+        expect(Array(UnsafeBufferPointer(start: samples, count: sampleCount)) ==
+            (first..<(first + 5 * samplesPerFrame)).map(Float.init),
+            "copies only post-boundary samples in the original channel layout")
+    }
+    expect(VoiceFollowUpAudio.copyPCMBuffer(input, dropping: 8) == nil, "does not copy an entirely pre-boundary buffer")
+}
+
+let playbackTail = "卧室空调已关闭，下一步还想查哪个？"
+let echoAndFollowUp = "哪个，帮我查客厅温度"
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: echoAndFollowUp, tail: playbackTail, segments: [
+    ("哪个", NSRange(location: 0, length: 2), 0.02, 0.13),
+    ("帮我查客厅温度", NSRange(location: 3, length: 7), 0.15, 1.0),
+], guardSeconds: 0.18) == "帮我查客厅温度", "removes the timed speaker tail without dropping early user words")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "哪个", tail: playbackTail, segments: [
+    ("哪个", NSRange(location: 0, length: 2), 0.02, 0.13),
+], guardSeconds: 0.18) == nil, "does not submit an echo-only revision")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "哪个", tail: playbackTail, segments: [],
+                                           guardSeconds: 0.18) == nil, "holds an exact echo when ASR has no segment timing")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "哪个", tail: playbackTail, segments: [
+    ("哪个", NSRange(location: 0, length: 2), 0.25, 0.16),
+], guardSeconds: 0.18) == "哪个", "accepts a user repeating words after the acoustic guard")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "可以再说一遍吗", tail: "如果可以", segments: [
+    ("可以", NSRange(location: 0, length: 2), 0.07, 0.24),
+], guardSeconds: 0.18) == "可以再说一遍吗", "retains a user word that crosses the acoustic guard")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "帮我查客厅温度", tail: playbackTail, segments: [],
+                                           guardSeconds: 0.18) == "帮我查客厅温度", "keeps distinct early words on untimed ASR revisions")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "关闭客厅的灯", tail: playbackTail, segments: [
+    ("关闭", NSRange(location: 0, length: 2), 0.05, 0.12),
+    ("客厅的灯", NSRange(location: 2, length: 4), 0.20, 0.55),
+], guardSeconds: 0.18) == "关闭客厅的灯", "retains user words that repeat earlier playback content")
+expect(VoiceFollowUpAudio.removePlaybackEcho(from: "关闭", tail: playbackTail, segments: [],
+                                           guardSeconds: 0.18) == "关闭", "does not treat untimed interior playback words as the tail")
 expect(
     ["感知", "校准坐姿", "除湿", "闹钟"].allSatisfy { VoiceSpeechHints.domainContextualStrings.contains($0) },
     "includes core Chinese domain vocabulary in ASR contextual hints"
@@ -1054,5 +1145,111 @@ expect(VoicePlaybackCommand.match("你好小管家闭嘴") == nil, "custom wake 
 let consoleWakeRequest = try VoiceAPIRequestBuilder.buildConsoleWakeWordsRequest(origin: defaults.origin)
 expect(consoleWakeRequest.url?.absoluteString == "http://127.0.0.1:4170/api/v1/voice/wake-words", "syncs wake settings from loopback")
 
+// Voice diagnostic logging tests (zero-text telemetry, 0600 regular file, full-path & relative symlink refusal, rotation fail-closed)
+let resolvedTmpBase: String = {
+    let raw = FileManager.default.temporaryDirectory.path
+    if let resolved = realpath(raw, nil) {
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+    return raw
+}()
+let diagDir = URL(fileURLWithPath: resolvedTmpBase, isDirectory: true).appendingPathComponent("voice-diag-test-\(UUID().uuidString)", isDirectory: true)
+try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: diagDir) }
+let diagLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["sub", "logs"], fileName: "voice-diag.jsonl", maxBytes: 4_096)
+diagLogger.log(event: "asr_cb", fields: ["state": "listening", "rawChars": 5, "isFinal": false])
+diagLogger.flushForTesting()
+let diagFile = diagDir.appendingPathComponent("sub/logs/voice-diag.jsonl")
+var diagStat = stat()
+expect(lstat(diagFile.path, &diagStat) == 0 && (diagStat.st_mode & 0o777) == 0o600, "writes voice-diag.jsonl with 0600 permissions")
+let diagContent = try String(contentsOf: diagFile, encoding: .utf8)
+expect(diagContent.contains("\"event\":\"asr_cb\"") && diagContent.contains("\"rawChars\":5"), "writes valid zero-text JSONL entry")
+
+// Refuse file symlink at target path
+let symlinkTarget = diagDir.appendingPathComponent("target.txt")
+try "untouched".write(to: symlinkTarget, atomically: true, encoding: .utf8)
+let symlinkFile = diagDir.appendingPathComponent("sub/logs/link.jsonl")
+try FileManager.default.createSymbolicLink(at: symlinkFile, withDestinationURL: symlinkTarget)
+let fileSymlinkLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["sub", "logs"], fileName: "link.jsonl", maxBytes: 4_096)
+fileSymlinkLogger.log(event: "asr_cb", fields: ["state": "idle"])
+fileSymlinkLogger.flushForTesting()
+let symlinkTargetContent = try String(contentsOf: symlinkTarget, encoding: .utf8)
+expect(symlinkTargetContent == "untouched", "refuses to follow file symlinks for voice-diag.jsonl")
+
+// Refuse same-owner hardlink at target path without modifying target content or permissions
+let hardlinkTarget = diagDir.appendingPathComponent("hardlink-target.txt")
+try "hardlink-untouched".write(to: hardlinkTarget, atomically: true, encoding: .utf8)
+expect(chmod(hardlinkTarget.path, 0o644) == 0, "sets 0644 on hardlink target")
+let hardlinkFile = diagDir.appendingPathComponent("sub/logs/hardlink.jsonl")
+expect(link(hardlinkTarget.path, hardlinkFile.path) == 0, "creates hardlink fixture")
+let hardlinkLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["sub", "logs"], fileName: "hardlink.jsonl", maxBytes: 4_096)
+hardlinkLogger.log(event: "asr_cb", fields: ["state": "idle"])
+hardlinkLogger.flushForTesting()
+let hardlinkContent = try String(contentsOf: hardlinkTarget, encoding: .utf8)
+var hardlinkStat = stat()
+expect(
+    hardlinkContent == "hardlink-untouched"
+        && lstat(hardlinkTarget.path, &hardlinkStat) == 0
+        && (hardlinkStat.st_mode & 0o777) == 0o644,
+    "refuses to write or chmod same-owner hardlink targets"
+)
+
+// Refuse directory symlink in intermediate path
+let externalDir = diagDir.appendingPathComponent("external", isDirectory: true)
+try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+let linkedDir = diagDir.appendingPathComponent("linked-logs", isDirectory: true)
+try FileManager.default.createSymbolicLink(at: linkedDir, withDestinationURL: externalDir)
+let dirSymlinkLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["linked-logs"], fileName: "voice-diag.jsonl", maxBytes: 4_096)
+dirSymlinkLogger.log(event: "asr_cb", fields: ["state": "idle"])
+dirSymlinkLogger.flushForTesting()
+expect(!FileManager.default.fileExists(atPath: externalDir.appendingPathComponent("voice-diag.jsonl").path),
+       "refuses to traverse directory symlinks when logging diagnostics")
+
+// Refuse symlink ancestor inside baseDirectory itself
+let baseAncestorTarget = diagDir.appendingPathComponent("real-base/child", isDirectory: true)
+try FileManager.default.createDirectory(at: baseAncestorTarget, withIntermediateDirectories: true)
+let baseAncestorLink = diagDir.appendingPathComponent("link-base", isDirectory: true)
+try FileManager.default.createSymbolicLink(at: baseAncestorLink, withDestinationURL: diagDir.appendingPathComponent("real-base", isDirectory: true))
+let baseSymlinkLogger = VoiceDiagnosticLogger(baseDirectory: baseAncestorLink.appendingPathComponent("child", isDirectory: true), relativeDirectories: ["logs"], fileName: "voice-diag.jsonl", maxBytes: 4_096)
+baseSymlinkLogger.log(event: "asr_cb", fields: ["state": "idle"])
+baseSymlinkLogger.flushForTesting()
+expect(!FileManager.default.fileExists(atPath: baseAncestorTarget.appendingPathComponent("logs/voice-diag.jsonl").path),
+       "refuses symlinked ancestor directories inside baseDirectory")
+
+// Rotation tightens a loose 0644 active log to 0600 before renaming to .1
+let rotPermDir = diagDir.appendingPathComponent("rot-perm", isDirectory: true)
+try FileManager.default.createDirectory(at: rotPermDir, withIntermediateDirectories: true)
+let rotPermFile = rotPermDir.appendingPathComponent("diag.jsonl")
+try String(repeating: "y", count: 4_100).write(to: rotPermFile, atomically: true, encoding: .utf8)
+expect(chmod(rotPermFile.path, 0o644) == 0, "sets 0644 on active log prior to rotation")
+let rotPermLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["rot-perm"], fileName: "diag.jsonl", maxBytes: 4_096)
+rotPermLogger.log(event: "asr_cb", fields: ["state": "idle"])
+rotPermLogger.flushForTesting()
+var rotActiveStat = stat()
+var rotBackupStat = stat()
+let rotBackupFile = rotPermDir.appendingPathComponent("diag.jsonl.1")
+expect(
+    lstat(rotPermFile.path, &rotActiveStat) == 0
+        && (rotActiveStat.st_mode & 0o777) == 0o600
+        && lstat(rotBackupFile.path, &rotBackupStat) == 0
+        && (rotBackupStat.st_mode & 0o777) == 0o600,
+    "tightens pre-existing 0644 active log to 0600 on rotation to .1"
+)
+
+// Rotation failure stops appending so file stays bounded
+let rotDir = diagDir.appendingPathComponent("rot", isDirectory: true)
+try FileManager.default.createDirectory(at: rotDir, withIntermediateDirectories: true)
+let rotFile = rotDir.appendingPathComponent("diag.jsonl")
+try String(repeating: "x", count: 4_100).write(to: rotFile, atomically: true, encoding: .utf8)
+let backupBlocker = rotDir.appendingPathComponent("diag.jsonl.1", isDirectory: true)
+try FileManager.default.createDirectory(at: backupBlocker, withIntermediateDirectories: true)
+let blockedRotLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["rot"], fileName: "diag.jsonl", maxBytes: 4_096)
+blockedRotLogger.log(event: "asr_cb", fields: ["state": "idle"])
+blockedRotLogger.flushForTesting()
+let afterBlockedSize = (try FileManager.default.attributesOfItem(atPath: rotFile.path)[.size] as? NSNumber)?.intValue ?? -1
+expect(afterBlockedSize == 4_100, "stops appending when log rotation fails")
+
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")
 runVisionLogicTests()
+runVisionReminderTests()

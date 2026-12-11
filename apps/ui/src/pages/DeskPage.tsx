@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -11,13 +12,15 @@ import {
   Sparkles,
   Volume2,
 } from "lucide-react";
+import { fetchLanSession, isLanTlsOrigin, markLanSessionConfirmedExpired, subscribeLanSessionRecheck } from "../lib/api";
+import type { LanSessionEvent } from "../lib/api";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
 import { DeskVisionOverlay, DeskVisionPill } from "../components/DeskVisionOverlay";
-import { PixelAvatar } from "../components/PixelAvatar";
+import { DeskRoleAvatar } from "../components/DeskRoleAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
 import { computeDeskPresentation, computeDisplayElapsedSec } from "../lib/client-state";
-import { deskPreferencesFor } from "../lib/desk-voice-presentation";
+import { deskCompanionPose, deskConversationCue, deskPreferencesFor } from "../lib/desk-voice-presentation";
 import {
   formatClock,
   formatDuration,
@@ -86,7 +89,149 @@ interface DeskPageProps {
 }
 
 export function DeskPage({ onNavigate }: DeskPageProps) {
-  const { state, nowMs, controlDeskDetail } = useDeskStream();
+  const isLanTls = isLanTlsOrigin();
+  const [lanAuthState, setLanAuthState] = useState<"checking" | "unavailable" | "authenticated">(
+    isLanTls ? "checking" : "authenticated",
+  );
+  const [retryNonce, setRetryNonce] = useState(0);
+  const mountedRef = useRef(true);
+  const recheckInFlightRef = useRef(false);
+  const recheckPendingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      recheckPendingRef.current = false;
+    };
+  }, []);
+
+  const redirectToConsoleLogin = useCallback((confirmedExpired = true) => {
+    recheckPendingRef.current = false;
+    if (confirmedExpired) {
+      markLanSessionConfirmedExpired();
+    }
+    if (mountedRef.current) {
+      onNavigate("/console");
+    }
+  }, [onNavigate]);
+
+  const recheckLanSession = useCallback(() => {
+    if (!isLanTls || !mountedRef.current) return;
+    if (recheckInFlightRef.current) {
+      recheckPendingRef.current = true;
+      return;
+    }
+    recheckInFlightRef.current = true;
+    recheckPendingRef.current = false;
+    void fetchLanSession()
+      .then((session) => {
+        if (!mountedRef.current || !session) return;
+        if (!session.authenticated) {
+          redirectToConsoleLogin();
+        }
+      })
+      .finally(() => {
+        recheckInFlightRef.current = false;
+        if (mountedRef.current && recheckPendingRef.current) {
+          recheckPendingRef.current = false;
+          recheckLanSession();
+        }
+      });
+  }, [isLanTls, redirectToConsoleLogin]);
+
+  useEffect(() => {
+    if (!isLanTls) return;
+    const controller = new AbortController();
+    setLanAuthState("checking");
+    void fetchLanSession(controller.signal).then((session) => {
+      if (controller.signal.aborted || !mountedRef.current) return;
+      if (session?.authenticated) {
+        setLanAuthState("authenticated");
+      } else if (session) {
+        redirectToConsoleLogin(true);
+      } else {
+        // 503 or transient network failure: stay fail-closed with retry instead of falsely claiming expiry.
+        setLanAuthState("unavailable");
+      }
+    });
+    return () => controller.abort();
+  }, [isLanTls, retryNonce, redirectToConsoleLogin]);
+
+  const handleLanSessionEvent = useCallback(
+    (event: LanSessionEvent) => {
+      if (event === "expired") {
+        // Explicit gateway 401 lan_session_required: immediately leave /desk and stop reconnects without a second round-trip.
+        redirectToConsoleLogin();
+        return;
+      }
+      recheckLanSession();
+    },
+    [redirectToConsoleLogin, recheckLanSession],
+  );
+
+  useEffect(() => {
+    if (!isLanTls || lanAuthState !== "authenticated") return;
+    const unsubscribe = subscribeLanSessionRecheck(handleLanSessionEvent);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") recheckLanSession();
+    };
+    window.addEventListener("focus", recheckLanSession);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("focus", recheckLanSession);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isLanTls, lanAuthState, handleLanSessionEvent, recheckLanSession]);
+
+  if (lanAuthState === "checking") {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0d100f] text-sm text-[#95a49b]">
+        正在验证局域网会话…
+      </div>
+    );
+  }
+
+  if (lanAuthState === "unavailable") {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#0d100f] px-6 text-center text-sm text-[#d4e1d9]">
+        <p>暂时无法确认局域网会话状态（服务可能正在重启或暂时不可用）。</p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRetryNonce((n) => n + 1)}
+            className="rounded-lg border border-[#3c6964] bg-[#192b2a] px-3.5 py-1.5 text-xs font-medium text-[#b9f3ea] hover:bg-[#223938]"
+          >
+            重试验证
+          </button>
+          <button
+            type="button"
+            onClick={() => redirectToConsoleLogin(false)}
+            className="rounded-lg border border-[#3a453f] bg-[#171d1a] px-3.5 py-1.5 text-xs font-medium text-[#c5d4cb] hover:bg-[#202925]"
+          >
+            前往控制台
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <DeskScreen
+      onNavigate={onNavigate}
+      onStreamDisconnected={isLanTls ? recheckLanSession : undefined}
+    />
+  );
+}
+
+interface DeskScreenProps {
+  onNavigate: (path: string) => void;
+  onStreamDisconnected?: () => void;
+}
+
+function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
+  const { state, nowMs, controlDeskDetail } = useDeskStream({ onStreamDisconnected });
   const snapshot = state.snapshot;
   const connected = state.connectionStatus === "live";
   const preferences = deskPreferencesFor(snapshot?.voice);
@@ -113,6 +258,9 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
     : derived.activeCount;
 
   const face = pixelFaceForDesk(effectiveVisual, connected);
+  const activeVoice = connected ? snapshot?.voice : undefined;
+  const pose = deskCompanionPose(effectiveVisual, activeVoice?.state, bubble);
+  const conversationCue = bubble ? deskConversationCue(activeVoice) : undefined;
   const title = stateTitleForDesk(effectiveVisual, freshness.status, state.connectionStatus, focusRun?.state);
   const elapsedSec = computeDisplayElapsedSec(focusRun, freshness, state.connectionStatus, nowMs);
 
@@ -187,6 +335,8 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
 
   const voiceCapsule = resolveDeskVoiceCapsule(snapshot?.voice, connected);
   const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
+  const VoiceCapsuleIcon = voiceCapsule.tone === "speaking" ? Volume2
+    : voiceCapsule.tone === "thinking" ? Sparkles : voiceCapsule.micActive ? Mic : MicOff;
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
   const nextReminder = connected && !ringingReminder ? snapshot?.voice?.nextReminder : null;
   const subtitle = ringingReminder ? null : resolveDeskVoiceSubtitle(snapshot?.voice, connected);
@@ -263,11 +413,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
                   voiceCapsule.pulse ? "animate-pulse" : ""
                 }`}
               />
-              {voiceCapsule.micActive ? (
-                <Mic className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
-              ) : (
-                <MicOff className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
-              )}
+              <VoiceCapsuleIcon aria-hidden="true" className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
               <span>{voiceCapsule.label}</span>
             </span>
             {nextReminder && (
@@ -283,13 +429,17 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
               </span>
             )}
             {activeCount > 0 && (
-              <span className="rounded-[0.65cqw] bg-[#263229] border border-[#56715c] px-[0.88cqw] py-[0.35cqw] text-[#c7ee99] text-[1.6cqw] font-mono-tabular font-semibold whitespace-nowrap shrink-0">
-                运行 {activeCount}
+              <span
+                className={`rounded-[0.65cqw] border px-[0.88cqw] py-[0.35cqw] text-[1.6cqw] font-mono-tabular font-semibold whitespace-nowrap shrink-0 ${isSourceHealthy
+                  ? "bg-[#263229] border-[#56715c] text-[#c7ee99]"
+                  : "bg-[#2f2923] border-[#745b43] text-[#e6c8a6]"}`}
+              >
+                {isSourceHealthy ? "运行" : "上次运行"} {activeCount}
               </span>
             )}
           </div>
 
-          <DeskVisionPill vision={snapshot?.vision} />
+          <DeskVisionPill vision={snapshot?.vision} connected={connected} />
           <div className="desk-topbar-tools flex items-center gap-[1.5cqw] shrink-0">
             <button
               type="button"
@@ -329,32 +479,42 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
         )}
 
         {/* Main Split Body */}
-        <main className="grid grid-cols-[minmax(0,1.52fr)_minmax(0,1fr)] gap-[2.4cqw] flex-1 min-h-0">
+        <main className="grid grid-cols-[minmax(0,1.52fr)_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-[2.4cqw] flex-1 min-h-0">
           {/* Primary Task Stage */}
-          <section className="flex flex-col justify-between min-w-0 py-[0.4cqw]">
+          <section className="desk-task-stage min-w-0 min-h-0" data-conversation={bubble ? "active" : undefined}>
             <div className="flex items-center gap-[0.95cqw] text-[#c8d3c8] text-[2.15cqw] leading-tight truncate">
               <Folder className="w-[2.3cqw] h-[2.3cqw] shrink-0 text-[#9db0a0]" />
               <span className="truncate">{projectChip}</span>
             </div>
 
-            <div className="flex items-center gap-[2.4cqw] my-auto">
-              {!bubble && <PixelAvatar face={face} className="w-[19cqw] h-[15.8cqw] shrink-0" />}
-              <div className="min-w-0">
-                <h1
-                  className="font-bold tracking-[-0.05em] leading-[1.08] text-[6.6cqw] truncate"
-                  style={{ color: "var(--status)" }}
-                >
-                  {title}
-                </h1>
-                <p className="font-mono-tabular text-[#ced8ce] text-[2.35cqw] mt-[0.9cqw] leading-snug">
-                  {substateText}
-                </p>
+            <div className="desk-companion-row">
+              <div className="desk-companion-stage shrink-0" data-companion-pose={pose}>
+                <DeskRoleAvatar
+                  role={bubble?.role}
+                  binding={bubble ? preferences.roles[bubble.role] : undefined}
+                  pose={pose}
+                  className="desk-companion-figure"
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="desk-task-heading">
+                  <h1
+                    className="desk-task-title font-bold tracking-[-0.05em] leading-[1.08] truncate"
+                    style={{ color: "var(--status)" }}
+                  >
+                    {title}
+                  </h1>
+                  <p className="desk-task-substate font-mono-tabular text-[#ced8ce] leading-snug" title={substateText}>
+                    {substateText}
+                  </p>
+                </div>
+                {bubble && (
+                  <DeskConversationBubble key={bubble.turnId} bubble={bubble} preferences={preferences} cue={conversationCue} />
+                )}
               </div>
             </div>
 
-            {bubble && <DeskConversationBubble key={bubble.turnId} bubble={bubble} preferences={preferences} />}
-
-            <div className="min-w-0 pt-[0.4cqw]">
+            <div className="desk-task-bottom min-w-0">
               <div className="flex items-center gap-[0.95cqw] min-w-0">
                 <div className="font-mono-tabular text-[1.75cqw] text-[#9cae9f] shrink-0">{taskLabel}</div>
                 {focusHasModel && focusRun && (
@@ -366,7 +526,7 @@ export function DeskPage({ onNavigate }: DeskPageProps) {
                   />
                 )}
               </div>
-              <div className="font-semibold text-[3.05cqw] leading-[1.3] text-[#f1f5ed] mt-[0.4cqw] line-clamp-2 break-words">
+              <div className="desk-task-summary font-semibold text-[#f1f5ed] mt-[0.4cqw] line-clamp-2 break-words" title={taskSummary}>
                 {taskSummary}
               </div>
             </div>

@@ -52,6 +52,7 @@ import type {
   VisionCustomSignUpdateRequest,
   VisionDailySummary,
   VisionEscalationStage,
+  VisionForwardDirection,
   VisionGestureAction,
   VisionGestureEvent,
   VisionGestureKind,
@@ -64,11 +65,16 @@ import type {
   VisionPermissionState,
   VisionPostureState,
   VisionPresenceState,
+  VisionReminderLevel,
   VisionRuntimeState,
+  VisionSeatState,
   VisionSettings,
   VisionSettingsUpdateRequest,
   VisionSignRecordingProgress,
   VisionSnapshot,
+  VisionStudyPhase,
+  VisionStudyProgress,
+  homeHvacActions,
   homeInventoryDomains,
   homeInventoryMeasurements,
   homeInventoryStates,
@@ -112,7 +118,7 @@ export function isLanSessionExpiredError(error: unknown): error is LanSessionExp
 async function throwIfLanSessionExpired(res: Response): Promise<void> {
   if (res.status !== 401) return;
   try {
-    const body = (await res.clone().json()) as { error?: unknown };
+    const body = (await res.clone().json()) as { error?: unknown } | null;
     if (body && typeof body === "object" && body.error === "lan_session_required") {
       throw new LanSessionExpiredError();
     }
@@ -121,8 +127,60 @@ async function throwIfLanSessionExpired(res: Response): Promise<void> {
   }
 }
 
+export type LanSessionEvent = "recheck" | "expired";
+
+const lanSessionRecheckListeners = new Set<(event: LanSessionEvent) => void>();
+let lanSessionConfirmedExpired = false;
+let lanAuthEpoch = 0;
+
+export function markLanSessionConfirmedExpired(): void {
+  lanSessionConfirmedExpired = true;
+}
+
+export function consumeLanSessionConfirmedExpired(): boolean {
+  const expired = lanSessionConfirmedExpired;
+  lanSessionConfirmedExpired = false;
+  return expired;
+}
+
+export function subscribeLanSessionRecheck(listener: (event: LanSessionEvent) => void): () => void {
+  lanSessionRecheckListeners.add(listener);
+  return () => {
+    lanSessionRecheckListeners.delete(listener);
+  };
+}
+
+export function notifyLanSessionRecheck(event: LanSessionEvent = "recheck"): void {
+  if (event === "expired") {
+    lanSessionConfirmedExpired = true;
+  }
+  for (const listener of lanSessionRecheckListeners) {
+    listener(event);
+  }
+}
+
+export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const requestEpoch = lanAuthEpoch;
+  const res = await fetch(input, init);
+  if (res.status === 401 && requestEpoch === lanAuthEpoch) {
+    let event: LanSessionEvent = "recheck";
+    try {
+      const body = (await res.clone().json()) as { error?: unknown } | null;
+      if (body && body.error === "lan_session_required") {
+        event = "expired";
+      }
+    } catch {
+      // Non-JSON 401 falls back to explicit session recheck.
+    }
+    if (requestEpoch === lanAuthEpoch) {
+      notifyLanSessionRecheck(event);
+    }
+  }
+  return res;
+}
+
 export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotResponse> {
-  const res = await fetch("/api/v1/desk", { cache: "no-store", signal });
+  const res = await apiFetch("/api/v1/desk", { cache: "no-store", signal });
   if (!res.ok) {
     await throwIfLanSessionExpired(res);
     throw new Error(`desk_http_${res.status}`);
@@ -152,7 +210,7 @@ export async function fetchEvents(
   signal?: AbortSignal,
 ): Promise<EventsPageResponse> {
   const params = new URLSearchParams({ after: String(after), limit: String(limit) });
-  const res = await fetch(`/api/v1/events?${params.toString()}`, { cache: "no-store", signal });
+  const res = await apiFetch(`/api/v1/events?${params.toString()}`, { cache: "no-store", signal });
   if (!res.ok) {
     await throwIfLanSessionExpired(res);
     throw new Error(`events_http_${res.status}`);
@@ -161,8 +219,10 @@ export async function fetchEvents(
 }
 
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
-  const res = await fetch("/api/v1/health", { cache: "no-store", signal });
-  if (!res.ok) throw new Error(`health_http_${res.status}`);
+  const res = await apiFetch("/api/v1/health", { cache: "no-store", signal });
+  if (!res.ok) {
+    throw new Error(`health_http_${res.status}`);
+  }
   return (await res.json()) as HealthResponse;
 }
 
@@ -170,7 +230,7 @@ export async function acknowledgeRun(
   runKeyValue: string,
   adminToken: string,
 ): Promise<{ ok: true } | ApiErrorResult> {
-  const res = await fetch("/api/v1/runs/ack", {
+  const res = await apiFetch("/api/v1/runs/ack", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -188,7 +248,7 @@ export async function acknowledgeRun(
 export async function sendTestNotification(
   adminToken: string,
 ): Promise<({ ok: true } & NotifyTestResponse) | ApiErrorResult> {
-  const res = await fetch("/api/v1/notify/test", {
+  const res = await apiFetch("/api/v1/notify/test", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -249,7 +309,7 @@ function isUncertainNotification(value: unknown): value is UncertainNotification
 }
 
 export async function fetchUncertainNotifications(adminToken: string): Promise<UncertainNotificationList> {
-  const res = await fetch("/api/v1/notify/uncertain", {
+  const res = await apiFetch("/api/v1/notify/uncertain", {
     cache: "no-store",
     headers: { Authorization: `Bearer ${adminToken}` },
   });
@@ -263,7 +323,7 @@ export async function fetchUncertainNotifications(adminToken: string): Promise<U
 }
 
 export async function reviewUncertainNotification(eventKey: string, adminToken: string): Promise<void> {
-  const res = await fetch("/api/v1/notify/uncertain/review", {
+  const res = await apiFetch("/api/v1/notify/uncertain/review", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
     body: JSON.stringify({ eventKey }),
@@ -276,7 +336,7 @@ export async function reviewUncertainNotification(eventKey: string, adminToken: 
 }
 
 export async function fetchHomeSceneAvailability(signal: AbortSignal): Promise<Record<HomeSceneId, boolean>> {
-  const res = await fetch("/api/v1/home/scenes", { cache: "no-store", signal });
+  const res = await apiFetch("/api/v1/home/scenes", { cache: "no-store", signal });
   const result = res.ok && await res.json();
   if (typeof result?.work !== "boolean" || typeof result?.sleep !== "boolean") {
     throw new Error("无法读取场景配置");
@@ -285,7 +345,7 @@ export async function fetchHomeSceneAvailability(signal: AbortSignal): Promise<R
 }
 
 export async function runHomeScene(scene: HomeSceneId, adminToken: string): Promise<HomeSceneResult> {
-  const res = await fetch("/api/v1/home/scenes/run", {
+  const res = await apiFetch("/api/v1/home/scenes/run", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
     body: JSON.stringify({ scene }),
@@ -314,6 +374,9 @@ const VALID_HOME_INVENTORY_STATES = new Set<unknown>([
   "idle", "playing", "paused", "standby", "buffering", "cleaning", "docked", "returning", "error", "measured",
   "unknown", "unavailable",
 ] satisfies typeof homeInventoryStates);
+const VALID_HOME_HVAC_ACTIONS = new Set<unknown>([
+  "off", "idle", "cooling", "defrosting", "drying", "fan", "heating", "preheating",
+] satisfies typeof homeHvacActions);
 const VALID_HOME_INVENTORY_MEASUREMENTS = new Set<unknown>([
   "reading", "brightness", "temperature", "target_temperature", "position", "humidity", "battery", "power", "volume", "speed",
 ] satisfies typeof homeInventoryMeasurements);
@@ -403,6 +466,8 @@ function isHomeInventoryEntity(value: unknown): boolean {
     VALID_HOME_INVENTORY_DOMAINS.has(entity.domain) &&
     typeof entity.available === "boolean" &&
     VALID_HOME_INVENTORY_STATES.has(entity.state) &&
+    (entity.hvacAction === undefined || (entity.domain === "climate" && entity.available === true
+      && VALID_HOME_HVAC_ACTIONS.has(entity.hvacAction))) &&
     Array.isArray(entity.measurements) &&
     entity.measurements.every(isHomeInventoryMeasurement)
   );
@@ -489,7 +554,7 @@ export async function executeHomeAction(
   const requestedAtFallback = new Date().toISOString();
   let res: Response;
   try {
-    res = await fetch("/api/v1/home/action", {
+    res = await apiFetch("/api/v1/home/action", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -807,7 +872,7 @@ function parseVoiceSnapshot(value: unknown): VoiceSnapshot | undefined {
 }
 
 export async function fetchVoiceSnapshot(signal?: AbortSignal): Promise<VoiceSnapshot> {
-  const response = await fetch("/api/v1/voice", { cache: "no-store", signal });
+  const response = await apiFetch("/api/v1/voice", { cache: "no-store", signal });
   if (!response.ok) throw new Error(`voice_http_${response.status}`);
   const voice = parseVoiceSnapshot(await response.json());
   if (!voice) throw new Error("voice_invalid_response");
@@ -820,7 +885,7 @@ async function postDeskVoiceSetting(
   adminToken: string,
 ): Promise<{ ok: true } | ApiErrorResult> {
   try {
-    const response = await fetch(path, {
+    const response = await apiFetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify(payload),
@@ -849,7 +914,7 @@ export function uploadDeskAvatar(role: DeskRole, dataUrl: string, adminToken: st
 }
 
 export async function fetchVoiceAudition(voice: VoiceTtsVoiceId, text: string, adminToken: string, signal: AbortSignal) {
-  const response = await fetch("/api/v1/voice/tts", {
+  const response = await apiFetch("/api/v1/voice/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
     body: JSON.stringify({ text, voice }),
@@ -905,7 +970,7 @@ type VoiceReminderMutationResult =
   | VoiceReminderError;
 
 export async function fetchVoiceReminders(signal?: AbortSignal): Promise<VoiceReminderListResponse> {
-  const res = await fetch(VOICE_REMINDERS_PATH, { cache: "no-store", signal });
+  const res = await apiFetch(VOICE_REMINDERS_PATH, { cache: "no-store", signal });
   if (!res.ok) throw new Error(`voice_reminders_http_${res.status}`);
   const json: unknown = await res.json();
   if (typeof json !== "object" || json === null || Array.isArray(json)) {
@@ -975,7 +1040,7 @@ async function mutateVoiceReminder(
 ): Promise<VoiceReminderMutationResult> {
   let res: Response;
   try {
-    res = await fetch(`${VOICE_REMINDERS_PATH}${path}`, {
+    res = await apiFetch(`${VOICE_REMINDERS_PATH}${path}`, {
       method,
       headers: {
         ...(payload !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -1096,7 +1161,7 @@ export async function sendVoiceTurn(
 ): Promise<VoiceTurnResponse> {
   let res: Response;
   try {
-    res = await fetch("/api/v1/voice/turn", {
+    res = await apiFetch("/api/v1/voice/turn", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1162,7 +1227,7 @@ export async function clearVoiceHistory(
 ): Promise<{ ok: boolean; message: string; reason?: string }> {
   let res: Response;
   try {
-    res = await fetch("/api/v1/voice/clear", {
+    res = await apiFetch("/api/v1/voice/clear", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1273,7 +1338,7 @@ function fallbackVoiceSettingsMessage(status: number, retryAfterSec?: number): s
 }
 
 export async function fetchVoiceMemories(signal?: AbortSignal): Promise<VoiceMemoryRecord[]> {
-  const res = await fetch("/api/v1/voice/memories", { cache: "no-store", signal });
+  const res = await apiFetch("/api/v1/voice/memories", { cache: "no-store", signal });
   if (!res.ok) throw new Error(`voice_memories_http_${res.status}`);
   const json: unknown = await res.json();
   if (Array.isArray(json)) {
@@ -1297,7 +1362,7 @@ export async function createVoiceMemory(
 ): Promise<VoiceMemoryCreateResult> {
   let res: Response;
   try {
-    res = await fetch("/api/v1/voice/memories", {
+    res = await apiFetch("/api/v1/voice/memories", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1369,7 +1434,7 @@ export async function deleteVoiceMemory(
 
   let res: Response;
   try {
-    res = await fetch(`/api/v1/voice/memories/${encodeURIComponent(trimmedId)}`, {
+    res = await apiFetch(`/api/v1/voice/memories/${encodeURIComponent(trimmedId)}`, {
       method: "DELETE",
       headers: {
         ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
@@ -1421,7 +1486,7 @@ export async function updateVoiceSettings(
 ): Promise<VoiceSettingsUpdateResult> {
   let res: Response;
   try {
-    res = await fetch("/api/v1/voice/settings", {
+    res = await apiFetch("/api/v1/voice/settings", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1497,6 +1562,24 @@ const VISION_PERMISSIONS = new Set<VisionPermissionState>([
   "unavailable",
 ]);
 const VISION_PRESENCE = new Set<VisionPresenceState>(["present", "away", "unknown"]);
+const VISION_SEAT_STATES = new Set<VisionSeatState>([
+  "present",
+  "candidate_away",
+  "left_seat",
+  "out_of_frame",
+  "unknown",
+]);
+const VISION_REMINDER_LEVELS = new Set<VisionReminderLevel>(["free", "relaxed", "strict", "hell"]);
+const VISION_FORWARD_DIRECTIONS = new Set<VisionForwardDirection>(["left", "right"]);
+const VISION_STUDY_PHASES = new Set<VisionStudyPhase>([
+  "working",
+  "waiting",
+  "rest_ready",
+  "resting",
+  "rest_paused",
+  "complete",
+  "unknown",
+]);
 const VISION_POSTURE_STATES = new Set<VisionPostureState>(["good", "warning", "alert", "unknown"]);
 const POSTURE_ISSUES = new Set<PostureIssueKind>([
   "slouch",
@@ -1505,7 +1588,13 @@ const POSTURE_ISSUES = new Set<PostureIssueKind>([
   "too_close",
   "shoulder_uneven",
 ]);
-const VISION_ALERT_KINDS = new Set<VisionAlertBanner["kind"]>(["posture", "sedentary", "calibration"]);
+const VISION_ALERT_KINDS = new Set<VisionAlertBanner["kind"]>([
+  "posture",
+  "sedentary",
+  "calibration",
+  "away",
+  "study_break",
+]);
 const VISION_ALERT_SEVERITIES = new Set<VisionAlertSeverity>(["visual", "voice"]);
 const VISION_COMMAND_ACTIONS = new Set<VisionCommandEvent["action"]>([
   "set_mode",
@@ -1516,6 +1605,7 @@ const VISION_COMMAND_ACTIONS = new Set<VisionCommandEvent["action"]>([
   "record_sign",
   "start_preview",
   "stop_preview",
+  "start_break",
   "test_voice",
 ]);
 const VISION_ESCALATION_STAGES = new Set<VisionEscalationStage>([
@@ -1529,6 +1619,7 @@ const VISION_ESCALATION_STAGES = new Set<VisionEscalationStage>([
 const VISION_MISSING_KEYPOINTS = new Set<VisionMissingKeypoint>([
   "person",
   "nose",
+  "neck",
   "left_shoulder",
   "right_shoulder",
   "eyes",
@@ -1608,6 +1699,14 @@ function isVisionModeConfig(value: unknown): value is VisionModeConfig {
   );
 }
 
+function isVisionReminderLevel(value: unknown): value is VisionReminderLevel {
+  return isEnumMember(VISION_REMINDER_LEVELS, value);
+}
+
+function isVisionForwardDirection(value: unknown): value is VisionForwardDirection {
+  return isEnumMember(VISION_FORWARD_DIRECTIONS, value);
+}
+
 export function isVisionSettings(value: unknown): value is VisionSettings {
   if (!isPlainObject(value)) return false;
   return (
@@ -1618,7 +1717,9 @@ export function isVisionSettings(value: unknown): value is VisionSettings {
     typeof value.homeworkFeishuReport === "boolean" &&
     (value.autoNightLightOffMinutes === null || isFiniteNonNegative(value.autoNightLightOffMinutes)) &&
     typeof value.gesturesEnabled === "boolean" &&
-    (value.cameraRotate180 === undefined || typeof value.cameraRotate180 === "boolean")
+    (value.cameraRotate180 === undefined || typeof value.cameraRotate180 === "boolean") &&
+    (value.reminderLevels === undefined || isModeKeyedRecord(value.reminderLevels, isVisionReminderLevel)) &&
+    (value.forwardDirections === undefined || isModeKeyedRecord(value.forwardDirections, isVisionForwardDirection))
   );
 }
 
@@ -1636,10 +1737,39 @@ function isVisionAlertBanner(value: unknown): value is VisionAlertBanner {
   );
 }
 
+function isVisionCalibrationSeat(
+  value: unknown,
+): value is NonNullable<VisionCalibrationBaseline["seat"]> {
+  if (!isPlainObject(value)) return false;
+  return (
+    isFiniteNumber(value.centerX) &&
+    isFiniteNumber(value.centerY) &&
+    isFiniteNumber(value.shoulderWidth) &&
+    value.shoulderWidth > 0
+  );
+}
+
+function isVisionStudyProgress(value: unknown): value is VisionStudyProgress {
+  if (!isPlainObject(value)) return false;
+  return (
+    isEnumMember(VISION_STUDY_PHASES, value.phase) &&
+    isFiniteNonNegative(value.focusedSeconds) &&
+    (value.remainingSeconds === null || isFiniteNonNegative(value.remainingSeconds)) &&
+    (value.restTargetSeconds === null || value.restTargetSeconds === 20 || value.restTargetSeconds === 60) &&
+    typeof value.plannedBreak === "boolean"
+  );
+}
+
 function isVisionCalibrationBaseline(value: unknown, mode?: VisionActiveMode): value is VisionCalibrationBaseline {
   if (!isPlainObject(value)) return false;
   if (!isEnumMember(VISION_ACTIVE_MODES, value.mode)) return false;
   if (mode !== undefined && value.mode !== mode) return false;
+  const head = value.headForward;
+  if (head !== undefined && (
+    !isVisionCalibrationSeat(value.seat) || !isPlainObject(head) ||
+    !isFiniteNumber(head.noseX) || head.noseX < 0 || head.noseX > 1 ||
+    !isFiniteNumber(head.noseNeckOffset) || Math.abs(head.noseNeckOffset) > 1
+  )) return false;
   return (
     isFiniteNumber(value.shoulderAngleDeg) &&
     isFiniteNumber(value.headTiltDeg) &&
@@ -1647,7 +1777,8 @@ function isVisionCalibrationBaseline(value: unknown, mode?: VisionActiveMode): v
     isFiniteNumber(value.scaleMetric) &&
     isFiniteNumber(value.forwardLeanOffset) &&
     isParseableTimestamp(value.calibratedAt) &&
-    isStringOrNull(value.deviceName)
+    isStringOrNull(value.deviceName) &&
+    (value.seat === undefined || isVisionCalibrationSeat(value.seat))
   );
 }
 
@@ -1686,7 +1817,9 @@ function isVisionCalibrationProgress(value: unknown): value is VisionCalibration
     isEnumMember(VISION_ACTIVE_MODES, value.mode) &&
     isFiniteNonNegative(value.remainingSec) &&
     isFiniteNonNegative(value.totalSec) &&
-    isParseableTimestamp(value.startedAt)
+    isParseableTimestamp(value.startedAt) &&
+    (value.calibrationId === undefined ||
+      (typeof value.calibrationId === "string" && VISION_SESSION_ID_RE.test(value.calibrationId)))
   );
 }
 
@@ -1768,13 +1901,13 @@ function isVisionGestureEvent(value: unknown): value is VisionGestureEvent {
   );
 }
 
-const VISION_RECORDING_ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const VISION_SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
 
 function isVisionSignRecordingProgress(value: unknown): value is VisionSignRecordingProgress {
   if (!isPlainObject(value)) return false;
   if (
     value.recordingId !== undefined &&
-    (typeof value.recordingId !== "string" || !VISION_RECORDING_ID_RE.test(value.recordingId))
+    (typeof value.recordingId !== "string" || !VISION_SESSION_ID_RE.test(value.recordingId))
   ) {
     return false;
   }
@@ -1802,6 +1935,13 @@ function isVisionLiveMetrics(value: unknown): value is VisionLiveMetrics {
     typeof value.hasHeadTilt !== "boolean" ||
     typeof value.hasForwardLean !== "boolean" ||
     typeof value.hasShoulderAngle !== "boolean" ||
+    (value.shoulderWidth !== undefined && (!isFiniteNumber(value.shoulderWidth) || value.shoulderWidth <= 0 || value.shoulderWidth > 1.5)) ||
+    (value.hasReliableHead !== undefined && typeof value.hasReliableHead !== "boolean") ||
+    (value.appliedReminderLevel !== undefined && !isVisionReminderLevel(value.appliedReminderLevel)) ||
+    (value.partialPose !== undefined && typeof value.partialPose !== "boolean") ||
+    (value.headForwardDelta !== undefined && (
+      value.partialPose !== true || !isFiniteNumber(value.headForwardDelta) || Math.abs(value.headForwardDelta) > 100
+    )) ||
     !isFiniteNonNegative(value.issueDurationSec) ||
     !isFiniteNonNegative(value.visualThresholdSec) ||
     !isFiniteNonNegative(value.voiceThresholdSec) ||
@@ -1830,6 +1970,8 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     isEnumMember(VISION_PERMISSIONS, value.permission) &&
     isStringOrNull(value.deviceName) &&
     isEnumMember(VISION_PRESENCE, value.presence) &&
+    (value.seatState === undefined || isEnumMember(VISION_SEAT_STATES, value.seatState)) &&
+    (value.study === undefined || value.study === null || isVisionStudyProgress(value.study)) &&
     isFiniteNonNegative(value.seatedSeconds) &&
     isFiniteNonNegative(value.awaySeconds) &&
     isEnumMember(VISION_POSTURE_STATES, value.postureState) &&
@@ -1865,6 +2007,8 @@ export function isVisionCommandEvent(value: unknown): value is VisionCommandEven
   if (!isParseableTimestamp(value.issuedAt)) return false;
   if (value.mode !== undefined && !isEnumMember(VISION_MODES, value.mode)) return false;
   if (value.targetMode !== undefined && !isEnumMember(VISION_ACTIVE_MODES, value.targetMode)) return false;
+  if (value.calibrationId !== undefined
+    && (typeof value.calibrationId !== "string" || !VISION_SESSION_ID_RE.test(value.calibrationId))) return false;
   if (value.pauseMinutes !== undefined && !isIntegerInRange(value.pauseMinutes, 1, 60)) return false;
   if (value.previewSeconds !== undefined && !isIntegerInRange(value.previewSeconds, 15, 300)) return false;
   if (value.settings !== undefined && !isVisionSettings(value.settings)) return false;
@@ -1901,6 +2045,7 @@ function fallbackVisionWriteMessage(status: number, retryAfterSec?: number): str
   if (status === 403) return "请求来源未通过同源校验";
   if (status === 400) return "视觉感知参数校验失败";
   if (status === 404) return "当前服务版本未提供视觉感知接口";
+  if (status === 409) return "当前视觉感知状态无法执行该操作";
   if (status === 429) {
     return retryAfterSec !== undefined
       ? `操作过于频繁，请 ${retryAfterSec} 秒后再试`
@@ -1911,7 +2056,7 @@ function fallbackVisionWriteMessage(status: number, retryAfterSec?: number): str
 }
 
 export async function fetchVision(signal?: AbortSignal): Promise<VisionSnapshot> {
-  const response = await fetch("/api/v1/vision", { cache: "no-store", signal });
+  const response = await apiFetch("/api/v1/vision", { cache: "no-store", signal });
   if (!response.ok) throw new Error(`vision_http_${response.status}`);
   const vision = parseVisionSnapshot(await response.json());
   if (!vision) throw new Error("vision_invalid_response");
@@ -1926,7 +2071,7 @@ async function postVision(
 ): Promise<VisionWriteResult> {
   let response: Response;
   try {
-    response = await fetch(path, {
+    response = await apiFetch(path, {
       method,
       headers: {
         ...(method === "DELETE" ? {} : { "Content-Type": "application/json" }),
@@ -2014,6 +2159,10 @@ export function stopVisionPreview(adminToken: string): Promise<VisionWriteResult
   return postVision("/api/v1/vision/preview/stop", {}, adminToken);
 }
 
+export function startVisionBreak(adminToken: string): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/break", {}, adminToken);
+}
+
 export function testVisionVoice(adminToken: string): Promise<VisionWriteResult> {
   return postVision("/api/v1/vision/test-voice", {}, adminToken);
 }
@@ -2032,7 +2181,7 @@ const invalidVisionSignId: VisionWriteResult = {
 };
 
 export async function fetchVisionSigns(signal?: AbortSignal): Promise<VisionCustomSignPhrase[]> {
-  const response = await fetch("/api/v1/vision/signs", { cache: "no-store", signal });
+  const response = await apiFetch("/api/v1/vision/signs", { cache: "no-store", signal });
   if (!response.ok) throw new Error(`vision_http_${response.status}`);
   let body: unknown;
   try {
@@ -2067,7 +2216,7 @@ export async function createVisionSign(
 ): Promise<VisionSignCreateResult> {
   let response: Response;
   try {
-    response = await fetch("/api/v1/vision/signs", {
+    response = await apiFetch("/api/v1/vision/signs", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -2198,8 +2347,19 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
 export interface LanSessionStatus {
   authenticated: boolean;
   mode: "lan_tls";
+  authMethod?: "password";
+  configured?: boolean;
+  username?: string;
+  remember?: boolean;
+  expiresAt?: string;
   host?: string;
   port?: number;
+}
+
+export interface LanCredentialStatus {
+  configured: boolean;
+  username: string | null;
+  updatedAt: string | null;
 }
 
 export async function fetchLanSession(signal?: AbortSignal): Promise<LanSessionStatus | null> {
@@ -2211,6 +2371,11 @@ export async function fetchLanSession(signal?: AbortSignal): Promise<LanSessionS
     return {
       authenticated: body.authenticated,
       mode: "lan_tls",
+      authMethod: body.authMethod === "password" ? "password" : undefined,
+      configured: typeof body.configured === "boolean" ? body.configured : undefined,
+      username: typeof body.username === "string" ? body.username : undefined,
+      remember: typeof body.remember === "boolean" ? body.remember : undefined,
+      expiresAt: typeof body.expiresAt === "string" ? body.expiresAt : undefined,
       host: typeof body.host === "string" ? body.host : undefined,
       port: typeof body.port === "number" ? body.port : undefined,
     };
@@ -2219,25 +2384,119 @@ export async function fetchLanSession(signal?: AbortSignal): Promise<LanSessionS
   }
 }
 
-export async function loginLanSession(
-  token: string,
-): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+export async function loginLanSession(credentials: {
+  username: string;
+  password: string;
+  remember?: boolean;
+}): Promise<{ ok: true; session: LanSessionStatus } | { ok: false; status: number; message: string }> {
   try {
     const res = await fetch("/api/v1/lan/session", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token }),
+      body: JSON.stringify({
+        username: credentials.username,
+        password: credentials.password,
+        remember: credentials.remember !== false,
+      }),
     });
-    if (res.ok) return { ok: true };
+    if (res.ok) {
+      lanAuthEpoch += 1;
+      lanSessionConfirmedExpired = false;
+      const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return {
+        ok: true,
+        session: {
+          authenticated: true,
+          mode: "lan_tls",
+          authMethod: "password",
+          configured: true,
+          username: typeof body.username === "string" ? body.username : credentials.username.trim().toLowerCase(),
+          remember: typeof body.remember === "boolean" ? body.remember : credentials.remember !== false,
+          expiresAt: typeof body.expiresAt === "string" ? body.expiresAt : undefined,
+        },
+      };
+    }
     if (res.status === 401) {
-      return { ok: false, status: 401, message: "管理员会话令牌不正确，请核对后重试" };
+      return { ok: false, status: 401, message: "用户名或密码不正确，请核对后重试" };
     }
     if (res.status === 429) {
-      return { ok: false, status: 429, message: "尝试过于频繁，请稍后再试" };
+      return { ok: false, status: 429, message: "登录尝试过于频繁，请稍后再试" };
+    }
+    if (res.status === 503) {
+      return { ok: false, status: 503, message: "尚未配置局域网登录账号，请先在 Mac mini 本机控制台设置" };
     }
     return { ok: false, status: res.status, message: `局域网登录失败（HTTP ${res.status}）` };
   } catch {
     return { ok: false, status: 0, message: "无法连接 AI Desk 加密网关，请检查网络或证书信任状态" };
+  }
+}
+
+export async function fetchLanCredentialsStatus(
+  adminToken: string,
+  signal?: AbortSignal,
+): Promise<LanCredentialStatus | null> {
+  if (!adminToken.trim()) return null;
+  try {
+    const res = await apiFetch("/api/v1/lan/credentials", {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${adminToken.trim()}` },
+      signal,
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as Record<string, unknown>;
+    if (typeof body.configured !== "boolean") return null;
+    return {
+      configured: body.configured,
+      username: typeof body.username === "string" ? body.username : null,
+      updatedAt: typeof body.updatedAt === "string" ? body.updatedAt : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveLanCredentials(
+  payload: { username: string; password: string; currentPassword?: string },
+  adminToken: string,
+): Promise<{ ok: true; username: string; reloginRequired: boolean } | { ok: false; message: string }> {
+  try {
+    const res = await apiFetch("/api/v1/lan/credentials", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken.trim() ? { Authorization: `Bearer ${adminToken.trim()}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (res.ok && typeof body.username === "string") {
+      return {
+        ok: true,
+        username: body.username,
+        reloginRequired: body.reloginRequired === true,
+      };
+    }
+    if (body.error === "invalid_username") {
+      return { ok: false, message: "用户名需为 2-32 位字母、数字或 . _ @ -" };
+    }
+    if (body.error === "invalid_password") {
+      return { ok: false, message: "密码需为 8-128 位且不含控制字符" };
+    }
+    if (body.error === "invalid_current_password") {
+      return { ok: false, message: "当前密码不正确，请重试" };
+    }
+    if (res.status === 429) {
+      return { ok: false, message: "修改过于频繁，请稍后再试" };
+    }
+    if (res.status === 401) {
+      return {
+        ok: false,
+        message: body.error === "lan_session_required" ? "当前局域网会话已失效，请重新登录" : "需要有效的本机管理员会话",
+      };
+    }
+    return { ok: false, message: `保存失败（HTTP ${res.status}）` };
+  } catch {
+    return { ok: false, message: "无法连接 AI Desk 服务，请检查网络" };
   }
 }
 
@@ -2248,4 +2507,12 @@ export async function logoutLanSession(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export function isLanTlsOrigin(): boolean {
+  return (
+    window.location.protocol === "https:"
+    && window.location.hostname !== "127.0.0.1"
+    && window.location.hostname !== "localhost"
+  );
 }

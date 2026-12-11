@@ -25,6 +25,7 @@ import { ConsoleSmartHomeSection } from "../ConsoleSmartHomeSection";
 import { ConsoleVisionSection } from "../ConsoleVisionSection";
 import { ConsoleVoiceSection } from "../ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../ModelBrandIcon";
+import { LanCredentialsPanel } from "./LanCredentialsPanel";
 import type { ConsoleSharedActionContext } from "../../lib/console-types";
 import { acknowledgeRun } from "../../lib/api";
 import type { DeskClientState } from "../../lib/client-state";
@@ -653,21 +654,13 @@ export function ClassicConsoleView({
                 {isLanTls ? "局域网加密会话" : "本地管理会话"}
               </h2>
               {isLanTls ? (
-                <div className="space-y-2">
-                  <p className="rounded-lg border border-[#c6d1c3] bg-[#eaf1e6] px-3 py-2 text-xs text-[#28482f] leading-relaxed">
-                    已通过局域网 TLS 会话认证（HttpOnly 安全 Cookie，未在浏览器存储明文令牌）。
-                  </p>
-                  {onLanLogout && (
-                    <button
-                      type="button"
-                      onClick={() => void onLanLogout()}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-1.5 text-xs font-medium text-[#27362d] hover:bg-[#eef0e8] cursor-pointer"
-                    >
-                      <LogOut className="h-3.5 w-3.5" />
-                      退出当前局域网会话
-                    </button>
-                  )}
-                </div>
+                <LanCredentialsPanel
+                  isLanTls={isLanTls}
+                  adminToken={adminToken}
+                  lanSession={shared.lanSession}
+                  onLanLogout={onLanLogout}
+                  onLanReloginRequired={shared.onLanReloginRequired}
+                />
               ) : (
                 <>
                   <p className="text-xs text-[#5b6864] leading-relaxed">
@@ -684,6 +677,12 @@ export function ClassicConsoleView({
                   {tokenSavedNotice && (
                     <p className="text-[11px] text-[#5b6864]">{tokenSavedNotice}</p>
                   )}
+                  <LanCredentialsPanel
+                    isLanTls={false}
+                    adminToken={adminToken}
+                    lanSession={shared.lanSession}
+                    onLanReloginRequired={shared.onLanReloginRequired}
+                  />
                 </>
               )}
             </div>

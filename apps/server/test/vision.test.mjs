@@ -102,7 +102,7 @@ test("vision settings, calibrations and daily stats persist across restart and p
   const columns = reader.prepare("PRAGMA table_info(vision_calibrations)").all().map(({ name }) => name);
   deepEqual(columns, [
     "mode", "shoulder_angle_deg", "head_tilt_deg", "head_to_shoulder_ratio", "scale_metric",
-    "forward_lean_offset", "calibrated_at", "device_name",
+    "forward_lean_offset", "calibrated_at", "device_name", "seat_json", "head_forward_json",
   ]);
   reader.prepare(`
     INSERT INTO vision_daily_stats (
@@ -139,6 +139,39 @@ test("vision settings, calibrations and daily stats persist across restart and p
   for (const event of events) {
     for (const mark of secretMarks) ok(!mark.test(event.summary), event.summary);
   }
+});
+
+test("only the current calibration can finish, and insufficient samples end it immediately", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-06T04:00:00.000Z");
+  const { app, stateHeaders } = await startApp(fixture, { now: () => now });
+  const start = async () => {
+    const reply = await post(app, "/api/v1/vision/calibrate", { mode: "computer" });
+    equal(reply.statusCode, 200, reply.body);
+    const { command, snapshot } = reply.json();
+    equal(command.calibrationId, snapshot.calibration.calibrationId);
+    return command.calibrationId;
+  };
+  const report = async (extra) => {
+    const reply = await post(app, "/api/v1/vision/state", stateReport(extra), stateHeaders);
+    equal(reply.statusCode, 200, reply.body);
+    return reply.json().snapshot;
+  };
+
+  const previous = await start();
+  now += 3_000;
+  const saved = baseline("computer", new Date(now).toISOString());
+  equal((await report({ calibrationId: previous, completedCalibration: saved })).calibrations.computer.calibratedAt, saved.calibratedAt);
+  const current = await start();
+  now += 3_000;
+  const stale = await report({ calibrationId: previous, reason: "calibration_no_pose" });
+  equal(stale.calibration.calibrationId, current);
+  equal(stale.reason, undefined);
+  const failure = await report({ calibrationId: current, reason: "calibration_no_pose" });
+  equal(failure.runtimeState, "active");
+  equal(failure.calibration, null);
+  equal(failure.reason, "calibration_no_pose");
+  equal(failure.calibrations.computer.calibratedAt, saved.calibratedAt);
 });
 
 test("mode, pause, resume and calibration broadcast vision snapshots and commands", async (t) => {
@@ -263,8 +296,7 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
   const fixture = setup(t);
   let now = Date.parse("2026-12-06T04:00:00.000Z");
   const requests = [];
-  const app = await fixture.start({
-    adminToken,
+  const { app, stateHeaders } = await startApp(fixture, {
     now: () => now,
     voiceLlmCredentialProvider: {
       async read() {
@@ -281,7 +313,7 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
           ] } }],
         });
       }
-      return Response.json({ choices: [{ message: { content: "已切到写作业模式。" } }] });
+      return Response.json({ choices: [{ message: { content: "摄像头已开启，正在运行。" } }] });
     },
   });
   const speak = async (text) => {
@@ -291,12 +323,24 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
     return reply.json();
   };
 
-  const opened = await speak("你好小桌，打开电脑模式");
-  equal(opened.turn.mode, "local_fallback");
-  equal(opened.turn.toolCalls[0].name, "set_vision_mode");
-  equal(opened.visionCommand.action, "set_mode");
-  equal(opened.visionCommand.mode, "computer");
+  for (const phrase of ["你好小桌，打开电脑模式", "开启感知", "打开视觉感知", "小桌，打开感知模式吧"]) {
+    const opened = await speak(phrase);
+    equal(opened.turn.mode, "local_fallback");
+    equal(opened.turn.toolCalls[0].name, "set_vision_mode");
+    equal(opened.visionCommand.action, "set_mode");
+    equal(opened.visionCommand.mode, "computer");
+    match(opened.replyText, /摄像头正在启动/);
+    equal((await json(app, "/api/v1/vision")).runtimeState, "starting");
+    await speak("关闭感知");
+    equal((await json(app, "/api/v1/vision")).runtimeState, "off");
+  }
+  match((await speak("摄像头")).replyText, /感知现在是关闭的/);
   ok(!requests.length);
+
+  await speak("打开感知模式");
+  const cameraReport = await post(app, "/api/v1/vision/state", stateReport(), stateHeaders);
+  equal(cameraReport.statusCode, 200, cameraReport.body);
+  match((await speak("摄像头开了吗")).replyText, /摄像头正在检测/);
 
   const calibrated = await speak("小桌，校准坐姿");
   equal(calibrated.turn.toolCalls[0].name, "calibrate_posture");
@@ -309,7 +353,7 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
 
   const resumed = await speak("恢复坐姿检测");
   equal(resumed.turn.toolCalls[0].name, "pause_vision");
-  equal(resumed.turn.toolCalls[0].summary, "已恢复坐姿检测");
+  equal(resumed.turn.toolCalls[0].summary, "已发送恢复检测指令，等待摄像头确认");
   equal(resumed.visionCommand.action, "resume");
 
   const homework = await speak("孩子要写作业了");
@@ -330,6 +374,8 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
   ]);
   equal(model.visionCommand.action, "set_mode");
   equal(model.visionCommand.mode, "homework");
+  match(model.replyText, /摄像头正在启动/);
+  ok(!model.replyText.includes("正在运行"));
   const offered = requests[0].tools.map(({ function: tool }) => tool.name);
   for (const name of ["set_vision_mode", "calibrate_posture", "pause_vision", "get_vision_status"]) ok(offered.includes(name));
   const toolPayload = requests[1].messages.filter(({ role }) => role === "tool").map(({ content }) => JSON.parse(content)).join("\n");

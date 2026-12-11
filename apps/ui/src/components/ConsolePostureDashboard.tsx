@@ -1,6 +1,6 @@
 import type { VisionActiveMode, VisionSnapshot } from "@ai-desk/shared";
 import { Activity, AlertTriangle, CheckCircle2, HelpCircle } from "lucide-react";
-import { postureIssueLabel, visionModeLabel } from "../lib/format";
+import { postureIssueLabel, visionModeLabel, visionReminderLevelLabel } from "../lib/format";
 import {
   computeSilhouetteGeometry,
   evaluatePostureGauges,
@@ -29,7 +29,7 @@ function GaugeBar({ item }: { item: PostureGaugeItem }) {
       <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
         <span className="font-medium text-[#223229]">
           {item.label}
-          {item.exceeded && (
+          {item.enabled && item.exceeded && (
             <span className="ml-1.5 rounded bg-[#fff0e4] px-1.5 py-0.5 text-[10px] font-semibold text-[#8a3f19]">
               已超标
             </span>
@@ -38,7 +38,7 @@ function GaugeBar({ item }: { item: PostureGaugeItem }) {
         <span className="font-mono-tabular text-[11px] text-[#4b5b52]">{item.currentText}</span>
       </div>
 
-      <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-[#e6ebe3]">
+      {item.enabled && <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-[#e6ebe3]">
         {item.symmetric ? (
           <>
             {/* Green safe band [-1.0 .. +1.0] -> [18% .. 82%] */}
@@ -61,11 +61,11 @@ function GaugeBar({ item }: { item: PostureGaugeItem }) {
             style={{ left: `${dotPercent}%` }}
           />
         )}
-      </div>
+      </div>}
 
       <div className="flex items-center justify-between text-[10px] text-[#66746c]">
         <span>{item.standardText}</span>
-        <span>安全范围：{item.limitText}</span>
+        <span>{item.limitText}</span>
       </div>
     </div>
   );
@@ -76,7 +76,8 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
   const isOff = !vision || vision.mode === "off";
   const baseline = resolveActiveBaseline(activeMode, vision?.calibrations[activeMode]);
   const live = !isOff ? vision?.liveMetrics : null;
-  const gauges = evaluatePostureGauges(activeMode, baseline, live);
+  const level = vision?.settings.reminderLevels ? vision.settings.reminderLevels[activeMode] ?? "relaxed" : undefined;
+  const gauges = evaluatePostureGauges(activeMode, baseline, live, level, vision?.settings.forwardDirections?.[activeMode]);
   const { standard, current } = computeSilhouetteGeometry(activeMode, baseline, live);
 
   const hasIssues = Boolean(live && live.activeIssues.length > 0);
@@ -103,7 +104,7 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
         <div className="flex flex-wrap items-center gap-2">
           <Activity className="h-4 w-4 text-[#2d4a3a]" />
           <h3 className="text-sm font-semibold text-[#203028]">
-            坐姿标准 vs 实时姿态图形仪（{visionModeLabel(activeMode)}）
+            实时姿态图形仪（{visionModeLabel(activeMode)}{level ? ` · ${visionReminderLevelLabel(level)}` : ""}）
           </h3>
           <span
             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
@@ -127,7 +128,12 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
         </div>
 
         <div className="flex items-center gap-2 text-[11px] font-mono-tabular text-[#536359]">
-          {live && live.confidence > 0 ? (
+          {level && live?.appliedReminderLevel && live.appliedReminderLevel !== level && (
+            <span role="status">档位已保存，等待摄像头应用</span>
+          )}
+          {live?.partialPose ? (
+            <span>部分识别 · 在席</span>
+          ) : live && live.confidence > 0 ? (
             <span>骨架置信度 {Math.round(live.confidence * 100)}%</span>
           ) : (
             <span>{isOff ? "请先开启电脑或写作业模式" : "等待有效骨架识别"}</span>
@@ -144,6 +150,12 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
         </p>
       )}
 
+      {activeMode === "homework" && (
+        <p className="rounded-lg border border-[#d6e0d4] bg-[#f4f8f2] px-3 py-1.5 text-xs text-[#2d4536]">
+          写作业模式允许正常低头俯身写字，不单独触发低头告警；上下低头/抬头仅用于判断护眼休息进度，具体触发阈值与语音间隔以当前提醒档位为准。
+        </p>
+      )}
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[290px_1fr]">
         {/* Left: Dual-Layer SVG Standard vs Live Silhouette */}
         <div className="flex flex-col items-center justify-between gap-2 rounded-xl border border-[#dce3d9] bg-[#fffefa] p-3">
@@ -157,7 +169,7 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
                 className="inline-block h-2 w-2 rounded-full"
                 style={{ backgroundColor: currentStroke }}
               />
-              {current ? (hasIssues ? "实时姿态（偏差）" : "实时姿态（端正）") : "未识别姿态"}
+              {current ? (hasIssues ? "实时姿态（偏差）" : "实时姿态（端正）") : live?.partialPose ? "实时姿态（部分识别）" : "未识别姿态"}
             </span>
           </div>
 
@@ -268,16 +280,20 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
             <p className="text-center text-[11px] text-[#5b6864]">
               开启「电脑模式」或「写作业模式」后开始实时绘制姿态对比。
             </p>
+          ) : live?.partialPose ? (
+            <div className="rounded-lg border border-[#e5d9c3] bg-[#fff9ef] px-2.5 py-1.5 text-[11px] text-[#7a4b16]">
+              {live.missingKeypoints?.length
+                ? `未看清${live.missingKeypoints.map(missingKeypointLabel).join("、")}。`
+                : "双肩投影过近，肩线暂不可测。"}
+              {hasIssues && `当前偏差 · ${live.activeIssues.map((issue) => issue === "slouch" ? "头部前伸" : postureIssueLabel(issue)).join("、")}`}
+              {level && level !== "free" && !vision?.calibrations[activeMode]?.headForward && " 完成一次 3 秒校准后可启用遮挡时的头部前伸检测。"}
+            </div>
           ) : !current ? (
             <div className="flex items-start gap-1.5 rounded-lg border border-[#e5d9c3] bg-[#fff9ef] px-2.5 py-1.5 text-[11px] text-[#7a4b16]">
               <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>
-                当前未看清关键点：
-                {(live?.missingKeypoints?.length
-                  ? live.missingKeypoints.map(missingKeypointLabel).join("、")
-                  : "头部或双肩")}
-                。建议微调 Brio 505 机位或补光。
-              </span>
+              <span>{live?.missingKeypoints?.length
+                ? `当前未看清${live.missingKeypoints.map(missingKeypointLabel).join("、")}。`
+                : "正在确认坐姿。"}</span>
             </div>
           ) : hasIssues && live ? (
             <div className="flex flex-wrap justify-center gap-1">
@@ -292,7 +308,7 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
             </div>
           ) : (
             <p className="text-center text-[11px] font-medium text-[#226434]">
-              当前 5 项指标均在安全绿区内，保持很棒
+              {level && !baseline.isCalibrated ? "等待个人坐姿校准" : "当前未触发坐姿提醒"}
             </p>
           )}
         </div>
@@ -306,7 +322,7 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
           </div>
 
           {/* Live Alert & Voice Escalation Progress */}
-          <div className="space-y-1.5 border-t border-[#e6ebe3] pt-3">
+          {(!level || hasIssues) && <div className="space-y-1.5 border-t border-[#e6ebe3] pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-[#23332b]">屏幕 / 语音提醒升级进度</span>
               <span className="font-mono-tabular text-[11px] text-[#4b5b52]">
@@ -336,9 +352,9 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
             <div className="flex items-center justify-between text-[10px] text-[#66746c]">
               <span>0s 端正</span>
               <span>{visualThreshold}s 副屏提醒</span>
-              <span>{voiceThreshold}s 语音播报（短暂 2.5s 抖动不重置）</span>
+              <span>{voiceThreshold}s 语音提醒阈值</span>
             </div>
-          </div>
+          </div>}
         </div>
       </div>
     </section>

@@ -1,4 +1,5 @@
 import type { HomeSceneId, HomeSceneResult } from "@ai-desk/shared";
+import type { LanSessionStatus } from "./api.js";
 import type { HostVisionPreviewCoordinator } from "./camera-test.js";
 
 export type ConsoleLayoutMode = "workspace" | "classic";
@@ -94,12 +95,14 @@ export interface ConsoleHomeSceneState {
 
 export interface ConsoleSharedActionContext {
   isLanTls: boolean;
+  lanSession?: LanSessionStatus | null;
   adminToken: string;
   storedAdminToken: string;
   tokenSavedNotice: string | null;
   onSaveToken: (value: string) => void;
   logoutError: string | null;
   onLanLogout?: () => Promise<boolean>;
+  onLanReloginRequired?: (username: string) => void;
   onNavigateApp: (path: string) => void;
   layoutMode: ConsoleLayoutMode;
   onChangeLayoutMode: (mode: ConsoleLayoutMode) => void;

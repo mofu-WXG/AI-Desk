@@ -7,7 +7,6 @@ import {
   HardDrive,
   KeyRound,
   Lock,
-  LogOut,
   RefreshCw,
   Send,
   Server,
@@ -15,9 +14,9 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { useState } from "react";
 
 import { ConsoleNotificationReview } from "../../ConsoleNotificationReview";
+import { LanCredentialsPanel } from "../LanCredentialsPanel";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
 import {
   eventTypeLabel,
@@ -167,7 +166,6 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
   const metrics = snapshot?.metrics;
   const freshness = snapshot?.freshness;
   const connected = state.connectionStatus === "live";
-  const [loggingOut, setLoggingOut] = useState(false);
 
   const sourceApp = resolveSourceAppPresentation(health?.sourceApp, connected);
   const sourceAppPillCls =
@@ -182,16 +180,6 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
       : sourceApp.state === "stopped"
         ? "bg-[#d47539]"
         : "bg-[#8a968e]";
-
-  async function onLogout() {
-    if (loggingOut) return;
-    setLoggingOut(true);
-    try {
-      await shared.onLanLogout?.();
-    } finally {
-      setLoggingOut(false);
-    }
-  }
 
   return (
     <div className="grid gap-4">
@@ -390,22 +378,13 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
         </h2>
 
         {shared.isLanTls ? (
-          <div className="space-y-2.5">
-            <p className="rounded-lg border border-[#c6d1c3] bg-[#eaf1e6] px-3 py-2 text-xs text-[#28482f] leading-relaxed">
-              已通过局域网 TLS 会话认证（HttpOnly 安全 Cookie，未在浏览器存储明文令牌）。
-            </p>
-            {shared.onLanLogout && (
-              <button
-                type="button"
-                disabled={loggingOut}
-                onClick={() => void onLogout()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d5b597] bg-[#fff5ec] px-3 py-1.5 text-xs font-medium text-[#7c3b16] transition hover:bg-[#fde8d5] disabled:opacity-50 cursor-pointer"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                {loggingOut ? "退出中…" : "退出当前局域网会话"}
-              </button>
-            )}
-          </div>
+          <LanCredentialsPanel
+            isLanTls={true}
+            adminToken={shared.adminToken}
+            lanSession={shared.lanSession}
+            onLanLogout={shared.onLanLogout}
+            onLanReloginRequired={shared.onLanReloginRequired}
+          />
         ) : (
           <div className="space-y-2.5 max-w-lg">
             <p className="text-xs text-[#5b6864] leading-relaxed">
@@ -424,6 +403,12 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
             {shared.tokenSavedNotice && (
               <p className="text-[11px] text-[#5b6864]">{shared.tokenSavedNotice}</p>
             )}
+            <LanCredentialsPanel
+              isLanTls={false}
+              adminToken={shared.adminToken}
+              lanSession={shared.lanSession}
+              onLanReloginRequired={shared.onLanReloginRequired}
+            />
           </div>
         )}
 

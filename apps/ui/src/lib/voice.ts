@@ -344,7 +344,7 @@ export function resolveDeskVoiceCapsule(
     return {
       tone: "thinking",
       label: "思考中",
-      micActive: true,
+      micActive: false,
       pulse: true,
     };
   }
@@ -353,7 +353,7 @@ export function resolveDeskVoiceCapsule(
     return {
       tone: "speaking",
       label: voice.reason === "voice_playback_paused" ? "播报已暂停" : voice.reason === "voice_playback_stopped" ? "已停止播报" : "播报中",
-      micActive: true,
+      micActive: false,
       pulse: false,
     };
   }

@@ -27,13 +27,18 @@ import {
   VoiceRemindersPage,
 } from "../components/console/pages/VoicePages";
 import {
+  consumeLanSessionConfirmedExpired,
   fetchLanSession,
+  isLanTlsOrigin,
   loginLanSession,
   logoutLanSession,
   runHomeScene,
   sendTestNotification,
   startVisionPreview,
   stopVisionPreview,
+  subscribeLanSessionRecheck,
+  type LanSessionEvent,
+  type LanSessionStatus,
 } from "../lib/api";
 import {
   createHostVisionPreviewCoordinator,
@@ -66,14 +71,6 @@ interface ConsolePageProps {
 const SESSION_TOKEN_KEY = "ai_desk_admin_session_token";
 const LAN_COOKIE_TOKEN_SENTINEL = "lan-cookie-session";
 
-function isLanTlsOrigin(): boolean {
-  return (
-    window.location.protocol === "https:"
-    && window.location.hostname !== "127.0.0.1"
-    && window.location.hostname !== "localhost"
-  );
-}
-
 function readStoredToken(): string {
   try {
     return window.sessionStorage.getItem(SESSION_TOKEN_KEY) ?? "";
@@ -84,16 +81,26 @@ function readStoredToken(): string {
 
 export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const isLanTls = isLanTlsOrigin();
+  const [initialExpired] = useState(() => isLanTls && consumeLanSessionConfirmedExpired());
   const [lanAuthState, setLanAuthState] = useState<"checking" | "required" | "authenticated">(
-    isLanTls ? "checking" : "authenticated",
+    !isLanTls ? "authenticated" : initialExpired ? "required" : "checking",
   );
-  const [loginToken, setLoginToken] = useState("");
+  const [lanSession, setLanSession] = useState<LanSessionStatus | null>(null);
+  const [loginUsername, setLoginUsername] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [rememberLogin, setRememberLogin] = useState(true);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(
+    initialExpired ? "当前局域网会话已过期或已在其他设备重置，请重新登录。" : null,
+  );
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [authSessionEpoch, setAuthSessionEpoch] = useState(1);
   const authSessionEpochRef = useRef(1);
   const logoutBusyRef = useRef(false);
+  const recheckInFlightRef = useRef(false);
+  const recheckPendingRef = useRef(false);
+  const sessionCheckGenerationRef = useRef(0);
   const hostPreviewCoordinatorRef = useRef<HostVisionPreviewCoordinator | null>(null);
   if (!hostPreviewCoordinatorRef.current) {
     hostPreviewCoordinatorRef.current = createHostVisionPreviewCoordinator({
@@ -102,52 +109,128 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     });
   }
 
+  const markLanSessionExpired = useCallback(() => {
+    sessionCheckGenerationRef.current += 1;
+    authSessionEpochRef.current += 1;
+    setAuthSessionEpoch(authSessionEpochRef.current);
+    recheckPendingRef.current = false;
+    setLogoutError(null);
+    setLoginError(null);
+    setLoginNotice("当前局域网会话已过期或已在其他设备重置，请重新登录。");
+    setLanSession((prev) =>
+      prev ? { ...prev, authenticated: false, username: undefined, expiresAt: undefined } : null,
+    );
+    setLanAuthState("required");
+  }, []);
+
   const handleLanSessionExpiredForEpoch = useCallback(
     (expiredEpoch: number) => {
       if (!isLanTls) return;
       if (expiredEpoch !== authSessionEpochRef.current) return;
-      authSessionEpochRef.current += 1;
-      setAuthSessionEpoch(authSessionEpochRef.current);
-      setLogoutError(null);
-      setLoginError("局域网加密会话已失效或已在其他标签页退出，请重新登录。");
-      setLanAuthState("required");
+      markLanSessionExpired();
     },
-    [isLanTls],
+    [isLanTls, markLanSessionExpired],
+  );
+
+  const recheckLanSession = useCallback(() => {
+    if (!isLanTls) return;
+    if (recheckInFlightRef.current) {
+      recheckPendingRef.current = true;
+      return;
+    }
+    recheckInFlightRef.current = true;
+    recheckPendingRef.current = false;
+    const gen = sessionCheckGenerationRef.current;
+    void fetchLanSession()
+      .then((session) => {
+        if (gen !== sessionCheckGenerationRef.current || !session) return;
+        setLanSession(session);
+        if (!session.authenticated) {
+          markLanSessionExpired();
+        }
+      })
+      .finally(() => {
+        recheckInFlightRef.current = false;
+        if (gen === sessionCheckGenerationRef.current && recheckPendingRef.current) {
+          recheckPendingRef.current = false;
+          recheckLanSession();
+        }
+      });
+  }, [isLanTls, markLanSessionExpired]);
+
+  const handleLanSessionEvent = useCallback(
+    (event: LanSessionEvent) => {
+      if (event === "expired") {
+        markLanSessionExpired();
+        return;
+      }
+      recheckLanSession();
+    },
+    [markLanSessionExpired, recheckLanSession],
   );
 
   useEffect(() => {
     if (!isLanTls) return;
     const controller = new AbortController();
+    const gen = sessionCheckGenerationRef.current;
     void fetchLanSession(controller.signal).then((session) => {
-      if (controller.signal.aborted) return;
-      if (session?.authenticated) {
-        authSessionEpochRef.current += 1;
-        setAuthSessionEpoch(authSessionEpochRef.current);
-        setLanAuthState("authenticated");
-      } else {
+      if (controller.signal.aborted || gen !== sessionCheckGenerationRef.current) return;
+      if (session) {
+        setLanSession(session);
+        if (session.authenticated) {
+          authSessionEpochRef.current += 1;
+          setAuthSessionEpoch(authSessionEpochRef.current);
+          setLanAuthState("authenticated");
+        } else {
+          setLanAuthState("required");
+        }
+      } else if (!initialExpired) {
         setLanAuthState("required");
       }
     });
     return () => controller.abort();
-  }, [isLanTls]);
+  }, [isLanTls, initialExpired]);
+
+  useEffect(() => {
+    if (!isLanTls || lanAuthState !== "authenticated") return;
+    const unsubscribe = subscribeLanSessionRecheck(handleLanSessionEvent);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") recheckLanSession();
+    };
+    window.addEventListener("focus", recheckLanSession);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("focus", recheckLanSession);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isLanTls, lanAuthState, handleLanSessionEvent, recheckLanSession]);
 
   async function handleLanLogin(event: React.FormEvent) {
     event.preventDefault();
-    const trimmed = loginToken.trim();
-    if (!trimmed || loginBusy) return;
+    const trimmedUser = loginUsername.trim();
+    if (!trimmedUser || !loginPassword || loginBusy) return;
     setLoginBusy(true);
     setLoginError(null);
+    setLoginNotice(null);
     try {
-      const result = await loginLanSession(trimmed);
+      const result = await loginLanSession({
+        username: trimmedUser,
+        password: loginPassword,
+        remember: rememberLogin,
+      });
       if (result.ok) {
         hostPreviewCoordinatorRef.current = createHostVisionPreviewCoordinator({
           startPreview: startVisionPreview,
           stopPreview: stopVisionPreview,
         });
+        sessionCheckGenerationRef.current += 1;
         authSessionEpochRef.current += 1;
         setAuthSessionEpoch(authSessionEpochRef.current);
-        setLoginToken("");
+        recheckPendingRef.current = false;
+        setLoginPassword("");
         setLogoutError(null);
+        setLanSession(result.session);
         setLanAuthState("authenticated");
       } else {
         setLoginError(result.message);
@@ -174,9 +257,14 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
         return false;
       }
       if (ok) {
+        sessionCheckGenerationRef.current += 1;
         authSessionEpochRef.current += 1;
         setAuthSessionEpoch(authSessionEpochRef.current);
+        recheckPendingRef.current = false;
         setLoginError(null);
+        setLanSession((prev) =>
+          prev ? { ...prev, authenticated: false, username: undefined, expiresAt: undefined } : null,
+        );
         setLanAuthState("required");
         return true;
       }
@@ -185,6 +273,24 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
     } finally {
       logoutBusyRef.current = false;
     }
+  }
+
+  function handleLanReloginRequired(username: string) {
+    sessionCheckGenerationRef.current += 1;
+    authSessionEpochRef.current += 1;
+    setAuthSessionEpoch(authSessionEpochRef.current);
+    recheckPendingRef.current = false;
+    setLoginUsername(username);
+    setLoginPassword("");
+    setLoginError(null);
+    setLogoutError(null);
+    setLoginNotice("登录账号已更新，请使用新密码重新登录（浏览器可顺便更新记住的密码）。");
+    setLanSession((prev) =>
+      prev
+        ? { ...prev, authenticated: false, configured: true, username: undefined, expiresAt: undefined }
+        : null,
+    );
+    setLanAuthState("required");
   }
 
   if (isLanTls && lanAuthState === "checking") {
@@ -198,9 +304,11 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   }
 
   if (isLanTls && lanAuthState === "required") {
+    const authConfigured = lanSession?.configured !== false;
     return (
       <div className="min-h-dvh bg-[#f5f5ef] text-[#202928] flex items-center justify-center p-6">
         <form
+          method="post"
           onSubmit={(event) => void handleLanLogin(event)}
           className="w-full max-w-md rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-6 space-y-4 shadow-xs"
         >
@@ -217,21 +325,64 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
           </div>
 
           <p className="text-xs leading-relaxed text-[#415246]">
-            为保护本机任务、语音记录与家居控制，局域网访问需先验证 Mac mini 管理员会话令牌。验证后会话仅保存在
-            HttpOnly 安全 Cookie 中，不会明文留在浏览器存储里。
+            使用你设置的用户名与密码登录，支持浏览器自动填充并持久保持登录状态，无需再手动输入令牌。
           </p>
 
-          <label className="block space-y-1.5 text-xs text-[#27362d]">
-            <span className="font-medium">管理员会话令牌</span>
+          {!authConfigured && (
+            <p role="alert" className="rounded-lg border border-[#e8bf98] bg-[#fff0e4] px-3 py-2 text-xs text-[#8a3f19]">
+              尚未配置局域网登录账号。请先在 Mac mini 本机打开 <code>http://127.0.0.1:4170/console</code> 设置用户名与密码。
+            </p>
+          )}
+
+          {loginNotice && (
+            <p role="status" className="rounded-lg border border-[#c6d1c3] bg-[#eaf1e6] px-3 py-2 text-xs text-[#28482f]">
+              {loginNotice}
+            </p>
+          )}
+
+          <label htmlFor="lan-username" className="block space-y-1.5 text-xs text-[#27362d]">
+            <span className="font-medium">用户名</span>
             <input
-              type="password"
-              value={loginToken}
-              onChange={(event) => setLoginToken(event.target.value)}
-              placeholder="输入 macOS 钥匙串中的控制台令牌"
-              autoComplete="off"
+              id="lan-username"
+              name="username"
+              type="text"
+              value={loginUsername}
+              onChange={(event) => setLoginUsername(event.target.value)}
+              placeholder="输入局域网登录用户名"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               autoFocus
-              className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#26382f]/30"
+              disabled={!authConfigured}
+              className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#26382f]/30 disabled:opacity-60"
             />
+          </label>
+
+          <label htmlFor="lan-password" className="block space-y-1.5 text-xs text-[#27362d]">
+            <span className="font-medium">密码</span>
+            <input
+              id="lan-password"
+              name="password"
+              type="password"
+              value={loginPassword}
+              onChange={(event) => setLoginPassword(event.target.value)}
+              placeholder="输入登录密码"
+              autoComplete="current-password"
+              disabled={!authConfigured}
+              className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#26382f]/30 disabled:opacity-60"
+            />
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-[#3b4741] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={rememberLogin}
+              onChange={(event) => setRememberLogin(event.target.checked)}
+              disabled={!authConfigured}
+              className="rounded border-[#b8c1b6]"
+            />
+            <span>保持登录 30 天（服务重启后仍自动保持）</span>
           </label>
 
           {loginError && (
@@ -242,11 +393,11 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 
           <button
             type="submit"
-            disabled={loginBusy || !loginToken.trim()}
+            disabled={!authConfigured || loginBusy || !loginUsername.trim() || !loginPassword}
             className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#26382f] text-white px-4 py-2 text-xs font-medium hover:bg-[#1e2d25] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
           >
             <KeyRound className="h-3.5 w-3.5" />
-            {loginBusy ? "正在验证..." : "登录局域网控制台"}
+            {loginBusy ? "正在登录..." : "登录局域网控制台"}
           </button>
         </form>
       </div>
@@ -258,11 +409,14 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
       key={authSessionEpoch}
       onNavigate={onNavigate}
       isLanTls={isLanTls}
+      lanSession={lanSession}
       logoutError={logoutError}
       onLanLogout={isLanTls ? handleLanLogout : undefined}
       onLanSessionExpired={
         isLanTls ? () => handleLanSessionExpiredForEpoch(authSessionEpoch) : undefined
       }
+      onLanReloginRequired={isLanTls ? handleLanReloginRequired : undefined}
+      onLanSessionRecheck={isLanTls ? recheckLanSession : undefined}
       hostPreviewCoordinator={hostPreviewCoordinatorRef.current}
     />
   );
@@ -275,21 +429,28 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 function ConsoleDashboard({
   onNavigate,
   isLanTls,
+  lanSession,
   logoutError,
   onLanLogout,
   onLanSessionExpired,
+  onLanReloginRequired,
+  onLanSessionRecheck,
   hostPreviewCoordinator,
 }: {
   onNavigate: (path: string) => void;
   isLanTls: boolean;
+  lanSession: LanSessionStatus | null;
   logoutError: string | null;
   onLanLogout?: () => Promise<boolean>;
   onLanSessionExpired?: () => void;
+  onLanReloginRequired?: (username: string) => void;
+  onLanSessionRecheck?: () => void;
   hostPreviewCoordinator: HostVisionPreviewCoordinator;
 }) {
   const stream = useDeskStream({
     loadInitialTimeline: true,
     onLanSessionExpired,
+    onStreamDisconnected: onLanSessionRecheck,
   });
   const { state, nowMs, refreshSnapshot, loadOlderEvents } = stream;
 
@@ -446,12 +607,14 @@ function ConsoleDashboard({
 
   const shared: ConsoleSharedActionContext = {
     isLanTls,
+    lanSession,
     adminToken,
     storedAdminToken,
     tokenSavedNotice,
     onSaveToken: handleSaveToken,
     logoutError,
     onLanLogout,
+    onLanReloginRequired,
     onNavigateApp: onNavigate,
     layoutMode,
     onChangeLayoutMode: changeLayoutMode,

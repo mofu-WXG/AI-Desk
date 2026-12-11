@@ -35,8 +35,10 @@ xcrun swiftc -swift-version 6 -warnings-as-errors \
     -framework AVFoundation -framework Speech -framework CoreAudio \
     -framework Vision -framework CoreMedia -framework CoreVideo \
     "$shell_dir/Sources/ShellLogic.swift" "$shell_dir/Sources/VoiceLogic.swift" \
+    "$shell_dir/Sources/VoiceDiagnostics.swift" \
+    "$shell_dir/Sources/VisionReminders.swift" \
     "$shell_dir/Sources/VisionLogic.swift" "$shell_dir/Sources/VisionGestureLogic.swift" \
-    "$shell_dir/Tests/VisionTests.swift" "$shell_dir/Tests/main.swift" \
+    "$shell_dir/Tests/VisionTests.swift" "$shell_dir/Tests/VisionReminderTests.swift" "$shell_dir/Tests/main.swift" \
     -o "$test_dir/shell-logic-tests"
 "$test_dir/shell-logic-tests"
 

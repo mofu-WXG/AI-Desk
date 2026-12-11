@@ -110,13 +110,14 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         _ interval: TimeInterval?,
         runHandPose: Bool = false,
         previewEnabled: Bool = false,
-        rotate180: Bool = false
+        rotate180: Bool = false,
+        trackSeat: Bool = false
     ) {
         lock.lock()
         let previous = minimumInterval
         if let interval {
             minimumInterval = interval
-            detailedAnalysis = interval < VisionSampling.awayInterval
+            detailedAnalysis = trackSeat || interval < VisionSampling.awayInterval
             if interval + 0.000_001 < previous {
                 lastEmit = .distantPast
             }
@@ -141,9 +142,11 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
         interval: TimeInterval?,
         runHandPose: Bool = false,
         previewEnabled: Bool = false,
-        rotate180: Bool = false
+        rotate180: Bool = false,
+        trackSeat: Bool = false
     ) -> UInt64 {
-        setInterval(interval, runHandPose: runHandPose, previewEnabled: previewEnabled, rotate180: rotate180)
+        setInterval(interval, runHandPose: runHandPose, previewEnabled: previewEnabled,
+                    rotate180: rotate180, trackSeat: trackSeat)
         lock.lock()
         let sameCamera = currentID == uniqueID && currentPreset == preset && acceptingFrames
         let current = generation
@@ -514,11 +517,8 @@ private enum VisionFrameAnalyzer {
         } catch {
             return VisionFrameAnalysis.failed(at: at)
         }
-        var personDetected = !(personRequest.results?.isEmpty ?? true)
-        var posture: VisionPostureFrameSample?
-        var poseInput: VisionPoseMetricsInput?
-        if let poseRequest, let pose = poseRequest.results?.first {
-            let input = VisionPoseMetricsInput(
+        let poseInputs = (poseRequest?.results ?? []).map { pose in
+            VisionPoseMetricsInput(
                 nose: joint(.nose, pose),
                 leftEye: joint(.leftEye, pose),
                 rightEye: joint(.rightEye, pose),
@@ -529,12 +529,16 @@ private enum VisionFrameAnalyzer {
                 rightShoulder: joint(.rightShoulder, pose),
                 faceWidth: faceRequest?.results?.first.map { Double($0.boundingBox.width) }
             )
-            poseInput = input
-            posture = VisionPoseMetrics.sample(from: input)
-            if posture != nil { personDetected = true }
         }
+        let poses = poseInputs.map { input in (input, VisionPoseMetrics.sample(from: input)) }
+        let postures = poses.compactMap { $0.1 }
+        let partialPoses = poses.compactMap { input, full in
+            full == nil ? VisionPoseMetrics.partialSample(from: input) : nil
+        }
+        let posture = postures.first
+        let personDetected = !(personRequest.results?.isEmpty ?? true) || posture != nil || !partialPoses.isEmpty
         let missingKeypoints = posture == nil
-            ? VisionPoseMetrics.missingKeypoints(from: poseInput, personDetected: personDetected)
+            ? VisionPoseMetrics.missingKeypoints(from: poseInputs.first, personDetected: personDetected)
             : []
         return VisionFrameObservation(
             at: at,
@@ -544,7 +548,14 @@ private enum VisionFrameAnalyzer {
             posture: posture,
             hand: VisionHandPoseReader.sample(from: handRequest?.results?.first),
             bodyPoseEvaluated: plan.body || !runHandPose,
-            missingKeypoints: missingKeypoints
+            missingKeypoints: missingKeypoints,
+            regions: (personRequest.results ?? []).map {
+                let rect = $0.boundingBox
+                return VisionPersonRegion(minX: rect.minX, maxX: rect.maxX, minY: rect.minY, maxY: rect.maxY)
+            },
+            otherPostures: Array(postures.dropFirst()),
+            partialPoses: partialPoses,
+            cameraRotate180: rotate180
         )
     }
 
@@ -655,7 +666,7 @@ final class VisionController {
     private let session: URLSession
     private let sessionDelegate = VisionNoRedirectDelegate()
     private let capture = VisionCaptureSession()
-    private var engine = VisionEngine()
+    private var engine = VisionEngine(settings: .current)
     private let gate = VisionControlGate()
     private var previewUploadInFlight = false
     private var sleepHeld = false
@@ -677,6 +688,7 @@ final class VisionController {
 
     var onStateChanged: (() -> Void)?
     var onVoicePrompt: ((String) -> Void)?
+    var onReminder: ((String, @escaping (Bool) -> Void) -> Bool)?
     var onWorkVoiceMuteChanged: ((Bool) -> Void)?
     var onGestureEffect: ((VisionGestureSideEffect) -> Void)?
 
@@ -875,28 +887,35 @@ final class VisionController {
 
     @discardableResult
     func beginCalibration(target: VisionActiveMode?, source: String = "shell") -> String {
+        guard let target = target ?? engine.activeMode else { return "请先打开电脑模式或写作业模式。" }
         refreshPermission()
         let now = Date()
+        let calibrationId = UUID().uuidString
         let epoch = gate.begin(.calibrate(target), at: now)
-        let speech = engine.beginCalibration(target: target, at: now)
-        gate.expectModeAck(for: engine.mode)
         enqueueMutation { [weak self] in
             guard let self else { return }
-            let ok = await self.send { token in
+            guard self.gate.epoch == epoch else {
+                self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: false)
+                return
+            }
+            var reply: VisionActionResponse?
+            let delivery = await self.deliver(onAction: { reply = $0 }) { token in
                 try VisionAPIRequestBuilder.calibrateRequest(
-                    origin: self.origin, token: token, mode: target, source: source
+                    origin: self.origin, token: token, mode: target, source: source, calibrationId: calibrationId
                 )
             }
-            self.gate.complete(
-                epoch: epoch,
-                kind: .calibrate(target),
-                succeeded: ok,
-                resolvedMode: self.engine.mode
-            )
-            if ok { await self.sendReport() }
+            let ok = delivery == .accepted && reply?.ok == true
+            self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: ok)
+            guard self.gate.epoch == epoch else { return } // A stream command or newer local request already won.
+            if ok, let snapshot = reply?.snapshot {
+                if self.gate.apply(snapshot: snapshot, requestedAt: epoch, to: &self.engine, at: Date()) {
+                    self.publish(forceReport: true)
+                }
+            } else {
+                self.onVoicePrompt?("暂时无法开始校准，请再试一次。")
+            }
         }
-        publish(forceReport: false)
-        return speech
+        return VisionSpeech.confirmation(for: .calibrate(target), engine: engine)
     }
 
     @discardableResult
@@ -948,14 +967,19 @@ final class VisionController {
             return engine.statusSpeech()
         case .setGestures(let enabled):
             return setGesturesEnabled(enabled)
+        case .startBreak:
+            let speech = engine.startStudyBreak()
+            publish(forceReport: true)
+            return speech
         }
     }
 
     private func ingest(_ frame: VisionFrameObservation) {
-        guard !isShutDown else { return }
+        guard !isShutDown,
+              frame.cameraRotate180 == nil || frame.cameraRotate180 == engine.settings.cameraRotate180 else { return }
         let intervalBefore = engine.samplingInterval
         let runtimeBefore = engine.runtimeState
-        let effect = engine.ingest(frame)
+        let effect = engine.ingest(frame, monotonicAt: ProcessInfo.processInfo.systemUptime)
         handleEngineEffect(effect)
         if effect.changed || engine.samplingInterval != intervalBefore || engine.runtimeState != runtimeBefore {
             publish(forceReport: effect.changed || engine.runtimeState != runtimeBefore)
@@ -966,6 +990,7 @@ final class VisionController {
         if let prompt = effect.voicePrompt {
             onVoicePrompt?(prompt)
         }
+        if effect.gesture?.kind != .okSign && effect.gesture?.kind != .openPalm { deliverReminderIfReady() }
         guard let side = effect.gestureSideEffect else { return }
         switch side {
         case .syncPause(let minutes):
@@ -986,6 +1011,23 @@ final class VisionController {
         case .stopAlarmAndSpeech, .toggleVoiceMute, .speak:
             onGestureEffect?(side)
         }
+    }
+
+    private func deliverReminderIfReady() {
+        guard let intent = engine.nextReminder(at: ProcessInfo.processInfo.systemUptime),
+              let onReminder else { return }
+        let token = engine.reserveReminder(intent)
+        let accepted = onReminder(intent.message) { [weak self] played in
+            guard let self, !self.isShutDown else { return }
+            self.engine.reminderFinished(token, played: played, at: ProcessInfo.processInfo.systemUptime)
+            self.publish(forceReport: true)
+        }
+        guard accepted else {
+            engine.cancelReminderReservation(token)
+            return
+        }
+        engine.reminderStarted(intent, at: Date())
+        publish(forceReport: true)
     }
 
     private func publish(forceReport: Bool) {
@@ -1037,11 +1079,12 @@ final class VisionController {
         let interval = engine.samplingInterval
         currentCaptureGeneration = capture.start(
             uniqueID: camera.uniqueID,
-            preset: engine.isPreviewActive ? .desk : VisionCapturePreset.resolve(interval: interval),
+            preset: engine.isPreviewActive || engine.usesReminderLevels ? .desk : VisionCapturePreset.resolve(interval: interval),
             interval: interval,
             runHandPose: engine.shouldRunHandPose,
             previewEnabled: engine.isPreviewActive,
-            rotate180: engine.settings.cameraRotate180
+            rotate180: engine.settings.cameraRotate180,
+            trackSeat: engine.usesReminderLevels
         )
     }
 
@@ -1276,12 +1319,15 @@ final class VisionController {
     }
 
     private func finishStatePost(_ payload: VisionStateReportRequest, rejectStaleReason: Bool) async {
-        switch await deliver(rejectStaleReason: rejectStaleReason, { token in
+        var saved: VisionCalibrationStore?
+        switch await deliver(rejectStaleReason: rejectStaleReason, onAction: { saved = $0.snapshot?.calibrations }, { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
         }) {
         case .accepted:
+            if let prompt = engine.confirmCalibrationPersistence(payload, saved: saved) { onVoicePrompt?(prompt) }
             engine.acknowledge(payload)
         case .permanentRejection:
+            if let prompt = engine.confirmCalibrationPersistence(payload, saved: nil) { onVoicePrompt?(prompt) }
             engine.dropRejectedOneShot(payload)
         case .retryable:
             break
@@ -1303,6 +1349,7 @@ final class VisionController {
 
     private func deliver(
         rejectStaleReason: Bool = false,
+        onAction: (VisionActionResponse) -> Void = { _ in },
         _ make: (String) throws -> URLRequest
     ) async -> VisionStateDelivery {
         guard !isShutDown else { return .retryable }
@@ -1316,6 +1363,7 @@ final class VisionController {
                 return VisionStateDelivery.classify(statusCode: http.statusCode, reason: nil)
             }
             if let action = try? JSONDecoder().decode(VisionActionResponse.self, from: data) {
+                onAction(action)
                 if let command = action.command {
                     gate.noteEchoedCommand(id: command.id)
                 }

@@ -709,6 +709,69 @@ test("climate turn_on dispatches the climate service and confirms an HVAC mode r
   deepEqual(posts().map(({ path }) => path), ["/api/services/climate/turn_on"]);
 });
 
+test("voice control acknowledges the HA write before later readback confirms it", async (t) => {
+  const { provider, calls, posts } = await setup(t, {
+    entries: [entity("climate.ac", "空调", "climate")],
+    states: [state("climate.ac", "off", {
+      hvac_modes: ["off", "auto"], min_temp: 16, max_temp: 30, temperature: 25,
+    })],
+  }, { pollMs: 60_000 });
+  await start(provider);
+  let announced;
+  const result = await provider.executeAction({ entityId: "climate.ac", action: "turn_on" }, {
+    confirmation: { groupId: "test-turn", confirmed(device) { announced = device; }, cancelled() {} },
+  });
+  equal(result.outcome, "accepted_unconfirmed");
+  ok(result.haAcceptedAt);
+  equal(announced, undefined);
+  equal(calls.filter(({ method, path }) => method === "GET" && path === "/api/states/climate.ac").length, 1);
+  await provider.refreshPendingDevice("climate.ac");
+  equal(announced.state, "auto");
+  equal(provider.getSnapshot().devices[0].unconfirmed, undefined);
+  deepEqual(posts().map(({ path }) => path), ["/api/services/climate/turn_on"]);
+});
+
+test("compatible settings from one voice turn both confirm against a later device state", async (t) => {
+  let hardwareChanged = false;
+  const { provider, posts } = await setup(t, {
+    entries: [entity("climate.ac", "空调", "climate")],
+    states: [state("climate.ac", "off", { hvac_modes: ["off", "heat"], min_temp: 16, max_temp: 30, temperature: 23 })],
+    handle({ method, path, devices, send }) {
+      if (method === "POST" && path.startsWith("/api/services/climate/")) {
+        send([]);
+        return true;
+      }
+      if (hardwareChanged && path === "/api/states/climate.ac") {
+        const device = devices.get("climate.ac");
+        device.state = "heat";
+        device.attributes.temperature = 26;
+      }
+    },
+  }, { pollMs: 60_000 });
+  await start(provider);
+  const confirmed = [];
+  const options = (field) => ({
+    confirmation: {
+      groupId: "one-command",
+      confirmed(device) { confirmed.push([field, device[field]]); },
+      cancelled() { confirmed.push(["unexpected cancellation", field]); },
+    },
+  });
+  const mode = await provider.executeAction({
+    entityId: "climate.ac", action: "set_hvac_mode", hvacMode: "heat",
+  }, options("hvacMode"));
+  const temperature = await provider.executeAction({
+    entityId: "climate.ac", action: "set_temperature", temperature: 26,
+  }, options("targetTemperature"));
+  equal(mode.outcome, "accepted_unconfirmed");
+  equal(temperature.outcome, "accepted_unconfirmed");
+  deepEqual(confirmed, []);
+  hardwareChanged = true;
+  await provider.refreshPendingDevice("climate.ac");
+  deepEqual(confirmed, [["hvacMode", "heat"], ["targetTemperature", 26]]);
+  equal(posts().length, 2);
+});
+
 test("a slow unconfirmed action clears its pending badge once a later poll observes the requested state", async (t) => {
   let accepted = false;
   let stateReads = 0;

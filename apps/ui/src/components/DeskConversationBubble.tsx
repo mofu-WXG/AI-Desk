@@ -1,17 +1,15 @@
 import type { DeskPreferences } from "@ai-desk/shared";
 import { useState } from "react";
-import { DESK_ROLE_LABELS } from "../lib/desk-preferences";
 import type { DeskVoiceBubble } from "../lib/desk-voice-presentation";
-import { DeskRoleAvatar } from "./DeskRoleAvatar";
 
-export function DeskConversationBubble({ bubble, preferences }: { bubble: DeskVoiceBubble; preferences: DeskPreferences }) {
+export function DeskConversationBubble({ bubble, preferences, cue }: {
+  bubble: DeskVoiceBubble;
+  preferences: DeskPreferences;
+  cue?: string;
+}) {
   const [animate] = useState(() => preferences.bubbleMotion && Date.now() - bubble.arrivedAt < 500);
   return (
-    <div className="mb-[0.85cqw] flex min-w-0 shrink-0 items-center gap-[1.4cqw]">
-      <div className="flex w-[8.6cqw] shrink-0 flex-col items-center text-center">
-        <DeskRoleAvatar role={bubble.role} binding={preferences.roles[bubble.role]} className="h-[7.2cqw] w-[8.2cqw]" />
-        <span className="text-[1.45cqw] font-medium text-[#b9ccbc]">{DESK_ROLE_LABELS[bubble.role]}</span>
-      </div>
+    <div className="mt-[1cqw] min-w-0">
       <div
         role="status"
         aria-label="最近语音对话"
@@ -24,6 +22,7 @@ export function DeskConversationBubble({ bubble, preferences }: { bubble: DeskVo
           {bubble.answer}
         </div>
       </div>
+      {cue && <p className="mt-[0.42cqw] truncate text-[1.62cqw] font-medium text-[#b9e2cd]" title={cue}>{cue}</p>}
     </div>
   );
 }

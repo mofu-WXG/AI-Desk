@@ -1,9 +1,12 @@
+import { VISION_POSTURE_PROFILES } from "@ai-desk/shared/vision-tiers";
 import type {
   PostureIssueKind,
   VisionActiveMode,
   VisionCalibrationBaseline,
+  VisionForwardDirection,
   VisionLiveMetrics,
   VisionMissingKeypoint,
+  VisionReminderLevel,
 } from "@ai-desk/shared";
 
 export interface PostureBaselineValues {
@@ -12,6 +15,7 @@ export interface PostureBaselineValues {
   headToShoulderRatio: number;
   scaleMetric: number;
   forwardLeanOffset: number;
+  shoulderWidth?: number;
   isCalibrated: boolean;
 }
 
@@ -28,6 +32,7 @@ export interface PostureGaugeItem {
   symmetric: boolean;
   exceeded: boolean;
   available: boolean;
+  enabled: boolean;
 }
 
 export interface SilhouettePose {
@@ -115,11 +120,13 @@ export function resolveActiveBaseline(
     headToShoulderRatio: calibration.headToShoulderRatio,
     scaleMetric: calibration.scaleMetric,
     forwardLeanOffset: calibration.forwardLeanOffset,
+    shoulderWidth: calibration.seat?.shoulderWidth,
     isCalibrated: true,
   };
 }
 
 export function missingKeypointLabel(key: VisionMissingKeypoint): string {
+  if (key === "neck") return "颈部";
   switch (key) {
     case "person":
       return "人像主体";
@@ -140,60 +147,76 @@ export function evaluatePostureGauges(
   mode: VisionActiveMode,
   baseline: PostureBaselineValues,
   live: VisionLiveMetrics | null | undefined,
+  level?: VisionReminderLevel,
+  forwardDirection?: VisionForwardDirection,
 ): PostureGaugeItem[] {
-  const limits = POSTURE_LIMITS[mode];
+  const profile = level === undefined ? undefined : VISION_POSTURE_PROFILES[level];
+  const limits = profile ? {
+    ...profile,
+    headLowDrop: mode === "computer" ? profile.headLowDrop : null,
+    forwardLeanDelta: forwardDirection ? profile.forwardLeanDelta : null,
+  } : POSTURE_LIMITS[mode];
   const hasLive = Boolean(live && live.confidence > 0);
+  const partial = live?.partialPose === true;
+  const reliableHead = hasLive && !partial && live?.hasReliableHead !== false;
+  const canMeasureDistance = hasLive && !partial && (!profile || reliableHead);
   const tripped = new Set(live?.activeIssues ?? []);
+  const scaled = (amount: number, limit: number | null, min: number) =>
+    limit === null ? 0 : clamp(amount / limit, min, 1.5);
 
   // 1. Head low (ratio drop)
   const headDrop =
-    hasLive && live && baseline.headToShoulderRatio > 0
+    reliableHead && live && baseline.headToShoulderRatio > 0
       ? (baseline.headToShoulderRatio - live.headToShoulderRatio) / baseline.headToShoulderRatio
       : 0;
-  const headDropRatio = hasLive ? clamp(Math.max(0, headDrop) / limits.headLowDrop, 0, 1.5) : 0;
+  const headDropRatio = scaled(headDrop, limits.headLowDrop, 0);
 
   // 2. Head tilt (deg delta)
   const headTiltDelta =
     hasLive && live && live.hasHeadTilt
       ? normalizeUndirectedDeg(live.headTiltDeg - baseline.headTiltDeg)
       : 0;
-  const headTiltSigned = hasLive && live?.hasHeadTilt ? clamp(headTiltDelta / limits.headTiltDeg, -1.5, 1.5) : 0;
+  const headTiltSigned = scaled(headTiltDelta, limits.headTiltDeg, -1.5);
 
   // 3. Shoulder uneven (deg delta)
   const shoulderDelta =
     hasLive && live && live.hasShoulderAngle
       ? normalizeUndirectedDeg(live.shoulderAngleDeg - baseline.shoulderAngleDeg)
       : 0;
-  const shoulderSigned =
-    hasLive && live?.hasShoulderAngle ? clamp(shoulderDelta / limits.shoulderAngleDeg, -1.5, 1.5) : 0;
+  const shoulderSigned = scaled(shoulderDelta, limits.shoulderAngleDeg, -1.5);
 
   // 4. Distance / too close (scale increase)
-  const scaleIncrease =
-    hasLive && live && baseline.scaleMetric > 0
-      ? (live.scaleMetric - baseline.scaleMetric) / baseline.scaleMetric
-      : 0;
-  const scaleRatio = hasLive ? clamp(Math.max(0, scaleIncrease) / limits.tooCloseIncrease, 0, 1.5) : 0;
+  const measuredWidths = profile && baseline.shoulderWidth && live?.shoulderWidth
+    ? { baseline: baseline.shoulderWidth, live: live.shoulderWidth } : undefined;
+  const standardScale = measuredWidths?.baseline ?? baseline.scaleMetric;
+  const liveScale = measuredWidths?.live ?? live?.scaleMetric;
+  const scaleIncrease = hasLive && liveScale !== undefined && standardScale > 0
+    ? liveScale / standardScale - 1 : 0;
+  const scaleRatio = scaled(scaleIncrease, limits.tooCloseIncrease, 0);
 
   // 5. Forward lean / slouch
   const leanDelta =
     hasLive && live && live.hasForwardLean ? live.forwardLeanOffset - baseline.forwardLeanOffset : 0;
-  const leanSigned =
-    hasLive && live?.hasForwardLean ? clamp(leanDelta / limits.forwardLeanDelta, -1.5, 1.5) : 0;
+  const leanSigned = scaled(leanDelta * (profile && forwardDirection === "left" ? -1 : 1),
+    limits.forwardLeanDelta, profile ? 0 : -1.5);
+  const partialLean = live?.headForwardDelta;
+  const partialLeanRatio = scaled(partialLean ?? 0, limits.forwardLeanDelta, 0);
 
   return [
     {
       key: "head_low",
       label: "低头程度（头肩比）",
       standardText: `基准 ${baseline.headToShoulderRatio.toFixed(2)}`,
-      currentText: hasLive && live
+      currentText: reliableHead && live
         ? `${live.headToShoulderRatio.toFixed(2)}（下降 ${Math.round(Math.max(0, headDrop) * 100)}%）`
-        : "未识别",
-      limitText: `下降 ≤ ${Math.round(limits.headLowDrop * 100)}%`,
+        : partial ? "等待双肩与鼻部" : "未识别",
+      limitText: limits.headLowDrop === null ? "本档不提醒" : `下降 ≤ ${Math.round(limits.headLowDrop * 100)}%${profile ? " · 25 秒" : ""}`,
       ratioToLimit: headDropRatio,
       signedRatio: headDropRatio,
       symmetric: false,
       exceeded: tripped.has("head_low"),
-      available: hasLive,
+      available: reliableHead,
+      enabled: limits.headLowDrop !== null,
     },
     {
       key: "head_tilt",
@@ -203,12 +226,13 @@ export function evaluatePostureGauges(
         hasLive && live?.hasHeadTilt
           ? `${live.headTiltDeg.toFixed(1)}°（偏 ${headTiltDelta >= 0 ? "+" : ""}${headTiltDelta.toFixed(1)}°）`
           : "未见双眼/双耳",
-      limitText: `偏差 ±${limits.headTiltDeg}°`,
+      limitText: limits.headTiltDeg === null ? "本档不提醒" : `偏差 ±${limits.headTiltDeg}°${profile ? " · 25 秒" : ""}`,
       ratioToLimit: Math.abs(headTiltSigned),
       signedRatio: headTiltSigned,
       symmetric: true,
       exceeded: tripped.has("head_tilt"),
       available: Boolean(hasLive && live?.hasHeadTilt),
+      enabled: limits.headTiltDeg !== null,
     },
     {
       key: "shoulder_uneven",
@@ -217,42 +241,48 @@ export function evaluatePostureGauges(
       currentText:
         hasLive && live?.hasShoulderAngle
           ? `${live.shoulderAngleDeg.toFixed(1)}°（偏 ${shoulderDelta >= 0 ? "+" : ""}${shoulderDelta.toFixed(1)}°）`
-          : "未识别",
-      limitText: `偏差 ±${limits.shoulderAngleDeg}°`,
+          : partial ? "等待双肩" : "未识别",
+      limitText: limits.shoulderAngleDeg === null ? "本档不提醒" : `偏差 ±${limits.shoulderAngleDeg}°${profile ? " · 25 秒" : ""}`,
       ratioToLimit: Math.abs(shoulderSigned),
       signedRatio: shoulderSigned,
       symmetric: true,
       exceeded: tripped.has("shoulder_uneven"),
       available: Boolean(hasLive && live?.hasShoulderAngle),
+      enabled: limits.shoulderAngleDeg !== null,
     },
     {
       key: "too_close",
-      label: mode === "homework" ? "离书本距离（画面尺度）" : "离屏幕距离（画面尺度）",
-      standardText: `基准 ${baseline.scaleMetric.toFixed(2)}`,
-      currentText: hasLive && live
-        ? `${live.scaleMetric.toFixed(2)}（放大 ${scaleIncrease >= 0 ? "+" : ""}${Math.round(scaleIncrease * 100)}%）`
-        : "未识别",
-      limitText: `放大 ≤ +${Math.round(limits.tooCloseIncrease * 100)}%`,
+      label: mode === "homework" ? "靠近书本程度" : "靠近屏幕程度",
+      standardText: `基准 ${standardScale.toFixed(2)}`,
+      currentText: canMeasureDistance && liveScale !== undefined
+        ? `${liveScale.toFixed(2)}（放大 ${scaleIncrease >= 0 ? "+" : ""}${Math.round(scaleIncrease * 100)}%）`
+        : partial ? "等待双肩" : "未识别",
+      limitText: `放大 ≤ +${Math.round(limits.tooCloseIncrease * 100)}%${profile ? ` · ${profile.proximitySeconds} 秒` : ""}`,
       ratioToLimit: scaleRatio,
       signedRatio: scaleRatio,
       symmetric: false,
       exceeded: tripped.has("too_close"),
-      available: hasLive,
+      available: canMeasureDistance,
+      enabled: true,
     },
     {
       key: "slouch",
-      label: "含胸前倾（侧向偏移）",
-      standardText: `基准 ${baseline.forwardLeanOffset.toFixed(2)}`,
-      currentText:
-        hasLive && live?.hasForwardLean
+      label: partial ? "头部前伸（侧向偏移）" : "含胸前倾（侧向偏移）",
+      standardText: partial ? "对比鼻部和颈部基准" : `基准 ${baseline.forwardLeanOffset.toFixed(2)}`,
+      currentText: partial
+        ? (partialLean === undefined ? "暂不可测" : `${partialLean.toFixed(2)} 倍校准肩宽`)
+        : hasLive && live?.hasForwardLean
           ? `${live.forwardLeanOffset.toFixed(2)}（偏 ${leanDelta >= 0 ? "+" : ""}${leanDelta.toFixed(2)}）`
           : "未见双耳/双眼",
-      limitText: `偏差 ±${limits.forwardLeanDelta.toFixed(2)}`,
-      ratioToLimit: Math.abs(leanSigned),
-      signedRatio: leanSigned,
-      symmetric: true,
+      limitText: limits.forwardLeanDelta === null
+        ? (profile?.forwardLeanDelta == null ? "本档不提醒" : "请先设置前倾方向")
+        : profile ? `向前偏移 ≤ ${limits.forwardLeanDelta.toFixed(2)} · 45 秒` : `偏差 ±${limits.forwardLeanDelta.toFixed(2)}`,
+      ratioToLimit: partial ? partialLeanRatio : Math.abs(leanSigned),
+      signedRatio: partial ? partialLeanRatio : leanSigned,
+      symmetric: !profile,
       exceeded: tripped.has("slouch"),
-      available: Boolean(hasLive && live?.hasForwardLean),
+      available: hasLive && (partial ? partialLean !== undefined : live?.hasForwardLean === true),
+      enabled: limits.forwardLeanDelta !== null,
     },
   ];
 }
@@ -281,7 +311,7 @@ export function computeSilhouetteGeometry(
     neckY: shoulderBaseY - 12,
   };
 
-  if (!live || live.confidence <= 0) {
+  if (!live || live.confidence <= 0 || live.partialPose) {
     return { standard, current: null };
   }
 

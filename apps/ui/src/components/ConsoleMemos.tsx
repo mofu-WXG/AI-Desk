@@ -2,6 +2,8 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { formatTimeWithSeconds } from "../lib/format";
 
+import { apiFetch } from "../lib/api";
+
 const endpoint = "/api/v1/memos";
 const fieldClass = "w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-sm disabled:opacity-60";
 const buttonClass = "rounded-lg border border-[#cdd2c9] px-3 py-1.5 text-xs hover:bg-[#eef0e8] disabled:opacity-45";
@@ -38,7 +40,7 @@ class MemoRequestError extends Error {
 async function memoRequest<T>(token: string, path = "", payload?: object): Promise<T> {
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
   if (payload) headers["Content-Type"] = "application/json";
-  const response = await fetch(endpoint + path, {
+  const response = await apiFetch(endpoint + path, {
     method: payload ? "POST" : "GET", headers, cache: "no-store",
     body: payload ? JSON.stringify(payload) : undefined,
   });
