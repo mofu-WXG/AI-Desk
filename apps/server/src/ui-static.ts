@@ -96,7 +96,7 @@ export function registerUiRoutes(app: FastifyInstance, uiDistDir?: string): void
     if (!await findBuild()) return notFound(reply);
     return reply.redirect("/desk", 302);
   });
-  for (const route of ["/desk", "/desk/", "/console", "/console/"]) {
+  for (const route of ["/desk", "/desk/", "/console", "/console/", "/pad", "/pad/"]) {
     app.get(route, async (_request, reply) => sendFile(reply, (await findBuild())?.index, htmlType));
   }
   app.get(`${assetsPrefix}*`, (request, reply) => sendAsset(reply, assetName(request.url)));

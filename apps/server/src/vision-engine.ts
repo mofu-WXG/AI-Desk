@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { DEFAULT_VISION_SETTINGS, VISION_CUSTOM_SIGN_LIMITS, VISION_REMINDER_LABELS, VISION_SETTINGS_BOUNDS } from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, PostureIssueKind, VisionActionResponse, VisionActiveMode, VisionAlertBanner,
+  ComponentStatusDetail, PadLeaseSnapshot, PostureIssueKind, VisionActionResponse, VisionActiveMode, VisionAlertBanner,
   VisionAlertSeverity, VisionCalibrationBaseline, VisionCalibrationProgress, VisionCommandEvent,
   VisionCustomSignPhrase, VisionCustomSignsResponse, VisionDailySummary, VisionEscalationStage,
   VisionForwardDirection, VisionGestureEvent, VisionLiveMetrics, VisionMissingKeypoint, VisionMode,
   VisionModeConfig, VisionPermissionState, VisionPostureState, VisionPresenceState, VisionReminderLevel,
-  VisionRuntimeState, VisionSeatState, VisionSettings, VisionSignRecordingProgress, VisionSnapshot,
+  VisionRuntimeState, VisionSeatState, VisionSensorSource, VisionSettings, VisionSignRecordingProgress, VisionSnapshot,
   VisionStudyPhase, VisionStudyProgress,
 } from "@ai-desk/shared";
 import {
@@ -19,6 +19,7 @@ import {
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import { VisionCommitRejected } from "./store.js";
 import type { DeskStore, VisionObservationCommit } from "./store.js";
+import { padLeaseDurationMs } from "./pad-terminal.js";
 
 const visionModes = new Set<VisionMode>(["off", "computer", "homework"]);
 const activeModes = new Set<VisionActiveMode>(["computer", "homework"]);
@@ -71,6 +72,8 @@ interface DailyDelta {
 }
 
 interface ParsedState {
+  sensorSource: VisionSensorSource;
+  padLeaseId: string | null;
   reportId?: string;
   reportSeq?: number;
   captureEpoch?: number;
@@ -194,6 +197,15 @@ function copyCalibration(value: VisionCalibrationBaseline): VisionCalibrationBas
   };
 }
 
+type Calibrations = VisionSnapshot["calibrations"];
+
+function copyCalibrations(calibrations: Calibrations): Calibrations {
+  return {
+    ...(calibrations.computer ? { computer: copyCalibration(calibrations.computer) } : {}),
+    ...(calibrations.homework ? { homework: copyCalibration(calibrations.homework) } : {}),
+  };
+}
+
 function copyStudy(value: VisionStudyProgress): VisionStudyProgress {
   return { ...value };
 }
@@ -230,6 +242,8 @@ function parseCalibration(value: unknown): VisionCalibrationBaseline | undefined
   const mode = enumValue(row.mode, activeModes);
   const deviceName = safeVisionDeviceName(row.deviceName);
   const calibratedAt = visionTime(row.calibratedAt);
+  const source = row.source ?? "local";
+  if (source !== "local" && source !== "pad") return;
   if (!mode || !finiteIn(row.shoulderAngleDeg, -180, 180) || !finiteIn(row.headTiltDeg, -180, 180)
     || !finiteIn(row.headToShoulderRatio, 0, 10) || !finiteIn(row.scaleMetric, 0.01, 100)
     || !finiteIn(row.forwardLeanOffset, -5, 5) || !calibratedAt || deviceName === undefined) return;
@@ -238,7 +252,7 @@ function parseCalibration(value: unknown): VisionCalibrationBaseline | undefined
   if (row.seat !== undefined && !seat) return;
   if (row.headForward !== undefined && (!headForward || !seat)) return;
   return {
-    mode,
+    mode, source,
     shoulderAngleDeg: row.shoulderAngleDeg,
     headTiltDeg: row.headTiltDeg,
     headToShoulderRatio: row.headToShoulderRatio,
@@ -373,6 +387,10 @@ function parseState(body: unknown): ParsedState | undefined {
   const captureEpoch = optionalSeq(row.captureEpoch);
   const calibrationId = optionalId(row.calibrationId);
   const recordingId = optionalId(row.recordingId);
+  const sensorSource = row.sensorSource === undefined ? "local" : row.sensorSource;
+  if (sensorSource !== "local" && sensorSource !== "pad") return;
+  const padLeaseId = row.padLeaseId == null ? null : optionalId(row.padLeaseId);
+  if (row.padLeaseId != null && !padLeaseId) return;
   if (!mode || !runtimeState || !permission || !presence || !postureState) return;
   if (reportId === null || reportSeq === null || captureEpoch === null || calibrationId === null || recordingId === null) return;
   const deviceName = row.deviceName === undefined ? undefined : safeVisionDeviceName(row.deviceName);
@@ -456,6 +474,7 @@ function parseState(body: unknown): ParsedState | undefined {
   if (row.reason !== undefined && !reason) return;
   return {
     mode, runtimeState, permission, presence, postureState, deltaPresentSec, deltaGoodPostureSec,
+    sensorSource, padLeaseId: padLeaseId ?? null,
     nativeTiming: hasSeatState || hasStudy,
     ...(seatState !== undefined ? { seatState } : {}),
     ...(study !== undefined ? { study } : {}),
@@ -538,7 +557,9 @@ export class VisionEngine {
   #calibration: VisionCalibrationProgress | null = null;
   #activeCalibrationId: string | undefined;
   #calibrationStartedAtMs = 0;
-  #calibrations: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>> = {};
+  #localCalibrations: Calibrations = {};
+  #padCalibrations: Calibrations = {};
+  #padLease: PadLeaseSnapshot | null = null;
   #pauseUntil: string | null = null;
   #pauseEpoch: number | undefined;
   #pauseSeq = 0;
@@ -578,7 +599,10 @@ export class VisionEngine {
       ? stale
       : defaultReportStaleMs;
     this.#settings = this.#loadSettings();
-    this.#calibrations = this.#loadCalibrations();
+    for (const row of this.#store.readVisionCalibrations()) {
+      const parsed = parseCalibration(row);
+      if (parsed) (parsed.source === "pad" ? this.#padCalibrations : this.#localCalibrations)[parsed.mode] = parsed;
+    }
     this.#customSigns = this.#loadCustomSigns();
     this.#todayDate = shanghaiDate(this.#now());
     this.#today = this.#readToday(this.#todayDate);
@@ -597,9 +621,10 @@ export class VisionEngine {
   }
 
   snapshot(): VisionSnapshot {
+    const padSuspended = this.#padSuspended();
     return {
       mode: this.#mode,
-      runtimeState: this.#runtime,
+      runtimeState: padSuspended && this.#mode !== "off" ? "paused" : this.#runtime,
       permission: this.#permission,
       deviceName: this.#deviceName,
       presence: this.#presence,
@@ -618,10 +643,10 @@ export class VisionEngine {
       previewActiveUntil: this.#previewActiveUntilMs > 0 ? new Date(this.#previewActiveUntilMs).toISOString() : null,
       lastGesture: this.#lastGesture ? { ...this.#lastGesture } : null,
       calibration: this.#calibration ? { ...this.#calibration } : null,
-      calibrations: {
-        ...(this.#calibrations.computer ? { computer: copyCalibration(this.#calibrations.computer) } : {}),
-        ...(this.#calibrations.homework ? { homework: copyCalibration(this.#calibrations.homework) } : {}),
-      },
+      calibrations: copyCalibrations(this.#activeCalibrations()),
+      padCalibrations: copyCalibrations(this.#padCalibrations),
+      activeSensorSource: this.activeSensorSource,
+      padLease: this.#padLease ? { ...this.#padLease } : null,
       customSigns: this.#signsCopy(),
       signRecording: this.#signRecording ? { ...this.#signRecording } : null,
       pauseUntil: this.#pauseUntil,
@@ -631,7 +656,7 @@ export class VisionEngine {
         ...(this.#today.homework ? { homework: { ...this.#today.homework } } : {}),
       },
       lastUpdatedAt: this.#lastUpdatedAt,
-      ...(this.#reason ? { reason: this.#reason } : {}),
+      ...(padSuspended ? { reason: "pad_suspended" } : this.#reason ? { reason: this.#reason } : {}),
     };
   }
 
@@ -639,6 +664,7 @@ export class VisionEngine {
     if (this.#mode === "off" || this.#runtime === "off") {
       return { status: "unknown", lastOkAt: this.#lastOkAt, reason: "vision_off" };
     }
+    if (this.#padSuspended()) return { status: "unknown", lastOkAt: this.#lastOkAt, reason: "pad_suspended" };
     if (this.#runtime === "device_missing") {
       return { status: "unknown", lastOkAt: this.#lastOkAt, reason: "vision_device_missing" };
     }
@@ -667,6 +693,67 @@ export class VisionEngine {
   tick(): void {
     const changed = this.#advance(Math.trunc(this.#now()));
     if (changed) this.#publish();
+  }
+
+  get activeSensorSource(): VisionSensorSource {
+    return this.#settings.activeSensorSource ?? "local";
+  }
+
+  setPadLease(lease: PadLeaseSnapshot, source = this.activeSensorSource): void {
+    const sourceChanged = source !== this.activeSensorSource;
+    const leaseChanged = lease.status !== this.#padLease?.status || lease.leaseId !== this.#padLease?.leaseId;
+    const newSensor = sourceChanged || (source === "pad" && lease.leaseId !== this.#padLease?.leaseId);
+    if (sourceChanged) {
+      const settings = { ...this.#settings, activeSensorSource: source };
+      this.#store.writeVisionSettings(settings);
+      this.#settings = settings;
+    }
+    this.#padLease = { ...lease };
+    if (newSensor || (source === "pad" && leaseChanged)) {
+      this.#resetSensorObservation(newSensor);
+      this.#emitSettings();
+    }
+    this.#publish();
+  }
+
+  #activeCalibrations(): Calibrations {
+    return this.activeSensorSource === "pad" ? this.#padCalibrations : this.#localCalibrations;
+  }
+
+  #padSuspended(): boolean {
+    return this.activeSensorSource === "pad" && this.#padLease?.status !== "active";
+  }
+
+  #resetSensorObservation(newSensor: boolean): void {
+    const nowMs = Math.trunc(this.#now());
+    this.#lastAdvancedAt = nowMs;
+    this.#lastValidReportAtMs = 0;
+    this.#lastActiveReportAtMs = 0;
+    this.#modeStartedAtMs = nowMs;
+    this.#runtime = this.#mode === "off" ? "off" : this.#serverPauseActive(nowMs) ? "paused" : "starting";
+    this.#presence = "unknown";
+    this.#posture = "unknown";
+    this.#deviceName = null;
+    this.#permission = "not_determined";
+    this.#issue = null;
+    this.#alert = null;
+    this.#lastGesture = null;
+    this.#liveMetrics = null;
+    this.#previewFrame = null;
+    this.#previewActiveUntilMs = 0;
+    this.#calibration = null;
+    this.#activeCalibrationId = undefined;
+    this.#calibrationStartedAtMs = 0;
+    this.#signRecording = null;
+    this.#activeRecordingId = undefined;
+    this.#reason = undefined;
+    this.#markTimingUnknown();
+    if (newSensor) {
+      this.#lastCaptureEpoch = undefined;
+      this.#lastReportSeq = 0;
+      this.#pauseEpoch = undefined;
+      this.#nativeTiming = false;
+    }
   }
 
   setMode(body: unknown): VisionActionResponse {
@@ -723,7 +810,6 @@ export class VisionEngine {
     const command = this.#emit({
       action: "set_mode",
       mode,
-      calibrations: this.snapshot().calibrations,
       settings: copySettings(this.#settings),
     });
     this.#touch();
@@ -733,6 +819,7 @@ export class VisionEngine {
   }
 
   calibrate(body: unknown): VisionActionResponse {
+    if (this.#padSuspended()) return this.#fail("pad_suspended", "请先恢复平板终端连接");
     const row = body === undefined || body === null ? {} : asRecord(body);
     if (!row) return this.#fail("invalid_vision_calibration");
     const requested = row.mode === undefined ? undefined : enumValue(row.mode, activeModes);
@@ -789,7 +876,6 @@ export class VisionEngine {
       mode: this.#mode,
       targetMode: target,
       calibrationId: this.#activeCalibrationId,
-      calibrations: this.snapshot().calibrations,
       settings: copySettings(this.#settings),
     });
     this.#touch();
@@ -831,7 +917,7 @@ export class VisionEngine {
     const allowed = new Set([
       "computer", "homework", "muteWorkVoiceInHomework", "suppressFeishuWhenPresent",
       "homeworkFeishuReport", "autoNightLightOffMinutes", "gesturesEnabled", "cameraRotate180",
-      "reminderLevels", "forwardDirections",
+      "reminderLevels", "forwardDirections", "activeSensorSource", "padCameraRotate180",
     ]);
     if (Object.keys(row).some((key) => !allowed.has(key))) return this.#fail("invalid_vision_settings");
     const computer = mergeModeConfig(this.#settings.computer, row.computer, "computer");
@@ -845,15 +931,7 @@ export class VisionEngine {
       : mergeForwardDirections(this.#settings.forwardDirections, row.forwardDirections);
     if (!reminderLevels || !forwardDirections) return this.#fail("invalid_vision_settings");
     const next: VisionSettings = {
-      computer, homework,
-      muteWorkVoiceInHomework: this.#settings.muteWorkVoiceInHomework,
-      suppressFeishuWhenPresent: this.#settings.suppressFeishuWhenPresent,
-      homeworkFeishuReport: this.#settings.homeworkFeishuReport,
-      autoNightLightOffMinutes: this.#settings.autoNightLightOffMinutes,
-      gesturesEnabled: this.#settings.gesturesEnabled,
-      cameraRotate180: this.#settings.cameraRotate180,
-      reminderLevels,
-      forwardDirections,
+      ...this.#settings, computer, homework, reminderLevels, forwardDirections,
     };
     if (row.muteWorkVoiceInHomework !== undefined) {
       if (typeof row.muteWorkVoiceInHomework !== "boolean") return this.#fail("invalid_vision_settings");
@@ -875,6 +953,14 @@ export class VisionEngine {
       if (typeof row.cameraRotate180 !== "boolean") return this.#fail("invalid_vision_settings");
       next.cameraRotate180 = row.cameraRotate180;
     }
+    if (row.padCameraRotate180 !== undefined) {
+      if (typeof row.padCameraRotate180 !== "boolean") return this.#fail("invalid_vision_settings");
+      next.padCameraRotate180 = row.padCameraRotate180;
+    }
+    if (row.activeSensorSource !== undefined) {
+      if (row.activeSensorSource !== "local" && row.activeSensorSource !== "pad") return this.#fail("invalid_vision_settings");
+      next.activeSensorSource = row.activeSensorSource;
+    }
     if (row.autoNightLightOffMinutes !== undefined) {
       const night = row.autoNightLightOffMinutes;
       if (!(night === null || intIn(night, 1, 180))) return this.#fail("invalid_vision_settings");
@@ -882,26 +968,28 @@ export class VisionEngine {
     }
     const valid = visionSettingsFromUnknown(next);
     if (!valid) return this.#fail("invalid_vision_settings");
-    const rotatedChanged = this.#settings.cameraRotate180 !== valid.cameraRotate180;
-    // Flipping the mount invalidates the seat zone and posture baseline. The settings write and
-    // calibration purge share one transaction, then an empty calibration set is published so a
-    // delayed completion report can never reinstall the old geometry.
-    this.#store.writeVisionSettings(valid, { clearCalibrations: rotatedChanged });
+    const localRotated = this.#settings.cameraRotate180 !== valid.cameraRotate180;
+    const padRotated = this.#settings.padCameraRotate180 !== valid.padCameraRotate180;
+    const sourceChanged = this.activeSensorSource !== valid.activeSensorSource;
+    const clearSource = localRotated && padRotated ? "all" : localRotated ? "local" : padRotated ? "pad" : undefined;
+    this.#store.writeVisionSettings(valid, { clearCalibrationsForSource: clearSource });
     this.#settings = copySettings(valid);
-    if (rotatedChanged) {
-      this.#calibrations = {};
+    if (localRotated) this.#localCalibrations = {};
+    if (padRotated) this.#padCalibrations = {};
+    if (sourceChanged) this.#resetSensorObservation(true);
+    if (clearSource === "all" || clearSource === this.activeSensorSource) {
       this.#calibration = null;
       this.#activeCalibrationId = undefined;
       this.#calibrationStartedAtMs = 0;
       this.#previewFrame = null;
       this.#liveMetrics = null;
       if (this.#runtime === "calibrating") this.#runtime = this.#mode === "off" ? "off" : "active";
-      this.#record("画面旋转 180°，已作废旧坐姿校准");
     }
-    const command = rotatedChanged ? this.#emitSettings({ calibrations: {} }) : this.#emitSettings();
+    if (clearSource) this.#record("画面旋转 180°，已作废旧坐姿校准");
+    const command = this.#emitSettings();
     this.#touch();
     this.#publish();
-    return this.#ok(command, rotatedChanged ? "已更新视觉感知设置，请重新校准坐姿" : "已更新视觉感知设置");
+    return this.#ok(command, clearSource ? "已更新视觉感知设置，请重新校准坐姿" : "已更新视觉感知设置");
   }
 
   listCustomSigns(): VisionCustomSignsResponse {
@@ -995,6 +1083,7 @@ export class VisionEngine {
   }
 
   startPreview(body: unknown): VisionActionResponse {
+    if (this.activeSensorSource === "pad") return this.#fail("vision_sensor_inactive", "平板终端正在使用独立的镜头预览");
     const row = body === undefined || body === null ? {} : asRecord(body);
     if (!row) return this.#fail("invalid_vision_preview");
     const requested = row.seconds === undefined ? defaultPreviewSeconds : row.seconds;
@@ -1022,11 +1111,12 @@ export class VisionEngine {
   }
 
   testVoice(): VisionActionResponse {
+    if (this.#padSuspended()) return this.#fail("pad_suspended", "请先恢复平板终端连接");
     const nowMs = Math.trunc(this.#now());
     this.#advance(nowMs);
     const command = this.#emit({ action: "test_voice" });
     this.#touch();
-    return this.#ok(command, "已发送坐姿语音测试指令到 Mac mini");
+    return this.#ok(command, this.activeSensorSource === "pad" ? "已发送坐姿语音测试指令到平板" : "已发送坐姿语音测试指令到 Mac mini");
   }
 
   startBreak(body: unknown): VisionActionResponse {
@@ -1084,6 +1174,10 @@ export class VisionEngine {
   ingestState(body: unknown): VisionActionResponse {
     const parsed = parseState(body);
     if (!parsed) return this.#fail("invalid_vision_state");
+    if (parsed.sensorSource !== this.activeSensorSource
+      || (parsed.sensorSource === "pad" && (this.#padSuspended() || parsed.padLeaseId !== this.#padLease?.leaseId))) {
+      return this.#fail("vision_sensor_inactive");
+    }
     if (parsed.mode !== this.#mode) return this.#fail("mode_mismatch");
     const nowMs = Math.trunc(this.#now());
     const hadActiveRecording = Boolean(this.#signRecording?.active);
@@ -1154,10 +1248,12 @@ export class VisionEngine {
     if (creditMs > 0 && !this.#nativeTiming && !incomingNativeTiming) this.#applyElapsedMs(creditMs);
     this.#expireAlert(nowMs);
     this.#maybeResume(nowMs);
-    this.#maybeMarkStale(nowMs);
-    if (!incomingNativeTiming) this.#maybeSedentary(nowMs);
-    this.#advanceCalibration(nowMs);
-    this.#advanceSignRecording(nowMs);
+    if (!this.#padSuspended()) {
+      this.#maybeMarkStale(nowMs);
+      if (!incomingNativeTiming) this.#maybeSedentary(nowMs);
+      this.#advanceCalibration(nowMs);
+      this.#advanceSignRecording(nowMs);
+    }
     this.#advancePreview(nowMs);
     return rotated || this.#serial() !== before;
   }
@@ -1174,8 +1270,9 @@ export class VisionEngine {
   }
 
   #freshCreditMs(nowMs: number, elapsedMs: number): number {
-    if (elapsedMs <= 0 || this.#mode === "off" || this.#runtime !== "active" || !this.#lastValidReportAtMs) return 0;
-    const freshUntil = this.#lastValidReportAtMs + this.#staleAfterMs;
+    if (elapsedMs <= 0 || this.#mode === "off" || this.#runtime !== "active"
+      || !this.#lastValidReportAtMs || this.#padSuspended()) return 0;
+    const freshUntil = this.#lastValidReportAtMs + this.#reportFreshnessMs();
     const from = nowMs - elapsedMs;
     return Math.max(0, Math.min(nowMs, freshUntil) - from);
   }
@@ -1208,8 +1305,9 @@ export class VisionEngine {
 
   #maybeMarkStale(nowMs: number): void {
     if (this.#mode === "off") return;
+    const staleAfterMs = this.#reportFreshnessMs();
     if (this.#runtime === "starting") {
-      if (this.#modeStartedAtMs > 0 && nowMs - this.#modeStartedAtMs > this.#staleAfterMs) {
+      if (this.#modeStartedAtMs > 0 && nowMs - this.#modeStartedAtMs > staleAfterMs) {
         this.#runtime = "error";
         this.#presence = "unknown";
         this.#liveMetrics = null;
@@ -1221,7 +1319,7 @@ export class VisionEngine {
     }
     if (this.#runtime !== "active") return;
     const referenceMs = this.#lastValidReportAtMs || this.#modeStartedAtMs;
-    if (!referenceMs || nowMs - referenceMs <= this.#staleAfterMs) return;
+    if (!referenceMs || nowMs - referenceMs <= staleAfterMs) return;
     this.#runtime = "error";
     this.#presence = "unknown";
     this.#liveMetrics = null;
@@ -1405,7 +1503,11 @@ export class VisionEngine {
   }
 
   #observationFresh(nowMs: number): boolean {
-    return this.#lastValidReportAtMs > 0 && nowMs - this.#lastValidReportAtMs <= this.#staleAfterMs;
+    return this.#lastValidReportAtMs > 0 && nowMs - this.#lastValidReportAtMs <= this.#reportFreshnessMs();
+  }
+
+  #reportFreshnessMs(): number {
+    return this.activeSensorSource === "pad" ? Math.min(padLeaseDurationMs, this.#staleAfterMs) : this.#staleAfterMs;
   }
 
   #serverPauseActive(nowMs = Math.trunc(this.#now())): boolean {
@@ -1446,7 +1548,7 @@ export class VisionEngine {
       const calibratedMs = Date.parse(done.calibratedAt);
       if (!Number.isFinite(calibratedMs) || calibratedMs < this.#calibrationStartedAtMs) return;
     }
-    return done;
+    return { ...done, source: parsed.sensorSource };
   }
 
   #observationCommit(parsed: ParsedState, nowMs: number): VisionObservationCommit {
@@ -1625,7 +1727,7 @@ export class VisionEngine {
       };
     }
     if (commit.calibration) {
-      this.#calibrations = { ...this.#calibrations, [commit.calibration.mode]: commit.calibration };
+      this.#activeCalibrations()[commit.calibration.mode] = commit.calibration;
       this.#calibration = null;
       this.#activeCalibrationId = undefined;
       this.#calibrationStartedAtMs = 0;
@@ -1792,12 +1894,11 @@ export class VisionEngine {
     }
   }
 
-  #emitSettings(extra: Pick<VisionCommandEvent, "calibrations"> = {}): VisionCommandEvent {
+  #emitSettings(): VisionCommandEvent {
     return this.#emit({
       action: "update_settings",
       settings: copySettings(this.#settings),
       customSigns: this.#signsCopy(),
-      ...(extra.calibrations ? { calibrations: extra.calibrations } : {}),
     });
   }
 
@@ -1839,7 +1940,14 @@ export class VisionEngine {
   #emit(fields: Omit<VisionCommandEvent, "id" | "issuedAt">): VisionCommandEvent {
     const issuedMs = Math.max(Math.trunc(this.#now()), this.#commandAt + 1);
     this.#commandAt = issuedMs;
-    const command: VisionCommandEvent = { id: randomUUID(), issuedAt: new Date(issuedMs).toISOString(), ...fields };
+    const command: VisionCommandEvent = {
+      id: randomUUID(), issuedAt: new Date(issuedMs).toISOString(),
+      sensorSource: this.activeSensorSource,
+      padLeaseId: this.activeSensorSource === "pad" ? this.#padLease?.leaseId ?? null : null,
+      calibrations: copyCalibrations(this.#activeCalibrations()),
+      padCalibrations: copyCalibrations(this.#padCalibrations),
+      ...fields,
+    };
     this.#events.emit("command", command);
     return command;
   }
@@ -1867,15 +1975,6 @@ export class VisionEngine {
 
   #loadCustomSigns(): VisionCustomSignPhrase[] {
     return this.#store.listVisionCustomSigns().map((sign) => ({ ...sign, templateVector: [...sign.templateVector] }));
-  }
-
-  #loadCalibrations(): Partial<Record<VisionActiveMode, VisionCalibrationBaseline>> {
-    const loaded: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>> = {};
-    for (const row of this.#store.readVisionCalibrations()) {
-      const parsed = parseCalibration(row);
-      if (parsed) loaded[parsed.mode] = parsed;
-    }
-    return loaded;
   }
 
   #readToday(date: string): Partial<Record<VisionActiveMode, VisionDailySummary>> {

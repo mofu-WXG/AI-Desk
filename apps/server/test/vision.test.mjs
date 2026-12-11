@@ -101,7 +101,7 @@ test("vision settings, calibrations and daily stats persist across restart and p
   const reader = fixture.reader();
   const columns = reader.prepare("PRAGMA table_info(vision_calibrations)").all().map(({ name }) => name);
   deepEqual(columns, [
-    "mode", "shoulder_angle_deg", "head_tilt_deg", "head_to_shoulder_ratio", "scale_metric",
+    "source", "mode", "shoulder_angle_deg", "head_tilt_deg", "head_to_shoulder_ratio", "scale_metric",
     "forward_lean_offset", "calibrated_at", "device_name", "seat_json", "head_forward_json",
   ]);
   reader.prepare(`

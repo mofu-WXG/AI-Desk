@@ -11,7 +11,7 @@ import {
 import type {
   ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
   HomeActionOutcome, RunIdentity, RunState, StoredEvent, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
-  VisionCustomSignPhrase, VisionDailySummary, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
+  VisionCustomSignPhrase, VisionDailySummary, VisionSensorSource, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
@@ -41,6 +41,22 @@ const feishuTime = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
+const visionCalibrationSchema = `
+  CREATE TABLE IF NOT EXISTS vision_calibrations (
+    source TEXT NOT NULL DEFAULT 'local' CHECK (source IN ('local', 'pad')),
+    mode TEXT NOT NULL CHECK (mode IN ('computer', 'homework')),
+    shoulder_angle_deg REAL NOT NULL,
+    head_tilt_deg REAL NOT NULL,
+    head_to_shoulder_ratio REAL NOT NULL,
+    scale_metric REAL NOT NULL,
+    forward_lean_offset REAL NOT NULL,
+    calibrated_at TEXT NOT NULL,
+    device_name TEXT,
+    seat_json TEXT,
+    head_forward_json TEXT,
+    PRIMARY KEY (source, mode)
+  );
+`;
 const schema = `
   CREATE TABLE IF NOT EXISTS runs (
     source TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
@@ -127,18 +143,7 @@ const schema = `
     updated_at TEXT NOT NULL
   );
 
-  CREATE TABLE IF NOT EXISTS vision_calibrations (
-    mode TEXT PRIMARY KEY CHECK (mode IN ('computer', 'homework')),
-    shoulder_angle_deg REAL NOT NULL,
-    head_tilt_deg REAL NOT NULL,
-    head_to_shoulder_ratio REAL NOT NULL,
-    scale_metric REAL NOT NULL,
-    forward_lean_offset REAL NOT NULL,
-    calibrated_at TEXT NOT NULL,
-    device_name TEXT,
-    seat_json TEXT,
-    head_forward_json TEXT
-  );
+  ${visionCalibrationSchema}
 
   CREATE TABLE IF NOT EXISTS vision_daily_stats (
     date TEXT NOT NULL,
@@ -983,7 +988,10 @@ export class DeskStore {
     });
   }
 
-  writeVisionSettings(settings: VisionSettings, options: { clearCalibrations?: boolean } = {}): void {
+  writeVisionSettings(settings: VisionSettings, options: {
+    clearCalibrations?: boolean;
+    clearCalibrationsForSource?: VisionSensorSource | "all";
+  } = {}): void {
     const valid = visionSettingsFromUnknown(settings);
     if (!valid) throw new TypeError("invalid_vision_settings");
     const json = JSON.stringify(valid);
@@ -993,9 +1001,9 @@ export class DeskStore {
         INSERT INTO vision_settings (id, settings_json, updated_at) VALUES (1, ?, ?)
         ON CONFLICT (id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at
       `).run(json, new Date(this.#now()).toISOString());
-      // A rotated camera invalidates every seat zone and posture baseline in the same
-      // transaction as the setting flip, so no window exists where old geometry survives.
-      if (options.clearCalibrations) this.#db.prepare("DELETE FROM vision_calibrations").run();
+      const clearSource = options.clearCalibrationsForSource ?? (options.clearCalibrations ? "all" : undefined);
+      if (clearSource === "all") this.#db.prepare("DELETE FROM vision_calibrations").run();
+      else if (clearSource) this.#db.prepare("DELETE FROM vision_calibrations WHERE source = ?").run(clearSource);
     });
   }
 
@@ -1013,7 +1021,7 @@ export class DeskStore {
       }
     }
     return this.#access(() => this.#db.prepare<[], CalibrationRow>(`
-      SELECT mode, shoulder_angle_deg AS shoulderAngleDeg, head_tilt_deg AS headTiltDeg,
+      SELECT source, mode, shoulder_angle_deg AS shoulderAngleDeg, head_tilt_deg AS headTiltDeg,
         head_to_shoulder_ratio AS headToShoulderRatio, scale_metric AS scaleMetric,
         forward_lean_offset AS forwardLeanOffset, calibrated_at AS calibratedAt, device_name AS deviceName,
         seat_json AS seatJson, head_forward_json AS headForwardJson
@@ -1833,6 +1841,18 @@ export class DeskStore {
           if (!existing.has(column)) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
         }
       }
+      const calibrationColumns = this.#db.prepare<[], { name: string }>("PRAGMA table_info(vision_calibrations)").all();
+      if (!calibrationColumns.some(({ name }) => name === "source")) {
+        const columns = `mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio, scale_metric,
+          forward_lean_offset, calibrated_at, device_name, seat_json, head_forward_json`;
+        this.#db.exec(`
+          ALTER TABLE vision_calibrations RENAME TO vision_calibrations_legacy;
+          ${visionCalibrationSchema}
+          INSERT INTO vision_calibrations (source, ${columns})
+            SELECT 'local', ${columns} FROM vision_calibrations_legacy;
+          DROP TABLE vision_calibrations_legacy;
+        `);
+      }
     }).immediate();
   }
 
@@ -1941,6 +1961,7 @@ export class DeskStore {
     const seat = baseline.seat === undefined ? undefined : visionSeatZone(baseline.seat);
     const headForward = baseline.headForward === undefined ? undefined : visionHeadForward(baseline.headForward);
     if ((baseline.mode !== "computer" && baseline.mode !== "homework")
+      || (baseline.source !== undefined && baseline.source !== "local" && baseline.source !== "pad")
       || !Number.isFinite(baseline.shoulderAngleDeg) || !Number.isFinite(baseline.headTiltDeg)
       || !Number.isFinite(baseline.headToShoulderRatio) || !Number.isFinite(baseline.scaleMetric)
       || !Number.isFinite(baseline.forwardLeanOffset) || !isTimestamp(baseline.calibratedAt)
@@ -1953,11 +1974,11 @@ export class DeskStore {
 
   #upsertVisionCalibration(baseline: VisionCalibrationBaseline): void {
     this.#db.prepare(`
-      INSERT INTO vision_calibrations (mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
+      INSERT INTO vision_calibrations (source, mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
         scale_metric, forward_lean_offset, calibrated_at, device_name, seat_json, head_forward_json)
-      VALUES (@mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
+      VALUES (@source, @mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
         @forwardLeanOffset, @calibratedAt, @deviceName, @seatJson, @headForwardJson)
-      ON CONFLICT (mode) DO UPDATE SET
+      ON CONFLICT (source, mode) DO UPDATE SET
         shoulder_angle_deg = excluded.shoulder_angle_deg,
         head_tilt_deg = excluded.head_tilt_deg,
         head_to_shoulder_ratio = excluded.head_to_shoulder_ratio,
@@ -1969,6 +1990,7 @@ export class DeskStore {
         head_forward_json = excluded.head_forward_json
     `).run({
       ...baseline,
+      source: baseline.source ?? "local",
       seatJson: baseline.seat ? JSON.stringify(baseline.seat) : null,
       headForwardJson: baseline.headForward ? JSON.stringify(baseline.headForward) : null,
     });

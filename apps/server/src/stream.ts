@@ -15,6 +15,8 @@ type VoiceMessage = Extract<StreamServerMessage, { kind: "voice" }>;
 type PanelCommandMessage = Extract<StreamServerMessage, { kind: "panel_command" }>;
 type VisionMessage = Extract<StreamServerMessage, { kind: "vision" }>;
 type VisionCommandMessage = Extract<StreamServerMessage, { kind: "vision_command" }>;
+type PadLeaseMessage = Extract<StreamServerMessage, { kind: "pad_lease" }>;
+type PadSpeechMessage = Extract<StreamServerMessage, { kind: "pad_speech" }>;
 
 interface StreamOptions {
   heartbeatMs: number;
@@ -29,6 +31,8 @@ interface StreamOptions {
   vision?: () => { revision: number; message: VisionMessage } | undefined;
   onVisionUpdate?: (listener: (revision: number, message: VisionMessage) => void) => () => void;
   onVisionCommand?: (listener: (message: VisionCommandMessage) => void) => () => void;
+  padLease?: () => PadLeaseMessage;
+  onPadMessage?: (listener: (message: PadLeaseMessage | PadSpeechMessage) => void) => () => void;
 }
 
 export async function streamEvents(socket: WebSocket, store: DeskStore, after: number, options: StreamOptions) {
@@ -42,11 +46,13 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   const buffered: StoredEvent[] = [];
   const bufferedPanelCommands: PanelCommandMessage[] = [];
   const bufferedVisionCommands: VisionCommandMessage[] = [];
+  const bufferedPadSpeech: PadSpeechMessage[] = [];
   let heartbeat: NodeJS.Timeout | undefined;
   let detachVoice: (() => void) | undefined;
   let detachPanelCommand: (() => void) | undefined;
   let detachVision: (() => void) | undefined;
   let detachVisionCommand: (() => void) | undefined;
+  let detachPad: (() => void) | undefined;
 
   function stop() {
     store.events.off("event", receive);
@@ -58,6 +64,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     detachVision = undefined;
     detachVisionCommand?.();
     detachVisionCommand = undefined;
+    detachPad?.();
+    detachPad = undefined;
     clearInterval(heartbeat);
   }
 
@@ -140,6 +148,16 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     bufferedVisionCommands.push(message);
   }
 
+  function receivePad(message: PadLeaseMessage | PadSpeechMessage) {
+    if (!replaying) {
+      send(message);
+      return;
+    }
+    if (message.kind !== "pad_speech") return;
+    if (bufferedPadSpeech.length >= 64) bufferedPadSpeech.shift();
+    bufferedPadSpeech.push(message);
+  }
+
   socket.on("error", () => {
     stop();
     socket.terminate();
@@ -150,6 +168,7 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   detachPanelCommand = options.onPanelCommand?.(receivePanelCommand);
   detachVision = options.onVisionUpdate?.(receiveVision);
   detachVisionCommand = options.onVisionCommand?.(receiveVisionCommand);
+  detachPad = options.onPadMessage?.(receivePad);
 
   try {
     const replayHead = store.highSequence();
@@ -175,9 +194,16 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
       if (!deliver(event)) return;
     }
     buffered.length = 0;
+    const padLease = options.padLease?.();
     replaying = false;
 
     publishStatus();
+    if (padLease && !send(padLease)) return;
+    for (const message of bufferedPadSpeech) {
+      if (padLease?.lease.status === "active" && message.speech.leaseId === padLease.lease.leaseId
+        && Date.parse(message.speech.expiresAt) > options.now() && !send(message)) return;
+    }
+    bufferedPadSpeech.length = 0;
     for (const command of bufferedPanelCommands) {
       if (!send(command)) return;
     }

@@ -8,10 +8,13 @@ const ipv6LinkLocalPattern = /^fe[89ab][0-9a-f]:/i;
 
 export const defaultLanPort = 4171;
 
-export type LanGatewayEnvConfig = ({ host: string; mdnsHost?: string } | { interfaceName: string; mdnsHost: string }) & {
+type LanTlsEnvConfig =
+  | { tlsCertPath: string; tlsKeyPath: string; tlsDirectory?: never }
+  | { tlsCertPath?: never; tlsKeyPath?: never; tlsDirectory: string };
+
+export type LanGatewayEnvConfig = ({ host: string; mdnsHost?: string } | { interfaceName: string; mdnsHost: string }) & LanTlsEnvConfig & {
   port: number;
-  tlsCertPath: string;
-  tlsKeyPath: string;
+  caCertPath?: string;
 };
 
 function parseIpv4Octets(value: string): [number, number, number, number] | undefined {
@@ -60,6 +63,7 @@ export function isMdnsLocalHost(host: string): boolean {
 
 export function parseLanGatewayEnv(
   env: Readonly<Record<string, string | undefined>>,
+  defaultTlsDirectory?: string,
 ): LanGatewayEnvConfig | undefined {
   const host = env.AI_DESK_LAN_HOST?.trim();
   const interfaceName = env.AI_DESK_LAN_INTERFACE?.trim();
@@ -76,15 +80,17 @@ export function parseLanGatewayEnv(
 
   const tlsCertPath = env.AI_DESK_LAN_TLS_CERT?.trim();
   const tlsKeyPath = env.AI_DESK_LAN_TLS_KEY?.trim();
-  if (!tlsCertPath || !tlsKeyPath) {
-    throw new RangeError("missing_lan_tls_paths");
-  }
-
   const rawMdns = env.AI_DESK_LAN_MDNS_HOST?.trim().toLowerCase();
   if (rawMdns && !isMdnsLocalHost(rawMdns)) {
     throw new RangeError("invalid_lan_mdns_host");
   }
-  const common = { port, tlsCertPath, tlsKeyPath };
+  const tlsDirectory = env.AI_DESK_LAN_TLS_DIR?.trim() || defaultTlsDirectory;
+  let tls: LanTlsEnvConfig;
+  if (tlsCertPath && tlsKeyPath) tls = { tlsCertPath, tlsKeyPath };
+  else if (!tlsCertPath && !tlsKeyPath && tlsDirectory && rawMdns) tls = { tlsDirectory };
+  else throw new RangeError("missing_lan_tls_paths");
+
+  const common = { port, ...tls, caCertPath: env.AI_DESK_LAN_CA_CERT?.trim() || undefined };
   if (host) return { ...common, host, ...(rawMdns && { mdnsHost: rawMdns }) };
   if (!interfaceName || !rawMdns) throw new RangeError("invalid_lan_mdns_host");
   return { ...common, interfaceName, mdnsHost: rawMdns };

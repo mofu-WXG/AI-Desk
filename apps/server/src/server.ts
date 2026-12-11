@@ -41,7 +41,12 @@ import {
 import { lanGatewayInternalHeader, lanGatewaySessionHashHeader } from "./lan-gateway.js";
 import { MemoDrafts, isMemoCommand, memoCleanupIntervalMs, memoPath, memoRequestLimit, parseMemoInput, voiceMemoPath } from "./memos.js";
 import type { MemoDirectories } from "./memos.js";
+import { isLoopbackIp } from "./network-access.js";
 import { FeishuNotifier } from "./notifier.js";
+import {
+  maxPadJpegBytes, maxPadWavBytes, padOrientation, PadLeaseManager, PadNativeBridgeHub, parsePadLeaseAction,
+  validatePcm16Mono16kWav,
+} from "./pad-terminal.js";
 import {
   emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
   safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
@@ -87,7 +92,7 @@ const voiceLifecycleStates = new Set<VoiceLifecycleState>([
 const voicePermissionStates = new Set<VoicePermissionState>([
   "granted", "denied", "not_determined", "unavailable",
 ]);
-const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console"]);
+const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console", "pad"]);
 const voiceMemoryCategories = new Set<VoiceMemoryCategory>(["preference", "fact", "note"]);
 const voiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);
 
@@ -395,6 +400,26 @@ export function createServer(
       if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
     },
   });
+  const padBus = new EventEmitter<{
+    message: [Extract<StreamServerMessage, { kind: "pad_lease" | "pad_speech" }>];
+  }>().setMaxListeners(0);
+  const padBridge = new PadNativeBridgeHub({
+    now,
+    isActiveLease: (leaseId) => padLeases.isActive(leaseId) && visionEngine.activeSensorSource === "pad",
+    onSpeech: (speech) => padBus.emit("message", { kind: "pad_speech", speech }),
+  });
+  let padExpiryTimer: NodeJS.Timeout | undefined;
+  const padLeases = new PadLeaseManager(now, (lease, action) => {
+    const source = action === "claim" ? "pad" : action === "release" ? "local" : visionEngine.activeSensorSource;
+    visionEngine.setPadLease(lease, source);
+    clearTimeout(padExpiryTimer);
+    if (lease.status === "active" && lease.expiresAt) {
+      padExpiryTimer = setTimeout(() => padLeases.expireIfNeeded(), Math.max(0, Date.parse(lease.expiresAt) - now()));
+      padExpiryTimer.unref();
+    }
+    padBus.emit("message", { kind: "pad_lease", lease });
+  });
+  visionEngine.setPadLease(padLeases.snapshot());
   store.setTerminalNotificationSuppressor(() => visionEngine.shouldSuppressWorkFeishuNotification());
   let vision: VisionSnapshot = visionEngine.snapshot();
   let visionRevision = 0;
@@ -403,6 +428,10 @@ export function createServer(
     vision_command: [Extract<StreamServerMessage, { kind: "vision_command" }>];
   }>().setMaxListeners(0);
   visionEngine.onUpdate((snapshot) => {
+    if (snapshot.activeSensorSource !== vision.activeSensorSource
+      || JSON.stringify(snapshot.padLease) !== JSON.stringify(vision.padLease)) {
+      if (snapshot.padLease) padBridge.sendLeaseState(snapshot.padLease, visionEngine.activeSensorSource);
+    }
     vision = snapshot;
     visionRevision += 1;
     visionBus.emit("vision", visionRevision, { kind: "vision", vision });
@@ -535,6 +564,7 @@ export function createServer(
 
   function currentVision(): VisionSnapshot {
     try {
+      padLeases.expireIfNeeded();
       visionEngine.tick();
     } catch {
       // A storage failure stays on the vision path and must not blank the desk.
@@ -556,6 +586,8 @@ export function createServer(
       || reason === "vision_unavailable"
       || reason === "vision_sign_limit"
       || reason === "vision_not_homework"
+      || reason === "vision_sensor_inactive"
+      || reason === "pad_suspended"
     ) {
       return 409;
     }
@@ -605,6 +637,26 @@ export function createServer(
     if (!digest || !timingSafeEqual(voiceBridgeDigest, digest)) return 401;
   }
 
+  function padAccess(request: FastifyRequest): 403 | 401 | undefined {
+    if (!isLoopbackIp(request.raw.socket.remoteAddress)) return 403;
+    // Same-origin browser GET requests commonly omit Origin.
+    const read = request.method === "GET" || request.method === "HEAD";
+    const fetchSite = request.headers["sec-fetch-site"];
+    if (read && fetchSite !== undefined && fetchSite !== "same-origin" && fetchSite !== "none") return 403;
+    return writeAccess(request, read);
+  }
+
+  function isViaLanGateway(request: FastifyRequest): boolean {
+    const gateway = request.headers[lanGatewayInternalHeader];
+    return Boolean(lanGatewaySecretDigest && typeof gateway === "string"
+      && timingSafeEqual(lanGatewaySecretDigest, tokenDigest(gateway)));
+  }
+
+  function guardPadRequest(request: FastifyRequest, reply: FastifyReply) {
+    const denied = padAccess(request);
+    if (denied) return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+  }
+
   function visionControlAccess(request: FastifyRequest): 403 | 401 | undefined {
     const origin = localOrigin(request);
     if (!origin) return 403;
@@ -641,7 +693,11 @@ export function createServer(
       && timingSafeEqual(voiceBridgeDigest, tokenDigest(authorization.slice(7)));
   }
 
-  function rateLimitedVoiceWrite(authorize: typeof voiceWriteAccess) {
+  function rateLimitedWrite(
+    authorize: typeof voiceWriteAccess,
+    windowMs = voiceSettingsWriteWindowMs,
+    limit = voiceSettingsWriteWindowLimit,
+  ) {
     let windowStart = -Infinity;
     let count = 0;
     return async (request: FastifyRequest, reply: FastifyReply) => {
@@ -650,27 +706,45 @@ export function createServer(
         return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
       }
       const checkedAt = now();
-      if (checkedAt - windowStart >= voiceSettingsWriteWindowMs || checkedAt < windowStart) {
+      if (checkedAt - windowStart >= windowMs || checkedAt < windowStart) {
         windowStart = checkedAt;
         count = 0;
       }
-      if (count >= voiceSettingsWriteWindowLimit) {
-        const retrySeconds = Math.ceil((windowStart + voiceSettingsWriteWindowMs - checkedAt) / 1_000);
+      if (count >= limit) {
+        const retrySeconds = Math.ceil((windowStart + windowMs - checkedAt) / 1_000);
         return reply.header("Retry-After", String(retrySeconds)).code(429).send({ ok: false, reason: "rate_limited" });
       }
       count++;
     };
   }
-  const guardVoiceReminderWrite = rateLimitedVoiceWrite(voiceWriteAccess);
-  const guardVoicePresentationWrite = rateLimitedVoiceWrite(writeAccess);
-  const guardConsoleSettingsWrite = rateLimitedVoiceWrite(writeAccess);
-  const guardVisionWrite = rateLimitedVoiceWrite(visionControlAccess);
-  const guardNotificationReview = rateLimitedVoiceWrite(writeAccess);
-  const guardMemoWrite = rateLimitedVoiceWrite(writeAccess);
-  const guardMemoIngest = rateLimitedVoiceWrite((request) => {
+  const guardVoiceReminderWrite = rateLimitedWrite(voiceWriteAccess);
+  const guardVoicePresentationWrite = rateLimitedWrite(writeAccess);
+  const guardConsoleSettingsWrite = rateLimitedWrite(writeAccess);
+  const guardVisionWrite = rateLimitedWrite(visionControlAccess);
+  const guardNotificationReview = rateLimitedWrite(writeAccess);
+  const guardMemoWrite = rateLimitedWrite(writeAccess);
+  const guardPadLease = rateLimitedWrite(padAccess);
+  const guardPadFrame = rateLimitedWrite(padAccess, 1_000, 10);
+  const guardPadVoice = rateLimitedWrite(padAccess, voiceTurnWindowMs, voiceTurnWindowLimit);
+  const guardMemoIngest = rateLimitedWrite((request) => {
     if (request.headers.origin !== undefined) return 403;
     if (!hasVoiceBridgeToken(request)) return 401;
   });
+
+  function sendVoiceTurn(reply: FastifyReply, result: VoiceTurnResponse, transcript?: string): FastifyReply {
+    if (!result.ok) return reply.code(result.reason === "voice_busy" ? 409 : 400).send(result);
+    if (result.turn) {
+      try {
+        store.recordVoiceTurnEvent(result.turn);
+      } catch {
+        // Audit write failure degrades storage health without breaking voice reply.
+      }
+    }
+    const { panelCommand, ...response } = result;
+    const command = panelCommand && safePanelCommand(panelCommand);
+    if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
+    return reply.code(200).send({ ...response, ...(command ? { panelCommand: command } : {}), ...(transcript ? { transcript } : {}) });
+  }
 
   function cleanMemos() {
     try {
@@ -788,6 +862,7 @@ export function createServer(
     reminderTimer.unref();
     visionTimer = setInterval(() => {
       try {
+        padLeases.expireIfNeeded();
         visionEngine.tick();
       } catch {
         // Vision timer failures must not stop reminder delivery.
@@ -819,6 +894,7 @@ export function createServer(
     clearInterval(reminderTimer);
     clearInterval(visionTimer);
     clearInterval(memoTimer);
+    clearTimeout(padExpiryTimer);
     memos.close();
     try {
       const stopped = await Promise.allSettled([
@@ -894,7 +970,7 @@ export function createServer(
     },
   });
   app.register(async (routes) => {
-    routes.addContentTypeParser("image/jpeg", { parseAs: "buffer" }, (_request, body, done) => {
+    routes.addContentTypeParser(["image/jpeg", "audio/wav"], { parseAs: "buffer" }, (_request, body, done) => {
       done(null, body);
     });
 
@@ -1058,7 +1134,10 @@ export function createServer(
           return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
         }
       },
-    }, (request, reply) => runVisionAction(reply, () => visionEngine.ingestState(request.body)));
+    }, (request, reply) => runVisionAction(reply, () => {
+      padLeases.expireIfNeeded();
+      return visionEngine.ingestState(request.body);
+    }));
 
     routes.post<{ Body: unknown }>("/api/v1/vision/mode", { onRequest: guardVisionWrite }, (request, reply) => (
       runVisionAction(reply, () => visionEngine.setMode(request.body))
@@ -1151,6 +1230,109 @@ export function createServer(
       return { schemaVersion, status: health.overall, checkedAt, components: health };
     });
 
+    routes.get("/api/v1/pad/native-bridge", {
+      websocket: true,
+      onRequest: async (request, reply) => {
+        if (!isLoopbackIp(request.raw.socket.remoteAddress)) {
+          return reply.code(403).send({ error: "loopback_required" });
+        }
+        const denied = bridgeTokenAccess(request);
+        if (denied) return reply.code(denied).send({ error: "bridge_token_required" });
+      },
+    }, (socket) => {
+      padLeases.expireIfNeeded();
+      padBridge.attach(socket);
+      padBridge.sendLeaseState(padLeases.snapshot(), visionEngine.activeSensorSource);
+    });
+
+    routes.post<{ Body: unknown }>("/api/v1/pad/lease", { onRequest: guardPadLease, bodyLimit: 4_096 }, (request, reply) => {
+      const body = parsePadLeaseAction(request.body);
+      if (!body) return reply.code(400).send({ ok: false, reason: "invalid_pad_lease" });
+      padLeases.expireIfNeeded();
+      const result = body.action === "claim" ? padLeases.claim(body)
+        : body.action === "suspend" ? padLeases.suspend(body.leaseId)
+        : body.action === "release" ? padLeases.release(body.leaseId)
+        : padLeases.heartbeat(body.leaseId, body.orientationAngle === undefined ? {} : { orientationAngle: body.orientationAngle });
+      return reply.code(result.ok ? 200 : 409).send({ ...result, vision: visionEngine.snapshot() });
+    });
+
+    routes.post<{ Body: Buffer }>("/api/v1/pad/vision-frame", {
+      onRequest: guardPadFrame, bodyLimit: maxPadJpegBytes,
+    }, (request, reply) => {
+      const leaseId = request.headers["x-ai-desk-pad-lease"];
+      if (typeof leaseId !== "string" || !padLeases.isActive(leaseId) || visionEngine.activeSensorSource !== "pad") {
+        return reply.code(409).send({ ok: false, reason: "lease_inactive" });
+      }
+      if (request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "image/jpeg") {
+        return reply.code(415).send({ ok: false, reason: "invalid_pad_frame" });
+      }
+      const jpeg = request.body;
+      if (!Buffer.isBuffer(jpeg) || jpeg.length < 3 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[2] !== 0xff) {
+        return reply.code(400).send({ ok: false, reason: "invalid_pad_frame" });
+      }
+      const previous = padLeases.snapshot();
+      const width = parseInteger(request.headers["x-ai-desk-pad-width"], previous.frameWidth ?? 0, 1, 8_192);
+      const height = parseInteger(request.headers["x-ai-desk-pad-height"], previous.frameHeight ?? 0, 1, 8_192);
+      const orientationHeader = request.headers["x-ai-desk-pad-orientation"];
+      const orientation = orientationHeader === undefined ? previous.orientationAngle ?? 0
+        : typeof orientationHeader === "string" && /^-?\d{1,3}$/.test(orientationHeader) ? Number(orientationHeader) : NaN;
+      if (Number.isNaN(width) || Number.isNaN(height) || !padOrientation(orientation)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_pad_frame_metadata" });
+      }
+      const sent = padBridge.sendVisionFrame({
+        frameId: randomUUID(), leaseId, width: width || null, height: height || null, orientationAngle: orientation,
+        capturedAt: new Date(now()).toISOString(), jpegBuffer: jpeg,
+      });
+      if (!sent) return reply.code(503).send({ ok: false, reason: "native_bridge_unavailable" });
+
+      const runtime = vision.runtimeState;
+      const recommendedIntervalMs = runtime === "off" || runtime === "paused" ? 2_000
+        : runtime === "active" || runtime === "calibrating" || runtime === "starting" ? 200 : 500;
+      padLeases.heartbeat(leaseId, {
+        ...(width ? { frameWidth: width } : {}),
+        ...(height ? { frameHeight: height } : {}),
+        orientationAngle: orientation,
+        recommendedIntervalMs,
+      });
+      return { ok: true, recommendedIntervalMs };
+    });
+
+    routes.post<{ Body: Buffer }>("/api/v1/pad/voice-turn", {
+      onRequest: guardPadVoice, bodyLimit: maxPadWavBytes,
+    }, async (request, reply) => {
+      if (request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "audio/wav") {
+        return rejectedVoiceTurn(reply, 415, "invalid_pad_wav", "请提交 WAV 录音。");
+      }
+      if (!validatePcm16Mono16kWav(request.body)) {
+        return rejectedVoiceTurn(reply, 400, "invalid_pad_wav", "录音格式或时长无效。");
+      }
+      if (voiceEngine.isBusy()) {
+        return rejectedVoiceTurn(reply, 409, "voice_busy", "正在处理上一条语音指令，请稍候。");
+      }
+      const asr = await padBridge.transcribeWav(request.body);
+      if (!asr.ok) {
+        const status = asr.reason === "pad_asr_busy" ? 409 : asr.reason === "pad_asr_failed" ? 422 : 503;
+        return rejectedVoiceTurn(reply, status, asr.reason, "暂时无法识别平板录音，请再试一次。");
+      }
+      if (request.raw.aborted || reply.raw.destroyed) return reply;
+      if (isViaLanGateway(request)) {
+        const sessionHash = request.headers[lanGatewaySessionHashHeader];
+        if (typeof sessionHash !== "string" || !lanSessionStore.get(sessionHash, now())) {
+          return rejectedVoiceTurn(reply, 401, "session_required", "请重新登录平板终端。");
+        }
+      }
+      if (isMemoCommand(asr.transcript)) {
+        return rejectedVoiceTurn(reply, 400, "memo_mode_required", "请通过语音菜单的「口述备忘」录入。");
+      }
+      const result = await voiceEngine.handleTurn({ text: asr.transcript, source: "pad", homeReceipts: true }, true);
+      // VoiceEngine has redacted the bridge and admin secrets from the display transcript.
+      return sendVoiceTurn(reply, result, result.turn?.userText);
+    });
+
+    routes.get<{ Params: { id: string } }>("/api/v1/pad/home-receipts/:id", {
+      onRequest: async (request, reply) => guardPadRequest(request, reply),
+    }, (request, reply) => reply.header("Cache-Control", "no-store").send(voiceEngine.getHomeReceipt(request.params.id)));
+
     routes.get<{ Querystring: { after?: string } }>("/api/v1/stream", {
       websocket: true,
       preValidation: async (request, reply) => {
@@ -1188,6 +1370,14 @@ export function createServer(
         onVisionCommand: (listener) => {
           visionBus.on("vision_command", listener);
           return () => visionBus.off("vision_command", listener);
+        },
+        padLease: () => {
+          padLeases.expireIfNeeded();
+          return { kind: "pad_lease", lease: padLeases.snapshot() };
+        },
+        onPadMessage: (listener) => {
+          padBus.on("message", listener);
+          return () => padBus.off("message", listener);
         },
       });
     });
@@ -1514,35 +1704,7 @@ export function createServer(
       voiceTurnCount++;
       const native = triggerSource !== "console" && bridgeTokenAccess(request) === undefined;
       const result = await voiceEngine.handleTurn({ text, source: triggerSource, homeReceipts: body?.homeReceipts === true }, native);
-      if (!result.ok) {
-        const statusCode = result.reason === "voice_busy" ? 409 : 400;
-        return reply.code(statusCode).send(result);
-      }
-      if (result.turn) {
-        try {
-          store.recordVoiceTurnEvent(result.turn);
-        } catch {
-          // Audit write failure degrades storage health without breaking voice reply.
-        }
-      }
-      let safeCommand: DeskPanelCommandEvent | undefined;
-      if (result.panelCommand) {
-        safeCommand = safePanelCommand(result.panelCommand);
-        if (safeCommand) {
-          voiceBus.emit("panel_command", { kind: "panel_command", command: safeCommand });
-        }
-      }
-      const response: VoiceTurnResponse = {
-        ok: true,
-        ...(result.turn ? { turn: result.turn } : {}),
-        replyText: result.replyText,
-        speechText: result.speechText,
-        ...(result.roleVoice ? { roleVoice: result.roleVoice } : {}),
-        ...(result.homeReceiptIds ? { homeReceiptIds: result.homeReceiptIds } : {}),
-        ...(safeCommand ? { panelCommand: safeCommand } : {}),
-        ...(result.visionCommand ? { visionCommand: result.visionCommand } : {}),
-      };
-      return reply.code(200).send(response);
+      return sendVoiceTurn(reply, result);
     });
 
     routes.post("/api/v1/voice/clear", {
@@ -1806,13 +1968,7 @@ export function createServer(
         const password = validateLanPassword(body?.password);
         if (!password) return reply.code(400).send({ ok: false, error: "invalid_password" });
 
-        const rawLanHeader = request.headers[lanGatewayInternalHeader];
-        const lanHeaderValue = typeof rawLanHeader === "string" ? rawLanHeader : "";
-        const isLanRequest = Boolean(
-          lanGatewaySecretDigest
-          && lanHeaderValue
-          && timingSafeEqual(lanGatewaySecretDigest, tokenDigest(lanHeaderValue)),
-        );
+        const isLanRequest = isViaLanGateway(request);
         const rawSessionHash = request.headers[lanGatewaySessionHashHeader];
         const sessionHash = typeof rawSessionHash === "string" ? rawSessionHash : "";
 

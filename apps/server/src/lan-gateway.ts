@@ -11,6 +11,8 @@ import {
   verifyLanCredentials,
 } from "./lan-auth.js";
 import type { AsyncMutexRunner, LanSessionRecord, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import { lanRootCertificate } from "./lan-tls.js";
+import { maxPadJpegBytes, maxPadWavBytes } from "./pad-terminal.js";
 import {
   defaultLanPort,
   isLoopbackIp,
@@ -41,6 +43,7 @@ const loopbackOnlyPaths = [
   "/api/v1/vision/preview-ingest",
   "/api/v1/voice/state",
   "/api/v1/voice/home-receipts",
+  "/api/v1/pad/native-bridge",
   "/api/v1/memos/voice",
   "/api/v1/lan/credentials/cli",
   "/api/v1/lan/credentials/cli/challenge",
@@ -52,6 +55,8 @@ const publicStaticExactPaths = new Set([
   "/desk/",
   "/console",
   "/console/",
+  "/pad",
+  "/pad/",
   "/favicon.svg",
   "/favicon.ico",
   "/favicon.png",
@@ -87,6 +92,7 @@ export interface LanGatewayOptions {
   lanGatewaySecret?: string;
   tlsCert: string | Buffer;
   tlsKey: string | Buffer;
+  caCert?: string | Buffer;
   mdnsHost?: string;
   now?: () => number;
   sessionTtlMs?: number;
@@ -317,6 +323,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
   }
 
   const now = options.now ?? (() => Date.now());
+  const caCert = options.caCert && lanRootCertificate(options.caCert);
   const sessionTtlMs = options.sessionTtlMs ?? defaultSessionTtlMs;
   const rememberSessionTtlMs = options.rememberSessionTtlMs ?? defaultRememberSessionTtlMs;
   const sessionSweepIntervalMs = options.sessionSweepIntervalMs ?? defaultSessionSweepIntervalMs;
@@ -523,6 +530,26 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       return;
     }
 
+    if (canonicalPath === "/api/v1/lan/ca.crt") {
+      if (!isReadMethod) {
+        sendJson(res, 405, { ok: false, error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        return;
+      }
+      if (!caCert) {
+        sendJson(res, 404, { ok: false, error: "not_found" });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/x-x509-ca-cert",
+        "Content-Disposition": 'attachment; filename="ai-desk-ca.crt"',
+        "Cache-Control": "no-store",
+        "Content-Length": String(caCert.length),
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(method === "GET" ? caCert : undefined);
+      return;
+    }
+
     // LAN session endpoints (over TLS only).
     if (canonicalPath === "/api/v1/lan/session") {
       if (method === "GET") {
@@ -682,7 +709,6 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       return;
     }
 
-    // All /api/v1/* endpoints require an active authenticated LAN TLS session.
     const lookup = lookupValidSession(req);
     if (!lookup.ok) {
       sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
@@ -705,7 +731,9 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     let bodyBuffer: Buffer | undefined;
     if (!isReadMethod) {
       try {
-        bodyBuffer = await readBoundedBodyBuffer(req, maxProxyBodyBytes);
+        const limit = canonicalPath === "/api/v1/pad/vision-frame" ? maxPadJpegBytes
+          : canonicalPath === "/api/v1/pad/voice-turn" ? maxPadWavBytes : maxProxyBodyBytes;
+        bodyBuffer = await readBoundedBodyBuffer(req, limit);
       } catch (error) {
         const code = error instanceof Error && error.message === "body_too_large" ? 413 : 400;
         sendJson(res, code, { ok: false, error: "invalid_request_body" });
@@ -802,6 +830,15 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       rejectUpgrade(socket, 403, "Forbidden");
       return;
     }
+    const parsed = canonicalizeGatewayUrl(req.url);
+    if (!parsed) {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (isLoopbackOnlyPath(parsed.canonicalPath)) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
     const lookup = lookupValidSession(req);
     if (!lookup.ok) {
       rejectUpgrade(socket, 503, "Service Unavailable");
@@ -813,11 +850,6 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       return;
     }
 
-    const parsed = canonicalizeGatewayUrl(req.url);
-    if (!parsed) {
-      rejectUpgrade(socket, 400, "Bad Request");
-      return;
-    }
     if (parsed.canonicalPath !== "/api/v1/stream") {
       rejectUpgrade(socket, 404, "Not Found");
       return;
