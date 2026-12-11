@@ -353,7 +353,7 @@ export interface NotifierHealthDetail extends ComponentStatusDetail {
 
 export type VoiceLifecycleState = "idle" | "listening" | "thinking" | "speaking" | "muted" | "unavailable";
 export type VoicePermissionState = "granted" | "denied" | "not_determined" | "unavailable";
-export type VoiceTriggerSource = "wake_word" | "hotkey" | "console";
+export type VoiceTriggerSource = "wake_word" | "hotkey" | "console" | "pad";
 export type VoiceLlmStatus = "configured" | "unconfigured" | "auth_failed" | "error";
 export type VoiceTtsVoiceId = "zh-CN-XiaoxiaoNeural" | "zh-CN-YunxiNeural";
 export type VoiceMemoryCategory = "preference" | "fact" | "note";
@@ -676,8 +676,55 @@ export interface VisionCustomSignsResponse {
   signs: VisionCustomSignPhrase[];
 }
 
+export type VisionSensorSource = "local" | "pad";
+export type PadLeaseStatus = "inactive" | "active" | "suspended";
+
+export interface PadLeaseSnapshot {
+  status: PadLeaseStatus;
+  leaseId: string | null;
+  deviceLabel: string | null;
+  claimedAt: string | null;
+  lastHeartbeatAt: string | null;
+  expiresAt: string | null;
+  recommendedIntervalMs: number;
+  orientationAngle?: number;
+  frameWidth?: number;
+  frameHeight?: number;
+}
+
+export interface PadSpeechEvent {
+  id: string;
+  leaseId: string;
+  kind: "posture" | "sedentary" | "away" | "study_break" | "calibration" | "voice_prompt";
+  text: string;
+  voice?: VoiceTtsVoiceId | "macos";
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface PadLeaseActionRequest {
+  action: "claim" | "heartbeat" | "suspend" | "release";
+  leaseId?: string;
+  deviceLabel?: string;
+  force?: boolean;
+  orientationAngle?: number;
+}
+
+export interface PadLeaseActionResponse {
+  ok: boolean;
+  lease: PadLeaseSnapshot;
+  vision?: VisionSnapshot;
+  reason?: string;
+  message?: string;
+}
+
+export interface PadVoiceTurnResponse extends VoiceTurnResponse {
+  transcript?: string;
+}
+
 export interface VisionCalibrationBaseline {
   mode: VisionActiveMode;
+  source?: VisionSensorSource;
   shoulderAngleDeg: number;
   headTiltDeg: number;
   headToShoulderRatio: number;
@@ -706,6 +753,8 @@ export interface VisionSettings {
   autoNightLightOffMinutes: number | null;
   gesturesEnabled: boolean;
   cameraRotate180: boolean;
+  activeSensorSource?: VisionSensorSource;
+  padCameraRotate180?: boolean;
   reminderLevels?: Partial<Record<VisionActiveMode, VisionReminderLevel>>;
   forwardDirections?: Partial<Record<VisionActiveMode, VisionForwardDirection>>;
 }
@@ -740,6 +789,8 @@ export const DEFAULT_VISION_SETTINGS: VisionSettings = {
   autoNightLightOffMinutes: null,
   gesturesEnabled: false,
   cameraRotate180: false,
+  activeSensorSource: "local",
+  padCameraRotate180: false,
   reminderLevels: { computer: "relaxed", homework: "relaxed" },
   forwardDirections: {},
 };
@@ -835,6 +886,9 @@ export interface VisionSnapshot {
   lastGesture?: VisionGestureEvent | null;
   calibration: VisionCalibrationProgress | null;
   calibrations: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
+  padCalibrations?: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
+  activeSensorSource?: VisionSensorSource;
+  padLease?: PadLeaseSnapshot | null;
   customSigns?: VisionCustomSignPhrase[];
   signRecording?: VisionSignRecordingProgress | null;
   pauseUntil: string | null;
@@ -864,6 +918,9 @@ export interface VisionCommandEvent {
   previewSeconds?: number;
   settings?: VisionSettings;
   calibrations?: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
+  padCalibrations?: Partial<Record<VisionActiveMode, VisionCalibrationBaseline>>;
+  sensorSource?: VisionSensorSource;
+  padLeaseId?: string | null;
   customSigns?: VisionCustomSignPhrase[];
   signRecord?: VisionCustomSignRecordRequest;
   issuedAt: string;
@@ -889,6 +946,8 @@ export interface VisionStateReportRequest {
   liveMetrics?: VisionLiveMetrics | null;
   calibration?: VisionCalibrationProgress | null;
   completedCalibration?: VisionCalibrationBaseline | null;
+  sensorSource?: VisionSensorSource;
+  padLeaseId?: string | null;
   alertEvent?: {
     kind: "posture" | "sedentary" | "away" | "study_break";
     issue?: PostureIssueKind;
@@ -1057,6 +1116,8 @@ export type StreamServerMessage =
   | { kind: "panel_command"; command: DeskPanelCommandEvent }
   | { kind: "vision"; vision: VisionSnapshot }
   | { kind: "vision_command"; command: VisionCommandEvent }
+  | { kind: "pad_lease"; lease: PadLeaseSnapshot }
+  | { kind: "pad_speech"; speech: PadSpeechEvent }
   | { kind: "health"; health: DeskHealthSummary; freshness: DeskFreshness; checkedAt: string }
   | { kind: "resync"; reason: string; seq: number }
   | { kind: "heartbeat"; seq: number; sentAt: string };
