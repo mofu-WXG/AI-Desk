@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { connect as tlsConnect } from "node:tls";
@@ -224,7 +225,8 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
   const dir = mkdtempSync(join(tmpdir(), "ai-desk-lan-tls-"));
   const bridgeTokenPath = join(dir, "voice-bridge.token");
   const adminToken = "lan-tls-admin-secret-token";
-  writeFileSync(join(dir, "index.html"), "<!doctype html><title>AI Desk</title>");
+  const indexHtml = "<!doctype html><title>AI Desk</title><div id=\"root\"></div>";
+  writeFileSync(join(dir, "index.html"), indexHtml);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const app = await startServer({
@@ -267,22 +269,55 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
   const origin = `https://${hostHeader}`;
   const bridgeToken = readFileSync(bridgeTokenPath, "utf8").trim();
 
-  // 1. Static SPA HTML loads over verified TLS; encoded API prefixes & personal APIs are blocked without session.
-  const consoleRes = await sendHttps({ host: bindHost, port: gateway.port, ca: tlsCert, path: "/console", headers: { host: hostHeader } });
-  assert.equal(consoleRes.statusCode, 200);
-  assert.match(consoleRes.text, /AI Desk/);
+  await t.test("console hash routes load only the public shell over TLS and never match server subpaths", async () => {
+    for (const href of ["/console#/dashboard", "/console/#/dev/runs"]) {
+      const url = new URL(href, origin);
+      // A browser sends the pathname and query while retaining the fragment locally.
+      const res = await sendHttps({ host: bindHost, port: gateway.port, ca: tlsCert, path: url.pathname + url.search });
+      assert.equal(res.statusCode, 200, href);
+      assert.equal(res.headers["content-type"], "text/html; charset=utf-8", href);
+      assert.equal(res.headers["cache-control"], "no-store", href);
+      assert.equal(res.text, indexHtml, href);
+    }
 
+    for (const [path, status, error] of [
+      ["/console/dashboard", 404, "not_found"],
+      ["/console/dev/runs", 404, "not_found"],
+      ["/console/..%2fetc/passwd", 400, "invalid_url"],
+    ]) {
+      const res = await sendHttps({ host: bindHost, port: gateway.port, ca: tlsCert, path });
+      assert.equal(res.statusCode, status, path);
+      assert.deepEqual(res.json, { ok: false, error }, path);
+    }
+  });
+
+  // Protected application APIs require a session before dispatching to the upstream.
   for (const apiPath of [
     "/api/v1/desk",
     "/%61pi/v1/desk",
+    "/api/v1/events?after=0",
+    "/api/v1/health",
     "/api/v1/voice/memories",
     "/%61pi/v1/voice/memories",
     "/api/v1/voice/reminders",
     "/api/v1/memos",
+    "/api/v1/unknown",
   ]) {
     const res = await sendHttps({ host: bindHost, port: gateway.port, ca: tlsCert, path: apiPath, headers: { host: hostHeader } });
     assert.equal(res.statusCode, 401, `expected 401 for unauthenticated ${apiPath}`);
+    assert.deepEqual(res.json, { ok: false, error: "lan_session_required" }, apiPath);
   }
+  const unauthWrite = await sendHttps({
+    host: bindHost,
+    port: gateway.port,
+    ca: tlsCert,
+    method: "POST",
+    path: "/api/v1/vision/mode",
+    headers: { host: hostHeader, origin, "content-type": "application/json" },
+    body: { mode: "computer", source: "console" },
+  });
+  assert.equal(unauthWrite.statusCode, 401);
+  assert.deepEqual(unauthWrite.json, { ok: false, error: "lan_session_required" });
 
   // 2. GET with body framing headers (Transfer-Encoding / Content-Length > 0) is rejected to prevent smuggling.
   const smuggledGet = await sendHttps({
@@ -532,4 +567,42 @@ test("TLS LAN gateway verifies TLS identity, blocks encoded API bypass & read-bo
     headers: { host: hostHeader, cookie: cookieHeader },
   });
   assert.equal(afterExpiry.statusCode, 401);
+
+  await t.test("logout immediately revokes a live stream and rejects the old cookie", async (t) => {
+    const connection = { host: bindHost, port: gateway.port, ca: tlsCert };
+    const login = await sendHttps({
+      ...connection,
+      method: "POST",
+      path: "/api/v1/lan/session",
+      headers: { host: hostHeader, origin, "content-type": "application/json" },
+      body: { token: adminToken },
+    });
+    assert.equal(login.statusCode, 200);
+    const cookie = login.headers["set-cookie"][0].split(";")[0];
+    const headers = { host: hostHeader, origin, cookie };
+    const deskBefore = await sendHttps({ ...connection, path: "/api/v1/desk", headers });
+    assert.equal(deskBefore.statusCode, 200);
+
+    const streamUrl = `wss://${hostHeader}/api/v1/stream?after=0`;
+    const wsOptions = { ca: tlsCert, headers };
+    const ws = new WebSocket(streamUrl, wsOptions);
+    t.after(() => ws.terminate());
+    const [message] = await once(ws, "message", { signal: AbortSignal.timeout(3_000) });
+    assert.equal(typeof JSON.parse(String(message)).kind, "string");
+    assert.equal(ws.readyState, WebSocket.OPEN);
+
+    // Keep the session clock fixed and wait for the socket to close without another API call.
+    const [logout] = await Promise.all([
+      sendHttps({ ...connection, method: "POST", path: "/api/v1/lan/logout", headers }),
+      once(ws, "close", { signal: AbortSignal.timeout(2_000) }),
+    ]);
+    assert.equal(logout.statusCode, 200);
+    assert.deepEqual(logout.json, { ok: true, authenticated: false });
+    assert.match(logout.headers["set-cookie"][0], /^ai_desk_lan_session=;.*\bMax-Age=0\b/);
+
+    const deskAfter = await sendHttps({ ...connection, path: "/api/v1/desk", headers });
+    assert.equal(deskAfter.statusCode, 401);
+    assert.deepEqual(deskAfter.json, { ok: false, error: "lan_session_required" });
+    await expectWsRejected(streamUrl, wsOptions, 401);
+  });
 });
