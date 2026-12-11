@@ -517,6 +517,9 @@ private enum VisionFrameAnalyzer {
         } catch {
             return VisionFrameAnalysis.failed(at: at)
         }
+        let pixelWidth = CVPixelBufferGetWidth(pixel)
+        let pixelHeight = CVPixelBufferGetHeight(pixel)
+        let frameAspectRatio = pixelHeight > 0 ? Double(pixelWidth) / Double(pixelHeight) : 1.0
         let poseInputs = (poseRequest?.results ?? []).map { pose in
             VisionPoseMetricsInput(
                 nose: joint(.nose, pose),
@@ -527,7 +530,8 @@ private enum VisionFrameAnalyzer {
                 neck: joint(.neck, pose),
                 leftShoulder: joint(.leftShoulder, pose),
                 rightShoulder: joint(.rightShoulder, pose),
-                faceWidth: faceRequest?.results?.first.map { Double($0.boundingBox.width) }
+                faceWidth: faceRequest?.results?.first.map { Double($0.boundingBox.width) },
+                frameAspectRatio: frameAspectRatio
             )
         }
         let poses = poseInputs.map { input in (input, VisionPoseMetrics.sample(from: input)) }
@@ -691,6 +695,7 @@ final class VisionController {
     var onReminder: ((String, @escaping (Bool) -> Void) -> Bool)?
     var onWorkVoiceMuteChanged: ((Bool) -> Void)?
     var onGestureEffect: ((VisionGestureSideEffect) -> Void)?
+    var shouldHoldVoiceCalibration: (() -> Bool)?
 
     var mode: VisionMode { engine.mode }
     var runtimeState: VisionRuntimeState { engine.runtimeState }
@@ -941,9 +946,33 @@ final class VisionController {
         setGesturesEnabled(!engine.settings.gesturesEnabled)
     }
 
+    func prepareOfflineCalibration(target: VisionActiveMode?) -> (speech: String, resolvedTarget: VisionActiveMode?, gateEpoch: UInt64) {
+        guard let resolved = target ?? engine.activeMode else {
+            return ("请先打开电脑模式或写作业模式。", nil, gate.epoch)
+        }
+        return (VisionSpeech.confirmation(for: .calibrate(resolved), engine: engine), resolved, gate.epoch)
+    }
+
+    func beginDeferredCalibration(target: VisionActiveMode, preparedEpoch: UInt64, source: String = "voice") {
+        // Abort if any vision control action (turn off, mode switch, pause, newer calibration) intervened during speech.
+        guard !isShutDown, gate.epoch == preparedEpoch, !gate.localOffGuard else { return }
+        _ = beginCalibration(target: target, source: source)
+    }
+
+    func notifyVoiceSpeechFinished() {
+        guard !isShutDown else { return }
+        if engine.releaseCalibrationHold(at: Date()) {
+            publish(forceReport: true)
+        }
+    }
+
     func apply(_ command: VisionCommandEvent) {
         refreshPermission()
-        let changed = gate.apply(command: command, to: &engine, at: Date())
+        let now = Date()
+        let holdUntil: Date? = (command.action == .calibrate && shouldHoldVoiceCalibration?() == true)
+            ? now.addingTimeInterval(6.0)
+            : nil
+        let changed = gate.apply(command: command, holdSamplingUntil: holdUntil, to: &engine, at: now)
         if changed {
             if command.action == .testVoice {
                 onVoicePrompt?("坐姿语音提醒测试正常，如果姿势偏移，我会这样提醒你。")
@@ -1215,7 +1244,11 @@ final class VisionController {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
             let snapshot = try JSONDecoder().decode(VisionSnapshot.self, from: data)
             refreshPermission()
-            let changed = gate.apply(snapshot: snapshot, requestedAt: requestedAt, to: &engine, at: Date())
+            let now = Date()
+            let holdUntil: Date? = (snapshot.calibration?.active == true && shouldHoldVoiceCalibration?() == true)
+                ? now.addingTimeInterval(6.0)
+                : nil
+            let changed = gate.apply(snapshot: snapshot, requestedAt: requestedAt, holdSamplingUntil: holdUntil, to: &engine, at: now)
             if changed { publish(forceReport: true) }
         } catch {
             return
@@ -1277,11 +1310,19 @@ final class VisionController {
         switch VisionStreamDecoder.decode(data) {
         case .command(let command):
             refreshPermission()
-            let changed = gate.apply(command: command, to: &engine, at: Date())
+            let now = Date()
+            let holdUntil: Date? = (command.action == .calibrate && shouldHoldVoiceCalibration?() == true)
+                ? now.addingTimeInterval(6.0)
+                : nil
+            let changed = gate.apply(command: command, holdSamplingUntil: holdUntil, to: &engine, at: now)
             if changed { publish(forceReport: true) }
         case .snapshot(let snapshot):
             refreshPermission()
-            let changed = gate.apply(snapshot: snapshot, requestedAt: gate.epoch, to: &engine, at: Date())
+            let now = Date()
+            let holdUntil: Date? = (snapshot.calibration?.active == true && shouldHoldVoiceCalibration?() == true)
+                ? now.addingTimeInterval(6.0)
+                : nil
+            let changed = gate.apply(snapshot: snapshot, requestedAt: gate.epoch, holdSamplingUntil: holdUntil, to: &engine, at: now)
             if changed { publish(forceReport: true) }
         case .ignored:
             break

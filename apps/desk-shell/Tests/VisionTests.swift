@@ -2030,5 +2030,91 @@ func runVisionLogicTests() {
     ), to: &rotateEngine, at: t0.addingTimeInterval(1))
     expect(appliedRotate && rotateEngine.settings.cameraRotate180 == true, "update_settings applies cameraRotate180 even while mode is off (preview alignment)")
 
+    // Regression: natural calibration phrasing + homophone normalization
+    expect(parseOfflineVisionCommand("写作业模式校准") == .calibrate(.homework), "offline parser matches 写作业模式校准")
+    expect(parseOfflineVisionCommand("写作业模式的姿态较准") == .calibrate(.homework), "offline parser normalizes 较准 -> 校准")
+    expect(parseOfflineVisionCommand("电脑模式校准") == .calibrate(.computer), "offline parser matches 电脑模式校准")
+    expect(parseOfflineVisionCommand("姿态校准") == .calibrate(nil), "offline parser matches 姿态校准")
+
+    // Regression: 16:9 aspect-ratio correction prevents 1.78x inflation of shoulderAngleDeg and headTiltDeg
+    let widescreenSample = VisionPoseMetrics.sample(from: VisionPoseMetricsInput(
+        nose: VisionJoint(x: 0.50, y: 0.75, confidence: 0.9),
+        leftEye: VisionJoint(x: 0.45, y: 0.80, confidence: 0.9),
+        rightEye: VisionJoint(x: 0.55, y: 0.82, confidence: 0.9),
+        leftEar: nil,
+        rightEar: nil,
+        neck: VisionJoint(x: 0.50, y: 0.65, confidence: 0.9),
+        leftShoulder: VisionJoint(x: 0.42, y: 0.50, confidence: 0.9),
+        rightShoulder: VisionJoint(x: 0.57625, y: 0.54167, confidence: 0.9),
+        faceWidth: nil,
+        frameAspectRatio: 16.0 / 9.0
+    ))
+    let rawUncorrected = VisionAngle.undirectedLine(
+        from: VisionJoint(x: 0.42, y: 0.50, confidence: 0.9),
+        to: VisionJoint(x: 0.57625, y: 0.54167, confidence: 0.9)
+    )
+    expect(rawUncorrected > 14.0, "uncorrected normalized coordinates inflate 8.5 deg pixel angle past 14 deg")
+    expect(
+        widescreenSample?.hasShoulderAngle == true
+            && abs((widescreenSample?.shoulderAngleDeg ?? 99) - 8.53) < 0.2,
+        "16:9 aspect ratio correction recovers true ~8.5 deg shoulder angle"
+    )
+
+    // Regression: low shoulder confidence or foreshortened horizontal span keeps presence while disabling shoulder angle
+    let foreshortenedSample = VisionPoseMetrics.sample(from: VisionPoseMetricsInput(
+        nose: VisionJoint(x: 0.50, y: 0.75, confidence: 0.9),
+        leftShoulder: VisionJoint(x: 0.48, y: 0.50, confidence: 0.9),
+        rightShoulder: VisionJoint(x: 0.54, y: 0.54, confidence: 0.9),
+        frameAspectRatio: 16.0 / 9.0
+    ))
+    expect(foreshortenedSample != nil && foreshortenedSample?.hasShoulderAngle == false,
+           "foreshortened shoulder span (<0.08) preserves pose but disables unstable shoulder angle")
+    expect(bowedNoNose?.hasShoulderAngle == false,
+           "low-confidence shoulders (<0.45) preserve bowed presence without emitting unreliable shoulder angle")
+
+    // Regression: speech-held calibration defers sampling until speech ends, then collects 3s cleanly
+    var heldEngine = VisionEngine(settings: .current)
+    heldEngine.notePermission(.granted)
+    _ = heldEngine.setMode(.homework, at: t0)
+    let holdCmd = VisionCommandEvent(
+        id: "cmd-cal-hold",
+        action: .calibrate,
+        mode: .homework,
+        targetMode: .homework,
+        calibrationId: "cal-hold-1",
+        issuedAt: VisionTime.string(from: t0.addingTimeInterval(1))
+    )
+    _ = heldEngine.apply(holdCmd, holdSamplingUntil: t0.addingTimeInterval(5.5), at: t0.addingTimeInterval(1))
+    let uprightWhileSpeaking = VisionPostureFrameSample(
+        confidence: 0.95, shoulderAngleDeg: 18, headTiltDeg: 0, headToShoulderRatio: 0.9,
+        scaleMetric: 0.2, forwardLeanOffset: 0, seat: VisionSeatAnchor(centerX: 0.5, centerY: 0.5, shoulderWidth: 0.22)
+    )
+    let writingAfterSpeech = VisionPostureFrameSample(
+        confidence: 0.95, shoulderAngleDeg: 2, headTiltDeg: 0, headToShoulderRatio: 0.5,
+        scaleMetric: 0.2, forwardLeanOffset: 0, seat: VisionSeatAnchor(centerX: 0.5, centerY: 0.45, shoulderWidth: 0.22)
+    )
+    for sec in 2...4 {
+        _ = heldEngine.ingest(VisionFrameObservation(
+            at: t0.addingTimeInterval(Double(sec)), lumaMean: 0.5, lumaStdDev: 0.2,
+            personDetected: true, posture: uprightWhileSpeaking
+        ))
+    }
+    expect(heldEngine.runtimeState == .calibrating && heldEngine.calibration?.remainingSec == 3,
+           "frames arriving while intro speech is held do not start or pollute calibration")
+    expect(heldEngine.releaseCalibrationHold(at: t0.addingTimeInterval(4.5)),
+           "releasing calibration hold starts sampling immediately after intro speech")
+    for offset in [4.6, 5.5, 6.5, 7.6] {
+        _ = heldEngine.ingest(VisionFrameObservation(
+            at: t0.addingTimeInterval(offset), lumaMean: 0.5, lumaStdDev: 0.2,
+            personDetected: true, posture: writingAfterSpeech
+        ))
+    }
+    let heldReport = heldEngine.peekReport()
+    expect(
+        heldReport.completedCalibration?.shoulderAngleDeg == 2
+            && heldReport.completedCalibration?.headToShoulderRatio == 0.5,
+        "calibration after speech release records only post-speech writing posture"
+    )
+
     print("VisionLogic: \(checks - start) checks passed (total \(checks))")
 }

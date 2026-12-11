@@ -125,6 +125,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         voice.offlineVisionReply = { [weak self] action in
             self?.vision.applyOffline(action) ?? ""
         }
+        voice.offlineVisionHandler = { [weak self] action in
+            guard let self else { return ("", nil) }
+            if case .calibrate(let target) = action {
+                let prepared = self.vision.prepareOfflineCalibration(target: target)
+                guard let resolved = prepared.resolvedTarget else {
+                    return (prepared.speech, nil)
+                }
+                let preparedEpoch = prepared.gateEpoch
+                return (prepared.speech, { [weak self] in
+                    guard let self else { return }
+                    self.vision.beginDeferredCalibration(target: resolved, preparedEpoch: preparedEpoch, source: "voice")
+                    self.refreshVisionMenu()
+                })
+            }
+            return (self.vision.applyOffline(action), nil)
+        }
+        voice.onSpeechFinished = { [weak self] in
+            self?.vision.notifyVoiceSpeechFinished()
+        }
+        vision.shouldHoldVoiceCalibration = { [weak self] in
+            guard let state = self?.voice.state else { return false }
+            return state == .thinking || state == .speaking
+        }
         vision.onStateChanged = { [weak self] in
             self?.refreshVisionMenu()
         }

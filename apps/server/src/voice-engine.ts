@@ -106,8 +106,8 @@ const systemPrompt = [
   "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
-  "书桌视觉感知是只读 L0：打开感知默认用 set_vision_mode 切到 computer，切换写作业或关闭也用 set_vision_mode。3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询摄像头、模式或统计必须调用 get_vision_status。播报必须以工具返回的 summary 和 runtimeState 为准，starting 只表示正在启动。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
-  "用户问坐姿或视觉感知的提醒档位时，必须用 get_vision_status，查询当前或指定模式用 topic=tier，查询有哪些档用 topic=tier_options。",
+  "书桌视觉感知是只读 L0：打开感知默认用 set_vision_mode 切到 computer，切换写作业或关闭也用 set_vision_mode。3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询摄像头、模式、校准结果或统计必须调用 get_vision_status。播报必须以工具返回的 summary 和 runtimeState 为准，starting 只表示正在启动。严禁在未调用 calibrate_posture 工具时声称开始校准或让用户保持三秒；若用户意图不明，请简短确认。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
+  "用户问坐姿、校准是否完成或视觉感知提醒档位时，必须用 get_vision_status，查询当前或指定模式档位用 topic=tier，查询有哪些档用 topic=tier_options，查询校准状态或完成时间用 topic=calibration。",
   "控制设备后的播报只能引用 control_smart_home 返回的 outcome、message 与 device 事实：outcome 为 accepted_unconfirmed 时只能说已发送、设备状态尚未确认，禁止声称已打开、已关闭或已切换模式；严禁根据目标温度猜测或推断空调模式。",
   "控制设备前必须先从 get_smart_home_status 返回的实体 entityId 字段取得目标设备的白名单实体 ID；不得使用设备分组 id、房间名、别名或猜测的 ID。若控制返回 entity_not_allowed，必须先查询设备再用返回的 entityId 重试。",
   "询问家居状态时调用 get_smart_home_status，将问句转成筛选条件。设备用 devices，实体用 entities，白名单用 controllable。在线状态和有可用数据分别查询。不要从问题或模型记忆中推断数量、设备名称和状态。",
@@ -412,12 +412,12 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "get_vision_status",
-      description: "查询视觉感知模式、在席状态、连续久坐、学习统计或提醒档位。",
+      description: "查询视觉感知模式、在席状态、坐姿校准状态、连续久坐、学习统计或提醒档位。",
       parameters: {
         type: "object",
         properties: {
-          topic: { type: "string", enum: ["posture", "tier", "tier_options"] },
-          mode: { type: "string", enum: ["computer", "homework"], description: "查询指定模式的档位，省略时使用当前模式" },
+          topic: { type: "string", enum: ["posture", "tier", "tier_options", "calibration"] },
+          mode: { type: "string", enum: ["computer", "homework"], description: "查询指定模式的档位或校准状态，省略时使用当前模式" },
         },
         additionalProperties: false,
       },
@@ -839,12 +839,31 @@ function normalizeVisionUtterance(text: string): string {
   return text.normalize("NFKC")
     .replace(/[\s，。！？、,!?]/gu, "")
     .replace(/(?<!\d)\.(?!\d)/gu, "")
+    .replace(/较准/gu, "校准")
     .replace(/^(?:你好小桌|请帮我|帮我|请|小桌)+/u, "")
     .replace(/(?:一下|吧|呀)$/u, "");
 }
 
+const calibrationClaimNegationOrAdvicePattern = /(?:没有|尚未|未曾|未启动|未开始|没开始|没启动|不会|不能|无法|不要|别|可以在|可在|去控制台|控制台|点击|点选|如需|如果想|请先打开|请先开启)/u;
+const calibrationActiveClaimPattern = /(?:按平时.{0,12}保持\s*[3三]\s*秒|坐好.{0,8}保持\s*[3三]\s*秒|(?:已|已经)?(?:开始|启动)(?:了)?(?:电脑模式|写作业模式|坐姿|姿态)?校准|(?:坐姿|姿态|电脑模式|写作业模式)?校准(?:已|已经)(?:开始|启动)|正在(?:进行)?(?:电脑模式|写作业模式|坐姿|姿态)?校准)/u;
+
+function isUnexecutedCalibrationClaim(text: string): boolean {
+  return text.split(/[。！？；\n]+/u).some((clause) => {
+    const trimmed = clause.trim();
+    if (!trimmed) return false;
+    if (calibrationClaimNegationOrAdvicePattern.test(trimmed)) return false;
+    return calibrationActiveClaimPattern.test(trimmed);
+  });
+}
+
 export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | undefined {
   const spoken = normalizeVisionUtterance(text);
+  const calibrationQuestion = /^(?:你)?(电脑模式|写作业模式|作业模式|写作业|电脑)?(?:的)?(?:坐姿|姿态)?校准(?:完成了没有|完成了吗|完成没|好了没有|好了吗|结束了吗|结束了没有|怎么样了|状态)$/u.exec(spoken);
+  if (calibrationQuestion) {
+    const rawMode = calibrationQuestion[1];
+    const mode = rawMode?.startsWith("电脑") ? "computer" : rawMode ? "homework" : undefined;
+    return { tool: "get_vision_status", args: { topic: "calibration", mode } };
+  }
   const tierQuestion = /^(?:查询|查看|告诉我)?(?:(?:现在|当前)的?)?(电脑模式|写作业模式|作业模式)?(?:现在|的)?(?:坐姿|感知|提醒)?(?:(?:是|用的)?(?:什么|哪个|哪一)档位?|档位(?:是什么|是哪个档|是多少|呢)?)吗?$/u.exec(spoken);
   if (tierQuestion) {
     const mode = tierQuestion[1] === "电脑模式" ? "computer" : tierQuestion[1] ? "homework" : undefined;
@@ -879,9 +898,23 @@ export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | un
     return { tool: "pause_vision", args: {}, invalidPause: true };
   }
   if (["恢复坐姿检测", "恢复检测", "继续检测"].includes(spoken)) return { tool: "pause_vision", args: { resume: true } };
-  if (spoken === "重新校准电脑坐姿") return { tool: "calibrate_posture", args: { mode: "computer" } };
-  if (spoken === "重新校准写作业坐姿") return { tool: "calibrate_posture", args: { mode: "homework" } };
-  if (spoken === "校准坐姿") return { tool: "calibrate_posture", args: {} };
+  if ([
+    "重新校准电脑坐姿", "校准电脑坐姿", "重新校准电脑模式", "校准电脑模式", "重新校准电脑", "校准电脑",
+    "电脑模式校准", "电脑校准", "电脑坐姿校准", "电脑姿态校准",
+    "电脑模式坐姿校准", "电脑模式姿态校准", "电脑模式的坐姿校准", "电脑模式的姿态校准",
+    "开始电脑模式校准", "开始校准电脑模式", "开始校准电脑坐姿",
+  ].includes(spoken)) return { tool: "calibrate_posture", args: { mode: "computer" } };
+  if ([
+    "重新校准写作业坐姿", "校准写作业坐姿", "重新校准作业坐姿", "重新校准写作业模式", "校准写作业模式",
+    "重新校准写作业", "校准写作业", "写作业模式校准", "写作业校准", "作业模式校准",
+    "写作业坐姿校准", "写作业姿态校准", "写作业模式坐姿校准", "写作业模式姿态校准",
+    "写作业模式的坐姿校准", "写作业模式的姿态校准",
+    "开始写作业模式校准", "开始校准写作业模式", "开始校准写作业坐姿",
+  ].includes(spoken)) return { tool: "calibrate_posture", args: { mode: "homework" } };
+  if ([
+    "校准坐姿", "重新校准坐姿", "重新校准", "开始校准坐姿", "开始校准",
+    "坐姿校准", "姿态校准", "重新坐姿校准", "重新姿态校准", "开始坐姿校准", "开始姿态校准",
+  ].includes(spoken)) return { tool: "calibrate_posture", args: {} };
   if (spoken === "今天坐姿怎么样") return { tool: "get_vision_status", args: { topic: "posture" } };
   if ([
     "现在是什么检测模式", "今天学了多久", "摄像头", "摄像头开了吗",
@@ -1257,6 +1290,8 @@ export class VoiceEngine {
         replyText = [...new Set(facts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
       } else if (isHomeInventoryRead(userText) && !toolCalls.length) {
         replyText = "没有读到 Home Assistant 的查询结果。可以试试说出设备名、型号或所在区域。";
+      } else if (!toolCalls.some(({ name }) => name === "calibrate_posture") && isUnexecutedCalibrationClaim(replyText)) {
+        replyText = "这次没有启动坐姿校准，请直接说「写作业模式校准」或「电脑模式校准」。";
       }
       if (unsentHomeControl) {
         const unsent = homeTurn.receiptIds ? "未下发。" : "这次没有下发家居控制指令。";
@@ -1948,6 +1983,9 @@ export class VoiceEngine {
           summary = mode === "off"
             ? `检测已关闭。已保存的设置是${visionTierSpeech(snapshot, "computer")}，${visionTierSpeech(snapshot, "homework")}`
             : visionTierSpeech(snapshot, mode);
+        } else if (args.topic === "calibration") {
+          const mode = args.mode === "computer" || args.mode === "homework" ? args.mode : undefined;
+          summary = this.#calibrationSpokenSummary(snapshot, mode);
         }
         const payload = this.#visionStatusPayload(snapshot, summary);
         const spoken = typeof payload.summary === "string" ? payload.summary : "已查询视觉感知状态";
@@ -2035,6 +2073,35 @@ export class VoiceEngine {
     return `今日端正坐姿 ${pct}%，坐姿提醒 ${alerts} 次，当前坐姿${postureText}`;
   }
 
+  #calibrationSpokenSummary(snapshot: VisionSnapshot, requestedMode?: "computer" | "homework"): string {
+    const active = snapshot.calibration?.active ? snapshot.calibration : undefined;
+    if (active && (!requestedMode || active.mode === requestedMode)) {
+      return `正在进行${visionModeLabels[active.mode]}模式坐姿校准，请保持姿势`;
+    }
+    const targetMode = requestedMode ?? (snapshot.mode === "computer" || snapshot.mode === "homework" ? snapshot.mode : undefined);
+    const failedReason = snapshot.reason === "calibration_no_pose" || snapshot.reason === "calibration_timeout"
+      ? snapshot.reason : undefined;
+    if (failedReason && (!targetMode || snapshot.mode === targetMode)) {
+      return failedReason === "calibration_no_pose"
+        ? "上次坐姿校准没有看清坐姿，基准未保存，请重新校准"
+        : "上次坐姿校准超时未完成，基准未保存，请重新校准";
+    }
+    if (targetMode) {
+      const saved = snapshot.calibrations[targetMode];
+      return saved
+        ? `${visionModeLabels[targetMode]}模式已完成坐姿校准，上次校准时间是北京时间${formatBeijingTime(saved.calibratedAt)}`
+        : `${visionModeLabels[targetMode]}模式还没有完成过坐姿校准`;
+    }
+    const parts: string[] = [];
+    for (const mode of ["computer", "homework"] as const) {
+      const saved = snapshot.calibrations[mode];
+      parts.push(saved
+        ? `${visionModeLabels[mode]}模式已校准（北京时间${formatBeijingTime(saved.calibratedAt)}）`
+        : `${visionModeLabels[mode]}模式未校准`);
+    }
+    return parts.join("，");
+  }
+
   #visionStatusPayload(snapshot: VisionSnapshot, summary?: string): Record<string, unknown> {
     const compact = (stats: VisionSnapshot["todayStats"][keyof VisionSnapshot["todayStats"]]) => stats ? {
       presentSeconds: stats.presentSeconds,
@@ -2051,6 +2118,11 @@ export class VoiceEngine {
       ok: true,
       mode: snapshot.mode,
       runtimeState: snapshot.runtimeState,
+      calibrating: Boolean(snapshot.calibration?.active),
+      calibrations: {
+        computer: snapshot.calibrations.computer ? formatBeijingTime(snapshot.calibrations.computer.calibratedAt) : null,
+        homework: snapshot.calibrations.homework ? formatBeijingTime(snapshot.calibrations.homework.calibratedAt) : null,
+      },
       reminderLevels: snapshot.settings.reminderLevels,
       presence: snapshot.presence,
       seatedSeconds: snapshot.seatedSeconds,

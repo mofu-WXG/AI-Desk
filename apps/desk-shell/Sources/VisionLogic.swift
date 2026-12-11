@@ -760,6 +760,7 @@ struct VisionPoseMetricsInput: Equatable, Sendable {
     var leftShoulder: VisionJoint?
     var rightShoulder: VisionJoint?
     var faceWidth: Double?
+    var frameAspectRatio: Double = 1.0
 }
 
 struct VisionPostureFrameSample: Equatable, Sendable {
@@ -775,6 +776,7 @@ struct VisionPostureFrameSample: Equatable, Sendable {
     var hasForwardLean: Bool = true
     var hasShoulderAngle: Bool = true
     var headForward: VisionHeadForward? = nil
+    var shoulderHorizontalSpan: Double? = nil
 }
 
 struct VisionHeadForward: Codable, Equatable, Sendable {
@@ -794,10 +796,13 @@ struct VisionPartialPose: Equatable, Sendable {
     var headForward: VisionHeadForward?
     var headTilt: Double?
     var shoulderAngle: Double?
+    var shoulderHorizontalSpan: Double? = nil
 }
 
 enum VisionPoseMetrics {
     static let minimumConfidence = 0.30
+    static let shoulderAngleMinimumConfidence = 0.45
+    static let minimumShoulderHorizontalSpan = 0.08
     private static let minimumShoulderWidth = 0.02
 
     static func missingKeypoints(from input: VisionPoseMetricsInput?, personDetected: Bool) -> [String] {
@@ -831,17 +836,22 @@ enum VisionPoseMetrics {
         guard shoulderWidth >= minimumShoulderWidth else { return nil }
         let shoulderMidX = (left.x + right.x) / 2
         let shoulderMidY = (left.y + right.y) / 2
-        let shoulderAngle = VisionAngle.undirectedLine(from: left, to: right)
+        let aspectRatio = input.frameAspectRatio
+        let shoulderHorizontalSpan = abs(right.x - left.x)
+        let hasShoulderAngle = left.confidence >= shoulderAngleMinimumConfidence
+            && right.confidence >= shoulderAngleMinimumConfidence
+            && shoulderHorizontalSpan >= minimumShoulderHorizontalSpan
+        let shoulderAngle = VisionAngle.undirectedLine(from: left, to: right, aspectRatio: aspectRatio)
         let ratio = (head.y - shoulderMidY) / shoulderWidth
 
         var headTilt = 0.0
         var hasHeadTilt = false
         var tiltConfidence = 1.0
-        if let tilt = angle(input.leftEye, input.rightEye) {
+        if let tilt = angle(input.leftEye, input.rightEye, aspectRatio: aspectRatio) {
             headTilt = tilt.degrees
             hasHeadTilt = true
             tiltConfidence = min(input.leftEye?.confidence ?? 0, input.rightEye?.confidence ?? 0)
-        } else if let tilt = angle(input.leftEar, input.rightEar) {
+        } else if let tilt = angle(input.leftEar, input.rightEar, aspectRatio: aspectRatio) {
             headTilt = tilt.degrees
             hasHeadTilt = true
             tiltConfidence = min(input.leftEar?.confidence ?? 0, input.rightEar?.confidence ?? 0)
@@ -880,8 +890,9 @@ enum VisionPoseMetrics {
             hasReliableHead: head == input.nose,
             hasHeadTilt: hasHeadTilt,
             hasForwardLean: hasLean,
-            hasShoulderAngle: true,
-            headForward: headForward(from: input)
+            hasShoulderAngle: hasShoulderAngle,
+            headForward: headForward(from: input),
+            shoulderHorizontalSpan: shoulderHorizontalSpan
         )
     }
 
@@ -896,9 +907,14 @@ enum VisionPoseMetrics {
         if right == nil { missing.append("right_shoulder") }
         if reliable(input.nose) == nil { missing.append("nose") }
         if neck == nil { missing.append("neck") }
+        let aspectRatio = input.frameAspectRatio
+        let shoulderHorizontalSpan: Double? = if let left, let right { abs(right.x - left.x) } else { nil }
         let shoulderAngle: Double? = if let left, let right,
+                                         left.confidence >= shoulderAngleMinimumConfidence,
+                                         right.confidence >= shoulderAngleMinimumConfidence,
+                                         abs(right.x - left.x) >= minimumShoulderHorizontalSpan,
                                          hypot(right.x - left.x, right.y - left.y) >= minimumShoulderWidth {
-            VisionAngle.undirectedLine(from: left, to: right)
+            VisionAngle.undirectedLine(from: left, to: right, aspectRatio: aspectRatio)
         } else {
             nil
         }
@@ -906,8 +922,10 @@ enum VisionPoseMetrics {
             anchor: anchor,
             missingKeypoints: missing,
             headForward: headForward(from: input),
-            headTilt: (angle(input.leftEye, input.rightEye) ?? angle(input.leftEar, input.rightEar))?.degrees,
-            shoulderAngle: shoulderAngle
+            headTilt: (angle(input.leftEye, input.rightEye, aspectRatio: aspectRatio)
+                ?? angle(input.leftEar, input.rightEar, aspectRatio: aspectRatio))?.degrees,
+            shoulderAngle: shoulderAngle,
+            shoulderHorizontalSpan: shoulderHorizontalSpan
         )
     }
 
@@ -964,21 +982,27 @@ enum VisionPoseMetrics {
         return candidates.max { $0.confidence < $1.confidence }
     }
 
-    private static func angle(_ left: VisionJoint?, _ right: VisionJoint?) -> (degrees: Double, confidence: Double)? {
+    private static func angle(
+        _ left: VisionJoint?,
+        _ right: VisionJoint?,
+        aspectRatio: Double = 1.0
+    ) -> (degrees: Double, confidence: Double)? {
         guard let left, let right,
               left.confidence >= minimumConfidence,
               right.confidence >= minimumConfidence else {
             return nil
         }
-        let degrees = VisionAngle.undirectedLine(from: left, to: right)
+        let degrees = VisionAngle.undirectedLine(from: left, to: right, aspectRatio: aspectRatio)
         return (degrees, min(left.confidence, right.confidence))
     }
 }
 
 enum VisionAngle {
     /// Undirected line angle in [-90°, +90°]. Swapping the endpoints does not flip the sign.
-    static func undirectedLine(from start: VisionJoint, to end: VisionJoint) -> Double {
-        let dx = end.x - start.x
+    /// `aspectRatio` (`width / height`) converts normalized `[0,1]x[0,1]` deltas into square pixel proportions.
+    static func undirectedLine(from start: VisionJoint, to end: VisionJoint, aspectRatio: Double = 1.0) -> Double {
+        let scaleX = aspectRatio.isFinite && aspectRatio > 0 ? aspectRatio : 1.0
+        let dx = (end.x - start.x) * scaleX
         let dy = end.y - start.y
         if dx < 0 || (dx == 0 && dy < 0) {
             return normalizeUndirected(atan2(-dy, -dx) * 180 / .pi)
@@ -1151,6 +1175,7 @@ struct VisionCalibrationSession: Equatable, Sendable {
     let calibrationId: String?
     let requiresSeat: Bool
     private var waitingForFirstFrame: Bool
+    private var samplingHoldUntil: Date?
     private(set) var acceptedCount = 0
     private var shoulder: [Double] = []
     private var tilt: [Double] = []
@@ -1161,16 +1186,38 @@ struct VisionCalibrationSession: Equatable, Sendable {
     private var headForwardSamples: [VisionHeadForward] = []
 
     init(mode: VisionActiveMode, startedAt: Date, deviceName: String?, calibrationId: String? = nil,
-         requiresSeat: Bool = false, waitingForFirstFrame: Bool = false) {
+         requiresSeat: Bool = false, waitingForFirstFrame: Bool = false, samplingHoldUntil: Date? = nil) {
         self.mode = mode
         self.startedAt = startedAt
         self.deviceName = deviceName
         self.calibrationId = calibrationId
         self.requiresSeat = requiresSeat
         self.waitingForFirstFrame = waitingForFirstFrame
+        self.samplingHoldUntil = samplingHoldUntil
+    }
+
+    func isHoldingSampling(at time: Date) -> Bool {
+        if let holdUntil = samplingHoldUntil {
+            return time < holdUntil
+        }
+        return false
+    }
+
+    mutating func releaseSamplingHold(at time: Date) -> Bool {
+        guard samplingHoldUntil != nil else { return false }
+        samplingHoldUntil = nil
+        startedAt = time
+        return true
     }
 
     mutating func noteFrame(at time: Date) {
+        if let holdUntil = samplingHoldUntil {
+            guard time >= holdUntil else { return }
+            samplingHoldUntil = nil
+            waitingForFirstFrame = false
+            startedAt = time
+            return
+        }
         guard waitingForFirstFrame, time >= startedAt else { return }
         waitingForFirstFrame = false
         startedAt = time
@@ -1191,7 +1238,8 @@ struct VisionCalibrationSession: Equatable, Sendable {
     }
 
     func progress(at now: Date) -> VisionCalibrationProgress {
-        let elapsed = waitingForFirstFrame ? 0 : max(0, now.timeIntervalSince(startedAt))
+        let holding = isHoldingSampling(at: now)
+        let elapsed = (waitingForFirstFrame || holding) ? 0 : max(0, now.timeIntervalSince(startedAt))
         let remaining = max(0, Self.duration - elapsed)
         let ceiled = remaining.isFinite ? ceil(remaining) : 0
         return VisionCalibrationProgress(
@@ -1205,6 +1253,11 @@ struct VisionCalibrationSession: Equatable, Sendable {
     }
 
     func finalize(at now: Date) -> VisionCalibrationResult {
+        if let holdUntil = samplingHoldUntil {
+            if now < holdUntil { return .pending }
+            // Hold expired without an intervening frame; wait for duration from holdUntil.
+            return now.timeIntervalSince(holdUntil) >= Self.duration ? .failed : .pending
+        }
         if waitingForFirstFrame {
             return now.timeIntervalSince(startedAt) >= 8 ? .failed : .pending
         }
@@ -1487,12 +1540,49 @@ enum VisionOfflineParser {
         "重新校准写作业坐姿": .calibrate(.homework),
         "校准写作业坐姿": .calibrate(.homework),
         "重新校准作业坐姿": .calibrate(.homework),
+        "重新校准写作业模式": .calibrate(.homework),
+        "校准写作业模式": .calibrate(.homework),
+        "重新校准写作业": .calibrate(.homework),
+        "校准写作业": .calibrate(.homework),
+        "写作业模式校准": .calibrate(.homework),
+        "写作业校准": .calibrate(.homework),
+        "作业模式校准": .calibrate(.homework),
+        "写作业坐姿校准": .calibrate(.homework),
+        "写作业姿态校准": .calibrate(.homework),
+        "写作业模式坐姿校准": .calibrate(.homework),
+        "写作业模式姿态校准": .calibrate(.homework),
+        "写作业模式的坐姿校准": .calibrate(.homework),
+        "写作业模式的姿态校准": .calibrate(.homework),
+        "开始写作业模式校准": .calibrate(.homework),
+        "开始校准写作业模式": .calibrate(.homework),
+        "开始校准写作业坐姿": .calibrate(.homework),
         "重新校准电脑坐姿": .calibrate(.computer),
         "校准电脑坐姿": .calibrate(.computer),
+        "重新校准电脑模式": .calibrate(.computer),
+        "校准电脑模式": .calibrate(.computer),
+        "重新校准电脑": .calibrate(.computer),
+        "校准电脑": .calibrate(.computer),
+        "电脑模式校准": .calibrate(.computer),
+        "电脑校准": .calibrate(.computer),
+        "电脑坐姿校准": .calibrate(.computer),
+        "电脑姿态校准": .calibrate(.computer),
+        "电脑模式坐姿校准": .calibrate(.computer),
+        "电脑模式姿态校准": .calibrate(.computer),
+        "电脑模式的坐姿校准": .calibrate(.computer),
+        "电脑模式的姿态校准": .calibrate(.computer),
+        "开始电脑模式校准": .calibrate(.computer),
+        "开始校准电脑模式": .calibrate(.computer),
+        "开始校准电脑坐姿": .calibrate(.computer),
         "校准坐姿": .calibrate(nil),
+        "坐姿校准": .calibrate(nil),
+        "姿态校准": .calibrate(nil),
         "重新校准坐姿": .calibrate(nil),
+        "重新坐姿校准": .calibrate(nil),
+        "重新姿态校准": .calibrate(nil),
         "重新校准": .calibrate(nil),
         "开始校准坐姿": .calibrate(nil),
+        "开始坐姿校准": .calibrate(nil),
+        "开始姿态校准": .calibrate(nil),
         "开始校准": .calibrate(nil),
         "恢复坐姿检测": .resume,
         "恢复检测": .resume,
@@ -1586,6 +1676,7 @@ enum VisionOfflineParser {
         }
         let prefixes = ["请你帮我", "请帮我", "帮我", "请你", "请", "嗯", "啊"]
         let suffixes = ["一下", "谢谢", "吧", "呀", "啊", "哦"]
+        text = text.replacingOccurrences(of: "较准", with: "校准")
         var guardCount = 0
         var changed = true
         while changed && guardCount < 4 {
@@ -2040,7 +2131,8 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     mutating func beginCalibration(target: VisionActiveMode?, deviceName explicitDevice: String? = nil,
-                                   calibrationId: String? = nil, waitForCamera: Bool = false, at now: Date) -> String {
+                                   calibrationId: String? = nil, waitForCamera: Bool = false,
+                                   holdSamplingUntil: Date? = nil, at now: Date) -> String {
         guard let resolved = target ?? activeMode else {
             return "请先打开电脑模式或写作业模式。"
         }
@@ -2076,7 +2168,8 @@ struct VisionEngine: Equatable, Sendable {
             deviceName: explicitDevice ?? deviceName,
             calibrationId: calibrationId,
             requiresSeat: usesReminderLevels,
-            waitingForFirstFrame: cameraNeedsFrames
+            waitingForFirstFrame: cameraNeedsFrames,
+            samplingHoldUntil: holdSamplingUntil
         )
         calibrationSession = session
         reminders.freeze()
@@ -2092,7 +2185,16 @@ struct VisionEngine: Equatable, Sendable {
         return VisionSpeech.confirmation(for: .calibrate(resolved), engine: self)
     }
 
-    mutating func apply(_ command: VisionCommandEvent, at now: Date) -> String {
+    @discardableResult
+    mutating func releaseCalibrationHold(at now: Date) -> Bool {
+        guard var session = calibrationSession else { return false }
+        guard session.releaseSamplingHold(at: now) else { return false }
+        calibrationSession = session
+        calibration = session.progress(at: now)
+        return true
+    }
+
+    mutating func apply(_ command: VisionCommandEvent, holdSamplingUntil: Date? = nil, at now: Date) -> String {
         switch command.action {
         case .setMode:
             guard let requested = command.mode else { return "" }
@@ -2101,7 +2203,8 @@ struct VisionEngine: Equatable, Sendable {
             let issued = VisionTime.date(from: command.issuedAt) ?? now
             let started = command.calibrationId == nil ? issued : max(issued, now)
             return beginCalibration(target: command.targetMode, calibrationId: command.calibrationId,
-                                    waitForCamera: command.calibrationId != nil, at: started)
+                                    waitForCamera: command.calibrationId != nil,
+                                    holdSamplingUntil: holdSamplingUntil, at: started)
         case .pause:
             let minutes = min(60, max(1, command.pauseMinutes ?? 10))
             if let issued = VisionTime.date(from: command.issuedAt) {
@@ -3134,7 +3237,8 @@ struct VisionEngine: Equatable, Sendable {
     ) -> VisionEngineEffect {
         var session = session
         session.noteFrame(at: frame.at)
-        if frame.at >= session.startedAt, frame.personDetected, let posture = frame.posture {
+        if !session.isHoldingSampling(at: frame.at),
+           frame.at >= session.startedAt, frame.personDetected, let posture = frame.posture {
             session.add(posture)
         }
         calibrationSession = session
@@ -3881,7 +3985,7 @@ final class VisionControlGate {
     }
 
     @discardableResult
-    func apply(command: VisionCommandEvent, to engine: inout VisionEngine, at now: Date) -> Bool {
+    func apply(command: VisionCommandEvent, holdSamplingUntil: Date? = nil, to engine: inout VisionEngine, at now: Date) -> Bool {
         guard deduper.accept(command.id) else { return false }
         if isStaleAgainstSnapshot(command) {
             return false
@@ -3906,7 +4010,7 @@ final class VisionControlGate {
         if command.action == .calibrate, let id = command.calibrationId, calibrationKey == id { return false }
         epoch += 1
         inflightEpochs.removeAll()
-        _ = engine.apply(command, at: now)
+        _ = engine.apply(command, holdSamplingUntil: holdSamplingUntil, at: now)
         if (command.action == .setMode || command.action == .calibrate || command.action == .pause || command.action == .resume),
            let issued = VisionTime.date(from: command.issuedAt) {
             lastAppliedControlCommandAt = issued
@@ -3941,7 +4045,13 @@ final class VisionControlGate {
     }
 
     @discardableResult
-    func apply(snapshot: VisionSnapshot, requestedAt requested: UInt64, to engine: inout VisionEngine, at now: Date) -> Bool {
+    func apply(
+        snapshot: VisionSnapshot,
+        requestedAt requested: UInt64,
+        holdSamplingUntil: Date? = nil,
+        to engine: inout VisionEngine,
+        at now: Date
+    ) -> Bool {
         let canResumeForCalibration = snapshot.calibration.map {
             $0.active && canCalibrateAfterOff(issued: VisionTime.date(from: $0.startedAt))
         } ?? false
@@ -3974,7 +4084,7 @@ final class VisionControlGate {
             changed = true
         }
         if let progress = snapshot.calibration, progress.active {
-            if syncCalibration(progress, to: &engine, at: now) { changed = true }
+            if syncCalibration(progress, holdSamplingUntil: holdSamplingUntil, to: &engine, at: now) { changed = true }
         } else if syncPause(snapshot, to: &engine, at: now) {
             changed = true
         }
@@ -3997,7 +4107,12 @@ final class VisionControlGate {
         return false
     }
 
-    private func syncCalibration(_ progress: VisionCalibrationProgress, to engine: inout VisionEngine, at now: Date) -> Bool {
+    private func syncCalibration(
+        _ progress: VisionCalibrationProgress,
+        holdSamplingUntil: Date? = nil,
+        to engine: inout VisionEngine,
+        at now: Date
+    ) -> Bool {
         guard progress.active, let issued = VisionTime.date(from: progress.startedAt) else { return false }
         let key = calibrationIdentity(progress)
         guard key != calibrationKey else { return false }
@@ -4007,7 +4122,8 @@ final class VisionControlGate {
         legacyCalibrationCommand = nil
         let started = progress.calibrationId == nil ? issued : max(issued, now)
         _ = engine.beginCalibration(target: progress.mode, calibrationId: progress.calibrationId,
-                                    waitForCamera: progress.calibrationId != nil, at: started)
+                                    waitForCamera: progress.calibrationId != nil,
+                                    holdSamplingUntil: holdSamplingUntil, at: started)
         return true
     }
 }

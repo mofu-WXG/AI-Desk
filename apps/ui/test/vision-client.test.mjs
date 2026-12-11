@@ -90,6 +90,16 @@ test("a partial pose displays only supported measurements", () => {
   assert.equal(gauges.slouch.available, true);
   assert.match(gauges.slouch.currentText, /0\.40 倍校准肩宽/);
   assert.ok(gauges.slouch.ratioToLimit > 1);
+
+  const sideTurned = {
+    confidence: 0.9, activeIssues: [], hasHeadTilt: false, hasForwardLean: false,
+    hasShoulderAngle: false, shoulderAngleDeg: 0, headTiltDeg: 0, headToShoulderRatio: 0.6,
+    scaleMetric: 0.2, forwardLeanOffset: 0,
+  };
+  const sideGauges = Object.fromEntries(evaluatePostureGauges("homework", baseline, sideTurned, "strict")
+    .map(gauge => [gauge.key, gauge]));
+  assert.equal(sideGauges.shoulder_uneven.available, false);
+  assert.equal(sideGauges.shoulder_uneven.currentText, "侧转/遮挡暂不可测");
 });
 
 const T0 = "2026-12-01T10:00:00.000Z";
