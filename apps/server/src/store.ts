@@ -543,6 +543,11 @@ export class DeskStore {
               AND attempt < @attempt
             )
         )
+          AND NOT EXISTS (
+            SELECT 1 FROM runs
+            WHERE source = @source AND project_id = @projectId AND run_id = @runId
+              AND attempt > @attempt
+          )
         ON CONFLICT DO NOTHING
       `);
       const discardSupersededDelivery = this.#db.prepare(`
@@ -1110,7 +1115,17 @@ export class DeskStore {
       const deleted = this.#db.prepare<[string, number, string], { seq: number }>(`
         DELETE FROM events WHERE observed_at < ? AND seq != ? AND NOT EXISTS (
           SELECT 1 FROM outbox WHERE outbox.event_key = events.event_key
-            AND (state IN ${unfinished} OR provider_ack_at >= ?)
+            AND (
+              state IN ${unfinished}
+              OR provider_ack_at >= ?
+              OR EXISTS (
+                SELECT 1 FROM outbox AS prior
+                WHERE prior.source = outbox.source AND prior.project_id = outbox.project_id
+                  AND prior.run_id = outbox.run_id AND prior.channel = outbox.channel
+                  AND prior.terminal_state = 'failed' AND prior.state = 'uncertain'
+                  AND prior.attempt < outbox.attempt
+              )
+            )
         ) RETURNING seq
       `);
       // Protected events can sit below deleted rows. Track the highest gap, even if the oldest row survives.

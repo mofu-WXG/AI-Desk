@@ -176,7 +176,11 @@ test("NOTIFY-02: failed uncertain allows one higher-attempt completed notificati
     cursor = store.readCheckpoint().cursor;
     const completed2 = task("completed-uncertain", "completed", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 2 });
     store.commitBatch(batch(cursor, [completed2]));
-    equal(outboxRows(db).length, 1);
+    const completedRows = outboxRows(db).filter((r) => r.run_id === completed1.runId);
+    equal(completedRows.length, 1);
+    equal(completedRows[0].event_key, completed1.eventKey);
+    equal(completedRows[0].state, "uncertain");
+    equal(store.claimNextOutbox(at), undefined);
 
     // Same-attempt (attempt 1) failed -> completed cannot bypass attempt < @attempt guard.
     cursor = store.readCheckpoint().cursor;
@@ -189,7 +193,115 @@ test("NOTIFY-02: failed uncertain allows one higher-attempt completed notificati
     cursor = store.readCheckpoint().cursor;
     const sameAttemptCompleted = task("same-attempt", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 1 });
     store.commitBatch(batch(cursor, [sameAttemptCompleted]));
-    equal(outboxRows(db).filter((r) => r.run_id === sameAttemptFailed.runId).length, 1);
+    const sameRows = outboxRows(db).filter((r) => r.run_id === sameAttemptFailed.runId);
+    equal(sameRows.length, 1);
+    equal(sameRows[0].event_key, sameAttemptFailed.eventKey);
+    equal(sameRows[0].state, "uncertain");
+    equal(store.claimNextOutbox(at), undefined);
+  });
+
+  await t.test("retention pruning preserves completion dedup row alongside surviving failed uncertain", (subtest) => {
+    for (const scenario of [
+      { name: "unreviewed + accepted", review: false, finalState: "accepted" },
+      { name: "reviewed + accepted", review: true, finalState: "accepted" },
+      { name: "unreviewed + failed_permanent", review: false, finalState: "failed_permanent" },
+    ]) {
+      const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+      const at = dateAt(fixedTime);
+      let cursor = store.readCheckpoint().cursor;
+      const failed1 = task(`prune-${scenario.name}`, "failed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 1 });
+      store.commitBatch(batch(cursor, [failed1]));
+      const row1 = store.claimNextOutbox(at);
+      ok(row1);
+      store.completeOutboxDelivery(row1, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+      if (scenario.review) ok(store.reviewUncertainNotification(failed1.eventKey));
+
+      cursor = store.readCheckpoint().cursor;
+      const completed2 = task(`prune-${scenario.name}`, "completed", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 2 });
+      store.commitBatch(batch(cursor, [completed2]));
+      const row2 = store.claimNextOutbox(at);
+      ok(row2);
+      equal(row2.eventKey, completed2.eventKey);
+      if (scenario.finalState === "accepted") {
+        store.completeOutboxDelivery(row2, { state: "accepted", at });
+      } else {
+        store.completeOutboxDelivery(row2, { state: "failed_permanent", at, errorClass: "invalid_request" });
+      }
+
+      // Advance 31 days and prune retention: both audit/dedup rows must survive so quota cannot reopen.
+      store.pruneRetention(fixedTime + 31 * 86_400_000);
+      const afterPrune = outboxRows(db);
+      equal(afterPrune.length, 2);
+      equal(afterPrune[0].event_key, failed1.eventKey);
+      equal(afterPrune[1].event_key, completed2.eventKey);
+
+      cursor = store.readCheckpoint().cursor;
+      const completed3 = task(`prune-${scenario.name}`, "completed", cursor.sequence + 1, dateAt(fixedTime + 31 * 86_400_000), { attempt: 3 });
+      store.commitBatch(batch(cursor, [completed3]));
+      equal(outboxRows(db).length, 2);
+      equal(store.claimNextOutbox(dateAt(fixedTime + 31 * 86_400_000)), undefined);
+    }
+  });
+
+  await t.test("stale lower-attempt completion after a higher attempt was observed is blocked", (subtest) => {
+    const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+    const at = dateAt(fixedTime);
+    let cursor = store.readCheckpoint().cursor;
+    const failed1 = task("stale-attempt", "failed", cursor.sequence + 1, dateAt(fixedTime - 4_000), { attempt: 1 });
+    store.commitBatch(batch(cursor, [failed1]));
+    const row1 = store.claimNextOutbox(at);
+    ok(row1);
+    store.completeOutboxDelivery(row1, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+    cursor = store.readCheckpoint().cursor;
+    store.commitBatch(batch(cursor, [
+      task("stale-attempt", "running", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 2 }),
+      task("stale-attempt", "running", cursor.sequence + 2, dateAt(fixedTime - 2_000), { attempt: 3 }),
+    ]));
+
+    // Stale attempt 2 completes after attempt 3 was already observed -> must be blocked.
+    cursor = store.readCheckpoint().cursor;
+    const staleCompleted2 = task("stale-attempt", "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 2 });
+    store.commitBatch(batch(cursor, [staleCompleted2]));
+    const rows = outboxRows(db);
+    equal(rows.length, 1);
+    equal(rows[0].event_key, failed1.eventKey);
+    equal(rows[0].state, "uncertain");
+    equal(store.claimNextOutbox(at), undefined);
+  });
+
+  await t.test("coexisting completed row in sending, failed_permanent, or uncertain blocks further completions", (subtest) => {
+    for (const completionState of ["sending", "failed_permanent", "uncertain"]) {
+      const { store, db } = workerFixture(subtest, { now: () => fixedTime });
+      const at = dateAt(fixedTime);
+      let cursor = store.readCheckpoint().cursor;
+      const failed1 = task(`coexist-${completionState}`, "failed", cursor.sequence + 1, dateAt(fixedTime - 3_000), { attempt: 1 });
+      store.commitBatch(batch(cursor, [failed1]));
+      const row1 = store.claimNextOutbox(at);
+      ok(row1);
+      store.completeOutboxDelivery(row1, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+
+      cursor = store.readCheckpoint().cursor;
+      const completed2 = task(`coexist-${completionState}`, "completed", cursor.sequence + 1, dateAt(fixedTime - 2_000), { attempt: 2 });
+      store.commitBatch(batch(cursor, [completed2]));
+      const row2 = store.claimNextOutbox(at);
+      ok(row2);
+      if (completionState === "failed_permanent") {
+        store.completeOutboxDelivery(row2, { state: "failed_permanent", at, errorClass: "invalid_request" });
+      } else if (completionState === "uncertain") {
+        store.completeOutboxDelivery(row2, { state: "uncertain", at, errorClass: "delivery_uncertain" });
+      }
+
+      cursor = store.readCheckpoint().cursor;
+      const completed3 = task(`coexist-${completionState}`, "completed", cursor.sequence + 1, dateAt(fixedTime - 1_000), { attempt: 3 });
+      store.commitBatch(batch(cursor, [completed3]));
+      const rows = outboxRows(db);
+      equal(rows.length, 2);
+      equal(rows[0].event_key, failed1.eventKey);
+      equal(rows[1].event_key, completed2.eventKey);
+      equal(rows[1].state, completionState);
+      equal(store.claimNextOutbox(at), undefined);
+    }
   });
 
   await t.test("superseded unsent completion after failed uncertain allows newer attempt completion", (subtest) => {
