@@ -28,11 +28,15 @@ const CONSOLE_PAGE_IDS: ReadonlySet<string> = new Set<ConsolePageId>([
   "home/scenes",
   "home/allowlist",
   "vision/posture",
-  "vision/camera",
+  "vision/stats",
   "vision/gestures",
   "system/notify",
   "system/health",
 ]);
+
+const LEGACY_CONSOLE_HASH_ALIASES: Readonly<Record<string, ConsolePageId>> = {
+  "vision/camera": "vision/posture",
+};
 
 export const CONSOLE_NAV_GROUPS: readonly ConsoleNavGroup[] = [
   {
@@ -127,15 +131,15 @@ export const CONSOLE_NAV_GROUPS: readonly ConsoleNavGroup[] = [
     children: [
       {
         id: "vision/posture",
-        label: "坐姿护航与统计",
+        label: "坐姿护航与机位",
         hash: "#/vision/posture",
-        description: "坐姿监测护航与每日统计报告",
+        description: "实时姿态图形仪、摄像头机位自检、3 秒校准与双模式设置",
       },
       {
-        id: "vision/camera",
-        label: "摄像头机位自检",
-        hash: "#/vision/camera",
-        description: "摄像头画面预览与机位角度自检",
+        id: "vision/stats",
+        label: "坐姿统计",
+        hash: "#/vision/stats",
+        description: "今日电脑与写作业模式在席时长、端正占比与提醒统计",
       },
       {
         id: "vision/gestures",
@@ -192,6 +196,10 @@ export function parseConsoleHash(rawHash: string | null | undefined): ConsolePag
   if (isConsolePageId(cleaned)) {
     return cleaned;
   }
+  const aliasTarget = LEGACY_CONSOLE_HASH_ALIASES[cleaned];
+  if (aliasTarget) {
+    return aliasTarget;
+  }
   return DEFAULT_CONSOLE_PAGE;
 }
 
@@ -207,7 +215,7 @@ export function hasExplicitConsoleHash(rawHash: string | null | undefined): bool
     .replace(/^\/+/, "")
     .replace(/\/+$/, "")
     .toLowerCase();
-  return cleaned.length > 0 && isConsolePageId(cleaned);
+  return cleaned.length > 0 && (isConsolePageId(cleaned) || cleaned in LEGACY_CONSOLE_HASH_ALIASES);
 }
 
 /**

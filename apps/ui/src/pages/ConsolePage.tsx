@@ -16,9 +16,9 @@ import {
 } from "../components/console/pages/HomePages";
 import { SystemHealthPage, SystemNotifyPage } from "../components/console/pages/SystemPages";
 import {
-  VisionCameraPage,
   VisionGesturesPage,
   VisionPosturePage,
+  VisionStatsPage,
 } from "../components/console/pages/VisionPages";
 import {
   VoiceDeskPrefsPage,
@@ -704,8 +704,8 @@ function ConsoleDashboard({
         return <HomeAllowlistPage stream={stream} shared={shared} />;
       case "vision/posture":
         return <VisionPosturePage stream={stream} shared={shared} />;
-      case "vision/camera":
-        return <VisionCameraPage stream={stream} shared={shared} />;
+      case "vision/stats":
+        return <VisionStatsPage stream={stream} shared={shared} />;
       case "vision/gestures":
         return <VisionGesturesPage stream={stream} shared={shared} />;
       case "system/notify":
