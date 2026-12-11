@@ -1,11 +1,22 @@
-import { spawn } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { assertPrivateDatabase } from "./store.js";
 
-const defaultStoreLockHelperPath = fileURLToPath(new URL("./store-lock", import.meta.url));
+interface NativeStoreLockAddon {
+  acquire(absDir: string, lockName: string): number;
+  release(fd: number): void;
+}
+
+const require = createRequire(import.meta.url);
+let cachedAddon: NativeStoreLockAddon | undefined;
+
+function loadNativeStoreLockAddon(): NativeStoreLockAddon {
+  if (!cachedAddon) {
+    cachedAddon = require("./store-lock.node") as NativeStoreLockAddon;
+  }
+  return cachedAddon;
+}
 
 export type StoreProcessLockErrorReason =
   | "store_lock_invalid_path"
@@ -16,6 +27,17 @@ export type StoreProcessLockErrorReason =
   | "store_lock_lost"
   | "store_lock_unavailable"
   | "store_overlaps_source";
+
+const knownErrorReasons = new Set<StoreProcessLockErrorReason>([
+  "store_lock_invalid_path",
+  "store_lock_invalid_file",
+  "store_lock_hardlink_rejected",
+  "store_lock_owner_mismatch",
+  "store_lock_replaced",
+  "store_lock_lost",
+  "store_lock_unavailable",
+  "store_overlaps_source",
+]);
 
 export class StoreProcessLockBusyError extends Error {
   constructor() {
@@ -31,9 +53,8 @@ export class StoreProcessLockError extends Error {
 
 export interface StoreProcessLock {
   canonicalStorePath: string;
-  readonly pid: number | undefined;
   isHeld(): boolean;
-  release(): Promise<void>;
+  release(): void;
 }
 
 function assertNoSourceOverlap(targetPath: string, sourceDatabasePath?: string): void {
@@ -71,61 +92,21 @@ function assertSafeRegularFile(target: string, requireExists: boolean): { dev: n
   return { dev: st.dev, ino: st.ino };
 }
 
-function mapHelperExitError(code: number | null): Error {
-  switch (code) {
-    case 20:
-      return new StoreProcessLockBusyError();
-    case 11:
-      return new StoreProcessLockError("store_lock_invalid_file");
-    case 12:
-      return new StoreProcessLockError("store_lock_hardlink_rejected");
-    case 13:
-      return new StoreProcessLockError("store_lock_owner_mismatch");
-    case 14:
-      return new StoreProcessLockError("store_lock_replaced");
-    default:
-      return new StoreProcessLockError("store_lock_unavailable");
-  }
-}
-
-function releaseHelperChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolveRelease) => {
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(killTimer);
-      resolveRelease();
-    };
-    child.once("close", done);
-    child.once("error", done);
-    try {
-      child.stdin?.end();
-    } catch { /* ignore */ }
-    const killTimer = setTimeout(() => {
-      try {
-        child.kill("SIGTERM");
-      } catch { /* ignore */ }
-    }, 300);
-    killTimer.unref?.();
-  });
-}
-
 /**
  * Canonicalizes `rawStorePath` (trimmed, realpath parent directory, zero trailing whitespace
  * after normalization so better-sqlite3's internal `trim()` is a no-op, non-symlink single-link
  * regular file), verifies BEFORE any directory creation or file open that neither the store,
  * its ancestors, nor its lock file/sidecars overlap the read-only source database, and acquires
- * a zero-write kernel BSD `flock(2)` exclusive lock directly on an `O_NOFOLLOW`-verified file
- * descriptor via `dist/store-lock`. Unexpected helper exit immediately notifies `onLockLost`.
+ * a zero-write kernel BSD `flock(2)` exclusive lock IN-PROCESS via `dist/store-lock.node`.
+ *
+ * Because the `O_CLOEXEC` file descriptor stays open in the exact same Node.js process that
+ * owns the SQLite connection, the kernel lock cannot be released independently while SQLite is
+ * still writable, and process termination releases both atomically.
  */
-export async function acquireStoreProcessLock(
+export function acquireStoreProcessLock(
   rawStorePath: string,
-  options: { sourceDatabasePath?: string; helperPath?: string; onLockLost?: () => void } = {},
-): Promise<StoreProcessLock> {
+  options: { sourceDatabasePath?: string } = {},
+): StoreProcessLock {
   const trimmed = rawStorePath.trim();
   if (!trimmed || trimmed.includes("\0")) {
     throw new StoreProcessLockError("store_lock_invalid_path");
@@ -151,79 +132,25 @@ export async function acquireStoreProcessLock(
   const lockName = `${name}.lock`;
   const lockPath = join(realDir, lockName);
 
-  // Re-verify canonicalized paths after realpathSync(rawDir) before spawning helper.
+  // Re-verify canonicalized paths after realpathSync(rawDir) before acquiring the kernel lock.
   assertNoSourceOverlap(canonicalStorePath, options.sourceDatabasePath);
   assertNoSourceOverlap(lockPath, options.sourceDatabasePath);
 
   const preStoreIdentity = assertSafeRegularFile(canonicalStorePath, false);
 
-  const helperPath = options.helperPath ?? defaultStoreLockHelperPath;
-  const child = spawn(helperPath, [realDir, lockName], {
-    stdio: ["pipe", "pipe", "ignore"],
-  });
-  child.stdin?.on("error", () => {});
-
-  let held = false;
-  let releaseRequested = false;
-  let lockLostNotified = false;
-  const handlePostLockExit = () => {
-    held = false;
-    if (!releaseRequested && !lockLostNotified) {
-      lockLostNotified = true;
-      options.onLockLost?.();
+  const addon = loadNativeStoreLockAddon();
+  let lockFd: number;
+  try {
+    lockFd = addon.acquire(realDir, lockName);
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "store_process_lock_busy") {
+      throw new StoreProcessLockBusyError();
     }
-  };
-
-  await new Promise<void>((resolveLocked, rejectLocked) => {
-    let buffer = "";
-    let settled = false;
-    const cleanup = () => {
-      clearTimeout(startTimer);
-      child.stdout?.off("data", onData);
-      child.off("error", onError);
-      child.off("close", onClose);
-    };
-    const onData = (chunk: Buffer) => {
-      buffer += chunk.toString("utf8");
-      if (buffer.includes("LOCKED\n")) {
-        settled = true;
-        held = true;
-        cleanup();
-        // Keep watching helper lifecycle after LOCKED so unexpected exit immediately halts DB writes.
-        child.once("close", handlePostLockExit);
-        child.once("error", handlePostLockExit);
-        resolveLocked();
-      }
-    };
-    const onError = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      rejectLocked(new StoreProcessLockError("store_lock_unavailable"));
-    };
-    const onClose = (code: number | null) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      rejectLocked(mapHelperExitError(code));
-    };
-    const startTimer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      releaseRequested = true;
-      void releaseHelperChild(child);
-      rejectLocked(new StoreProcessLockError("store_lock_unavailable"));
-    }, 5_000);
-    startTimer.unref?.();
-    child.stdout?.on("data", onData);
-    child.once("error", onError);
-    child.once("close", onClose);
-  });
-
-  if (!held || child.exitCode !== null || child.signalCode !== null) {
-    held = false;
-    throw new StoreProcessLockError("store_lock_lost");
+    if (typeof code === "string" && knownErrorReasons.has(code as StoreProcessLockErrorReason)) {
+      throw new StoreProcessLockError(code as StoreProcessLockErrorReason);
+    }
+    throw new StoreProcessLockError("store_lock_unavailable");
   }
 
   try {
@@ -240,24 +167,20 @@ export async function acquireStoreProcessLock(
       throw new StoreProcessLockError("store_lock_replaced");
     }
   } catch (error) {
-    releaseRequested = true;
-    held = false;
-    await releaseHelperChild(child);
+    addon.release(lockFd);
     throw error;
   }
 
-  let releasePromise: Promise<void> | undefined;
+  let released = false;
   return {
     canonicalStorePath,
-    pid: child.pid,
     isHeld() {
-      return held && child.exitCode === null && child.signalCode === null;
+      return !released;
     },
     release() {
-      releaseRequested = true;
-      held = false;
-      releasePromise ??= releaseHelperChild(child);
-      return releasePromise;
+      if (released) return;
+      released = true;
+      addon.release(lockFd);
     },
   };
 }

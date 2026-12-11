@@ -293,12 +293,41 @@ interface StoreOptions {
   isLockHeld?: () => boolean;
 }
 
-function normalizeComparablePath(path: string): string {
-  // APFS on macOS (and NTFS on Windows) defaults to case-insensitive paths; fold case so non-existent
-  // SQLite sidecars cannot bypass overlap checks via alternate casing.
-  return process.platform === "darwin" || process.platform === "win32"
-    ? path.normalize("NFC").toLowerCase()
-    : path;
+const isCaseInsensitivePlatform = process.platform === "darwin" || process.platform === "win32";
+
+function foldComparablePath(path: string): string {
+  if (!isCaseInsensitivePlatform) return path;
+  // Fixed-point Unicode full case + compatibility fold (covers APFS equivalences such as
+  // ß/ẞ <-> ss, ſ <-> s, ς <-> σ, K <-> k, Å <-> å, NFC <-> NFD, and ignorable code points).
+  let current = path;
+  for (let i = 0; i < 4; i += 1) {
+    const next = current
+      .normalize("NFKD")
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+      .toLowerCase()
+      .toUpperCase()
+      .toLowerCase()
+      .normalize("NFC");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function pathsEquivalentOnPlatform(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!isCaseInsensitivePlatform) return false;
+  if (foldComparablePath(a) === foldComparablePath(b)) return true;
+  // Also check V8's full Unicode CaseFolding table on NFD forms for any 1:1 folds outside NFKD.
+  try {
+    return new RegExp(`^${escapeRegExp(a.normalize("NFD"))}$`, "iu").test(b.normalize("NFD"));
+  } catch {
+    return false;
+  }
 }
 
 function canonicalPath(path: string, hops = 0, mayBeInaccessible = false): string {
@@ -334,11 +363,11 @@ function fileIdentity(path: string, mayBeInaccessible = false) {
   try {
     canonical = canonicalPath(canonical, 0, mayBeInaccessible);
     const { dev, ino } = statSync(canonical, { bigint: true });
-    return { path: canonical, comparablePath: normalizeComparablePath(canonical), inode: `${dev}:${ino}` };
+    return { path: canonical, foldedPath: foldComparablePath(canonical), inode: `${dev}:${ino}` };
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     if (code !== "ENOENT" && !(mayBeInaccessible && (code === "EACCES" || code === "EPERM"))) throw error;
-    return { path: canonical, comparablePath: normalizeComparablePath(canonical), inode: null };
+    return { path: canonical, foldedPath: foldComparablePath(canonical), inode: null };
   }
 }
 
@@ -380,9 +409,12 @@ export function assertPrivateDatabase(path: string, sourcePath?: string): void {
   const protectedSources = [defaultDatabasePath, ...(sourcePath ? [sourcePath] : [])];
   const protectedFiles = [...new Set(protectedSources.flatMap((file) => expandDatabaseBases(file, true)))]
     .flatMap((base) => suffixes.map((suffix) => fileIdentity(base + suffix, true)));
-  const overlapsProtected = (candidate: { comparablePath: string; inode: string | null }) =>
+  const overlapsProtected = (candidate: { path: string; foldedPath: string; inode: string | null }) =>
     protectedFiles.some(
-      (file) => candidate.comparablePath === file.comparablePath || (candidate.inode !== null && candidate.inode === file.inode),
+      (file) =>
+        candidate.foldedPath === file.foldedPath
+        || pathsEquivalentOnPlatform(candidate.path, file.path)
+        || (candidate.inode !== null && candidate.inode === file.inode),
     );
   const targetBases = expandDatabaseBases(normalizedTarget, false);
   for (const base of targetBases) {

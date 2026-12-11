@@ -215,12 +215,39 @@ final class VoiceDiagnosticLogger: @unchecked Sendable {
     }
 
     private static func rotateFile(dirFD: Int32, fileName: String) -> Bool {
+        let uid = getuid()
+        // Open the active log with O_NOFOLLOW and tighten permissions to 0600 on the open FD
+        // BEFORE renaming it to .1 so archived logs never retain loose (e.g. 0644) permissions.
+        let activeFD = openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW, 0)
+        guard activeFD >= 0 else { return false }
+        defer { close(activeFD) }
+
+        var activeStat = stat()
+        guard fstat(activeFD, &activeStat) == 0,
+              (activeStat.st_mode & S_IFMT) == S_IFREG,
+              activeStat.st_nlink == 1,
+              activeStat.st_uid == uid,
+              fchmod(activeFD, 0o600) == 0,
+              fstat(activeFD, &activeStat) == 0,
+              activeStat.st_nlink == 1,
+              (activeStat.st_mode & 0o777) == 0o600 else {
+            return false
+        }
+
+        var dirActiveStat = stat()
+        guard fstatat(dirFD, fileName, &dirActiveStat, AT_SYMLINK_NOFOLLOW) == 0,
+              dirActiveStat.st_dev == activeStat.st_dev,
+              dirActiveStat.st_ino == activeStat.st_ino,
+              dirActiveStat.st_nlink == 1 else {
+            return false
+        }
+
         let backupName = fileName + ".1"
         var st = stat()
         if fstatat(dirFD, backupName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
             guard (st.st_mode & S_IFMT) == S_IFREG,
                   st.st_nlink == 1,
-                  st.st_uid == getuid(),
+                  st.st_uid == uid,
                   unlinkat(dirFD, backupName, 0) == 0 else {
                 return false
             }

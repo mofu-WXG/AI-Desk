@@ -46,8 +46,7 @@ import {
 } from "../dist/network-access.js";
 import { startServer } from "../dist/server.js";
 import { monitorLanListener } from "../dist/lan-listener.js";
-import { DeskStore } from "../dist/store.js";
-import { acquireStoreProcessLock } from "../dist/store-lock.js";
+import { acquireStoreProcessLock, StoreProcessLockBusyError } from "../dist/store-lock.js";
 
 function findLocalPrivateIpv4() {
   const nets = networkInterfaces();
@@ -1361,18 +1360,19 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   const holderScript = `
     import { acquireStoreProcessLock } from ${JSON.stringify(storeLockModuleUrl)};
     import { startServer } from ${JSON.stringify(serverModuleUrl)};
-    const lock = await acquireStoreProcessLock(process.env.TEST_STORE);
+    const lock = acquireStoreProcessLock(process.env.TEST_STORE);
     const app = await startServer({
       port: 0,
       storePath: lock.canonicalStorePath,
       watcherOptions: { databasePath: ${JSON.stringify(join(dir, "missing.sqlite"))} },
       adminToken: ${JSON.stringify(adminToken)},
       uiDistDir: ${JSON.stringify(dir)},
+      isStoreLockHeld: () => lock.isHeld(),
     });
     process.stdout.write("READY:" + app.server.address().port + "\\n");
     process.once("SIGTERM", async () => {
       await app.close();
-      await lock.release();
+      lock.release();
       process.exit(0);
     });
   `;
@@ -1531,95 +1531,63 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     assert.equal(apfsAncestorOverlap.code, 1, "expected case-insensitive APFS ancestor overlap rejection");
     assert.match(apfsAncestorOverlap.stderr, /store_overlaps_source/);
     assert.equal(existsSync(upperWalPath), false);
-    assertOutboxStillSending("APFS case-insensitive overlap");
+
+    // Also cover APFS Unicode equivalences (ſ <-> s, ß/ẞ <-> ss, ς <-> σ, NFD <-> NFC) for not-yet-created sidecars.
+    const unicodeEquivCases = [
+      { sourceName: "s-unicode.sqlite", targetName: "\u017f-unicode.sqlite-wal", asAncestor: true },
+      { sourceName: "ss-unicode.sqlite", targetName: "\u00df-unicode.sqlite-wal", asAncestor: true },
+      { sourceName: "ss-unicode.sqlite", targetName: "\u1e9e-unicode.sqlite-wal", asAncestor: true },
+      { sourceName: "\u03c3-unicode.sqlite", targetName: "\u03c2-unicode.sqlite-wal", asAncestor: false },
+      { sourceName: "caf\u00e9-unicode.sqlite", targetName: "cafe\u0301-unicode.sqlite-wal", asAncestor: true },
+    ];
+    for (const uCase of unicodeEquivCases) {
+      const uSource = join(cliStoreDir, uCase.sourceName);
+      const uTargetBase = join(cliStoreDir, uCase.targetName);
+      const uStore = uCase.asAncestor ? join(uTargetBase, "desk.sqlite") : uTargetBase;
+      const uRes = await runDuplicateCli(uStore, { AI_DESK_SOURCE_DB: uSource });
+      assert.equal(uRes.code, 1, `expected APFS Unicode overlap rejection for ${uCase.targetName}`);
+      assert.match(uRes.stderr, /store_overlaps_source/);
+      assert.equal(existsSync(uTargetBase), false, `must not create ${uCase.targetName}`);
+    }
+    assertOutboxStillSending("APFS case & Unicode equivalence overlap");
   }
 
-  // Verify inaccessible source DB parent directory (EACCES) does NOT prevent server startup on a separate private store.
-  const inaccessibleDir = join(realpathSync(dir), "inaccessible-source-dir");
-  mkdirSync(inaccessibleDir, { mode: 0o700 });
-  chmodSync(inaccessibleDir, 0o000);
-  t.after(() => {
-    try { chmodSync(inaccessibleDir, 0o700); } catch { /* ignore */ }
-  });
-  const separateStorePath = join(realpathSync(dir), "separate-store", "desk.sqlite");
-  const separateLock = await acquireStoreProcessLock(separateStorePath, {
-    sourceDatabasePath: join(inaccessibleDir, "state.sqlite"),
-  });
-  const separateApp = await startServer({
-    port: 0,
-    storePath: separateLock.canonicalStorePath,
-    watcherOptions: { databasePath: join(inaccessibleDir, "state.sqlite") },
-    adminToken,
-    uiDistDir: dir,
-    isStoreLockHeld: () => separateLock.isHeld(),
-  });
-  await separateApp.close();
-  await separateLock.release();
-
-  // Verify unexpected death of `dist/store-lock` immediately invokes `onLockLost` and halts SQLite writes.
-  const haltStorePath = join(realpathSync(dir), "halt-store", "desk.sqlite");
-  let haltTriggered = false;
-  let haltStoreInstance;
-  let resolveHalt;
-  const haltDone = new Promise((resolve) => { resolveHalt = resolve; });
-  const haltLock = await acquireStoreProcessLock(haltStorePath, {
-    sourceDatabasePath: join(dir, "missing.sqlite"),
-    onLockLost: () => {
-      haltTriggered = true;
-      haltStoreInstance?.close();
-      resolveHalt();
-    },
-  });
-  haltStoreInstance = new DeskStore(haltLock.canonicalStorePath, {
-    sourceDatabasePath: join(dir, "missing.sqlite"),
-    isLockHeld: () => haltLock.isHeld(),
-  });
-  assert.ok(haltLock.pid, "store lock helper should expose pid");
-  process.kill(haltLock.pid, "SIGKILL");
-  await haltDone;
-  assert.equal(haltTriggered, true);
-  assert.equal(haltLock.isHeld(), false);
-  assert.throws(
-    () => haltStoreInstance.acknowledge("t3:proj:run:1"),
-    /not open|closed/i,
-    "DeskStore must refuse all SQLite access immediately once store-lock dies",
-  );
-  await haltLock.release();
-
   // Verify real `dist/cli.js` reports `lan_auth_writer_lock_busy` end-to-end when the Keychain
-  // writer lock is busy (isolated via a temp --dir lock + test-only ESM loader, never touching ~/.ai-desk).
+  // writer lock is busy, and starts cleanly via real `dist/cli.js` when the source DB parent dir
+  // is inaccessible (0000 EACCES) — isolated via a temp --dir writer lock, never touching ~/.ai-desk.
   const busyWriterDir = join(realpathSync(dir), "cli-busy-writer-dir");
   mkdirSync(busyWriterDir, { mode: 0o700 });
+  const loaderPath = join(realpathSync(dir), "writer-busy-loader.mjs");
+  const hookRegisterPath = join(realpathSync(dir), "writer-busy-register.mjs");
+  const realWriterLockUrl = new URL("../dist/lan-auth-writer-lock.js", import.meta.url).href;
+  writeFileSync(
+    loaderPath,
+    `
+    const busyDir = ${JSON.stringify(busyWriterDir)};
+    const targetUrl = ${JSON.stringify(realWriterLockUrl)};
+    export async function load(url, context, nextLoad) {
+      const res = await nextLoad(url, context);
+      if (url === targetUrl && res.source) {
+        const text = typeof res.source === "string" ? res.source : Buffer.from(res.source).toString("utf8");
+        const patched = text.replace(
+          '["--system", String(timeoutMs)]',
+          '["--dir", ' + JSON.stringify(busyDir) + ', "100"]',
+        );
+        return { ...res, source: patched };
+      }
+      return res;
+    }
+    `,
+    "utf8",
+  );
+  writeFileSync(
+    hookRegisterPath,
+    `import { register } from "node:module"; register(${JSON.stringify(`file://${loaderPath}`)});\n`,
+    "utf8",
+  );
+
   const heldWriterLock = await acquireLanAuthWriterLock({ lockDir: busyWriterDir, timeoutMs: 200 });
   try {
-    const loaderPath = join(realpathSync(dir), "writer-busy-loader.mjs");
-    const hookRegisterPath = join(realpathSync(dir), "writer-busy-register.mjs");
-    const realWriterLockUrl = new URL("../dist/lan-auth-writer-lock.js", import.meta.url).href;
-    writeFileSync(
-      loaderPath,
-      `
-      const busyDir = ${JSON.stringify(busyWriterDir)};
-      const targetUrl = ${JSON.stringify(realWriterLockUrl)};
-      export async function load(url, context, nextLoad) {
-        const res = await nextLoad(url, context);
-        if (url === targetUrl && res.source) {
-          const text = typeof res.source === "string" ? res.source : Buffer.from(res.source).toString("utf8");
-          const patched = text.replace(
-            '["--system", String(timeoutMs)]',
-            '["--dir", ' + JSON.stringify(busyDir) + ', "100"]',
-          );
-          return { ...res, source: patched };
-        }
-        return res;
-      }
-      `,
-      "utf8",
-    );
-    writeFileSync(
-      hookRegisterPath,
-      `import { register } from "node:module"; register(${JSON.stringify(`file://${loaderPath}`)});\n`,
-      "utf8",
-    );
     const writerBusyStore = join(realpathSync(dir), "writer-busy-store", "desk.sqlite");
     const writerBusyCli = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ["--import", hookRegisterPath, serverCliScript], {
@@ -1645,6 +1613,77 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   } finally {
     await heldWriterLock.release();
   }
+
+  // Real `dist/cli.js` starts cleanly when the configured source DB parent directory is 0000 (EACCES).
+  const inaccessibleDir = join(realpathSync(dir), "inaccessible-source-dir");
+  mkdirSync(inaccessibleDir, { mode: 0o700 });
+  chmodSync(inaccessibleDir, 0o000);
+  t.after(() => {
+    try { chmodSync(inaccessibleDir, 0o700); } catch { /* ignore */ }
+  });
+  const eaccesStorePath = join(realpathSync(dir), "eacces-store", "desk.sqlite");
+  const eaccesCli = spawn(process.execPath, ["--import", hookRegisterPath, serverCliScript], {
+    env: {
+      ...process.env,
+      AI_DESK_PORT: "0",
+      AI_DESK_STORE: eaccesStorePath,
+      AI_DESK_SOURCE_DB: join(inaccessibleDir, "state.sqlite"),
+      AI_DESK_VOICE_BRIDGE_TOKEN: join(dir, "bridge-eacces.token"),
+      AI_DESK_UI_DIST: dir,
+      AI_DESK_ADMIN_TOKEN: adminToken,
+      AI_DESK_LAN_HOST: "",
+      AI_DESK_LAN_INTERFACE: "",
+    },
+  });
+  let eaccesErr = "";
+  eaccesCli.stderr.on("data", (d) => { eaccesErr += d.toString("utf8"); });
+  const eaccesUrl = await new Promise((resolve, reject) => {
+    let out = "";
+    eaccesCli.stdout.on("data", (d) => {
+      out += d.toString("utf8");
+      const m = out.match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (m) resolve(m[0]);
+    });
+    eaccesCli.once("error", reject);
+    eaccesCli.once("close", (code) => reject(new Error(`eacces cli exited early code=${code} err=${eaccesErr}`)));
+  });
+  try {
+    const healthRes = await fetch(`${eaccesUrl}/api/v1/health`);
+    assert.equal(healthRes.status, 200);
+  } finally {
+    const closed = new Promise((resolve) => eaccesCli.once("close", resolve));
+    eaccesCli.kill("SIGTERM");
+    await closed;
+  }
+
+  // Verify the kernel flock is held IN-PROCESS by the SQLite-writing Node process itself:
+  // while the holder process lives, acquisition fails with StoreProcessLockBusyError; the instant
+  // the holder dies (SIGKILL), the kernel atomically releases the lock alongside process teardown.
+  const atomicStorePath = join(realpathSync(dir), "atomic-store", "desk.sqlite");
+  const atomicHolder = spawn(process.execPath, ["--input-type=module", "-e", holderScript], {
+    env: { ...process.env, TEST_STORE: atomicStorePath },
+  });
+  await new Promise((resolve, reject) => {
+    let out = "";
+    atomicHolder.stdout.on("data", (d) => {
+      out += d.toString("utf8");
+      if (out.includes("READY:")) resolve();
+    });
+    atomicHolder.once("error", reject);
+    atomicHolder.once("close", (code) => reject(new Error(`atomic holder exited early code=${code}`)));
+  });
+  assert.throws(
+    () => acquireStoreProcessLock(atomicStorePath, { sourceDatabasePath: join(dir, "missing.sqlite") }),
+    (err) => err instanceof StoreProcessLockBusyError,
+    "in-process flock must reject concurrent acquisition while writer process is alive",
+  );
+  const atomicClosed = new Promise((resolve) => atomicHolder.once("close", resolve));
+  atomicHolder.kill("SIGKILL");
+  await atomicClosed;
+  const reacquired = acquireStoreProcessLock(atomicStorePath, { sourceDatabasePath: join(dir, "missing.sqlite") });
+  assert.equal(reacquired.isHeld(), true);
+  reacquired.release();
+  assert.equal(reacquired.isHeld(), false);
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {

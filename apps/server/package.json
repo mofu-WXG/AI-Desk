@@ -11,7 +11,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc && cc -std=c11 -Wall -Wextra -Werror memo/publish.c -o dist/memo-publish && cc -std=c11 -Wall -Wextra -Werror lan-auth/lock.c -o dist/lan-auth-lock && cc -std=c11 -Wall -Wextra -Werror store-lock/lock.c -o dist/store-lock && chmod +x dist/keychain-cli.js dist/voice-keychain-cli.js dist/lan-auth-cli.js",
+    "build": "tsc && cc -std=c11 -Wall -Wextra -Werror memo/publish.c -o dist/memo-publish && cc -std=c11 -Wall -Wextra -Werror lan-auth/lock.c -o dist/lan-auth-lock && cc -std=c11 -Wall -Wextra -Werror -bundle -undefined dynamic_lookup -I\"$(node -p 'require(\"node:path\").resolve(process.execPath, \"../../include/node\")')\" store-lock/addon.c -o dist/store-lock.node && chmod +x dist/keychain-cli.js dist/voice-keychain-cli.js dist/lan-auth-cli.js",
     "test": "pnpm --filter '@ai-desk/server...' build && node --test test/*.test.mjs",
     "start": "node dist/cli.js",
     "lan:auth": "node dist/lan-auth-cli.js",

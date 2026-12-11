@@ -1217,6 +1217,26 @@ baseSymlinkLogger.flushForTesting()
 expect(!FileManager.default.fileExists(atPath: baseAncestorTarget.appendingPathComponent("logs/voice-diag.jsonl").path),
        "refuses symlinked ancestor directories inside baseDirectory")
 
+// Rotation tightens a loose 0644 active log to 0600 before renaming to .1
+let rotPermDir = diagDir.appendingPathComponent("rot-perm", isDirectory: true)
+try FileManager.default.createDirectory(at: rotPermDir, withIntermediateDirectories: true)
+let rotPermFile = rotPermDir.appendingPathComponent("diag.jsonl")
+try String(repeating: "y", count: 4_100).write(to: rotPermFile, atomically: true, encoding: .utf8)
+expect(chmod(rotPermFile.path, 0o644) == 0, "sets 0644 on active log prior to rotation")
+let rotPermLogger = VoiceDiagnosticLogger(baseDirectory: diagDir, relativeDirectories: ["rot-perm"], fileName: "diag.jsonl", maxBytes: 4_096)
+rotPermLogger.log(event: "asr_cb", fields: ["state": "idle"])
+rotPermLogger.flushForTesting()
+var rotActiveStat = stat()
+var rotBackupStat = stat()
+let rotBackupFile = rotPermDir.appendingPathComponent("diag.jsonl.1")
+expect(
+    lstat(rotPermFile.path, &rotActiveStat) == 0
+        && (rotActiveStat.st_mode & 0o777) == 0o600
+        && lstat(rotBackupFile.path, &rotBackupStat) == 0
+        && (rotBackupStat.st_mode & 0o777) == 0o600,
+    "tightens pre-existing 0644 active log to 0600 on rotation to .1"
+)
+
 // Rotation failure stops appending so file stays bounded
 let rotDir = diagDir.appendingPathComponent("rot", isDirectory: true)
 try FileManager.default.createDirectory(at: rotDir, withIntermediateDirectories: true)
