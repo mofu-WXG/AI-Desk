@@ -128,6 +128,8 @@ export function VisionCameraPage({ stream, shared }: VisionPageProps) {
   const { state, nowMs, refreshSnapshot } = stream;
   const vision = state.snapshot?.vision;
   const connected = state.connectionStatus === "live";
+  const previewExpiresMs = vision?.previewActiveUntil ? Date.parse(vision.previewActiveUntil) : NaN;
+  const isPreviewLive = Number.isFinite(previewExpiresMs) && previewExpiresMs > nowMs;
 
   return (
     <div className="space-y-5">
@@ -139,6 +141,7 @@ export function VisionCameraPage({ stream, shared }: VisionPageProps) {
         nowMs={nowMs}
         connected={connected}
         onUpdated={refreshSnapshot}
+        registerBeforeLogout={shared.registerBeforeLogout}
       />
 
       <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-2">
@@ -160,7 +163,7 @@ export function VisionCameraPage({ stream, shared }: VisionPageProps) {
           <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
             <p className="text-[11px] text-[#66756d]">画面预览</p>
             <p className="font-medium text-[#202928]">
-              {vision?.previewActiveUntil ? "预览中" : "未开启"}
+              {!vision ? "等待数据" : isPreviewLive ? "预览中" : "未开启"}
             </p>
           </div>
         </div>

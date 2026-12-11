@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  LanSessionExpiredError,
+  fetchDesk,
+  fetchEvents,
+  isLanSessionExpiredError,
+} from "../dist-test/src/lib/api.js";
+import {
   CONSOLE_LAYOUT_STORAGE_KEY,
   CONSOLE_NAV_GROUPS,
   CONSOLE_SIDEBAR_STORAGE_KEY,
@@ -11,10 +17,12 @@ import {
   findGroupIdForPage,
   formatConsoleHash,
   getConsoleRouteMeta,
+  hasExplicitConsoleHash,
   isConsoleNavGroupId,
   parseConsoleHash,
   readConsoleLayoutMode,
   readSidebarCollapsed,
+  resolveInitialConsoleLayout,
   writeConsoleLayoutMode,
   writeSidebarCollapsed,
 } from "../dist-test/src/lib/console-navigation.js";
@@ -283,7 +291,73 @@ test("isConsoleNavGroupId guards all six group ids and rejects unknown ids", () 
     assert.equal(isConsoleNavGroupId(group.id), true);
   }
   assert.equal(CONSOLE_NAV_GROUPS.length, 6);
+  const subpageCount = CONSOLE_NAV_GROUPS.reduce(
+    (sum, group) => sum + (group.children?.length ?? 0),
+    0,
+  );
+  assert.equal(subpageCount, 15);
   assert.equal(isConsoleNavGroupId("dev/runs"), false);
   assert.equal(isConsoleNavGroupId("unknown"), false);
   assert.equal(isConsoleNavGroupId(""), false);
+});
+
+test("explicit workspace hash deep-link overrides stored classic preference", () => {
+  assert.equal(hasExplicitConsoleHash("#/system/notify"), true);
+  assert.equal(hasExplicitConsoleHash("#/dashboard"), true);
+  assert.equal(hasExplicitConsoleHash("  #/DEV/RUNS/  "), true);
+  assert.equal(hasExplicitConsoleHash(""), false);
+  assert.equal(hasExplicitConsoleHash("#"), false);
+  assert.equal(hasExplicitConsoleHash("#/"), false);
+  assert.equal(hasExplicitConsoleHash("#/unknown/page"), false);
+
+  // Saved classic preference is honored when no explicit workspace deep-link is present.
+  assert.equal(resolveInitialConsoleLayout("classic", ""), "classic");
+  assert.equal(resolveInitialConsoleLayout("classic", "#"), "classic");
+  assert.equal(resolveInitialConsoleLayout("classic", "#/invalid"), "classic");
+  // Valid workspace deep-link forces workspace mode so URL and rendered view stay aligned.
+  assert.equal(resolveInitialConsoleLayout("classic", "#/system/notify"), "workspace");
+  assert.equal(resolveInitialConsoleLayout("classic", "#/dashboard"), "workspace");
+  assert.equal(resolveInitialConsoleLayout("workspace", ""), "workspace");
+});
+
+test("fetchDesk and fetchEvents raise LanSessionExpiredError only on 401 lan_session_required", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error: "lan_session_required" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    await assert.rejects(() => fetchDesk(), (err) => {
+      assert.equal(isLanSessionExpiredError(err), true);
+      assert.equal(err instanceof LanSessionExpiredError, true);
+      return true;
+    });
+    await assert.rejects(() => fetchEvents(0, 20), (err) => {
+      assert.equal(isLanSessionExpiredError(err), true);
+      return true;
+    });
+
+    // Other 401 errors or 503 network errors must NOT be classified as LAN session expiration.
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error: "invalid_admin_token" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    await assert.rejects(() => fetchDesk(), (err) => {
+      assert.equal(isLanSessionExpiredError(err), false);
+      assert.equal(err instanceof Error && err.message === "desk_http_401", true);
+      return true;
+    });
+
+    globalThis.fetch = async () => new Response("upstream down", { status: 503 });
+    await assert.rejects(() => fetchEvents(0, 20), (err) => {
+      assert.equal(isLanSessionExpiredError(err), false);
+      assert.equal(err instanceof Error && err.message === "events_http_503", true);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

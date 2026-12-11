@@ -379,6 +379,7 @@ export function ConsoleVisionSection({
   connected,
   onUpdated,
   sectionMode = "all",
+  registerBeforeLogout,
 }: {
   vision?: VisionSnapshot;
   voiceInputDeviceName?: string | null;
@@ -388,6 +389,7 @@ export function ConsoleVisionSection({
   onUpdated: () => Promise<unknown> | void;
   /** 经典单页看板用 "all"（默认，保持既有全量渲染）；新版分页面按需裁剪为坐姿 / 摄像头 / 手势子页。 */
   sectionMode?: ConsoleVisionSectionMode;
+  registerBeforeLogout?: (cleanup: () => Promise<void>) => () => void;
 }) {
   const token = adminToken.trim();
   const lock = useRef(false);
@@ -560,6 +562,7 @@ export function ConsoleVisionSection({
         nowMs={nowMs}
         voiceInputDeviceName={voiceInputDeviceName}
         rotateBusy={busy === "rotate-180"}
+        registerBeforeLogout={registerBeforeLogout}
         onToggleRotate180={(next) => {
           void run("rotate-180", async () => {
             const result = await updateVisionSettings({ cameraRotate180: next }, token);

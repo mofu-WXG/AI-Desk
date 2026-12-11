@@ -26,10 +26,7 @@ import { ConsoleVisionSection } from "../ConsoleVisionSection";
 import { ConsoleVoiceSection } from "../ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../ModelBrandIcon";
 import type { ConsoleSharedActionContext } from "../../lib/console-types";
-import {
-  acknowledgeRun,
-  sendTestNotification,
-} from "../../lib/api";
+import { acknowledgeRun } from "../../lib/api";
 import type { DeskClientState } from "../../lib/client-state";
 import {
   eventTypeLabel,
@@ -58,7 +55,7 @@ export interface ClassicConsoleViewProps {
   /** 主动刷新快照；确认后需要重拉投影。 */
   refreshSnapshot: () => Promise<boolean>;
   /** 拉取更早事件（时间线分页）。 */
-  loadOlderEvents: () => Promise<{ eventsAdded: number; floorReached: boolean }>;
+  loadOlderEvents: () => Promise<{ eventsAdded: number; floorReached: boolean; ok?: boolean; error?: string }>;
   /** 跨布局共享的管理会话 / 导航 / 布局模式上下文。 */
   shared: ConsoleSharedActionContext;
 }
@@ -74,16 +71,28 @@ export function ClassicConsoleView({
   loadOlderEvents,
   shared,
 }: ClassicConsoleViewProps) {
-  const { isLanTls, adminToken, tokenSavedNotice, logoutError, onLanLogout, onNavigateApp, onChangeLayoutMode } = shared;
-  const [confirmTestNotify, setConfirmTestNotify] = useState(false);
-  const [notifyBusy, setNotifyBusy] = useState(false);
-  const [notifyFeedback, setNotifyFeedback] = useState<{
-    ok: boolean;
-    text: string;
-    diagnosticId?: string;
-  } | null>(null);
+  const {
+    isLanTls,
+    adminToken,
+    tokenSavedNotice,
+    logoutError,
+    onLanLogout,
+    onNavigateApp,
+    onChangeLayoutMode,
+    testNotify,
+    homeScene,
+    registerBeforeLogout,
+  } = shared;
+  const {
+    confirmed: confirmTestNotify,
+    busy: notifyBusy,
+    feedback: notifyFeedback,
+    setConfirmed: setConfirmTestNotify,
+    sendTest: handleSendTestNotify,
+  } = testNotify;
   const [ackFeedback, setAckFeedback] = useState<string | null>(null);
   const [loadingEvents, setLoadingEvents] = useState(false);
+  const [timelineError, setTimelineError] = useState<string | null>(null);
 
   const snapshot = state.snapshot;
   const health = snapshot?.health;
@@ -103,46 +112,30 @@ export function ClassicConsoleView({
 
   async function handleAck(run: DeskRunCard) {
     setAckFeedback(null);
-    const result = await acknowledgeRun(formatRunKey(run), adminToken.trim());
-    if (result.ok) {
-      setAckFeedback(`已将 #${run.runId.slice(0, 12)} 标记为已读`);
-      await refreshSnapshot();
-    } else {
-      setAckFeedback(result.message);
+    try {
+      const result = await acknowledgeRun(formatRunKey(run), adminToken.trim());
+      if (result.ok) {
+        setAckFeedback(`已将 #${run.runId.slice(0, 12)} 标记为已读`);
+        await refreshSnapshot();
+      } else {
+        setAckFeedback(result.message);
+      }
+    } catch {
+      setAckFeedback("标记已读失败，请检查网络连接后重试");
     }
   }
 
-  async function handleSendTestNotify() {
-    if (!confirmTestNotify || notifyBusy) return;
-    setNotifyBusy(true);
-    setNotifyFeedback(null);
-    try {
-      const result = await sendTestNotification(adminToken.trim());
-      if (result.ok) {
-        setNotifyFeedback({
-          ok: true,
-          text: `${result.message}（状态：${result.status}）`,
-          diagnosticId: result.diagnosticId,
-        });
-      } else {
-        const retryText =
-          result.retryAfterSec !== undefined ? `（请 ${result.retryAfterSec} 秒后再试）` : "";
-        setNotifyFeedback({
-          ok: false,
-          text: `${result.message}${retryText}`,
-          diagnosticId: result.diagnosticId,
-        });
-      }
-    } finally {
-      setNotifyBusy(false);
-    }
-  }
+  const hasReliableCursor = Boolean(state.snapshot) || state.events.length > 0;
 
   async function handleLoadEarlier() {
-    if (loadingEvents || state.timelineFloorReached) return;
+    if (loadingEvents || state.timelineFloorReached || !hasReliableCursor) return;
     setLoadingEvents(true);
+    setTimelineError(null);
     try {
-      await loadOlderEvents();
+      const res = await loadOlderEvents();
+      if (res.ok === false && res.error) {
+        setTimelineError(res.error);
+      }
     } finally {
       setLoadingEvents(false);
     }
@@ -762,7 +755,11 @@ export function ClassicConsoleView({
           adminToken={adminToken}
           onActionComplete={refreshSnapshot}
         />
-        <ConsoleHomeScenes adminToken={adminToken.trim()} onComplete={refreshSnapshot} />
+        <ConsoleHomeScenes
+          adminToken={adminToken.trim()}
+          onComplete={refreshSnapshot}
+          sharedSceneState={homeScene}
+        />
 
         <ConsoleVisionSection
           vision={snapshot?.vision}
@@ -771,6 +768,7 @@ export function ClassicConsoleView({
           nowMs={nowMs}
           connected={state.connectionStatus === "live"}
           onUpdated={refreshSnapshot}
+          registerBeforeLogout={registerBeforeLogout}
         />
 
         {/* Event Timeline */}
@@ -779,17 +777,24 @@ export function ClassicConsoleView({
             <h2 className="font-bold text-base">事件时间线（按 seq 倒序）</h2>
             <button
               type="button"
-              disabled={loadingEvents || state.timelineFloorReached}
+              disabled={loadingEvents || state.timelineFloorReached || !hasReliableCursor}
               onClick={() => void handleLoadEarlier()}
               className="text-xs font-medium text-[#365242] underline underline-offset-4 hover:text-[#1e3126] disabled:opacity-50 disabled:no-underline cursor-pointer"
             >
-              {state.timelineFloorReached
-                ? "已到保留窗口边界"
-                : loadingEvents
-                  ? "加载中..."
-                  : "拉取更早事件"}
+              {!hasReliableCursor
+                ? "等待初始快照..."
+                : state.timelineFloorReached
+                  ? "已到保留窗口边界"
+                  : loadingEvents
+                    ? "加载中..."
+                    : "拉取更早事件"}
             </button>
           </div>
+          {timelineError && (
+            <p role="alert" className="rounded-lg border border-[#e8bf98] bg-[#fff0e4] px-3 py-1.5 text-xs text-[#8a3f19]">
+              {timelineError}
+            </p>
+          )}
 
           <div className="divide-y divide-[#e4e7df] max-h-[300px] overflow-auto">
             {state.events.map((event) => (

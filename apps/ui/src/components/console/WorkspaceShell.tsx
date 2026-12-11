@@ -18,7 +18,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { ConnectionStatus } from "../../lib/client-state";
 import type {
   ConsoleBadges,
@@ -88,6 +88,9 @@ export function WorkspaceShell({
   children,
 }: WorkspaceShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const drawerContainerRef = useRef<HTMLDivElement | null>(null);
+  const wasMobileOpenRef = useRef(false);
   const [openGroups, setOpenGroups] = useState<Record<ConsoleNavGroupId, boolean>>(() => ({
     dashboard: true,
     dev: routeMeta.groupId === "dev" || routeMeta.groupId === "dashboard",
@@ -104,9 +107,48 @@ export function WorkspaceShell({
   }, [routeMeta.groupId]);
 
   useEffect(() => {
-    if (!mobileOpen) return;
+    if (!mobileOpen) {
+      if (wasMobileOpenRef.current) {
+        wasMobileOpenRef.current = false;
+        mobileMenuBtnRef.current?.focus();
+      }
+      return;
+    }
+    wasMobileOpenRef.current = true;
+    const container = drawerContainerRef.current;
+    const focusables = () =>
+      container
+        ? Array.from(
+            container.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          )
+        : [];
+    const list = focusables();
+    list[0]?.focus();
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMobileOpen(false);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMobileOpen(false);
+        return;
+      }
+      if (event.key === "Tab") {
+        const items = focusables();
+        if (items.length === 0) return;
+        const first = items[0]!;
+        const last = items[items.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!active || active === first || !container?.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !container?.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -128,10 +170,25 @@ export function WorkspaceShell({
 
   const connectionBadge =
     connectionStatus === "live"
-      ? { label: "实时流已连接", dot: "bg-[#4f8652]", cls: "bg-[#eaf1e6] text-[#28482f] border-[#c6d1c3]" }
+      ? {
+          label: "实时流已连接",
+          shortLabel: "在线",
+          dot: "bg-[#4f8652]",
+          cls: "bg-[#eaf1e6] text-[#28482f] border-[#c6d1c3]",
+        }
       : connectionStatus === "connecting"
-        ? { label: "正在连接...", dot: "bg-[#8a968e]", cls: "bg-[#f3f3ea] text-[#556157] border-[#d6dbd3]" }
-        : { label: "已断开（重连中）", dot: "bg-[#d47539]", cls: "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]" };
+        ? {
+            label: "正在连接...",
+            shortLabel: "连接中",
+            dot: "bg-[#8a968e]",
+            cls: "bg-[#f3f3ea] text-[#556157] border-[#d6dbd3]",
+          }
+        : {
+            label: "已断开（重连中）",
+            shortLabel: "已断开",
+            dot: "bg-[#d47539]",
+            cls: "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]",
+          };
 
   const renderSidebarContent = (isDrawer: boolean) => {
     const compact = !isDrawer && sidebarCollapsed;
@@ -352,7 +409,13 @@ export function WorkspaceShell({
 
       {/* Mobile Drawer Overlay */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden" role="dialog" aria-modal="true" aria-label="导航菜单">
+        <div
+          ref={drawerContainerRef}
+          className="fixed inset-0 z-40 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="导航菜单"
+        >
           <div className="w-64 max-w-[82vw] h-full shadow-2xl">{renderSidebarContent(true)}</div>
           <button
             type="button"
@@ -370,9 +433,11 @@ export function WorkspaceShell({
           <div className="px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <button
+                ref={mobileMenuBtnRef}
                 type="button"
                 onClick={() => setMobileOpen(true)}
                 aria-label="打开控制台菜单"
+                aria-expanded={mobileOpen}
                 className="inline-flex lg:hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#cdd2c9] bg-[#fffefa] text-[#27362d] hover:bg-[#eef0e8] cursor-pointer"
               >
                 <Menu className="h-4 w-4" />
@@ -389,9 +454,13 @@ export function WorkspaceShell({
 
             <div className="flex items-center gap-2 flex-wrap justify-end">
               <span
+                role="status"
+                aria-label={connectionBadge.label}
+                title={connectionBadge.label}
                 className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${connectionBadge.cls}`}
               >
-                <Radio className="h-3.5 w-3.5" />
+                <Radio className="h-3.5 w-3.5 shrink-0" />
+                <span className="sm:hidden">{connectionBadge.shortLabel}</span>
                 <span className="hidden sm:inline">{connectionBadge.label}</span>
               </span>
 

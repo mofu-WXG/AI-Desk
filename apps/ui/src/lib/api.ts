@@ -90,9 +90,43 @@ export interface ApiErrorResult {
   diagnosticId?: string;
 }
 
+export class LanSessionExpiredError extends Error {
+  readonly status = 401;
+  readonly code = "lan_session_required";
+
+  constructor(message = "局域网加密会话已过期或已失效") {
+    super(message);
+    this.name = "LanSessionExpiredError";
+  }
+}
+
+export function isLanSessionExpiredError(error: unknown): error is LanSessionExpiredError {
+  return (
+    error instanceof LanSessionExpiredError
+    || (typeof error === "object"
+      && error !== null
+      && (error as { name?: unknown }).name === "LanSessionExpiredError")
+  );
+}
+
+async function throwIfLanSessionExpired(res: Response): Promise<void> {
+  if (res.status !== 401) return;
+  try {
+    const body = (await res.clone().json()) as { error?: unknown };
+    if (body && typeof body === "object" && body.error === "lan_session_required") {
+      throw new LanSessionExpiredError();
+    }
+  } catch (error) {
+    if (isLanSessionExpiredError(error)) throw error;
+  }
+}
+
 export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotResponse> {
   const res = await fetch("/api/v1/desk", { cache: "no-store", signal });
-  if (!res.ok) throw new Error(`desk_http_${res.status}`);
+  if (!res.ok) {
+    await throwIfLanSessionExpired(res);
+    throw new Error(`desk_http_${res.status}`);
+  }
   const snapshot = (await res.json()) as DeskSnapshotResponse;
   if (snapshot.home !== undefined) {
     const home = parseSmartHomeSnapshot(snapshot.home);
@@ -119,7 +153,10 @@ export async function fetchEvents(
 ): Promise<EventsPageResponse> {
   const params = new URLSearchParams({ after: String(after), limit: String(limit) });
   const res = await fetch(`/api/v1/events?${params.toString()}`, { cache: "no-store", signal });
-  if (!res.ok) throw new Error(`events_http_${res.status}`);
+  if (!res.ok) {
+    await throwIfLanSessionExpired(res);
+    throw new Error(`events_http_${res.status}`);
+  }
   return (await res.json()) as EventsPageResponse;
 }
 

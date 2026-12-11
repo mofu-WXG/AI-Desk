@@ -158,7 +158,7 @@ export function VoiceDeskPrefsPage({ stream, shared }: VoicePageProps) {
           </div>
         </div>
         <p className="text-[11px] text-[#5b6864] leading-relaxed">
-          修改唤醒词与音色请在上方「唤醒与副屏偏好」面板中操作；保存需要本机管理员会话（
+          唤醒词、默认天气城市及 4 角色形象/专属音色可在本页上方修改；默认全局播报音色请前往「语音与效率 → 对话与音色」切换。保存需要本机管理员会话（
           {shared.isLanTls ? "局域网加密会话" : "钥匙串令牌"}）。
         </p>
       </section>

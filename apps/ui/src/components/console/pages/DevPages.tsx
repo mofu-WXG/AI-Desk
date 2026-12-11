@@ -92,6 +92,8 @@ export function DevRunsPage({
       } else {
         setAckFeedback(result.message);
       }
+    } catch {
+      setAckFeedback("标记已读失败，请检查网络连接后重试");
     } finally {
       setPendingAckRunKeys((prev) => {
         const next = new Set(prev);
@@ -434,14 +436,23 @@ export function DevTimelinePage({ stream }: { stream: DeskStream }) {
   const { state, loadOlderEvents } = stream;
   const [category, setCategory] = useState<TimelineCategoryFilter>("all");
   const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const events = state.events;
+  const hasReliableCursor = Boolean(state.snapshot) || events.length > 0;
   const filteredEvents = useMemo(() => filterTimelineEvents(events, category), [events, category]);
 
   async function handleLoadEarlier(): Promise<void> {
+    if (!hasReliableCursor || loadingEarlier || state.timelineFloorReached) return;
     setLoadingEarlier(true);
+    setLoadError(null);
     try {
-      await loadOlderEvents();
+      const result = await loadOlderEvents();
+      if (result.ok === false && result.error) {
+        setLoadError(result.error);
+      }
+    } catch {
+      setLoadError("加载更早事件失败，请检查网络连接后重试");
     } finally {
       setLoadingEarlier(false);
     }
@@ -456,7 +467,7 @@ export function DevTimelinePage({ stream }: { stream: DeskStream }) {
               key={id}
               type="button"
               onClick={() => setCategory(id)}
-              className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+              className={`rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer ${
                 category === id
                   ? "border-[#4a6154] bg-[#4a6154] text-white"
                   : "border-[#d6dbd3] bg-[#fffefa] text-[#4a6154] hover:bg-[#f2f4ef]"
@@ -470,15 +481,38 @@ export function DevTimelinePage({ stream }: { stream: DeskStream }) {
         {!state.timelineFloorReached && (
           <button
             type="button"
-            disabled={loadingEarlier}
+            disabled={loadingEarlier || !hasReliableCursor}
             onClick={() => void handleLoadEarlier()}
-            className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#d6dbd3] bg-[#fffefa] px-3 text-xs font-medium hover:bg-[#f2f4ef] disabled:opacity-50"
+            className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#d6dbd3] bg-[#fffefa] px-3 text-xs font-medium hover:bg-[#f2f4ef] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
           >
             <Clock3 className="h-3.5 w-3.5" />
-            {loadingEarlier ? "加载中…" : "加载更早事件"}
+            {!hasReliableCursor
+              ? "等待初始快照…"
+              : loadingEarlier
+                ? "加载中…"
+                : loadError
+                  ? "重试加载更早事件"
+                  : "加载更早事件"}
           </button>
         )}
       </section>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[#e8bf98] bg-[#fff0e4] px-3.5 py-2 text-xs text-[#8a3f19] flex items-center justify-between gap-2"
+        >
+          <span>{loadError}</span>
+          <button
+            type="button"
+            disabled={loadingEarlier || !hasReliableCursor}
+            onClick={() => void handleLoadEarlier()}
+            className="shrink-0 underline underline-offset-2 font-medium cursor-pointer disabled:opacity-50"
+          >
+            立即重试
+          </button>
+        </div>
+      )}
 
       <ol className="space-y-2" aria-label="事件时间线">
         {filteredEvents.length === 0 ? (

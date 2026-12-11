@@ -57,9 +57,10 @@ export function ConsoleDashboardView({
   onRefresh,
 }: ConsoleDashboardViewProps) {
   const [ackFeedback, setAckFeedback] = useState<string | null>(null);
-  const [ackBusyKey, setAckBusyKey] = useState<string | null>(null);
+  const [pendingAckKeys, setPendingAckKeys] = useState<Set<string>>(() => new Set());
 
   const snapshot = state.snapshot;
+  const isLive = state.connectionStatus === "live";
   const health = snapshot?.health;
   const metrics = snapshot?.metrics;
   const modelUsage = snapshot?.modelUsage;
@@ -93,7 +94,11 @@ export function ConsoleDashboardView({
 
   async function handleAck(run: DeskRunCard) {
     const key = formatRunKey(run);
-    setAckBusyKey(key);
+    setPendingAckKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
     setAckFeedback(null);
     try {
       const result = await acknowledgeRun(key, adminToken.trim());
@@ -103,8 +108,14 @@ export function ConsoleDashboardView({
       } else {
         setAckFeedback(result.message);
       }
+    } catch {
+      setAckFeedback("标记已读失败，请检查网络连接后重试");
     } finally {
-      setAckBusyKey(null);
+      setPendingAckKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     }
   }
 
@@ -149,19 +160,21 @@ export function ConsoleDashboardView({
             </span>
             <span
               className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[11px] font-semibold ${
-                healthyCount === 4
-                  ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]"
-                  : "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"
+                !health
+                  ? "border-[#d6dbd3] bg-[#f4f6ef] text-[#556157]"
+                  : healthyCount === 4
+                    ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]"
+                    : "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"
               }`}
             >
-              {healthyCount}/4 正常
+              {!health ? "等待数据" : `${healthyCount}/4 正常`}
             </span>
           </div>
           <div className="text-xl font-bold tracking-tight text-[#1f2b27]">
             {health ? healthStatusLabel(health.overall) : "等待快照"}
           </div>
           <div className="text-xs text-[#5b6864] truncate">
-            T3 进程：{sourceApp.consoleLabel} · {freshness ? freshnessStatusLabel(freshness.status) : "未知"}
+            {!isLive && snapshot ? "上次观测 · " : ""}T3 进程：{sourceApp.consoleLabel} · {freshness ? freshnessStatusLabel(freshness.status) : "未知"}
           </div>
         </button>
 
@@ -175,21 +188,27 @@ export function ConsoleDashboardView({
               <Activity className="h-3.5 w-3.5" />
               研发任务
             </span>
-            {badges.failedRuns > 0 ? (
+            {!snapshot ? (
+              <span className="rounded-full border border-[#d6dbd3] bg-[#f4f6ef] px-2 py-0.5 text-[11px] font-medium text-[#556157]">
+                等待数据
+              </span>
+            ) : badges.failedRuns > 0 ? (
               <span className="rounded-full border border-[#e8bf98] bg-[#fff0e4] px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-[#8a3f19]">
                 {badges.failedRuns} 未读告警
               </span>
             ) : (
               <span className="rounded-full border border-[#c6d1c3] bg-[#eaf1e6] px-2 py-0.5 text-[11px] font-medium text-[#28482f]">
-                无未读告警
+                {isLive ? "无未读告警" : "上次无告警"}
               </span>
             )}
           </div>
           <div className="text-xl font-bold font-mono-tabular tracking-tight text-[#1f2b27]">
-            {snapshot?.activeCount ?? 0} 运行中
+            {snapshot ? `${snapshot.activeCount} 运行中` : "—"}
           </div>
           <div className="text-xs text-[#5b6864] truncate">
-            近期记录 {snapshot?.runs.length ?? 0} 条 · 飞书待核对 {badges.uncertainNotify} 条
+            {!snapshot
+              ? "等待服务快照同步..."
+              : `近期记录 ${snapshot.runs.length} 条 · 飞书待核对 ${badges.uncertainNotify} 条`}
           </div>
         </button>
 
@@ -310,11 +329,11 @@ export function ConsoleDashboardView({
                     {isUnackedFailed && (
                       <button
                         type="button"
-                        disabled={ackBusyKey === key}
+                        disabled={pendingAckKeys.has(key)}
                         onClick={() => void handleAck(run)}
                         className="shrink-0 rounded-lg border border-[#d5b597] bg-[#fff5ec] px-2.5 py-1 text-xs font-medium text-[#7c3b16] hover:bg-[#fde8d5] disabled:opacity-50 cursor-pointer"
                       >
-                        {ackBusyKey === key ? "处理中..." : "标为已读"}
+                        {pendingAckKeys.has(key) ? "处理中..." : "标为已读"}
                       </button>
                     )}
                   </div>

@@ -59,7 +59,13 @@ export function HomeDevicesPage({ stream, shared }: HomePageProps) {
           <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
             <p className="text-[11px] text-[#66756d]">温度控制</p>
             <p className="font-medium text-[#202928]">
-              {home?.temperatureControlAvailable === false ? "不可用" : "可用"}
+              {!home
+                ? "等待数据"
+                : home.temperatureControlAvailable === true
+                  ? "可用"
+                  : home.temperatureControlAvailable === false
+                    ? "不可用"
+                    : "待确认"}
             </p>
           </div>
           <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
@@ -119,6 +125,7 @@ export function HomeScenesPage({ stream, shared }: HomePageProps) {
       <ConsoleHomeScenes
         adminToken={shared.adminToken.trim()}
         onComplete={refreshSnapshot}
+        sharedSceneState={shared.homeScene}
       />
     </div>
   );

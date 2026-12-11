@@ -1,3 +1,5 @@
+import type { HomeSceneId, HomeSceneResult } from "@ai-desk/shared";
+
 export type ConsoleLayoutMode = "workspace" | "classic";
 
 export type ConsoleNavGroupId =
@@ -70,6 +72,25 @@ export interface ConsoleRouteMeta {
   hash: string;
 }
 
+export interface ConsoleTestNotifyState {
+  busy: boolean;
+  confirmed: boolean;
+  feedback: {
+    ok: boolean;
+    text: string;
+    diagnosticId?: string;
+  } | null;
+  setConfirmed: (value: boolean) => void;
+  sendTest: () => Promise<void>;
+}
+
+export interface ConsoleHomeSceneState {
+  activeScene?: HomeSceneId;
+  result?: HomeSceneResult;
+  feedback: string;
+  runScene: (scene: HomeSceneId) => Promise<void>;
+}
+
 export interface ConsoleSharedActionContext {
   isLanTls: boolean;
   adminToken: string;
@@ -81,4 +102,7 @@ export interface ConsoleSharedActionContext {
   onNavigateApp: (path: string) => void;
   layoutMode: ConsoleLayoutMode;
   onChangeLayoutMode: (mode: ConsoleLayoutMode) => void;
+  testNotify: ConsoleTestNotifyState;
+  homeScene: ConsoleHomeSceneState;
+  registerBeforeLogout?: (cleanup: () => Promise<void>) => () => void;
 }

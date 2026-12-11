@@ -195,6 +195,32 @@ export function parseConsoleHash(rawHash: string | null | undefined): ConsolePag
   return DEFAULT_CONSOLE_PAGE;
 }
 
+/**
+ * 判断 URL hash 是否显式指向一个合法的工作台页面（如 `#/system/notify` 或 `#/dashboard`）。
+ * 空 hash（""、"#"、"#/"）或无法识别的 hash 均返回 false。
+ */
+export function hasExplicitConsoleHash(rawHash: string | null | undefined): boolean {
+  if (typeof rawHash !== "string") return false;
+  const cleaned = rawHash
+    .trim()
+    .replace(/^#/, "")
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+  return cleaned.length > 0 && isConsolePageId(cleaned);
+}
+
+/**
+ * 决策初始界面风格：当 URL 携带显式有效的工作台深链接（如 `#/system/notify`）时，
+ * 优先进入 `workspace` 避免地址与视图割裂；无显式子路由时遵循持久化偏好。
+ */
+export function resolveInitialConsoleLayout(
+  storedMode: ConsoleLayoutMode,
+  rawHash: string | null | undefined,
+): ConsoleLayoutMode {
+  return hasExplicitConsoleHash(rawHash) ? "workspace" : storedMode;
+}
+
 /** 将页面 ID 序列化为稳定的 `#/...` hash。 */
 export function formatConsoleHash(pageId: ConsolePageId): string {
   return `#/${pageId}`;

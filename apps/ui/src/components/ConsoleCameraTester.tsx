@@ -150,6 +150,7 @@ export function ConsoleCameraTester({
   voiceInputDeviceName,
   rotateBusy = false,
   onToggleRotate180,
+  registerBeforeLogout,
 }: {
   vision?: VisionSnapshot;
   adminToken: string;
@@ -157,6 +158,7 @@ export function ConsoleCameraTester({
   voiceInputDeviceName?: string | null;
   rotateBusy?: boolean;
   onToggleRotate180?: (next: boolean) => void;
+  registerBeforeLogout?: (cleanup: () => Promise<void>) => () => void;
 }) {
   const token = adminToken.trim();
   const cameraRotate180 = vision?.settings.cameraRotate180 === true;
@@ -174,6 +176,9 @@ export function ConsoleCameraTester({
   const [hostFeedback, setHostFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const hostObjectUrlRef = useRef<string | null>(null);
   const hostActiveRef = useRef(false);
+  const hostStartingRef = useRef(false);
+  const hostStopRequestedRef = useRef(false);
+  const mountedRef = useRef(true);
   const hostAbortRef = useRef<AbortController | null>(null);
 
   const serverPreviewRemainingSec = (() => {
@@ -215,11 +220,21 @@ export function ConsoleCameraTester({
 
   const startHostPreview = useCallback(async () => {
     if (!token || hostBusy) return;
+    const tokenAtStart = token;
+    hostStartingRef.current = true;
+    hostStopRequestedRef.current = false;
     setHostBusy(true);
     setHostFeedback(null);
     setHostFrameCount(0);
     try {
-      const result = await startVisionPreview(HOST_PREVIEW_SECONDS, token);
+      const result = await startVisionPreview(HOST_PREVIEW_SECONDS, tokenAtStart);
+      hostStartingRef.current = false;
+      if (!mountedRef.current || hostStopRequestedRef.current) {
+        if (result.ok) {
+          void stopVisionPreview(tokenAtStart);
+        }
+        return;
+      }
       if (!result.ok) {
         setHostFeedback({ ok: false, text: result.message });
         return;
@@ -228,7 +243,10 @@ export function ConsoleCameraTester({
       setHostPreviewRunning(true);
       setHostFeedback({ ok: true, text: result.message ?? "已开启 Mac mini 本机 Brio 505 校准画面" });
     } finally {
-      setHostBusy(false);
+      hostStartingRef.current = false;
+      if (mountedRef.current) {
+        setHostBusy(false);
+      }
     }
   }, [hostBusy, token]);
 
@@ -297,9 +315,26 @@ export function ConsoleCameraTester({
     };
   }, [stopHostPreview]);
 
+  // Stop Mac mini host preview cleanly before LAN logout revokes the session cookie.
   useEffect(() => {
+    if (!registerBeforeLogout) return;
+    return registerBeforeLogout(async () => {
+      if ((hostActiveRef.current || hostStartingRef.current) && token) {
+        hostStopRequestedRef.current = true;
+        hostActiveRef.current = false;
+        hostAbortRef.current?.abort();
+        hostAbortRef.current = null;
+        await stopVisionPreview(token);
+      }
+    });
+  }, [registerBeforeLogout, token]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (hostActiveRef.current && token) {
+      mountedRef.current = false;
+      if ((hostActiveRef.current || hostStartingRef.current) && token) {
+        hostStopRequestedRef.current = true;
         hostActiveRef.current = false;
         hostAbortRef.current?.abort();
         void stopVisionPreview(token);

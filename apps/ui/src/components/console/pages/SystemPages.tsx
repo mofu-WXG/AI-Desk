@@ -18,7 +18,6 @@ import {
 import { useState } from "react";
 
 import { ConsoleNotificationReview } from "../../ConsoleNotificationReview";
-import { sendTestNotification } from "../../../lib/api";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
 import {
   eventTypeLabel,
@@ -58,47 +57,15 @@ function statusPill(status: string | undefined) {
 }
 
 export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
-  const { adminToken } = shared;
+  const { adminToken, testNotify } = shared;
   const { state, refreshSnapshot } = stream;
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    text: string;
-    diagnosticId?: string;
-  } | null>(null);
-  const [testing, setTesting] = useState(false);
-  const [notifyConfirmed, setNotifyConfirmed] = useState(false);
-
-  async function onTestNotify() {
-    if (!notifyConfirmed || testing) return;
-    setTesting(true);
-    setTestResult(null);
-    try {
-      const result = await sendTestNotification(adminToken.trim());
-      if (result.ok) {
-        setTestResult({
-          ok: true,
-          text: `${result.message}（状态：${result.status}）`,
-          diagnosticId: result.diagnosticId,
-        });
-      } else {
-        const retryText =
-          result.retryAfterSec !== undefined ? `（请 ${result.retryAfterSec} 秒后再试）` : "";
-        setTestResult({
-          ok: false,
-          text: `发送失败：${result.message}${retryText}`,
-          diagnosticId: result.diagnosticId,
-        });
-      }
-    } catch (error) {
-      setTestResult({
-        ok: false,
-        text: `发送异常：${error instanceof Error ? error.message : String(error)}`,
-      });
-    } finally {
-      setTesting(false);
-      void refreshSnapshot();
-    }
-  }
+  const {
+    confirmed: notifyConfirmed,
+    busy: testing,
+    feedback: testResult,
+    setConfirmed: setNotifyConfirmed,
+    sendTest: onTestNotify,
+  } = testNotify;
 
   // state.events 已经按 seq 降序排列，最新事件位于数组头部
   const recentEvents = state.events.slice(0, 8);

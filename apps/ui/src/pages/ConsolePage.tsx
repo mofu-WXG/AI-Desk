@@ -1,5 +1,6 @@
+import type { HomeSceneId, HomeSceneResult } from "@ai-desk/shared";
 import { KeyRound, Lock } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ClassicConsoleView } from "../components/console/ClassicConsoleView";
 import { ConsoleDashboardView } from "../components/console/ConsoleDashboardView";
 import { WorkspaceShell } from "../components/console/WorkspaceShell";
@@ -25,7 +26,13 @@ import {
   VoiceMemoryMemoPage,
   VoiceRemindersPage,
 } from "../components/console/pages/VoicePages";
-import { fetchLanSession, loginLanSession, logoutLanSession } from "../lib/api";
+import {
+  fetchLanSession,
+  loginLanSession,
+  logoutLanSession,
+  runHomeScene,
+  sendTestNotification,
+} from "../lib/api";
 import type {
   ConsoleLayoutMode,
   ConsolePageId,
@@ -36,9 +43,11 @@ import {
   computeConsoleBadges,
   formatConsoleHash,
   getConsoleRouteMeta,
+  hasExplicitConsoleHash,
   parseConsoleHash,
   readConsoleLayoutMode,
   readSidebarCollapsed,
+  resolveInitialConsoleLayout,
   writeConsoleLayoutMode,
   writeSidebarCollapsed,
 } from "../lib/console-navigation";
@@ -50,6 +59,7 @@ interface ConsolePageProps {
 
 const SESSION_TOKEN_KEY = "ai_desk_admin_session_token";
 const LAN_COOKIE_TOKEN_SENTINEL = "lan-cookie-session";
+const BEFORE_LOGOUT_TIMEOUT_MS = 2_000;
 
 function isLanTlsOrigin(): boolean {
   return (
@@ -76,6 +86,21 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
+  const beforeLogoutCleanupsRef = useRef<Set<() => Promise<void>>>(new Set());
+
+  const registerBeforeLogout = useCallback((cleanup: () => Promise<void>) => {
+    beforeLogoutCleanupsRef.current.add(cleanup);
+    return () => {
+      beforeLogoutCleanupsRef.current.delete(cleanup);
+    };
+  }, []);
+
+  const handleLanSessionExpired = useCallback(() => {
+    if (!isLanTls) return;
+    setLogoutError(null);
+    setLoginError("局域网加密会话已失效或已在其他标签页退出，请重新登录。");
+    setLanAuthState("required");
+  }, [isLanTls]);
 
   useEffect(() => {
     if (!isLanTls) return;
@@ -97,6 +122,7 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
       const result = await loginLanSession(trimmed);
       if (result.ok) {
         setLoginToken("");
+        setLogoutError(null);
         setLanAuthState("authenticated");
       } else {
         setLoginError(result.message);
@@ -108,8 +134,17 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
 
   async function handleLanLogout(): Promise<boolean> {
     setLogoutError(null);
+    const cleanups = Array.from(beforeLogoutCleanupsRef.current);
+    if (cleanups.length > 0) {
+      // 在撤销 HttpOnly Cookie 前先停止本会话开启的主机摄像头预览等资源
+      await Promise.race([
+        Promise.allSettled(cleanups.map((fn) => fn())),
+        new Promise<void>((resolve) => window.setTimeout(resolve, BEFORE_LOGOUT_TIMEOUT_MS)),
+      ]);
+    }
     const ok = await logoutLanSession();
     if (ok) {
+      setLoginError(null);
       setLanAuthState("required");
       return true;
     }
@@ -189,26 +224,35 @@ export function ConsolePage({ onNavigate }: ConsolePageProps) {
       isLanTls={isLanTls}
       logoutError={logoutError}
       onLanLogout={isLanTls ? handleLanLogout : undefined}
+      onLanSessionExpired={isLanTls ? handleLanSessionExpired : undefined}
+      registerBeforeLogout={registerBeforeLogout}
     />
   );
 }
 
 /**
- * 双模式控制台容器：workspace（侧边栏 + 13 个子页面）与 classic（单页长滚动）
- * 共享同一份 useDeskStream 连接 —— 切换布局不会断开 WebSocket、丢失登录态或令牌。
+ * 双模式控制台容器：workspace（侧边栏 + 1 首页看板 + 15 个二级页）与 classic（单页长滚动）
+ * 共享同一份 useDeskStream 连接及执行中的异步操作态 —— 切换布局或切页不会断开 WebSocket、丢失登录态或进行中结果。
  */
 function ConsoleDashboard({
   onNavigate,
   isLanTls,
   logoutError,
   onLanLogout,
+  onLanSessionExpired,
+  registerBeforeLogout,
 }: {
   onNavigate: (path: string) => void;
   isLanTls: boolean;
   logoutError: string | null;
   onLanLogout?: () => Promise<boolean>;
+  onLanSessionExpired?: () => void;
+  registerBeforeLogout: (cleanup: () => Promise<void>) => () => void;
 }) {
-  const stream = useDeskStream({ loadInitialTimeline: true });
+  const stream = useDeskStream({
+    loadInitialTimeline: true,
+    onLanSessionExpired,
+  });
   const { state, nowMs, refreshSnapshot, loadOlderEvents } = stream;
 
   const [storedAdminToken, setStoredAdminToken] = useState<string>(() =>
@@ -217,14 +261,37 @@ function ConsoleDashboard({
   const adminToken = isLanTls ? LAN_COOKIE_TOKEN_SENTINEL : storedAdminToken;
   const [tokenSavedNotice, setTokenSavedNotice] = useState<string | null>(null);
 
-  const [layoutMode, setLayoutMode] = useState<ConsoleLayoutMode>(() => readConsoleLayoutMode());
+  const [layoutMode, setLayoutMode] = useState<ConsoleLayoutMode>(() =>
+    resolveInitialConsoleLayout(readConsoleLayoutMode(), window.location.hash),
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => readSidebarCollapsed());
   const [activePage, setActivePage] = useState<ConsolePageId>(() =>
     parseConsoleHash(window.location.hash),
   );
 
+  // 跨切页 / 跨布局共享：飞书测试通知与家居场景执行态
+  const [notifyConfirmed, setNotifyConfirmed] = useState(false);
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyFeedback, setNotifyFeedback] = useState<{
+    ok: boolean;
+    text: string;
+    diagnosticId?: string;
+  } | null>(null);
+  const notifyBusyRef = useRef(false);
+
+  const [activeScene, setActiveScene] = useState<HomeSceneId>();
+  const [sceneResult, setSceneResult] = useState<HomeSceneResult>();
+  const [sceneFeedback, setSceneFeedback] = useState("");
+  const sceneBusyRef = useRef(false);
+
   useEffect(() => {
-    const handleHashChange = () => setActivePage(parseConsoleHash(window.location.hash));
+    const handleHashChange = () => {
+      const hash = window.location.hash;
+      setActivePage(parseConsoleHash(hash));
+      if (hasExplicitConsoleHash(hash)) {
+        setLayoutMode("workspace");
+      }
+    };
     window.addEventListener("hashchange", handleHashChange);
     return () => window.removeEventListener("hashchange", handleHashChange);
   }, []);
@@ -250,10 +317,31 @@ function ConsoleDashboard({
     }
   }, []);
 
-  const changeLayoutMode = useCallback((mode: ConsoleLayoutMode) => {
-    setLayoutMode(mode);
-    writeConsoleLayoutMode(mode);
-  }, []);
+  const changeLayoutMode = useCallback(
+    (mode: ConsoleLayoutMode) => {
+      setLayoutMode(mode);
+      writeConsoleLayoutMode(mode);
+      if (mode === "classic") {
+        if (window.location.hash) {
+          window.history.replaceState(
+            null,
+            "",
+            `${window.location.pathname}${window.location.search}`,
+          );
+        }
+      } else {
+        const nextHash = formatConsoleHash(activePage);
+        if (window.location.hash !== nextHash) {
+          window.history.replaceState(
+            null,
+            "",
+            `${window.location.pathname}${window.location.search}${nextHash}`,
+          );
+        }
+      }
+    },
+    [activePage],
+  );
 
   const toggleSidebarCollapsed = useCallback(() => {
     setSidebarCollapsed((prev) => {
@@ -262,6 +350,61 @@ function ConsoleDashboard({
       return next;
     });
   }, []);
+
+  const sendTestNotify = useCallback(async () => {
+    if (!notifyConfirmed || notifyBusyRef.current) return;
+    notifyBusyRef.current = true;
+    setNotifyBusy(true);
+    setNotifyFeedback(null);
+    try {
+      const result = await sendTestNotification(adminToken.trim());
+      if (result.ok) {
+        setNotifyFeedback({
+          ok: true,
+          text: `${result.message}（状态：${result.status}）`,
+          diagnosticId: result.diagnosticId,
+        });
+      } else {
+        const retryText =
+          result.retryAfterSec !== undefined ? `（请 ${result.retryAfterSec} 秒后再试）` : "";
+        setNotifyFeedback({
+          ok: false,
+          text: `${result.message}${retryText}`,
+          diagnosticId: result.diagnosticId,
+        });
+      }
+    } catch (error) {
+      setNotifyFeedback({
+        ok: false,
+        text: `发送异常：${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      notifyBusyRef.current = false;
+      setNotifyBusy(false);
+      void refreshSnapshot();
+    }
+  }, [adminToken, notifyConfirmed, refreshSnapshot]);
+
+  const executeHomeScene = useCallback(
+    async (scene: HomeSceneId) => {
+      if (sceneBusyRef.current) return;
+      sceneBusyRef.current = true;
+      setActiveScene(scene);
+      setSceneResult(undefined);
+      setSceneFeedback("");
+      try {
+        const nextResult = await runHomeScene(scene, adminToken.trim());
+        setSceneResult(nextResult);
+        await refreshSnapshot();
+      } catch (error) {
+        setSceneFeedback(error instanceof Error ? error.message : "场景结果暂时无法确认");
+      } finally {
+        sceneBusyRef.current = false;
+        setActiveScene(undefined);
+      }
+    },
+    [adminToken, refreshSnapshot],
+  );
 
   const shared: ConsoleSharedActionContext = {
     isLanTls,
@@ -274,6 +417,20 @@ function ConsoleDashboard({
     onNavigateApp: onNavigate,
     layoutMode,
     onChangeLayoutMode: changeLayoutMode,
+    testNotify: {
+      busy: notifyBusy,
+      confirmed: notifyConfirmed,
+      feedback: notifyFeedback,
+      setConfirmed: setNotifyConfirmed,
+      sendTest: sendTestNotify,
+    },
+    homeScene: {
+      activeScene,
+      result: sceneResult,
+      feedback: sceneFeedback,
+      runScene: executeHomeScene,
+    },
+    registerBeforeLogout,
   };
 
   const badges = computeConsoleBadges(state.snapshot);
