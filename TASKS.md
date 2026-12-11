@@ -266,4 +266,19 @@
 | `LAN-UI-04` | Wave 2 | 核验 `lan-gateway.ts` / `ui-static.ts` 在 Hash 子路由下的安全边界无退化并补齐服务端回归测试 | Codex 6.2 Sol（Cloud） | 已完成 ✅（`f67f4eb`，Server 166/166 绿） |
 | `LAN-UI-05` | Wave 3 | 异厂只读终审新版框架、首页看板与 `ConsolePage` 状态流/安全边界（Codex R1/R2/R3 累计 0 P0，全部 9 项 P1 与 10 项 P2 均已代码修复并补齐并发回归单测） | Codex 6.2 Sol（只读） | R1～R3 缺陷全量修复 ✅ |
 | `LAN-UI-06` | Wave 3 | 异厂只读审查 Local Worker 产出（发现并闭环 4 项 P1 + 1 项 P2：本机令牌输入框/核心服务与 T3 进程卡、事件倒序切片、白名单安全文案、模型配额与时间线徽章、记忆页精简标题） | Antigravity · Gemini 4 Neon | 已完成 ✅ |
-| `LAN-UI-07` | Wave 4 | 集成线上最新生产基线 `4924cef`（用户名/密码 30 天持久登录、凭据管理面板、视觉提醒档位与和风天气等），全仓 `typecheck` / `build` / 6 工作区全量测试（UI 78/78 + Server 208/208 + Deploy 29/29 + Adapters/Host-metrics 全绿），合入并部署至 Mac mini 生产服务 | 主控 + Qwen4-35B + Codex 6.2 Sol | 合入并上线 ✅ |
+| `LAN-UI-07` | Wave 4 | 集成线上最新生产基线 `4924cef`（用户名/密码 30 天持久登录、凭据管理面板、视觉提醒档位与和风天气等），全仓 `typecheck` / `build` / 6 工作区全量测试（UI 78/78 + Server 208/208 + Deploy 29/29 + Adapters/Host-metrics 全绿），合入并部署至 Mac mini 生产服务 | 主控 + Qwen4-35B + Codex 6.2 Sol | 合入并上线 ✅（PR #8 · `2c0f7df`） |
+
+---
+
+### 麦克风选择与防抢占锁定（`VOICE-MIC` · `desk-shell` + `/console` · 已排期待启动 · 2026-12-11）
+
+> 目标：解决外接摄像头（如 Brio 505）插拔、休眠唤醒或重启时抢占 macOS 系统默认输入麦的问题；通过 CoreAudio 应用级设备绑定（按稳定 `DeviceUID`）实现 AI Desk 独立锁麦、不干扰其他应用系统默认麦，支持在 `/console`（「语音与小桌 → 对话与音色」及经典版/视觉自检页）实时选择与切换，目标麦离线时诚实回退并显式标记，重新上线后自动恢复。预计并行总耗时：约 1.2～1.5 小时。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 预计耗时 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| `MIC-00` | Wave 0 | 锁定 `SPEC.md` 契约与 `@ai-desk/shared` 类型（`VoiceInputDeviceInfo`、`preferredInputDeviceUid`、`inputDeviceStatus`、脱敏白名单与离线回退状态机） | Antigravity · Gemini 4 Neon（主控） | ~10 min | 已排期（待启动） |
+| `MIC-01` | Wave 1 | `apps/desk-shell`（Swift / CoreAudio）：枚举全部输入设备、通过 `kAudioOutputUnitProperty_CurrentDevice` 按稳定 UID 绑定目标麦、监听热插拔与唤醒防抢占自动恢复、离线诚实回退并补齐 Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree，与 `MIC-02` 并行） | ~25 min | 已排期（待启动） |
+| `MIC-02` | Wave 1 | `apps/server`：扩展 `voice-engine.ts` / `store.ts` 持久化 `preferredInputDeviceUid`、校验设备列表与配置写入接口（同源/鉴权/限流/脱敏）、下发实时快照与配置同步，补齐 Node 单测 | OpenCode · Qwen4-35B-A3B Strata LAN（Local `max=1`，独立 worktree） | ~20 min | 已排期（待启动） |
+| `MIC-03` | Wave 2 | `apps/ui`：扩展 `api.ts` 响应校验，在 `ConsoleVoiceSection.tsx`（及经典版与视觉自检页）落地麦克风下拉选择、锁定/离线回退状态徽标与错误反馈，补齐前端单测 | OpenCode · Qwen4-35B-A3B Strata LAN（Local 串行接续） | ~20 min | 已排期（待启动） |
+| `MIC-04` | Wave 3 | 异厂交叉只读审查：Antigravity 审查 Swift CoreAudio 绑定/竞态与 Server/UI 产出及视口验收；Codex 6.2 Sol 复审 LAN 权限/脱敏/状态机安全边界 | Antigravity ⇄ Codex 6.2 Sol（只读并行双路） | ~15 min | 已排期（待启动） |
+| `MIC-05` | Wave 4 | 修复 P0/P1、全仓 `typecheck` / `build` / Node & Swift 测试、保留持久化代码签名打包 `AI Desk.app`、合入上线并实机验证锁麦与防抢占恢复 | 主控 + Codex 6.2 Sol | ~15 min | 已排期（待启动） |
