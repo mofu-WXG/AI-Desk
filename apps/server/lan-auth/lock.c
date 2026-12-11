@@ -379,6 +379,13 @@ int main(int argc, char **argv) {
                     char seq_copy[20];
                     memcpy(seq_copy, seq_start, seq_len);
                     seq_copy[seq_len] = '\0';
+                    if (!use_system_home) {
+                        /* Custom --dir mode is strictly for lock isolation tests and never writes production Keychain. */
+                        memset(line, 0, sizeof(line));
+                        fprintf(stdout, "ERR %s\n", seq_copy);
+                        fflush(stdout);
+                        continue;
+                    }
                     enum write_outcome outcome = write_keychain_hex(hex_start, hex_len);
                     memset(line, 0, sizeof(line));
                     const char *tag = outcome == write_ok

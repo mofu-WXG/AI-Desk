@@ -323,15 +323,34 @@ function fileIdentity(path: string, mayBeInaccessible = false) {
   }
 }
 
+function expandDatabaseBases(rawPath: string): string[] {
+  const candidates = new Set<string>();
+  for (const variant of [rawPath, rawPath.trim()]) {
+    if (!variant || variant === ":memory:") continue;
+    const resolved = resolve(variant);
+    for (const base of [resolved, resolved.trim()]) {
+      if (!base) continue;
+      candidates.add(base);
+      candidates.add(canonicalPath(base));
+    }
+  }
+  return [...candidates];
+}
+
 export function assertPrivateDatabase(path: string, sourcePath?: string): void {
-  if (path === ":memory:") return;
+  const normalizedTarget = path.trim();
+  if (!normalizedTarget || normalizedTarget === ":memory:") return;
   const suffixes = ["", "-wal", "-shm", "-journal"];
-  const protectedFiles = [...new Set([defaultDatabasePath, sourcePath ?? defaultDatabasePath])]
-    .flatMap((file) => suffixes.map((suffix) => fileIdentity(file + suffix, true)));
-  for (const suffix of suffixes) {
-    const target = fileIdentity(path + suffix);
-    if (protectedFiles.some((file) => target.path === file.path || (target.inode && target.inode === file.inode))) {
-      throw new TypeError("store_overlaps_source");
+  const protectedSources = [defaultDatabasePath, ...(sourcePath ? [sourcePath] : [])];
+  const protectedFiles = [...new Set(protectedSources.flatMap((file) => expandDatabaseBases(file)))]
+    .flatMap((base) => suffixes.map((suffix) => fileIdentity(base + suffix, true)));
+  const targetBases = expandDatabaseBases(normalizedTarget);
+  for (const base of targetBases) {
+    for (const suffix of suffixes) {
+      const target = fileIdentity(base + suffix);
+      if (protectedFiles.some((file) => target.path === file.path || (target.inode && target.inode === file.inode))) {
+        throw new TypeError("store_overlaps_source");
+      }
     }
   }
 }

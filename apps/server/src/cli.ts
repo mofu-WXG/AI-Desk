@@ -72,7 +72,7 @@ try {
   let effectiveStorePath: string | undefined = rawStoreEnv || undefined;
   if (rawStoreEnv !== ":memory:") {
     const targetStorePath = rawStoreEnv || resolve(homedir(), ".ai-desk", "desk.sqlite");
-    const locked = acquireStoreProcessLock(targetStorePath, {
+    const locked = await acquireStoreProcessLock(targetStorePath, {
       sourceDatabasePath: process.env.AI_DESK_SOURCE_DB,
     });
     storeProcessLock = locked;
@@ -213,16 +213,18 @@ try {
       })
       .finally(() => {
         void lanAuthWriterLock?.release();
-        storeProcessLock?.release();
+        void storeProcessLock?.release();
       });
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 } catch (error) {
   await lanAuthWriterLock?.release().catch(() => {});
-  storeProcessLock?.release();
-  if (error instanceof LanAuthWriterLockBusyError || error instanceof StoreProcessLockBusyError) {
-    process.stderr.write("已有另一个 AI Desk 实例正在运行，已中止重复启动\n");
+  await storeProcessLock?.release().catch(() => {});
+  if (error instanceof StoreProcessLockBusyError) {
+    process.stderr.write("已有另一个 AI Desk 实例正在运行，已中止重复启动（store_process_lock_busy）\n");
+  } else if (error instanceof LanAuthWriterLockBusyError) {
+    process.stderr.write("已有另一个 AI Desk 实例正在运行，已中止重复启动（lan_auth_writer_lock_busy）\n");
   } else if (error instanceof StoreProcessLockError) {
     process.stderr.write(`AI Desk 启动失败（${error.reason}）\n`);
   } else {

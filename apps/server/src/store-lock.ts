@@ -1,16 +1,11 @@
-import {
-  closeSync,
-  constants,
-  fchmodSync,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  realpathSync,
-} from "node:fs";
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import Database from "better-sqlite3";
+import { fileURLToPath } from "node:url";
 import { assertPrivateDatabase } from "./store.js";
+
+const defaultStoreLockHelperPath = fileURLToPath(new URL("./store-lock", import.meta.url));
 
 export type StoreProcessLockErrorReason =
   | "store_lock_invalid_path"
@@ -18,6 +13,7 @@ export type StoreProcessLockErrorReason =
   | "store_lock_hardlink_rejected"
   | "store_lock_owner_mismatch"
   | "store_lock_replaced"
+  | "store_lock_unavailable"
   | "store_overlaps_source";
 
 export class StoreProcessLockBusyError extends Error {
@@ -34,7 +30,7 @@ export class StoreProcessLockError extends Error {
 
 export interface StoreProcessLock {
   canonicalStorePath: string;
-  release(): void;
+  release(): Promise<void>;
 }
 
 function assertSafeRegularFile(target: string, requireExists: boolean): { dev: number; ino: number } | null {
@@ -50,7 +46,7 @@ function assertSafeRegularFile(target: string, requireExists: boolean): { dev: n
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new StoreProcessLockError("store_lock_invalid_file");
   }
-  // Reject hard-linked database or lock files so two distinct filenames can never open the same SQLite inode.
+  // Reject hard-linked database files so two distinct filenames can never open the same SQLite inode.
   if (st.nlink !== 1) {
     throw new StoreProcessLockError("store_lock_hardlink_rejected");
   }
@@ -61,16 +57,60 @@ function assertSafeRegularFile(target: string, requireExists: boolean): { dev: n
   return { dev: st.dev, ino: st.ino };
 }
 
+function mapHelperExitError(code: number | null): Error {
+  switch (code) {
+    case 20:
+      return new StoreProcessLockBusyError();
+    case 11:
+      return new StoreProcessLockError("store_lock_invalid_file");
+    case 12:
+      return new StoreProcessLockError("store_lock_hardlink_rejected");
+    case 13:
+      return new StoreProcessLockError("store_lock_owner_mismatch");
+    case 14:
+      return new StoreProcessLockError("store_lock_replaced");
+    default:
+      return new StoreProcessLockError("store_lock_unavailable");
+  }
+}
+
+function releaseHelperChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolveRelease) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      resolveRelease();
+    };
+    child.once("close", done);
+    child.once("error", done);
+    try {
+      child.stdin?.end();
+    } catch { /* ignore */ }
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch { /* ignore */ }
+    }, 300);
+    killTimer.unref?.();
+  });
+}
+
 /**
  * Canonicalizes `rawStorePath` (trimmed, realpath parent directory, zero trailing whitespace
  * after normalization so better-sqlite3's internal `trim()` is a no-op, non-symlink single-link
  * regular file), verifies neither the store nor its lock file/sidecars overlap the read-only
- * source database, and acquires a kernel-enforced exclusive lock on `${canonicalStorePath}.lock`.
+ * source database, and acquires a zero-write kernel BSD `flock(2)` exclusive lock directly on
+ * an `O_NOFOLLOW`-verified file descriptor via `dist/store-lock`.
  */
-export function acquireStoreProcessLock(
+export async function acquireStoreProcessLock(
   rawStorePath: string,
-  options: { sourceDatabasePath?: string } = {},
-): StoreProcessLock {
+  options: { sourceDatabasePath?: string; helperPath?: string } = {},
+): Promise<StoreProcessLock> {
   const trimmed = rawStorePath.trim();
   if (!trimmed || trimmed.includes("\0")) {
     throw new StoreProcessLockError("store_lock_invalid_path");
@@ -87,10 +127,11 @@ export function acquireStoreProcessLock(
   if (canonicalStorePath !== canonicalStorePath.trim()) {
     throw new StoreProcessLockError("store_lock_invalid_path");
   }
-  const lockPath = `${canonicalStorePath}.lock`;
+  const lockName = `${name}.lock`;
+  const lockPath = join(realDir, lockName);
 
-  // Verify BEFORE any writable open that neither the database nor its lock file/sidecars overlap
-  // the read-only source database.
+  // Verify BEFORE any open/create/chmod that neither the database nor its lock file/sidecars
+  // overlap the read-only source database (including trimmed, symlink alias, and canonical bases).
   try {
     assertPrivateDatabase(canonicalStorePath, options.sourceDatabasePath);
     assertPrivateDatabase(lockPath, options.sourceDatabasePath);
@@ -102,51 +143,56 @@ export function acquireStoreProcessLock(
   }
 
   const preStoreIdentity = assertSafeRegularFile(canonicalStorePath, false);
-  assertSafeRegularFile(lockPath, false);
-  assertSafeRegularFile(`${lockPath}-journal`, false);
 
-  let lockFd: number | undefined;
-  let db: Database.Database | undefined;
+  const helperPath = options.helperPath ?? defaultStoreLockHelperPath;
+  const child = spawn(helperPath, [realDir, lockName], {
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  child.stdin?.on("error", () => {});
+
+  await new Promise<void>((resolveLocked, rejectLocked) => {
+    let buffer = "";
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(startTimer);
+      child.stdout?.off("data", onData);
+      child.off("error", onError);
+      child.off("close", onClose);
+    };
+    const onData = (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      if (buffer.includes("LOCKED\n")) {
+        settled = true;
+        cleanup();
+        resolveLocked();
+      }
+    };
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectLocked(new StoreProcessLockError("store_lock_unavailable"));
+    };
+    const onClose = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectLocked(mapHelperExitError(code));
+    };
+    const startTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      void releaseHelperChild(child);
+      rejectLocked(new StoreProcessLockError("store_lock_unavailable"));
+    }, 5_000);
+    startTimer.unref?.();
+    child.stdout?.on("data", onData);
+    child.once("error", onError);
+    child.once("close", onClose);
+  });
+
   try {
-    // Open lock file descriptor with O_NOFOLLOW and verify/chmod directly on the open FD.
-    lockFd = openSync(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
-    const fdStat = fstatSync(lockFd);
-    if (!fdStat.isFile()) {
-      throw new StoreProcessLockError("store_lock_invalid_file");
-    }
-    if (fdStat.nlink !== 1) {
-      throw new StoreProcessLockError("store_lock_hardlink_rejected");
-    }
-    const uid = process.getuid?.();
-    if (uid !== undefined && fdStat.uid !== uid) {
-      throw new StoreProcessLockError("store_lock_owner_mismatch");
-    }
-
-    db = new Database(lockPath, { timeout: 0 });
-    db.pragma("busy_timeout = 0");
-    db.pragma("journal_mode = DELETE");
-    db.pragma("locking_mode = EXCLUSIVE");
-    db.exec(
-      "BEGIN IMMEDIATE;"
-      + "CREATE TABLE IF NOT EXISTS store_lock (id INTEGER PRIMARY KEY CHECK (id = 1));"
-      + "INSERT OR REPLACE INTO store_lock (id) VALUES (1);"
-      + "COMMIT;",
-    );
-
-    // Re-verify lock FD and lock path still identify the exact same single-link inode after acquiring
-    // the exclusive lock, then tighten permissions directly on the verified FD and verify the store
-    // file was not created or replaced across lock acquisition.
-    const postFdStat = fstatSync(lockFd);
-    const postLockIdentity = assertSafeRegularFile(lockPath, true);
-    if (
-      postFdStat.nlink !== 1
-      || !postLockIdentity
-      || postLockIdentity.dev !== fdStat.dev
-      || postLockIdentity.ino !== fdStat.ino
-    ) {
-      throw new StoreProcessLockError("store_lock_replaced");
-    }
-    fchmodSync(lockFd, 0o600);
     const postStoreIdentity = assertSafeRegularFile(canonicalStorePath, false);
     if (
       preStoreIdentity
@@ -159,33 +205,17 @@ export function acquireStoreProcessLock(
     ) {
       throw new StoreProcessLockError("store_lock_replaced");
     }
-    assertSafeRegularFile(`${lockPath}-journal`, false);
   } catch (error) {
-    try { db?.close(); } catch { /* ignore */ }
-    if (lockFd !== undefined) {
-      try { closeSync(lockFd); } catch { /* ignore */ }
-      lockFd = undefined;
-    }
-    const code = (error as { code?: unknown } | null)?.code;
-    if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED") {
-      throw new StoreProcessLockBusyError();
-    }
-    if (code === "ELOOP") {
-      throw new StoreProcessLockError("store_lock_invalid_file");
-    }
+    await releaseHelperChild(child);
     throw error;
   }
-  let released = false;
+
+  let releasePromise: Promise<void> | undefined;
   return {
     canonicalStorePath,
     release() {
-      if (released) return;
-      released = true;
-      try { db?.close(); } catch { /* ignore */ }
-      if (lockFd !== undefined) {
-        try { closeSync(lockFd); } catch { /* ignore */ }
-        lockFd = undefined;
-      }
+      releasePromise ??= releaseHelperChild(child);
+      return releasePromise;
     },
   };
 }

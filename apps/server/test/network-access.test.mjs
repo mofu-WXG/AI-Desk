@@ -1359,7 +1359,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   const holderScript = `
     import { acquireStoreProcessLock } from ${JSON.stringify(storeLockModuleUrl)};
     import { startServer } from ${JSON.stringify(serverModuleUrl)};
-    const lock = acquireStoreProcessLock(process.env.TEST_STORE);
+    const lock = await acquireStoreProcessLock(process.env.TEST_STORE);
     const app = await startServer({
       port: 0,
       storePath: lock.canonicalStorePath,
@@ -1370,7 +1370,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     process.stdout.write("READY:" + app.server.address().port + "\\n");
     process.once("SIGTERM", async () => {
       await app.close();
-      lock.release();
+      await lock.release();
       process.exit(0);
     });
   `;
@@ -1439,9 +1439,14 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     assert.equal(row?.error_class ?? null, null, `outbox error_class mutated after ${label}`);
   };
 
+  // Verify the native flock lock file was never written to (0 bytes) and has 0600 permissions.
+  const activeLockStat = statSync(`${cliStorePath}.lock`);
+  assert.equal(activeLockStat.size, 0);
+  assert.equal(activeLockStat.mode & 0o777, 0o600);
+
   const cliBypassCases = [
-    { label: "raw trailing space", store: `${cliStorePath}   `, expectPattern: /已有另一个 AI Desk 实例正在运行/ },
-    { label: "symlinked parent dir", store: join(cliSymlinkDir, "desk.sqlite"), expectPattern: /已有另一个 AI Desk 实例正在运行/ },
+    { label: "raw trailing space", store: `${cliStorePath}   `, expectPattern: /store_process_lock_busy/ },
+    { label: "symlinked parent dir", store: join(cliSymlinkDir, "desk.sqlite"), expectPattern: /store_process_lock_busy/ },
     { label: "post-normalize trailing space", store: `${cliStorePath} /.`, expectPattern: /store_lock_invalid_path/ },
     { label: "symlinked DB file", store: cliSymlinkFile, expectPattern: /store_lock_invalid_file/ },
   ];
@@ -1458,7 +1463,8 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.match(hardlinkDup.stderr, /store_lock_hardlink_rejected/);
   assertOutboxStillSending("hard-linked DB file");
 
-  // Verify lock file overlapping the configured read-only source DB is rejected BEFORE any writable open or chmod!
+  // Verify lock file overlapping the configured read-only source DB is rejected BEFORE any open or chmod
+  // (direct match, trailing-whitespace source DB path, and symlinked source DB -> real target -wal sidecar).
   const fakeSourceDb = join(cliStoreDir, "source-readonly.sqlite.lock");
   writeFileSync(fakeSourceDb, "READONLY_SOURCE_SENTINEL", "utf8");
   chmodSync(fakeSourceDb, 0o644);
@@ -1469,7 +1475,32 @@ test("LAN password auth persists remember sessions across restarts, fails closed
   assert.match(overlapDup.stderr, /store_overlaps_source/);
   assert.equal(readFileSync(fakeSourceDb, "utf8"), "READONLY_SOURCE_SENTINEL");
   assert.equal(statSync(fakeSourceDb).mode & 0o777, 0o644);
-  assertOutboxStillSending("source overlap");
+  assertOutboxStillSending("direct source overlap");
+
+  const trimmedSourceOverlapDup = await runDuplicateCli(join(cliStoreDir, "source-readonly.sqlite"), {
+    AI_DESK_SOURCE_DB: `${fakeSourceDb}   `,
+  });
+  assert.equal(trimmedSourceOverlapDup.code, 1, "expected real cli.js to reject trailing-whitespace source DB overlap");
+  assert.match(trimmedSourceOverlapDup.stderr, /store_overlaps_source/);
+  assert.equal(readFileSync(fakeSourceDb, "utf8"), "READONLY_SOURCE_SENTINEL");
+  assert.equal(statSync(fakeSourceDb).mode & 0o777, 0o644);
+  assertOutboxStillSending("trailing-whitespace source overlap");
+
+  const realSourceMain = join(cliStoreDir, "real-t3-source.sqlite");
+  const realSourceWal = `${realSourceMain}-wal`;
+  const symlinkSourceAlias = join(cliStoreDir, "alias-t3-source.sqlite");
+  writeFileSync(realSourceMain, "REAL_SOURCE_MAIN", "utf8");
+  writeFileSync(realSourceWal, "REAL_SOURCE_WAL_SENTINEL", "utf8");
+  chmodSync(realSourceWal, 0o644);
+  symlinkSync(realSourceMain, symlinkSourceAlias);
+  const symlinkWalOverlapDup = await runDuplicateCli(realSourceWal, {
+    AI_DESK_SOURCE_DB: symlinkSourceAlias,
+  });
+  assert.equal(symlinkWalOverlapDup.code, 1, "expected real cli.js to reject symlinked source DB real -wal overlap");
+  assert.match(symlinkWalOverlapDup.stderr, /store_overlaps_source/);
+  assert.equal(readFileSync(realSourceWal, "utf8"), "REAL_SOURCE_WAL_SENTINEL");
+  assert.equal(statSync(realSourceWal).mode & 0o777, 0o644);
+  assertOutboxStillSending("symlinked source real -wal overlap");
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {
@@ -1944,6 +1975,11 @@ test("lan-auth-cli protects credentials with AEAD encryption against local MITM,
     await assert.rejects(
       () => acquireLanAuthWriterLock({ lockDir, timeoutMs: 100 }),
       (err) => err instanceof LanAuthWriterLockBusyError,
+    );
+    // Custom --dir test mode must refuse production Keychain writes without invoking /usr/bin/security.
+    await assert.rejects(
+      () => lock1.writeKeychainHex("aabb"),
+      (err) => err instanceof Error && err.message === "keychain_write_failed",
     );
   } finally {
     await lock1.release();
