@@ -1,4 +1,4 @@
-import type { DeskSnapshotResponse } from "@ai-desk/shared";
+import type { DeskRunCard, DeskSnapshotResponse, StoredEvent } from "@ai-desk/shared";
 
 import type {
   ConsoleBadges,
@@ -7,7 +7,7 @@ import type {
   ConsoleNavGroup,
   ConsolePageId,
   ConsoleRouteMeta,
-} from "./console-types";
+} from "./console-types.js";
 
 export const DEFAULT_CONSOLE_PAGE: ConsolePageId = "dashboard";
 
@@ -245,12 +245,18 @@ export function computeConsoleBadges(snapshot: DeskSnapshotResponse | null | und
 }
 
 /** 读取已持久化的布局模式；仅 `classic` 视为经典布局，其余回退 workspace。 */
-export function readConsoleLayoutMode(): ConsoleLayoutMode {
+export function readConsoleLayoutMode(
+  storage?: Pick<Storage, "getItem"> | null,
+): ConsoleLayoutMode {
   try {
-    if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
-      return "workspace";
-    }
-    const raw = window.localStorage.getItem(CONSOLE_LAYOUT_STORAGE_KEY);
+    const store =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!store) return "workspace";
+    const raw = store.getItem(CONSOLE_LAYOUT_STORAGE_KEY);
     return raw === "classic" ? "classic" : "workspace";
   } catch {
     return "workspace";
@@ -258,24 +264,37 @@ export function readConsoleLayoutMode(): ConsoleLayoutMode {
 }
 
 /** 写入布局模式；localStorage 不可用时静默降级。 */
-export function writeConsoleLayoutMode(mode: ConsoleLayoutMode): void {
+export function writeConsoleLayoutMode(
+  mode: ConsoleLayoutMode,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
   try {
-    if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
-      return;
-    }
-    window.localStorage.setItem(CONSOLE_LAYOUT_STORAGE_KEY, mode);
+    const store =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!store) return;
+    store.setItem(CONSOLE_LAYOUT_STORAGE_KEY, mode);
   } catch {
     // 存储不可用时忽略，保持当前内存态。
   }
 }
 
 /** 读取侧边栏折叠状态；仅 `1` / `true` 视为折叠。 */
-export function readSidebarCollapsed(): boolean {
+export function readSidebarCollapsed(
+  storage?: Pick<Storage, "getItem"> | null,
+): boolean {
   try {
-    if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
-      return false;
-    }
-    const raw = window.localStorage.getItem(CONSOLE_SIDEBAR_STORAGE_KEY);
+    const store =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!store) return false;
+    const raw = store.getItem(CONSOLE_SIDEBAR_STORAGE_KEY);
     return raw === "1" || raw === "true";
   } catch {
     return false;
@@ -283,14 +302,71 @@ export function readSidebarCollapsed(): boolean {
 }
 
 /** 写入侧边栏折叠状态；localStorage 不可用时静默降级。 */
-export function writeSidebarCollapsed(collapsed: boolean): void {
+export function writeSidebarCollapsed(
+  collapsed: boolean,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
   try {
-    if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
-      return;
-    }
-    window.localStorage.setItem(CONSOLE_SIDEBAR_STORAGE_KEY, collapsed ? "1" : "0");
+    const store =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!store) return;
+    store.setItem(CONSOLE_SIDEBAR_STORAGE_KEY, collapsed ? "1" : "0");
   } catch {
     // 存储不可用时忽略，保持当前内存态。
+  }
+}
+
+export function findGroupIdForPage(pageId: ConsolePageId): ConsoleNavGroupId {
+  return getConsoleRouteMeta(pageId).groupId;
+}
+
+export type RunFilterMode = "all" | "running" | "failed_unacked" | "failed" | "completed";
+
+export function filterConsoleRuns(
+  runs: readonly DeskRunCard[],
+  filter: RunFilterMode,
+): DeskRunCard[] {
+  switch (filter) {
+    case "running":
+      return runs.filter((run) => run.state === "running" || run.state === "pending");
+    case "failed_unacked":
+      return runs.filter((run) => run.state === "failed" && !run.acknowledged);
+    case "failed":
+      return runs.filter((run) => run.state === "failed");
+    case "completed":
+      return runs.filter((run) => run.state === "completed");
+    case "all":
+    default:
+      return [...runs];
+  }
+}
+
+export type TimelineCategoryFilter = "all" | "task" | "home" | "voice" | "vision" | "system";
+
+export function filterTimelineEvents(
+  events: readonly StoredEvent[],
+  category: TimelineCategoryFilter,
+): StoredEvent[] {
+  switch (category) {
+    case "task":
+      return events.filter((event) => event.type.startsWith("task."));
+    case "home":
+      return events.filter((event) => event.type.startsWith("home."));
+    case "voice":
+      return events.filter((event) => event.type.startsWith("voice."));
+    case "vision":
+      return events.filter((event) => event.type.startsWith("vision."));
+    case "system":
+      return events.filter(
+        (event) => event.type === "source.health" || event.type === "notify.delivery",
+      );
+    case "all":
+    default:
+      return [...events];
   }
 }
 
