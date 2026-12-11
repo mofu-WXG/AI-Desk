@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { fileURLToPath } from "node:url";
@@ -1412,7 +1412,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
 
   // Exercise the REAL `dist/cli.js` entrypoint against all 5 bypass vectors on a different port (`0`):
   // storeProcessLock runs BEFORE lan-auth-lock and BEFORE startServer, so none of these touch ~/.ai-desk or outbox!
-  const runDuplicateCli = (storeValue) => new Promise((resolve, reject) => {
+  const runDuplicateCli = (storeValue, extraEnv = {}) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [serverCliScript], {
       env: {
         ...process.env,
@@ -1424,6 +1424,7 @@ test("LAN password auth persists remember sessions across restarts, fails closed
         AI_DESK_ADMIN_TOKEN: adminToken,
         AI_DESK_LAN_HOST: "",
         AI_DESK_LAN_INTERFACE: "",
+        ...extraEnv,
       },
     });
     let stderr = "";
@@ -1432,25 +1433,43 @@ test("LAN password auth persists remember sessions across restarts, fails closed
     child.once("close", (code) => resolve({ code, stderr }));
   });
 
+  const assertOutboxStillSending = (label) => {
+    const row = cliDb.prepare("SELECT state, error_class FROM outbox WHERE event_key = ?").get(cliEvKey);
+    assert.equal(row?.state, "sending", `outbox state mutated after ${label}`);
+    assert.equal(row?.error_class ?? null, null, `outbox error_class mutated after ${label}`);
+  };
+
   const cliBypassCases = [
     { label: "raw trailing space", store: `${cliStorePath}   `, expectPattern: /已有另一个 AI Desk 实例正在运行/ },
     { label: "symlinked parent dir", store: join(cliSymlinkDir, "desk.sqlite"), expectPattern: /已有另一个 AI Desk 实例正在运行/ },
-    { label: "post-normalize trailing space", store: `${cliStorePath} /.`, expectPattern: /AI Desk 启动失败/ },
-    { label: "symlinked DB file", store: cliSymlinkFile, expectPattern: /AI Desk 启动失败/ },
+    { label: "post-normalize trailing space", store: `${cliStorePath} /.`, expectPattern: /store_lock_invalid_path/ },
+    { label: "symlinked DB file", store: cliSymlinkFile, expectPattern: /store_lock_invalid_file/ },
   ];
   for (const testCase of cliBypassCases) {
     const dup = await runDuplicateCli(testCase.store);
     assert.equal(dup.code, 1, `expected real cli.js to reject ${testCase.label}`);
     assert.match(dup.stderr, testCase.expectPattern, `unexpected stderr for ${testCase.label}: ${dup.stderr}`);
+    assertOutboxStillSending(testCase.label);
   }
-  // Create a hard link to the active DB file and verify real cli.js rejects nlink > 1 too.
+  // Create a hard link to the active DB file and verify real cli.js rejects nlink > 1 with distinct reason code.
   linkSync(cliStorePath, cliHardlinkFile);
   const hardlinkDup = await runDuplicateCli(cliHardlinkFile);
   assert.equal(hardlinkDup.code, 1, "expected real cli.js to reject hard-linked DB file");
-  assert.match(hardlinkDup.stderr, /AI Desk 启动失败/);
-  const cliOutboxRow = cliDb.prepare("SELECT state, error_class FROM outbox WHERE event_key = ?").get(cliEvKey);
-  assert.equal(cliOutboxRow?.state, "sending");
-  assert.equal(cliOutboxRow?.error_class ?? null, null);
+  assert.match(hardlinkDup.stderr, /store_lock_hardlink_rejected/);
+  assertOutboxStillSending("hard-linked DB file");
+
+  // Verify lock file overlapping the configured read-only source DB is rejected BEFORE any writable open or chmod!
+  const fakeSourceDb = join(cliStoreDir, "source-readonly.sqlite.lock");
+  writeFileSync(fakeSourceDb, "READONLY_SOURCE_SENTINEL", "utf8");
+  chmodSync(fakeSourceDb, 0o644);
+  const overlapDup = await runDuplicateCli(join(cliStoreDir, "source-readonly.sqlite"), {
+    AI_DESK_SOURCE_DB: fakeSourceDb,
+  });
+  assert.equal(overlapDup.code, 1, "expected real cli.js to reject lock overlapping source DB");
+  assert.match(overlapDup.stderr, /store_overlaps_source/);
+  assert.equal(readFileSync(fakeSourceDb, "utf8"), "READONLY_SOURCE_SENTINEL");
+  assert.equal(statSync(fakeSourceDb).mode & 0o777, 0o644);
+  assertOutboxStillSending("source overlap");
 });
 
 test("LAN gateway contains session store SQLite failures with 503 instead of crashing the server", async (t) => {

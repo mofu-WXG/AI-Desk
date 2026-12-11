@@ -323,7 +323,7 @@ function fileIdentity(path: string, mayBeInaccessible = false) {
   }
 }
 
-function assertPrivateDatabase(path: string, sourcePath?: string): void {
+export function assertPrivateDatabase(path: string, sourcePath?: string): void {
   if (path === ":memory:") return;
   const suffixes = ["", "-wal", "-shm", "-journal"];
   const protectedFiles = [...new Set([defaultDatabasePath, sourcePath ?? defaultDatabasePath])]

@@ -22,7 +22,7 @@ import { startLanGateway } from "./lan-gateway.js";
 import { monitorLanListener } from "./lan-listener.js";
 import { parseLanGatewayEnv, resolveLanBindAddress } from "./network-access.js";
 import { startServer } from "./server.js";
-import { acquireStoreProcessLock, StoreProcessLockBusyError } from "./store-lock.js";
+import { acquireStoreProcessLock, StoreProcessLockBusyError, StoreProcessLockError } from "./store-lock.js";
 import type { StoreProcessLock } from "./store-lock.js";
 import { defaultVoiceBridgeTokenPath } from "./voice-bridge.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
@@ -72,7 +72,9 @@ try {
   let effectiveStorePath: string | undefined = rawStoreEnv || undefined;
   if (rawStoreEnv !== ":memory:") {
     const targetStorePath = rawStoreEnv || resolve(homedir(), ".ai-desk", "desk.sqlite");
-    const locked = acquireStoreProcessLock(targetStorePath);
+    const locked = acquireStoreProcessLock(targetStorePath, {
+      sourceDatabasePath: process.env.AI_DESK_SOURCE_DB,
+    });
     storeProcessLock = locked;
     effectiveStorePath = locked.canonicalStorePath;
   }
@@ -221,6 +223,8 @@ try {
   storeProcessLock?.release();
   if (error instanceof LanAuthWriterLockBusyError || error instanceof StoreProcessLockBusyError) {
     process.stderr.write("已有另一个 AI Desk 实例正在运行，已中止重复启动\n");
+  } else if (error instanceof StoreProcessLockError) {
+    process.stderr.write(`AI Desk 启动失败（${error.reason}）\n`);
   } else {
     process.stderr.write("AI Desk 启动失败\n");
   }
