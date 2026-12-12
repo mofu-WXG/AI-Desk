@@ -47,6 +47,7 @@ import {
   consumeLanSessionConfirmedExpired,
   fetchLanSession,
   fetchPadHomeReceipt,
+  fetchTerminalsOverview,
   fetchVisionForTerminal,
   fetchVoiceTtsAudio,
   isLanTlsOrigin,
@@ -415,6 +416,7 @@ function PadTerminalWorkspace({
   // Independent remote terminal session & vision state (NEVER reads Mac mini host vision)
   const [myLeaseId, setMyLeaseId] = useState<string | null>(null);
   const [claimedSession, setClaimedSession] = useState<TerminalSessionSnapshot | null>(null);
+  const [latestTerminalsOverview, setLatestTerminalsOverview] = useState<TerminalsOverview | null>(null);
   const [ownFetchedVision, setOwnFetchedVision] = useState<VisionSnapshot | null>(null);
   const [sessionBusy, setSessionBusy] = useState(false);
   const [capacityFullOverview, setCapacityFullOverview] = useState<TerminalsOverview | null>(null);
@@ -450,14 +452,13 @@ function PadTerminalWorkspace({
   mutedRef.current = muted;
   const myLeaseIdRef = useRef<string | null>(null);
   myLeaseIdRef.current = myLeaseId;
-  const claimedAtClientMsRef = useRef<number>(0);
-  const seenInServerOverviewRef = useRef<boolean>(false);
   const deviceLabelRef = useRef(deviceLabel);
   deviceLabelRef.current = deviceLabel;
   const sessionClientSeqRef = useRef<number>(0);
   const wantedSessionRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const recordingSessionGenRef = useRef(0);
+  const recordingScopeRef = useRef<{ terminalId: RemoteTerminalId; leaseId: string } | null>(null);
   const followUpTimerRef = useRef<number | undefined>(undefined);
   const visibilityAbortRef = useRef<AbortController | null>(null);
   const visibilitySeqRef = useRef(0);
@@ -520,6 +521,7 @@ function PadTerminalWorkspace({
     window.clearTimeout(followUpTimerRef.current);
     followUpTimerRef.current = undefined;
     recordingSessionGenRef.current += 1;
+    recordingScopeRef.current = null;
     stopCameraTracks();
     recorderRef.current?.cancel();
     speechPlayerRef.current?.cancelAll();
@@ -628,6 +630,12 @@ function PadTerminalWorkspace({
     [terminalId],
   );
 
+  const handleStreamDisconnected = useCallback(() => {
+    stopCameraTracks();
+    abortReceiptPolls();
+    setRingingReminder(null);
+  }, [abortReceiptPolls, stopCameraTracks]);
+
   const handleSessionExpired = useCallback(() => {
     clearLocalSessionState();
     onLanSessionExpired();
@@ -638,54 +646,19 @@ function PadTerminalWorkspace({
     terminalId: myLeaseId ? terminalId : undefined,
     leaseId: myLeaseId ?? undefined,
     onLanSessionExpired: handleSessionExpired,
+    onStreamDisconnected: handleStreamDisconnected,
     onPadSpeech: handlePadSpeech,
     onTerminalEvicted: handleTerminalEvicted,
     onTerminalReminder: handleTerminalReminder,
   });
 
-  const terminalsOverview = state.terminals ?? state.snapshot?.terminals ?? null;
-  const overviewSession = useMemo<TerminalSessionSnapshot | null>(
-    () => terminalsOverview?.terminals.find((item) => item.terminalId === terminalId) ?? null,
-    [terminalId, terminalsOverview],
+  // In terminalOnly mode, WS streams only directed terminal messages (never host `terminals` overview),
+  // so `latestTerminalsOverview` (from claim/heartbeat/release) and `claimedSession` are authoritative.
+  const terminalsOverview = latestTerminalsOverview ?? state.terminals ?? null;
+  const serverSession = useMemo<TerminalSessionSnapshot | null>(
+    () => (myLeaseId && claimedSession?.leaseId === myLeaseId ? claimedSession : null),
+    [claimedSession, myLeaseId],
   );
-  const serverSession = useMemo<TerminalSessionSnapshot | null>(() => {
-    const ownedClaimed = myLeaseId && claimedSession?.leaseId === myLeaseId ? claimedSession : null;
-    if (overviewSession && ownedClaimed) {
-      const overviewHb = Date.parse(overviewSession.lastHeartbeatAt);
-      const claimedHb = Date.parse(ownedClaimed.lastHeartbeatAt);
-      if (Number.isFinite(claimedHb) && (!Number.isFinite(overviewHb) || claimedHb >= overviewHb)) {
-        return ownedClaimed;
-      }
-      return overviewSession;
-    }
-    if (overviewSession) return overviewSession;
-    if (ownedClaimed) {
-      const withinClaimGrace = !seenInServerOverviewRef.current && nowMs - claimedAtClientMsRef.current < 3_000;
-      if (!terminalsOverview || withinClaimGrace) {
-        return ownedClaimed;
-      }
-    }
-    return null;
-  }, [claimedSession, myLeaseId, nowMs, overviewSession, terminalsOverview]);
-
-  useEffect(() => {
-    if (!myLeaseId) return;
-    if (overviewSession && (!overviewSession.leaseId || overviewSession.leaseId === myLeaseId)) {
-      seenInServerOverviewRef.current = true;
-      return;
-    }
-    if (!terminalsOverview) return;
-    const withinClaimGrace = !seenInServerOverviewRef.current && Date.now() - claimedAtClientMsRef.current < 3_000;
-    if (overviewSession && overviewSession.leaseId && overviewSession.leaseId !== myLeaseId) {
-      clearLocalSessionState();
-      setSessionBanner({ kind: "warn", text: "本终端会话已在其他标签页重新接入，当前页面已停止采集。" });
-    } else if (!overviewSession && !withinClaimGrace) {
-      clearLocalSessionState();
-      setSessionBanner((prev) =>
-        prev ?? { kind: "warn", text: "本终端会话已离线或被回收，点击下方按钮可重新接入。" },
-      );
-    }
-  }, [clearLocalSessionState, myLeaseId, overviewSession, terminalsOverview]);
 
   // STRICT ISOLATION: NEVER fall back to state.snapshot?.vision (that is Mac mini host vision!).
   const ownVision = useMemo(
@@ -698,7 +671,7 @@ function PadTerminalWorkspace({
     streamLive &&
       myLeaseId &&
       serverSession &&
-      (!serverSession.leaseId || serverSession.leaseId === myLeaseId) &&
+      serverSession.leaseId === myLeaseId &&
       serverSession.status === "active",
   );
   const visionMode = ownVision?.mode ?? serverSession?.visionMode ?? "off";
@@ -810,12 +783,11 @@ function PadTerminalWorkspace({
     }
   }, [showPreview, cameraStreaming]);
 
-  // Sync local camera tracks ONLY with this terminal's own session, explicit cameraWanted intent, & vision mode
+  // Sync local camera tracks ONLY with this terminal's own active session, explicit cameraWanted intent, & vision mode
   useEffect(() => {
     if (
       !activated ||
-      !myLeaseId ||
-      !streamLive ||
+      !holdsActiveSession ||
       !cameraWanted ||
       visionMode === "off" ||
       visionRuntimeState === "off" ||
@@ -824,10 +796,10 @@ function PadTerminalWorkspace({
       stopCameraTracks();
       return;
     }
-    if (holdsActiveSession && document.visibilityState === "visible") {
+    if (document.visibilityState === "visible") {
       void ensureCameraStreaming();
     }
-  }, [activated, cameraWanted, ensureCameraStreaming, holdsActiveSession, myLeaseId, stopCameraTracks, streamLive, visionMode, visionRuntimeState]);
+  }, [activated, cameraWanted, ensureCameraStreaming, holdsActiveSession, stopCameraTracks, visionMode, visionRuntimeState]);
 
   // Heartbeat keep-alive when terminal session is held (keeps pure-voice or paused terminals alive)
   useEffect(() => {
@@ -851,10 +823,12 @@ function PadTerminalWorkspace({
       ).then((res) => {
         if (!mountedRef.current || myLeaseIdRef.current !== leaseId) return;
         if (!res.ok && res.reason !== "lease_stale_seq" && res.status !== 0) {
+          if (res.terminals) setLatestTerminalsOverview(res.terminals);
           clearLocalSessionState();
           setSessionBanner({ kind: "warn", text: res.message || "终端会话已过期，请重新接入。" });
         } else if (res.ok && res.session) {
           setClaimedSession(res.session);
+          setLatestTerminalsOverview(res.terminals);
         }
       });
     }, 2_500);
@@ -914,6 +888,7 @@ function PadTerminalWorkspace({
             if (!res.ok) {
               // Keep recoverable lease intact on transient network failure or stale clientSeq.
               if (res.status === 0 || res.reason === "lease_stale_seq") return;
+              if (res.terminals) setLatestTerminalsOverview(res.terminals);
               clearLocalSessionState();
               if (res.reason === "terminal_capacity_full" && res.terminals) {
                 setCapacityFullOverview(res.terminals);
@@ -921,6 +896,7 @@ function PadTerminalWorkspace({
               setSessionBanner({ kind: "warn", text: res.message || "切回前台时会话已失效，请重新接入。" });
             } else {
               if (res.session) setClaimedSession(res.session);
+              setLatestTerminalsOverview(res.terminals);
               if (res.vision) setOwnFetchedVision(res.vision);
               void refreshOwnVision(terminalId, leaseId);
             }
@@ -1044,6 +1020,7 @@ function PadTerminalWorkspace({
         }
         if (!mountedRef.current) return;
         if (!res.ok || !res.session?.leaseId) {
+          if (res.terminals) setLatestTerminalsOverview(res.terminals);
           if (res.status === 409 && res.reason === "terminal_capacity_full") {
             setCapacityFullOverview(res.terminals ?? terminalsOverview);
             return;
@@ -1051,15 +1028,25 @@ function PadTerminalWorkspace({
           setSessionBanner({ kind: "error", text: res.message || "接入多终端会话失败，请稍后重试。" });
           return;
         }
+        // Cancel any in-flight recording/receipt polls from a prior lease before activating the new lease.
+        recordingSessionGenRef.current += 1;
+        recordingScopeRef.current = null;
+        activePointerIdRef.current = null;
+        window.clearTimeout(followUpTimerRef.current);
+        followUpTimerRef.current = undefined;
+        recorderRef.current?.cancel();
+        abortReceiptPolls();
+        setVoiceRms(0);
+        setVoiceStatus("idle");
+
         wantedSessionRef.current = true;
         sessionClientSeqRef.current = 0;
-        claimedAtClientMsRef.current = Date.now();
-        seenInServerOverviewRef.current = false;
         cameraWantedRef.current = startCamera;
         setCameraWanted(startCamera);
         const nextLeaseId = res.session.leaseId;
         setMyLeaseId(nextLeaseId);
         setClaimedSession(res.session);
+        setLatestTerminalsOverview(res.terminals);
         if (res.vision) setOwnFetchedVision(res.vision);
         baselineOrientationRef.current = angle;
         setOrientationChangedWarn(false);
@@ -1079,7 +1066,7 @@ function PadTerminalWorkspace({
         if (mountedRef.current) setSessionBusy(false);
       }
     },
-    [deviceKind, refreshOwnVision, sessionBusy, terminalsOverview],
+    [abortReceiptPolls, deviceKind, refreshOwnVision, sessionBusy, terminalsOverview],
   );
 
   async function handleSwitchOwnVisionMode(mode: VisionActiveMode | "off") {
@@ -1113,6 +1100,7 @@ function PadTerminalWorkspace({
         return { ok: false, message: hb.message || "终端会话已失效，未切换视觉模式。" };
       }
       if (hb.session) setClaimedSession(hb.session);
+      setLatestTerminalsOverview(hb.terminals);
       const modeRes = await setVisionMode(
         { terminalId: activeTerminalId, mode, source: "console" },
         adminTokenRef.current,
@@ -1154,11 +1142,13 @@ function PadTerminalWorkspace({
       );
       if (!mountedRef.current) return;
       if (res.ok) {
+        setLatestTerminalsOverview(res.terminals);
         setSessionBanner({
           kind: "info",
           text: "已断开本终端连接并释放槽位（Mac mini 本机及其他终端继续独立运行，不受影响）。",
         });
       } else {
+        if (res.terminals) setLatestTerminalsOverview(res.terminals);
         setSessionBanner({
           kind: "warn",
           text: "已停止本机摄像头与语音，但尚未收到服务端释放确认（若网络中断，槽位将在超时后自动回收）。",
@@ -1337,7 +1327,11 @@ function PadTerminalWorkspace({
   );
 
   const handleUploadRecording = useCallback(
-    async (recording: PadRecordingResult | null, stopReason: PadVadStopReason | "manual") => {
+    async (
+      recording: PadRecordingResult | null,
+      stopReason: PadVadStopReason | "manual",
+      capturedScope: { terminalId: RemoteTerminalId; leaseId: string } | null,
+    ) => {
       if (!mountedRef.current) return;
       setVoiceRms(0);
       if (!recording) {
@@ -1352,13 +1346,17 @@ function PadTerminalWorkspace({
         setVoiceNotice("未检测到说话声，已停止聆听。");
         return;
       }
-      const reqTerminalId = terminalIdRef.current;
-      const reqLeaseId = myLeaseIdRef.current;
-      if (!reqLeaseId) {
+      if (
+        !capturedScope ||
+        capturedScope.terminalId !== terminalIdRef.current ||
+        capturedScope.leaseId !== myLeaseIdRef.current
+      ) {
         setVoiceStatus("idle");
-        setVoiceNotice("本终端尚未接入有效会话，请先接入后再说话。");
+        setVoiceNotice("录音期间终端会话已变更，已取消本次发送。");
         return;
       }
+      const reqTerminalId = capturedScope.terminalId;
+      const reqLeaseId = capturedScope.leaseId;
 
       setVoiceStatus("uploading");
       setVoiceNotice("正在发送到 Mac mini 本地识别与推理…");
@@ -1434,18 +1432,28 @@ function PadTerminalWorkspace({
     async (useVad: boolean) => {
       const recorder = recorderRef.current;
       if (!recorder || recorder.isRecording || document.visibilityState !== "visible") return;
-      if (!myLeaseIdRef.current) {
+      const startLeaseId = myLeaseIdRef.current;
+      const startTerminalId = terminalIdRef.current;
+      if (!startLeaseId) {
         setVoiceNotice("本终端尚未接入有效会话，请先接入后再使用语音。");
         return;
       }
+      const capturedScope = { terminalId: startTerminalId, leaseId: startLeaseId };
       window.clearTimeout(followUpTimerRef.current);
       followUpTimerRef.current = undefined;
       const recGen = ++recordingSessionGenRef.current;
+      recordingScopeRef.current = capturedScope;
       speechPlayerRef.current?.cancelAll();
       setVoiceNotice(null);
       setVoiceStatus("listening");
       await speechPlayerRef.current?.unlock();
-      if (!mountedRef.current || recGen !== recordingSessionGenRef.current || document.visibilityState !== "visible") {
+      if (
+        !mountedRef.current ||
+        recGen !== recordingSessionGenRef.current ||
+        myLeaseIdRef.current !== startLeaseId ||
+        terminalIdRef.current !== startTerminalId ||
+        document.visibilityState !== "visible"
+      ) {
         if (mountedRef.current) {
           setVoiceStatus((prev) => (prev === "listening" ? "idle" : prev));
           setVoiceRms(0);
@@ -1460,15 +1468,18 @@ function PadTerminalWorkspace({
           },
           onAutoStop: (result, reason) => {
             activePointerIdRef.current = null;
-            void handleUploadRecording(result, reason);
+            recordingScopeRef.current = null;
+            void handleUploadRecording(result, reason, capturedScope);
           },
         });
         if (!started && mountedRef.current) {
+          recordingScopeRef.current = null;
           setVoiceStatus("idle");
           setVoiceRms(0);
         }
       } catch (error) {
         if (!mountedRef.current) return;
+        recordingScopeRef.current = null;
         activePointerIdRef.current = null;
         setVoiceStatus("idle");
         setVoiceRms(0);
@@ -1486,6 +1497,8 @@ function PadTerminalWorkspace({
 
   function stopRecordingAndSubmit() {
     recordingSessionGenRef.current += 1;
+    const capturedScope = recordingScopeRef.current;
+    recordingScopeRef.current = null;
     const recorder = recorderRef.current;
     if (!recorder || !recorder.isRecording) {
       setVoiceStatus((prev) => (prev === "listening" ? "idle" : prev));
@@ -1498,11 +1511,12 @@ function PadTerminalWorkspace({
       setVoiceRms(0);
       return;
     }
-    void handleUploadRecording(result, "manual");
+    void handleUploadRecording(result, "manual", capturedScope);
   }
 
   function cancelRecording() {
     recordingSessionGenRef.current += 1;
+    recordingScopeRef.current = null;
     activePointerIdRef.current = null;
     recorderRef.current?.cancel();
     setVoiceRms(0);
@@ -1639,11 +1653,7 @@ function PadTerminalWorkspace({
                   ? "终端已挂起（计时冻结）"
                   : "未占用终端槽位"}
               {terminalsOverview
-                ? ` · 槽位 ${terminalsOverview.terminals.length}/${terminalsOverview.maxRemoteTerminals}${
-                    terminalsOverview.terminals.length > terminalsOverview.activeCount
-                      ? `（活跃 ${terminalsOverview.activeCount} · 挂起 ${terminalsOverview.terminals.length - terminalsOverview.activeCount}）`
-                      : ""
-                  }`
+                ? ` · 槽位 ${terminalsOverview.terminals.length}/${terminalsOverview.maxRemoteTerminals}（活跃 ${terminalsOverview.activeCount} · 挂起 ${Math.max(0, terminalsOverview.terminals.length - terminalsOverview.activeCount)}）`
                 : ""}
               {!wakeLockSupported ? " · 建议延长息屏" : wakeLockActive ? " · 常亮" : ""}
             </div>
@@ -1696,6 +1706,9 @@ function PadTerminalWorkspace({
           <button
             type="button"
             onClick={() => {
+              void fetchTerminalsOverview().then((overview) => {
+                if (mountedRef.current && overview) setLatestTerminalsOverview(overview);
+              });
               void refreshSnapshot();
               void refreshOwnVision();
             }}
@@ -1993,6 +2006,15 @@ function PadTerminalWorkspace({
                       <Monitor className="h-4 w-4" />
                       开启本机电脑护姿
                     </button>
+                    <button
+                      type="button"
+                      disabled={sessionBusy}
+                      onClick={() => void handleClaimSession()}
+                      className="inline-flex items-center gap-2 rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-xs sm:text-sm font-semibold text-[#d7e7dd] hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Mic className="h-4 w-4" />
+                      仅接入语音（不开镜头）
+                    </button>
                   </>
                 ) : (
                   <>
@@ -2179,6 +2201,20 @@ function PadTerminalWorkspace({
         ) : (
           /* Independent Portable Voice & Smart Home Control */
           <section className="flex-1 flex flex-col gap-4">
+            {!holdsActiveSession && (
+              <div className="rounded-2xl border border-amber-400/35 bg-amber-500/12 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100">
+                <span>当前尚未接入有效终端会话（仅接入语音不会打开摄像头）。</span>
+                <button
+                  type="button"
+                  disabled={sessionBusy}
+                  onClick={() => void handleClaimSession()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#a9df8d] px-3.5 py-2 text-xs font-bold text-[#13231b] hover:bg-[#bceaa5] disabled:opacity-50 cursor-pointer"
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  {sessionBusy ? "正在接入…" : "重新接入纯语音终端"}
+                </button>
+              </div>
+            )}
             <div className="rounded-3xl border border-white/10 bg-[#192822] p-5 sm:p-8 shadow-xl flex flex-col items-center gap-5 text-center">
               <div className="flex flex-wrap items-center justify-center gap-2.5 text-xs">
                 <label className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3.5 py-1.5 cursor-pointer">

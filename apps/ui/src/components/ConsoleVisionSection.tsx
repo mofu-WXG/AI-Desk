@@ -1137,15 +1137,17 @@ export function ConsoleVisionSection({
           <Toggle label="写作业结束推送脱敏飞书日报" checked={draft.homeworkFeishuReport} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, homeworkFeishuReport: checked })); }} />
         </div>
         <div className="grid grid-cols-1 gap-2 min-[880px]:grid-cols-2">
-          <Toggle
-            label="启用本地手势控制（21 点手部骨骼 · 零录像）"
-            checked={draft.gesturesEnabled}
-            disabled={disabled || !hasSnapshot}
-            onChange={(checked) => {
-              setDirty(true);
-              setDraft((current) => ({ ...current, gesturesEnabled: checked }));
-            }}
-          />
+          {isHostTerminal && (
+            <Toggle
+              label="启用本地手势控制（21 点手部骨骼 · 零录像）"
+              checked={draft.gesturesEnabled}
+              disabled={disabled || !hasSnapshot}
+              onChange={(checked) => {
+                setDirty(true);
+                setDraft((current) => ({ ...current, gesturesEnabled: checked }));
+              }}
+            />
+          )}
           <Toggle
             label="摄像头画面旋转 180°（反装/倒装摄像头 · 同步作用于识别与预览）"
             checked={draft.cameraRotate180}

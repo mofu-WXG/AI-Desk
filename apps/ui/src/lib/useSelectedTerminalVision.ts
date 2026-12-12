@@ -30,6 +30,9 @@ export function useSelectedTerminalVision(
   const [disconnectBusyId, setDisconnectBusyId] = useState<RemoteTerminalId | null>(null);
   const [terminalNotice, setTerminalNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const pollInFlightRef = useRef(false);
+  const selectionEpochRef = useRef(0);
+  const selectedTerminalIdRef = useRef<TerminalId>(selectedTerminalId);
+  selectedTerminalIdRef.current = selectedTerminalId;
 
   const terminals: TerminalsOverview | null = state.terminals ?? state.snapshot?.terminals ?? null;
   const isLive = state.connectionStatus === "live";
@@ -44,8 +47,9 @@ export function useSelectedTerminalVision(
     }
   }, [selectedTerminalId, terminals]);
 
-  // Reset access-denied state whenever the user switches terminal tabs or updates token.
+  // Reset access-denied state and advance selection epoch whenever the user switches terminal tabs or updates token.
   useEffect(() => {
+    selectionEpochRef.current += 1;
     setRemoteAccessDenied(false);
   }, [selectedTerminalId, adminToken]);
 
@@ -55,6 +59,7 @@ export function useSelectedTerminalVision(
     let cancelled = false;
     let currentController: AbortController | null = null;
     let denied = false;
+    const reqEpoch = selectionEpochRef.current;
 
     const loadOnce = async () => {
       if (cancelled || denied || pollInFlightRef.current) return;
@@ -65,7 +70,14 @@ export function useSelectedTerminalVision(
           adminToken: adminToken.trim(),
           signal: currentController.signal,
         });
-        if (cancelled || currentController.signal.aborted) return;
+        if (
+          cancelled ||
+          currentController.signal.aborted ||
+          reqEpoch !== selectionEpochRef.current ||
+          selectedTerminalIdRef.current !== selectedTerminalId
+        ) {
+          return;
+        }
         if (res.ok) {
           setRemoteAccessDenied(false);
           setFetchedRemoteVisions((prev) => ({
@@ -123,15 +135,20 @@ export function useSelectedTerminalVision(
       await refreshSnapshot();
       return;
     }
+    const reqTerminalId = selectedTerminalId;
+    const reqEpoch = selectionEpochRef.current;
     const [, remoteRes] = await Promise.all([
       refreshSnapshot(),
-      fetchVisionForTerminalDetailed(selectedTerminalId, { adminToken: adminToken.trim() }),
+      fetchVisionForTerminalDetailed(reqTerminalId, { adminToken: adminToken.trim() }),
     ]);
+    if (reqEpoch !== selectionEpochRef.current || selectedTerminalIdRef.current !== reqTerminalId) {
+      return;
+    }
     if (remoteRes.ok) {
       setRemoteAccessDenied(false);
       setFetchedRemoteVisions((prev) => ({
         ...prev,
-        [selectedTerminalId]: remoteRes.vision,
+        [reqTerminalId]: remoteRes.vision,
       }));
     } else if (remoteRes.status === 403 || remoteRes.reason === "terminal_owner_mismatch") {
       setRemoteAccessDenied(true);
