@@ -33,10 +33,10 @@ import { useSelectedTerminalVision } from "../../lib/useSelectedTerminalVision";
 import {
   eventTypeLabel,
   formatCompactTokens,
-  formatCountdown,
   formatGiB,
   formatPercent,
   formatQuotaWindowLabel,
+  formatQuotaWindowResetText,
   formatRunKey,
   formatTimeWithSeconds,
   formatUsd,
@@ -48,6 +48,7 @@ import {
   runStateLabel,
 } from "../../lib/format";
 import { formatModelShortName, hasModelMetadata } from "../../lib/model-brand";
+import { groupProviderWindows, sortReadableQuotas } from "../../lib/quota-groups";
 
 export interface ClassicConsoleViewProps {
   /** useDeskStream 产出的完整客户端状态（快照 / 事件 / 连接态）。 */
@@ -113,9 +114,7 @@ export function ClassicConsoleView({
   const modelUsage = snapshot?.modelUsage;
   const freshness = snapshot?.freshness;
 
-  const readableQuotas = (modelUsage?.quotas ?? [])
-    .filter((q) => q.status !== "unavailable" && q.windows.length > 0)
-    .sort((a, b) => (a.status === "ok" ? 0 : 1) - (b.status === "ok" ? 0 : 1));
+  const readableQuotas = sortReadableQuotas(modelUsage?.quotas ?? []);
   const unavailableQuotas = (modelUsage?.quotas ?? []).filter(
     (q) => q.status === "unavailable" || q.windows.length === 0,
   );
@@ -420,76 +419,105 @@ export function ClassicConsoleView({
 
                 {readableQuotas.length > 0 ? (
                   <div className="space-y-3">
-                    {readableQuotas.map((quota) => (
-                      <div key={quota.providerInstanceId} className="space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#202928]">
-                            <ModelBrandIcon
-                              brand={quota.brand}
-                              modelProvider={quota.providerInstanceId}
-                              tone="light"
-                              className="w-4 h-4 shrink-0"
-                            />
-                            {quota.displayName}
-                          </span>
-                          <span
-                            className={`text-[11px] rounded-full border px-2 py-0.5 font-medium ${
-                              quota.status === "stale"
-                                ? "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]"
-                                : "bg-[#eaf1e6] text-[#29492f] border-[#c6d1c3]"
-                            }`}
-                          >
-                            {quota.status === "stale" ? "已过期" : "可读"}
-                          </span>
-                        </div>
+                    {readableQuotas.map((quota) => {
+                      const groups = groupProviderWindows(quota);
+                      return (
+                        <div key={quota.providerInstanceId} className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#202928]">
+                              <ModelBrandIcon
+                                brand={quota.brand}
+                                modelProvider={quota.providerInstanceId}
+                                tone="light"
+                                className="w-4 h-4 shrink-0"
+                              />
+                              {quota.displayName}
+                            </span>
+                            <span
+                              className={`text-[11px] rounded-full border px-2 py-0.5 font-medium ${
+                                quota.status === "stale"
+                                  ? "bg-[#fff0e4] text-[#8a3f19] border-[#e8bf98]"
+                                  : "bg-[#eaf1e6] text-[#29492f] border-[#c6d1c3]"
+                              }`}
+                            >
+                              {quota.status === "stale" ? "已过期" : "可读"}
+                            </span>
+                          </div>
 
-                        <div className="space-y-2">
-                          {quota.windows.map((win) => {
-                            const expired =
-                              quota.status === "stale" || isQuotaWindowExpired(win, nowMs);
-                            const remainingPct = Number.isFinite(win.remainingPercent)
-                              ? Math.max(0, Math.min(100, Math.round(win.remainingPercent)))
-                              : 0;
-                            const countdown = formatCountdown(win.resetAt, nowMs, expired);
-                            const isWarn = expired || remainingPct <= 15;
+                          {groups.map((group) => {
+                            const windowBars = group.windows.map((win) => {
+                              const expired =
+                                quota.status === "stale" || isQuotaWindowExpired(win, nowMs);
+                              const remainingPct = Number.isFinite(win.remainingPercent)
+                                ? Math.max(0, Math.min(100, Math.round(win.remainingPercent)))
+                                : 0;
+                              const isWarn = expired || remainingPct <= 15;
 
+                              return (
+                                <div key={win.id} className="space-y-1">
+                                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                                    <span className="text-[#45554d]">
+                                      {formatQuotaWindowLabel(win)}
+                                    </span>
+                                    <span
+                                      title={
+                                        win.resetAt
+                                          ? `重置时间：${formatTimeWithSeconds(win.resetAt)}`
+                                          : undefined
+                                      }
+                                      className={`font-mono-tabular ${
+                                        expired
+                                          ? "text-[#9c4a1a] font-semibold"
+                                          : isWarn
+                                            ? "text-[#9c4a1a] font-medium"
+                                            : "text-[#24322b]"
+                                      }`}
+                                    >
+                                      剩余 {remainingPct}% ·{" "}
+                                      {formatQuotaWindowResetText(win, nowMs, expired)}
+                                    </span>
+                                  </div>
+                                  <div className="h-1.5 rounded-full bg-[#e3e7de] overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full transition-[width] duration-300 ${
+                                        isWarn ? "bg-[#d47d3b]" : "bg-[#5c8d64]"
+                                      }`}
+                                      style={{ width: `${remainingPct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            });
+
+                            if (group.groupLabel !== null) {
+                              return (
+                                <div
+                                  key={group.key}
+                                  className="rounded-lg border border-[#e6e9e1] bg-[#fffefa] p-2.5 space-y-2"
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <ModelBrandIcon
+                                      brand={group.brand}
+                                      tone="light"
+                                      className="w-3.5 h-3.5 shrink-0"
+                                    />
+                                    <span className="text-xs font-medium text-[#2f4139]">
+                                      {group.groupLabel}
+                                    </span>
+                                  </div>
+                                  <div className="space-y-2">{windowBars}</div>
+                                </div>
+                              );
+                            }
                             return (
-                              <div key={win.id} className="space-y-1">
-                                <div className="flex items-baseline justify-between gap-2 text-xs">
-                                  <span className="text-[#45554d]">
-                                    {formatQuotaWindowLabel(win)}
-                                  </span>
-                                  <span
-                                    title={
-                                      win.resetAt
-                                        ? `重置时间：${formatTimeWithSeconds(win.resetAt)}`
-                                        : undefined
-                                    }
-                                    className={`font-mono-tabular ${
-                                      expired
-                                        ? "text-[#9c4a1a] font-semibold"
-                                        : isWarn
-                                          ? "text-[#9c4a1a] font-medium"
-                                          : "text-[#24322b]"
-                                    }`}
-                                  >
-                                    剩余 {remainingPct}% · {expired ? "已过期" : countdown}
-                                  </span>
-                                </div>
-                                <div className="h-1.5 rounded-full bg-[#e3e7de] overflow-hidden">
-                                  <div
-                                    className={`h-full rounded-full transition-[width] duration-300 ${
-                                      isWarn ? "bg-[#d47d3b]" : "bg-[#5c8d64]"
-                                    }`}
-                                    style={{ width: `${remainingPct}%` }}
-                                  />
-                                </div>
+                              <div key={group.key} className="space-y-2">
+                                {windowBars}
                               </div>
                             );
                           })}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <p className="text-xs text-[#5b6864]">当前无可读的本地配额窗口</p>

@@ -14,14 +14,20 @@ import type { ConnectionStatus } from "../lib/client-state";
 import type { ActiveDeskDetail } from "../lib/desk-voice-presentation";
 import {
   formatCompactTokens,
-  formatCountdown,
   formatGiB,
   formatPercent,
   formatQuotaWindowLabel,
+  formatQuotaWindowResetText,
   isQuotaWindowExpired,
   modelUsageCoverageLabel,
 } from "../lib/format";
 import { formatModelShortName } from "../lib/model-brand";
+import {
+  DEFAULT_QUOTA_SLIDE_INTERVAL_MS,
+  buildDeskQuotaSlides,
+  resolveQuotaSlideIndex,
+  stepQuotaSlideKey,
+} from "../lib/quota-groups";
 import {
   DEFAULT_ROTATE_INTERVAL_MS,
   RIGHT_PANELS,
@@ -139,10 +145,51 @@ function HostMetricsPanelBody({
 function ModelUsagePanelBody({
   modelUsage,
   nowMs,
+  activeSlideKey,
+  onChangeSlideKey,
 }: {
   modelUsage?: ModelUsageSnapshot;
   nowMs: number;
+  activeSlideKey: string | null;
+  onChangeSlideKey: (updater: string | null | ((prev: string | null) => string | null)) => void;
 }) {
+  const slides = useMemo(
+    () => buildDeskQuotaSlides(modelUsage?.quotas ?? []),
+    [modelUsage?.quotas],
+  );
+  const [manualStepTick, setManualStepTick] = useState(0);
+
+  const activeIndex = resolveQuotaSlideIndex(activeSlideKey, slides);
+  const activeSlide = slides[activeIndex] ?? null;
+  const activeSlideResolvedKey = activeSlide?.key ?? null;
+  const hasMultipleSlides = slides.length > 1;
+
+  const slidesRef = useRef(slides);
+  slidesRef.current = slides;
+
+  // Reset stored key if the previously active slide vanished from the snapshot
+  // so it does not unexpectedly jump back if that provider reappears later.
+  useEffect(() => {
+    if (activeSlideKey !== null && !slides.some((slide) => slide.key === activeSlideKey)) {
+      onChangeSlideKey(activeSlideResolvedKey);
+    }
+  }, [activeSlideKey, activeSlideResolvedKey, onChangeSlideKey, slides]);
+
+  const handleNextSlide = useCallback(() => {
+    onChangeSlideKey((prev) => stepQuotaSlideKey(prev, slidesRef.current, 1));
+    setManualStepTick((tick) => tick + 1);
+  }, [onChangeSlideKey]);
+
+  // Auto-rotate quota groups every 5s regardless of outer panel lock state;
+  // resets cleanly when the active slide changes or after a manual step.
+  useEffect(() => {
+    if (!hasMultipleSlides) return;
+    const timer = window.setTimeout(() => {
+      onChangeSlideKey((prev) => stepQuotaSlideKey(prev, slidesRef.current, 1));
+    }, DEFAULT_QUOTA_SLIDE_INTERVAL_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeSlideResolvedKey, hasMultipleSlides, manualStepTick, onChangeSlideKey]);
+
   if (!modelUsage) {
     return (
       <div className="flex flex-col items-center justify-center flex-1 min-h-0 text-center gap-[0.8cqw] py-[2cqw]">
@@ -153,9 +200,6 @@ function ModelUsagePanelBody({
     );
   }
 
-  const readableQuotas: ProviderQuotaSummary[] = modelUsage.quotas
-    .filter((q) => q.status !== "unavailable" && q.windows.length > 0)
-    .sort((a, b) => (a.status === "ok" ? 0 : 1) - (b.status === "ok" ? 0 : 1));
   const unavailableQuotas: ProviderQuotaSummary[] = modelUsage.quotas.filter(
     (q) => q.status === "unavailable" || q.windows.length === 0,
   );
@@ -164,7 +208,7 @@ function ModelUsagePanelBody({
     .slice(0, 3);
 
   const hasNothingReadable =
-    readableQuotas.length === 0 && unavailableQuotas.length === 0 && topUsage.length === 0;
+    slides.length === 0 && unavailableQuotas.length === 0 && topUsage.length === 0;
 
   if (hasNothingReadable) {
     return (
@@ -176,42 +220,91 @@ function ModelUsagePanelBody({
     );
   }
 
-  const primaryQuota = readableQuotas[0];
-
   return (
     <div className="flex flex-col justify-between flex-1 min-h-0 pt-[0.95cqw] gap-[0.95cqw]">
       {/* Upper Zone: Quotas & Reset Deadlines */}
       <div className="flex flex-col gap-[0.75cqw] min-h-0">
-        {primaryQuota ? (
-          <div className="flex flex-col gap-[0.65cqw]">
+        {activeSlide ? (
+          <div
+            data-quota-slide={activeSlide.key}
+            data-quota-slide-count={slides.length}
+            className="flex flex-col gap-[0.65cqw]"
+          >
             <div className="flex items-center justify-between gap-[0.6cqw]">
-              <span className="inline-flex items-center gap-[0.6cqw] text-[1.65cqw] font-semibold text-[#e4ebdf] truncate">
-                <ModelBrandIcon
-                  brand={primaryQuota.brand}
-                  modelProvider={primaryQuota.providerInstanceId}
-                  tone="dark"
-                  className="w-[1.7cqw] h-[1.7cqw] shrink-0"
-                />
-                <span className="truncate">{primaryQuota.displayName} 配额</span>
-              </span>
-              {primaryQuota.status === "stale" && (
-                <span className="shrink-0 rounded-[0.45cqw] bg-[#3b2e24] border border-[#7c5838] px-[0.55cqw] py-[0.15cqw] text-[1.25cqw] font-medium text-[#ffc18a]">
-                  已过期
+              {hasMultipleSlides ? (
+                <button
+                  type="button"
+                  onClick={handleNextSlide}
+                  title="点击切换配额分组（每5秒自动轮播）"
+                  className="inline-flex items-center gap-[0.6cqw] text-[1.65cqw] font-semibold text-[#e4ebdf] hover:text-[#f2f7ef] min-w-0 text-left rounded-[0.35cqw] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#c7ee99] transition-colors cursor-pointer"
+                >
+                  <ModelBrandIcon
+                    brand={activeSlide.brand}
+                    modelProvider={activeSlide.providerInstanceId}
+                    tone="dark"
+                    className="w-[1.7cqw] h-[1.7cqw] shrink-0"
+                  />
+                  <span className="truncate">{activeSlide.title}</span>
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-[0.6cqw] text-[1.65cqw] font-semibold text-[#e4ebdf] min-w-0">
+                  <ModelBrandIcon
+                    brand={activeSlide.brand}
+                    modelProvider={activeSlide.providerInstanceId}
+                    tone="dark"
+                    className="w-[1.7cqw] h-[1.7cqw] shrink-0"
+                  />
+                  <span className="truncate">{activeSlide.title}</span>
                 </span>
+              )}
+
+              {(activeSlide.status === "stale" || hasMultipleSlides) && (
+                <div className="flex items-center gap-[0.45cqw] shrink-0">
+                  {activeSlide.status === "stale" && (
+                    <span className="shrink-0 rounded-[0.45cqw] bg-[#3b2e24] border border-[#7c5838] px-[0.55cqw] py-[0.15cqw] text-[1.25cqw] font-medium text-[#ffc18a]">
+                      已过期
+                    </span>
+                  )}
+                  {hasMultipleSlides && (
+                    <button
+                      type="button"
+                      onClick={handleNextSlide}
+                      aria-label="切换下一个配额分组"
+                      title="点击切换配额分组（每5秒自动轮播）"
+                      className="inline-flex items-center gap-[0.4cqw] shrink-0 rounded-[0.48cqw] border border-[#35443a] bg-[#1a231e] px-[0.52cqw] py-[0.16cqw] font-mono-tabular text-[1.2cqw] text-[#b4c4b7] hover:text-[#e4ebdf] hover:border-[#4b5e50] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#c7ee99] transition-colors cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-[0.26cqw]" aria-hidden="true">
+                        {slides.map((slide, idx) => (
+                          <span
+                            key={slide.key}
+                            className={`block h-[0.42cqw] rounded-full transition-all duration-200 ${
+                              idx === activeIndex
+                                ? "w-[0.95cqw] bg-[#c7ee99]"
+                                : "w-[0.42cqw] bg-[#4b5e50]"
+                            }`}
+                          />
+                        ))}
+                      </span>
+                      <span>
+                        {activeIndex + 1}/{slides.length}
+                      </span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
-            {primaryQuota.windows.slice(0, 2).map((win) => {
+            {activeSlide.windows.slice(0, 2).map((win) => {
               const expired =
-                primaryQuota.status === "stale" || isQuotaWindowExpired(win, nowMs);
+                activeSlide.status === "stale" || isQuotaWindowExpired(win, nowMs);
               const remainingPct = Number.isFinite(win.remainingPercent)
                 ? Math.max(0, Math.min(100, Math.round(win.remainingPercent)))
                 : 0;
-              const countdown = formatCountdown(win.resetAt, nowMs, expired);
+              const resetText = formatQuotaWindowResetText(win, nowMs, expired);
               const isWarning = expired || remainingPct <= 15;
 
               return (
-                <div key={win.id} className="flex flex-col gap-[0.38cqw]">
+                <div key={`${activeSlide.key}:${win.id}`} className="flex flex-col gap-[0.38cqw]">
                   <div className="flex items-baseline justify-between gap-[0.6cqw] leading-tight">
                     <span className="text-[1.5cqw] text-[#c3d0c3] shrink-0">
                       {formatQuotaWindowLabel(win)}
@@ -225,7 +318,7 @@ function ModelUsagePanelBody({
                             : "text-[#e6eee2]"
                       }`}
                     >
-                      {expired ? `剩余 ${remainingPct}% · 已过期` : `剩余 ${remainingPct}% · ${countdown}`}
+                      {`剩余 ${remainingPct}% · ${resetText}`}
                     </span>
                   </div>
                   <div className="h-[0.62cqw] rounded-full bg-[#37453a] overflow-hidden">
@@ -335,6 +428,7 @@ export function RightPanelDeck({
   const [deckState, setDeckState] = useState<PanelDeckState>(() =>
     createInitialPanelDeckState(enabledPanelIds),
   );
+  const [quotaSlideKey, setQuotaSlideKey] = useState<string | null>(null);
   const deckStateRef = useRef(deckState);
   deckStateRef.current = deckState;
   const lastAppliedCommandIdRef = useRef<string | null>(null);
@@ -548,7 +642,12 @@ export function RightPanelDeck({
       ) : activePanelId === "host_metrics" ? (
         <HostMetricsPanelBody metrics={metrics} cpuHistory={cpuHistory} />
       ) : activePanelId === "model_usage" ? (
-        <ModelUsagePanelBody modelUsage={modelUsage} nowMs={nowMs} />
+        <ModelUsagePanelBody
+          modelUsage={modelUsage}
+          nowMs={nowMs}
+          activeSlideKey={quotaSlideKey}
+          onChangeSlideKey={setQuotaSlideKey}
+        />
       ) : activePanelId === "smart_home" ? (
         <DeskSmartHomePanel
           home={home}

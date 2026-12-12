@@ -10,7 +10,7 @@ import {
 import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
   HostMetricsSnapshot,
-  ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
+  ModelBrand, ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
   SmartHomeDevice, SmartHomeSnapshot, VisionActiveMode, VisionCalibrationBaseline, VisionCustomSignCreateRequest, VisionCustomSignRecordRequest,
   VisionCustomSignUpdateRequest, VisionForwardDirection, VisionGestureAction, VisionGestureKind, VisionModeConfig,
   VisionReminderLevel, VisionSettings, VisionSignRecordingProgress, VoiceLifecycleState, VoiceLlmStatus,
@@ -139,7 +139,9 @@ export function modelQuotaLabel(minutes: number): string {
 }
 
 const modelDisplayNames = new Set(["Codex", "Antigravity", "Grok", "OpenCode", "Claude"]);
-const modelBrands = new Set(["gemini", "claude", "codex", "grok", "deepseek", "unknown"]);
+const modelBrands = new Set<ModelBrand>(["gemini", "claude", "codex", "grok", "deepseek", "unknown"]);
+const modelQuotaGroupIds = new Set(["gemini", "claude-gpt"]);
+const modelQuotaGroupLabels = new Set(["Gemini", "Claude & GPT"]);
 
 function safeQuotaWindow(window: ModelQuotaWindow): ModelQuotaWindow[] {
   const id = cleanPublicModelToken(window?.id);
@@ -147,9 +149,19 @@ function safeQuotaWindow(window: ModelQuotaWindow): ModelQuotaWindow[] {
   const windowMinutes = window?.windowMinutes;
   if (!id || usedPercent === null || !Number.isSafeInteger(windowMinutes) || windowMinutes < 1) return [];
   const resetAt = metricTime(window.resetAt);
+  const rawGroupId = cleanPublicModelToken(window.groupId);
+  const groupId = rawGroupId && modelQuotaGroupIds.has(rawGroupId) ? rawGroupId : undefined;
+  const groupLabel = typeof window.groupLabel === "string" && modelQuotaGroupLabels.has(window.groupLabel)
+    ? window.groupLabel
+    : undefined;
+  const groupBrand = typeof window.groupBrand === "string" && modelBrands.has(window.groupBrand as ModelBrand)
+    ? (window.groupBrand as ModelBrand)
+    : undefined;
+  const hasCompleteGroup = groupId !== undefined && groupLabel !== undefined && groupBrand !== undefined;
   return [{
     id, usedPercent, remainingPercent: Math.round(100 - usedPercent),
     windowMinutes, label: modelQuotaLabel(windowMinutes), resetAt, expired: resetAt !== null && window.expired === true,
+    ...(hasCompleteGroup ? { groupId, groupLabel, groupBrand } : {}),
   }];
 }
 

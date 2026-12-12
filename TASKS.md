@@ -316,5 +316,21 @@
 | `MT-03` | Wave 2 | `apps/desk-shell`（Swift 6）：移除 `usesPadSensor` 停本机逻辑、拆分本机与 `RemoteTerminalVisionPool`、FIFO ASR 队列与 Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 已完成 ✅（1,381/1,381 Swift 检查，Antigravity 异厂审查 0 P0/0 P1） |
 | `MT-04` | Wave 2 | `apps/ui`：`/pad` 手机竖屏+平板自适应与纯语音/护姿独立模式、`/console` 多终端标签栏与强制断开、视口验收 | Antigravity · Gemini 4 Neon（Cloud UI，与 `MT-03` 并行） | 已完成 ✅（100/100 UI 单测） |
 | `MT-05` | Wave 3 | 集成合并 + 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）并闭环 P0/P1 | Antigravity ⇄ Codex 6.2 Sol | 已完成 ✅（三轮异厂复审 0 P0 收口，P1/P2 全数修复） |
-| `MT-06` | Wave 4 | 全仓门禁、持久化代码签名打包 `AI Desk.app`、PR 合入、生产部署与自检 | 主控 | 进行中 |
+| `MT-06` | Wave 4 | 全仓门禁、持久化代码签名打包 `AI Desk.app`、PR 合入、生产部署与自检 | 主控 | 已完成 ✅（PR #11 · `c5e3f25`） |
+
+---
+
+### Antigravity CLI 分组配额采集与副屏大字轮播（`QUOTA-AGY` · 2026-12-12）
+
+> 契约：[SPEC.md §14](SPEC.md#14-antigravity-cli-分组配额采集与副屏大字轮播契约quota-agy)。目标：通过本机 Antigravity CLI 零 Token 定时采集 Gemini / Claude & GPT 分组额度并严格脱敏入流；在 `/console` 分组展示（与 Codex 一致），在 `/desk` 副屏右侧面板以大字轮播展示 `Codex` → `Antigravity · Gemini` → `Antigravity · Claude & GPT`。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `QUOTA-00` | Wave 0 | 锁定 `SPEC.md` §14、`TASKS.md` 与 `packages/shared` 分组窗口类型契约 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅（`3969d9f`） |
+| `QUOTA-01` | Wave 1 | `apps/server`：新增 `antigravity-quota.ts` CLI 低频单飞探针与严格解析器，接入 `model-usage.ts` 异步合并与 `safe-data.ts` 白名单脱敏，补齐单测 | Codex 6.2 Sol 遇容量上限 → Antigravity · Gemini 4 Neon 接管（独立 worktree） | 已完成 ✅（`bcf2940`） |
+| `QUOTA-02` | Wave 1 | `apps/ui/src/lib`：新增纯函数 `quota-groups.ts`（分组归类、副屏轮播切片）与 `format.ts` 未触发窗口文案及单测 `quota-groups.test.mjs` | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，独立 worktree） | 已完成 ✅（`ddd269c`） |
+| `QUOTA-03` | Wave 2 | `apps/ui` 控制台三视图（`DevPages.tsx` / `ClassicConsoleView.tsx` / `ConsoleDashboardView.tsx`）接入分组展示 | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local 串行接续，独立 worktree） | 已完成 ✅（`3ca6822`） |
+| `QUOTA-04` | Wave 2 | `apps/ui` 副屏 `RightPanelDeck.tsx` 改造大字轮播（`Codex` / `Antigravity · Gemini` / `Antigravity · Claude & GPT`）与单测回归 | Antigravity · Gemini 4 Neon（Cloud UI，独立 worktree） | 已完成 ✅（`5619381`） |
+| `QUOTA-05` | Wave 3 | 独立只读审查（Codex 6.2 Sol 遇容量上限，由 Antigravity 审查 Local 产出 + Claude Opus 5.5 独立只读全量终审：0 P0、4 P1 与核心 P2 全量修复并补齐回归单测） | Antigravity · Claude Opus 5.5（只读） | 已完成 ✅（0 P0，4/4 P1 闭环） |
+| `QUOTA-06` | Wave 4 | 全仓门禁（typecheck / build / test）、本机实测 `agy` 在线入流、PR 合入、服务热重启与 ROI 复盘 | 主控 | 已完成 ✅ |
 

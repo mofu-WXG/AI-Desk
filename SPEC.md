@@ -381,3 +381,26 @@
 - **定向 WS 隔离**：`WS /api/v1/stream?after=<seq>&terminalId=<id>&leaseId=<leaseId>` 仅向该终端推送其自身 `terminal_vision`、`pad_speech`（按 `terminalId + leaseId` 过滤）、`terminal_evicted` 及所属闹钟的 `terminal_reminder`；`/console` 与 `/desk` 保持全量/主机流并接收 `terminals` 概览更新。
 - **M4 资源护栏（`apps/desk-shell`）**：本地 `Brio 505` 与远程 `RemoteTerminalVisionPool` 彻底分离；每台远程终端仅保留最新 1 帧覆盖槽（`≤ 160 KB` JPEG，零堆积、零落盘）并走公平轮询推理队列；`PadSpeechTranscriber` 升级为有界 FIFO 队列（深度 `4`，单请求 `8s` 超时）。
 
+---
+
+## 14. Antigravity CLI 分组配额采集与副屏大字轮播契约（`QUOTA-AGY`）
+
+### 14.1 数据模型扩展（向后兼容）
+- `ModelQuotaWindow` 新增 3 个可选、严格白名单脱敏字段：
+  - `groupId?: string`：公开安全分组标识（如 `"gemini"`、`"claude-gpt"`），仅允许 `cleanPublicModelToken` 字符集。
+  - `groupLabel?: string`：严格白名单分组展示名（当前仅允许 `"Gemini"`、`"Claude & GPT"`），严禁透传 CLI 原始描述或错误文本。
+  - `groupBrand?: ModelBrand`：分组品牌图标标识（`"gemini"` / `"claude"` 等），归属 `modelBrands` 白名单。
+- `ProviderQuotaSummary` 保持原有常驻 Provider 列表（`codex` / `antigravity` / `grok` / `opencode`），不新增伪造 Provider ID；Antigravity CLI 采样成功时更新 `providerInstanceId === "antigravity"` 条目。
+
+### 14.2 Antigravity CLI 低频异步探针与安全边界
+- **只读零 Token 采集**：在 `ModelUsageSampler` 内以独立低频单飞任务（默认 `5 分钟`，超时 `15s`，`maxBuffer = 256 KiB`，严禁 `shell: true`）通过 `execFile` 调用本机 Antigravity CLI（`-p "/usage" --output-format json --print-timeout 15s`，兼容 `v1.5.18+` 及未来 `agy usage --json`）。
+- **二进制定位与禁用守卫**：依次按 `AI_DESK_AGY_BIN`（若配置）→ `~/.t3/tools/antigravity-cli/antigravity` → `PATH` 中 `agy` 解析；若 `~/.t3/caches/antigravity.json` 明确标记 `enabled === false` 或 `installed === false`，则不触发探测；若 T3 缓存原生已提供有效 `usageLimits`，则优先使用原生缓存。
+- **归一化与诚实降级**：
+  - 按分组归一化为 `Gemini`（`gemini`）与 `Claude & GPT`（`claude-gpt`），组内按窗口时长升序排列（`5小时窗口` 在前、`7天窗口` 在后）。
+  - `remaining_fraction` 钳位至 `[0, 1]`，推导 `usedPercent` 与 `remainingPercent`；`reset_time` 为 Unix 零点（`<= 0`，如未消耗满额窗口的 `1970-01-01T00:00:00Z`）时归一化为 `resetAt: null, expired: false`，UI 展示为“未触发窗口”而非“已过期”。
+  - 探测失败、超时或解析异常时**保留上次成功观测**，按 30 分钟新鲜度与定时窗口到期规则自然降级为 `stale`（`reason: "snapshot_stale"`）；从未成功时保持 `unavailable`（`reason: "quota_unavailable"`），绝不伪造余量，绝不泄露 CLI stderr/stdout/路径。
+
+### 14.3 分组展示与 `/desk` 副屏大字轮播
+- **控制台 `/console`**（首页看板、开发用量详情页、经典视图）：保持各 Provider 卡片结构；对含 `groupId` 的 Provider（如 Antigravity）按分组渲染清晰子区块（品牌图标 + 分组名 + `5小时窗口` / `7天窗口` 进度条与重置倒计时），与 Codex 风格完全一致且不截断任一分组。
+- **副屏 `/desk` 右侧「模型用量与期限」面板**：将所有可读 Provider/分组展平为大字轮播项（如 `Codex` → `Antigravity · Gemini` → `Antigravity · Claude & GPT`），每次仅展示 1 组（大字图标标题 + 2 条进度条，保持远距可读性），默认每 `5s` 自动轮播，展示 `当前/总数` 页标且支持点击切换。
+

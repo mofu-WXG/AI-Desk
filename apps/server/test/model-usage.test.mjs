@@ -1,9 +1,16 @@
 import { deepEqual, equal, ok } from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import {
+  parseAntigravityUsageJson,
+  probeAntigravityQuotaCli,
+  readAntigravityCacheStatus,
+  resolveAntigravityCliBinary,
+} from "../dist/antigravity-quota.js";
 import { createT3ModelUsageProvider } from "../dist/model-usage.js";
+import { safeModelUsage } from "../dist/safe-data.js";
 import { until } from "./support.mjs";
 
 const now = Date.parse("2026-12-02T17:30:00.000Z");
@@ -210,4 +217,644 @@ test("local T3 caches can be sampled read-only", {
   ok(snapshot.usage.length <= 8);
   const serialized = JSON.stringify(snapshot);
   for (const value of [homedir(), "volumeId", "dedupeKey", "sessionId", "filePath"]) ok(!serialized.includes(value));
+});
+
+test("parseAntigravityUsageJson normalizes grouped buckets, clamps fractions, handles epoch-0 reset and strips untrusted data", () => {
+  const sampleNow = Date.parse("2026-12-12T15:00:00.000Z");
+  const payload = {
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: `Claude and GPT models ${markerPath}`,
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 1.4, reset_time: "2026-12-18T04:39:59Z" },
+              { id: "3p-5h", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+              { id: markerPath, window: "5h", remaining_fraction: 0.5, reset_time: "2026-12-12T19:00:00Z" },
+            ],
+          },
+          {
+            name: `Unrecognized Internal Group ${markerToken}`,
+            buckets: [
+              { id: "internal-5h", window: "5h", remaining_fraction: 0.2, reset_time: "2026-12-12T19:00:00Z" },
+            ],
+          },
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.88523, reset_time: "2026-12-18T04:50:53Z" },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.9767, reset_time: "2026-12-12T19:04:15Z" },
+              { id: "gemini-clamped", window: "90m", remaining_fraction: -0.25, reset_time: "2026-12-12T14:00:00Z" },
+              { id: "gemini-bad-window", window: "999999m", remaining_fraction: 0.5, reset_time: "2026-12-12T19:00:00Z" },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  const windows = parseAntigravityUsageJson(JSON.stringify(payload), sampleNow);
+  ok(windows);
+  deepEqual(
+    windows.map(({ id, label, usedPercent, remainingPercent, windowMinutes, resetAt, expired, groupId, groupLabel, groupBrand }) => ({
+      id, label, usedPercent, remainingPercent, windowMinutes, resetAt, expired, groupId, groupLabel, groupBrand,
+    })),
+    [
+      {
+        id: "gemini-clamped",
+        label: "1.5小时窗口",
+        usedPercent: 100,
+        remainingPercent: 0,
+        windowMinutes: 90,
+        resetAt: "2026-12-12T14:00:00.000Z",
+        expired: true,
+        groupId: "gemini",
+        groupLabel: "Gemini",
+        groupBrand: "gemini",
+      },
+      {
+        id: "gemini-5h",
+        label: "5小时窗口",
+        usedPercent: 2.33,
+        remainingPercent: 98,
+        windowMinutes: 300,
+        resetAt: "2026-12-12T19:04:15.000Z",
+        expired: false,
+        groupId: "gemini",
+        groupLabel: "Gemini",
+        groupBrand: "gemini",
+      },
+      {
+        id: "gemini-weekly",
+        label: "7天窗口",
+        usedPercent: 11.48,
+        remainingPercent: 89,
+        windowMinutes: 10080,
+        resetAt: "2026-12-18T04:50:53.000Z",
+        expired: false,
+        groupId: "gemini",
+        groupLabel: "Gemini",
+        groupBrand: "gemini",
+      },
+      {
+        id: "3p-5h",
+        label: "5小时窗口",
+        usedPercent: 0,
+        remainingPercent: 100,
+        windowMinutes: 300,
+        resetAt: null,
+        expired: false,
+        groupId: "claude-gpt",
+        groupLabel: "Claude & GPT",
+        groupBrand: "claude",
+      },
+      {
+        id: "3p-weekly",
+        label: "7天窗口",
+        usedPercent: 0,
+        remainingPercent: 100,
+        windowMinutes: 10080,
+        resetAt: "2026-12-18T04:39:59.000Z",
+        expired: false,
+        groupId: "claude-gpt",
+        groupLabel: "Claude & GPT",
+        groupBrand: "claude",
+      },
+    ],
+  );
+  const serialized = JSON.stringify(windows);
+  ok(!serialized.includes(markerPath));
+  ok(!serialized.includes(markerToken));
+  ok(!serialized.includes("internal-5h"));
+
+  // Simplified top-level envelopes & daily/24h windows
+  const flat = parseAntigravityUsageJson(JSON.stringify({
+    groups: [{
+      name: "Gemini",
+      buckets: [{ id: "gemini-daily", window: "daily", remaining_fraction: 0.5, reset_time: "2026-02-30T00:00:00Z" }],
+    }],
+  }), sampleNow);
+  ok(flat);
+  deepEqual(flat, [{
+    id: "gemini-daily",
+    label: "1天窗口",
+    usedPercent: 50,
+    remainingPercent: 50,
+    windowMinutes: 1440,
+    resetAt: null,
+    expired: false,
+    groupId: "gemini",
+    groupLabel: "Gemini",
+    groupBrand: "gemini",
+  }]);
+
+  // Non-SUCCESS status or empty/malformed payloads are rejected
+  equal(parseAntigravityUsageJson(JSON.stringify({ status: "ERROR", groups: payload.command.data.groups }), sampleNow), null);
+  equal(parseAntigravityUsageJson("{not-json", sampleNow), null);
+  equal(parseAntigravityUsageJson(JSON.stringify({ status: "SUCCESS", data: { groups: [] } }), sampleNow), null);
+});
+
+test("readAntigravityCacheStatus and probeAntigravityQuotaCli respect safety guards and binary resolution", async (t) => {
+  const dirs = directories(t);
+  equal(await readAntigravityCacheStatus(dirs.cachesDir), "probe_needed");
+
+  writeJson(dirs.cachesDir, "antigravity.json", { enabled: false });
+  equal(await readAntigravityCacheStatus(dirs.cachesDir), "disabled");
+
+  writeJson(dirs.cachesDir, "antigravity.json", { installed: false });
+  equal(await readAntigravityCacheStatus(dirs.cachesDir), "disabled");
+
+  writeJson(dirs.cachesDir, "antigravity.json", {
+    instanceId: "antigravity",
+    usageLimits: {
+      checkedAt: iso(now),
+      windows: [{ id: "primary", usedPercent: 12, windowDurationMins: 300, resetsAt: iso(now + 10 * minute) }],
+    },
+  });
+  equal(await readAntigravityCacheStatus(dirs.cachesDir, now), "native");
+
+  writeJson(dirs.cachesDir, "antigravity.json", {
+    instanceId: "antigravity",
+    usageLimits: { unavailable: { reason: "unsupported" }, checkedAt: iso(now), windows: [] },
+  });
+  equal(await readAntigravityCacheStatus(dirs.cachesDir), "probe_needed");
+
+  // Symlink antigravity.json is safely ignored (O_NOFOLLOW)
+  rmSync(join(dirs.cachesDir, "antigravity.json"));
+  const outside = writeJson(dirs.root, "outside-agy.json", { enabled: false });
+  symlinkSync(outside, join(dirs.cachesDir, "antigravity.json"));
+  equal(await readAntigravityCacheStatus(dirs.cachesDir), "probe_needed");
+
+  // Binary resolution & CLI execution with a mock executable
+  equal(resolveAntigravityCliBinary(join(dirs.root, "missing-agy")), null);
+  const okScript = join(dirs.root, "mock-agy-ok.sh");
+  writeFileSync(
+    okScript,
+    `#!/bin/sh\necho '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-02T20:00:00Z"}]}]}}}'\n`,
+  );
+  chmodSync(okScript, 0o755);
+  equal(resolveAntigravityCliBinary(okScript), okScript);
+  const probed = await probeAntigravityQuotaCli({ binaryPath: okScript, timeoutMs: 5000, nowMs: now });
+  ok(probed);
+  equal(probed.observedAt, iso(now));
+  equal(probed.windows.length, 1);
+  equal(probed.windows[0].id, "gemini-5h");
+  equal(probed.windows[0].groupLabel, "Gemini");
+
+  const failScript = join(dirs.root, "mock-agy-fail.sh");
+  writeFileSync(failScript, `#!/bin/sh\necho "${markerPath} ${markerToken}" >&2\nexit 1\n`);
+  chmodSync(failScript, 0o755);
+  equal(await probeAntigravityQuotaCli({ binaryPath: failScript, timeoutMs: 5000, nowMs: now }), null);
+});
+
+test("ModelUsageSampler merges async Antigravity CLI probe without blocking, persists across worker ticks, and degrades honestly", async (t) => {
+  const dirs = directories(t);
+  let current = now;
+  let resolveInitialProbe;
+  let probeCalls = 0;
+  let nextProbeResult = () => new Promise((resolve) => {
+    resolveInitialProbe = resolve;
+  });
+
+  const makeObservation = (observedMs, resetOffsetMins = 10) => ({
+    observedAt: iso(observedMs),
+    windows: [
+      {
+        id: "gemini-5h",
+        label: "5小时窗口",
+        usedPercent: 12,
+        remainingPercent: 88,
+        windowMinutes: 300,
+        resetAt: iso(observedMs + resetOffsetMins * minute),
+        expired: false,
+        groupId: "gemini",
+        groupLabel: "Gemini",
+        groupBrand: "gemini",
+      },
+      {
+        id: "3p-5h",
+        label: "5小时窗口",
+        usedPercent: 0,
+        remainingPercent: 100,
+        windowMinutes: 300,
+        resetAt: null,
+        expired: false,
+        groupId: "claude-gpt",
+        groupLabel: "Claude & GPT",
+        groupBrand: "claude",
+      },
+    ],
+  });
+
+  const provider = start(t, {
+    ...dirs,
+    now: () => current,
+    pollMs: 15,
+    antigravityPollMs: 30,
+    antigravityProbe: async () => {
+      probeCalls++;
+      return nextProbeResult();
+    },
+  });
+
+  // 1. Initial Worker sample publishes immediately without waiting on Antigravity CLI
+  const initial = await readSample(provider, current);
+  const agy = (snapshot) => snapshot.quotas.find((quota) => quota.providerInstanceId === "antigravity");
+  equal(agy(initial).status, "unavailable");
+  equal(probeCalls, 1);
+
+  // 2. Async Antigravity probe resolves and merges into snapshot
+  nextProbeResult = async () => null;
+  resolveInitialProbe(makeObservation(now, 10));
+  const merged = await until(() => provider.getSnapshot(), (snapshot) => agy(snapshot)?.status === "ok");
+  equal(agy(merged).observedAt, iso(now));
+  deepEqual(agy(merged).windows.map(({ id, groupLabel, expired }) => [id, groupLabel, expired]), [
+    ["gemini-5h", "Gemini", false],
+    ["3p-5h", "Claude & GPT", false],
+  ]);
+
+  // 3. Subsequent T3 Worker ticks and failing CLI probes preserve cached CLI observation
+  current = now + 2 * minute;
+  const afterTick = await readSample(provider, current);
+  equal(agy(afterTick).status, "ok");
+  equal(agy(afterTick).windows.length, 2);
+
+  // 4. All timed windows expire (while resetAt: null window remains expired: false) -> stale
+  current = now + 10 * minute;
+  const timedExpired = await readSample(provider, current);
+  equal(agy(timedExpired).status, "stale");
+  equal(agy(timedExpired).reason, "snapshot_stale");
+  deepEqual(agy(timedExpired).windows.map(({ id, resetAt, expired }) => [id, resetAt !== null, expired]), [
+    ["gemini-5h", true, true],
+    ["3p-5h", false, false],
+  ]);
+
+  // 5. Fresh observation degrades to stale after 30 minutes even before timed resetAt
+  nextProbeResult = async () => makeObservation(current, 120);
+  const refreshed = await until(() => provider.getSnapshot(), (snapshot) => agy(snapshot)?.status === "ok");
+  equal(agy(refreshed).observedAt, iso(now + 10 * minute));
+  nextProbeResult = async () => null;
+  current = now + 41 * minute;
+  const agedOut = await readSample(provider, current);
+  equal(agy(agedOut).status, "stale");
+  equal(agy(agedOut).reason, "snapshot_stale");
+  ok(agy(agedOut).windows.every((window) => window.expired === false));
+});
+
+test("ModelUsageSampler prefers native antigravity.json usageLimits and skips CLI probe when disabled", async (t) => {
+  // Case A: Native usageLimits wins and skips CLI probe
+  {
+    const dirs = directories(t);
+    let probeCalls = 0;
+    writeJson(dirs.cachesDir, "antigravity.json", {
+      instanceId: "antigravity",
+      usageLimits: {
+        checkedAt: iso(now - minute),
+        windows: [{ id: "native-5h", usedPercent: 25, windowDurationMins: 300, resetsAt: iso(now + 10 * minute) }],
+      },
+    });
+    const provider = start(t, {
+      ...dirs,
+      now: () => now,
+      pollMs: 10,
+      antigravityPollMs: 15,
+      antigravityProbe: async () => {
+        probeCalls++;
+        return null;
+      },
+    });
+    const sample = await readSample(provider, now);
+    const agy = sample.quotas.find((quota) => quota.providerInstanceId === "antigravity");
+    equal(agy.status, "ok");
+    deepEqual(agy.windows.map(({ id, usedPercent }) => [id, usedPercent]), [["native-5h", 25]]);
+    equal(probeCalls, 0);
+  }
+
+  // Case B: enabled: false / installed: false skips CLI probe completely and keeps unavailable
+  for (const disabledDoc of [{ enabled: false }, { installed: false }]) {
+    const dirs = directories(t);
+    let probeCalls = 0;
+    writeJson(dirs.cachesDir, "antigravity.json", disabledDoc);
+    const provider = start(t, {
+      ...dirs,
+      now: () => now,
+      pollMs: 10,
+      antigravityPollMs: 15,
+      antigravityProbe: async () => {
+        probeCalls++;
+        return {
+          observedAt: iso(now),
+          windows: [{
+            id: "gemini-5h", label: "5小时窗口", usedPercent: 5, remainingPercent: 95,
+            windowMinutes: 300, resetAt: null, expired: false,
+            groupId: "gemini", groupLabel: "Gemini", groupBrand: "gemini",
+          }],
+        };
+      },
+    });
+    const sample = await readSample(provider, now);
+    const agy = sample.quotas.find((quota) => quota.providerInstanceId === "antigravity");
+    equal(agy.status, "unavailable");
+    deepEqual(agy.windows, []);
+    equal(probeCalls, 0);
+  }
+
+  // Case C: Flipping antigravity.json to disabled clears an active CLI observation and stop() ignores late probe results
+  {
+    const dirs = directories(t);
+    let current = now;
+    let resolveLateProbe;
+    let call = 0;
+    const provider = createT3ModelUsageProvider({
+      ...dirs,
+      now: () => current,
+      pollMs: 10,
+      antigravityPollMs: 300_000,
+      antigravityProbe: async () => {
+        call++;
+        if (call === 1) {
+          return {
+            observedAt: iso(now),
+            windows: [{
+              id: "gemini-5h", label: "5小时窗口", usedPercent: 5, remainingPercent: 95,
+              windowMinutes: 300, resetAt: iso(now + 60 * minute), expired: false,
+              groupId: "gemini", groupLabel: "Gemini", groupBrand: "gemini",
+            }],
+          };
+        }
+        return new Promise((resolve) => {
+          resolveLateProbe = resolve;
+        });
+      },
+    });
+    t.after(() => provider.stop());
+    provider.start();
+    const agy = (snapshot) => snapshot.quotas.find((quota) => quota.providerInstanceId === "antigravity");
+    await until(() => provider.getSnapshot(), (snapshot) => agy(snapshot)?.status === "ok");
+
+    writeJson(dirs.cachesDir, "antigravity.json", { enabled: false });
+    current = now + minute;
+    const afterDisable = await readSample(provider, current);
+    equal(agy(afterDisable).status, "unavailable");
+    deepEqual(agy(afterDisable).windows, []);
+
+    // Restart with a pending probe, then stop() before it resolves -> late resolution is ignored
+    rmSync(join(dirs.cachesDir, "antigravity.json"));
+    provider.stop();
+    provider.start();
+    await until(() => Boolean(resolveLateProbe));
+    let updatesAfterStop = 0;
+    provider.onUpdate(() => {
+      updatesAfterStop++;
+    });
+    provider.stop();
+    resolveLateProbe({
+      observedAt: iso(current),
+      windows: [{
+        id: "gemini-5h", label: "5小时窗口", usedPercent: 5, remainingPercent: 95,
+        windowMinutes: 300, resetAt: iso(current + 60 * minute), expired: false,
+        groupId: "gemini", groupLabel: "Gemini", groupBrand: "gemini",
+      }],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    equal(updatesAfterStop, 0);
+  }
+});
+
+test("safeModelUsage preserves allowlisted grouped windows and strips untrusted group metadata", () => {
+  const sanitized = safeModelUsage({
+    sampledAt: iso(now),
+    timezone: "Asia/Shanghai",
+    coverage: "unavailable",
+    cacheObservedAt: null,
+    quotas: [{
+      providerInstanceId: "antigravity",
+      displayName: "Antigravity",
+      brand: "gemini",
+      status: "ok",
+      observedAt: iso(now),
+      windows: [
+        {
+          id: "gemini-5h",
+          label: "5小时窗口",
+          usedPercent: 10,
+          remainingPercent: 90,
+          windowMinutes: 300,
+          resetAt: iso(now + 60 * minute),
+          expired: false,
+          groupId: "gemini",
+          groupLabel: "Gemini",
+          groupBrand: "gemini",
+        },
+        {
+          id: "3p-5h",
+          label: "5小时窗口",
+          usedPercent: 0,
+          remainingPercent: 100,
+          windowMinutes: 300,
+          resetAt: null,
+          expired: true,
+          groupId: "claude-gpt",
+          groupLabel: "Claude & GPT",
+          groupBrand: "claude",
+        },
+        {
+          id: "untrusted-meta",
+          label: "5小时窗口",
+          usedPercent: 20,
+          remainingPercent: 80,
+          windowMinutes: 300,
+          resetAt: null,
+          expired: false,
+          groupId: markerPath,
+          groupLabel: `Evil ${markerPath} ${markerToken}`,
+          groupBrand: /** @type {any} */ ("evil-brand"),
+        },
+      ],
+    }],
+    usage: [],
+  });
+
+  const agy = sanitized.quotas[0];
+  equal(agy.status, "ok");
+  deepEqual(agy.windows, [
+    {
+      id: "gemini-5h",
+      label: "5小时窗口",
+      usedPercent: 10,
+      remainingPercent: 90,
+      windowMinutes: 300,
+      resetAt: iso(now + 60 * minute),
+      expired: false,
+      groupId: "gemini",
+      groupLabel: "Gemini",
+      groupBrand: "gemini",
+    },
+    {
+      id: "3p-5h",
+      label: "5小时窗口",
+      usedPercent: 0,
+      remainingPercent: 100,
+      windowMinutes: 300,
+      resetAt: null,
+      expired: false,
+      groupId: "claude-gpt",
+      groupLabel: "Claude & GPT",
+      groupBrand: "claude",
+    },
+    {
+      id: "untrusted-meta",
+      label: "5小时窗口",
+      usedPercent: 20,
+      remainingPercent: 80,
+      windowMinutes: 300,
+      resetAt: null,
+      expired: false,
+    },
+  ]);
+  const serialized = JSON.stringify(sanitized);
+  ok(!serialized.includes(markerPath));
+  ok(!serialized.includes(markerToken));
+  ok(!serialized.includes("evil-brand"));
+
+  // Partial or non-allowlisted groupId (e.g., "default") is stripped atomically
+  const partialSanitized = safeModelUsage({
+    sampledAt: iso(now),
+    timezone: "Asia/Shanghai",
+    coverage: "unavailable",
+    cacheObservedAt: null,
+    quotas: [{
+      providerInstanceId: "antigravity",
+      displayName: "Antigravity",
+      brand: "gemini",
+      status: "ok",
+      observedAt: iso(now),
+      windows: [
+        {
+          id: "collision-id",
+          label: "5小时窗口",
+          usedPercent: 10,
+          remainingPercent: 90,
+          windowMinutes: 300,
+          resetAt: null,
+          expired: false,
+          groupId: "default",
+          groupLabel: "Gemini",
+          groupBrand: "gemini",
+        },
+        {
+          id: "missing-label",
+          label: "5小时窗口",
+          usedPercent: 10,
+          remainingPercent: 90,
+          windowMinutes: 300,
+          resetAt: null,
+          expired: false,
+          groupId: "gemini",
+          groupBrand: "gemini",
+        },
+      ],
+    }],
+    usage: [],
+  });
+  for (const win of partialSanitized.quotas[0].windows) {
+    equal(win.groupId, undefined);
+    equal(win.groupLabel, undefined);
+    equal(win.groupBrand, undefined);
+  }
+});
+
+test("probeAntigravityQuotaCli kills SIGTERM-ignoring children via SIGKILL watchdog and stale native cache does not block CLI", async (t) => {
+  const dirs = directories(t);
+
+  // 1. SIGTERM-ignoring child must settle promptly via SIGKILL watchdog
+  const stubbornBin = join(dirs.root, "stubborn-agy");
+  writeFileSync(stubbornBin, "#!/bin/sh\ntrap '' TERM\nsleep 30\n");
+  chmodSync(stubbornBin, 0o755);
+  const startedAt = Date.now();
+  const killedResult = await probeAntigravityQuotaCli({
+    binaryPath: stubbornBin,
+    timeoutMs: 120,
+    nowMs: now,
+  });
+  equal(killedResult, null);
+  ok(Date.now() - startedAt < 2_500, "SIGKILL watchdog must settle stubborn child promptly");
+
+  // 2. Duplicate bucket ids across Gemini and Claude & GPT groups do not overwrite each other
+  const dupParsed = parseAntigravityUsageJson(JSON.stringify({
+    status: "SUCCESS",
+    groups: [
+      {
+        name: "Gemini Models",
+        buckets: [{ id: "5h", window: "5h", remaining_fraction: 0.9, reset_time: iso(now + 60 * minute) }],
+      },
+      {
+        name: "Claude and GPT models",
+        buckets: [{ id: "5h", window: "5h", remaining_fraction: 0.8, reset_time: iso(now + 120 * minute) }],
+      },
+    ],
+  }), now);
+  equal(dupParsed?.length, 2);
+  deepEqual(dupParsed?.map((w) => [w.groupId, w.id, w.remainingPercent]), [
+    ["gemini", "5h", 90],
+    ["claude-gpt", "5h", 80],
+  ]);
+
+  // 3. Microsecond native checkedAt is accepted consistently by Worker and readAntigravityCacheStatus
+  const microCheckedAt = "2026-12-02T17:29:00.123456Z";
+  writeJson(dirs.cachesDir, "antigravity.json", {
+    instanceId: "antigravity",
+    enabled: true,
+    installed: true,
+    usageLimits: {
+      checkedAt: microCheckedAt,
+      windows: [{ id: "native-5h", usedPercent: 15, windowDurationMins: 300, resetsAt: iso(now + 60 * minute) }],
+    },
+  });
+  equal(await readAntigravityCacheStatus(dirs.cachesDir, now), "native");
+
+  // 4. Stale native antigravity.json does NOT block fresh CLI probe
+  writeJson(dirs.cachesDir, "antigravity.json", {
+    instanceId: "antigravity",
+    enabled: true,
+    installed: true,
+    usageLimits: {
+      checkedAt: iso(now - 45 * minute),
+      windows: [{ id: "stale-native-5h", usedPercent: 50, windowDurationMins: 300, resetsAt: iso(now + 60 * minute) }],
+    },
+  });
+  equal(await readAntigravityCacheStatus(dirs.cachesDir, now), "probe_needed");
+
+  let probeCalls = 0;
+  const provider = start(t, {
+    ...dirs,
+    now: () => now,
+    pollMs: 10,
+    antigravityPollMs: 60_000,
+    antigravityProbe: async (probeNow) => {
+      probeCalls++;
+      return {
+        observedAt: iso(probeNow),
+        windows: [{
+          id: "gemini-5h",
+          label: "5小时窗口",
+          usedPercent: 4,
+          remainingPercent: 96,
+          windowMinutes: 300,
+          resetAt: iso(probeNow + 180 * minute),
+          expired: false,
+          groupId: "gemini",
+          groupLabel: "Gemini",
+          groupBrand: "gemini",
+        }],
+      };
+    },
+  });
+  const agy = (snapshot) => snapshot.quotas.find((q) => q.providerInstanceId === "antigravity");
+  const merged = await until(() => provider.getSnapshot(), (snapshot) => agy(snapshot)?.windows[0]?.id === "gemini-5h");
+  equal(probeCalls, 1);
+  equal(agy(merged).status, "ok");
+  equal(agy(merged).windows[0].remainingPercent, 96);
 });
