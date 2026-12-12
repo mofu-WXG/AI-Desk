@@ -19,6 +19,7 @@ import {
   isValidRemoteTerminalId,
   readOrCreateTerminalId,
   readTerminalDeviceLabel,
+  resetTerminalId,
   writeTerminalDeviceLabel,
 } from "../dist-test/src/lib/pad-vision.js";
 
@@ -127,6 +128,11 @@ test("readOrCreateTerminalId persists valid ids, replaces invalid stored values,
   const id2 = readOrCreateTerminalId(storage, (buf) => buf.set([1, 2, 3, 4, 5, 6]));
   assert.equal(id2, "t-aabbccddeeff");
 
+  // resetTerminalId rotates and persists a brand-new id.
+  const rotated = resetTerminalId(storage, (buf) => buf.set([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]));
+  assert.equal(rotated, "t-102030405060");
+  assert.equal(readOrCreateTerminalId(storage), "t-102030405060");
+
   // Invalid stored value is replaced.
   const badStorage = makeMemoryStorage({ ai_desk_terminal_id: "../evil" });
   const repaired = readOrCreateTerminalId(badStorage, (buf) => buf.set([0, 1, 2, 3, 4, 5]));
@@ -163,16 +169,18 @@ test("detectTerminalDeviceKind classifies phones, tablets, and desktop browsers,
 
 test("postTerminalSession, disconnectTerminal, fetchTerminalsOverview, and fetchVisionForTerminal enforce strict validation", async () => {
   const session = makeTerminalSession();
-  const overview = makeOverview([session]);
+  // Server overview() intentionally redacts leaseId to "" for non-owner viewers.
+  const redactedOverview = makeOverview([makeTerminalSession({ leaseId: "" })]);
+  let sawVisionAuthHeader = null;
 
   await withMockFetch(
-    async (url) => {
+    async (url, init) => {
       const target = String(url);
       if (target === "/api/v1/terminals") {
-        return new Response(JSON.stringify(overview), { status: 200 });
+        return new Response(JSON.stringify(redactedOverview), { status: 200 });
       }
       if (target === "/api/v1/terminals/session") {
-        return new Response(JSON.stringify({ ok: true, session, terminals: overview }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, session, terminals: redactedOverview }), { status: 200 });
       }
       if (target.startsWith("/api/v1/terminals/t-a1b2c3d4e5f6/disconnect")) {
         return new Response(
@@ -181,13 +189,14 @@ test("postTerminalSession, disconnectTerminal, fetchTerminalsOverview, and fetch
         );
       }
       if (target === "/api/v1/vision?terminalId=t-a1b2c3d4e5f6") {
+        sawVisionAuthHeader = init?.headers?.Authorization ?? null;
         return new Response(JSON.stringify(makeVisionSnapshot({ terminalId: session.terminalId })), { status: 200 });
       }
       return new Response("not found", { status: 404 });
     },
     async () => {
       const fetchedOverview = await fetchTerminalsOverview();
-      assert.deepEqual(fetchedOverview, overview);
+      assert.deepEqual(fetchedOverview, redactedOverview);
 
       const claimed = await postTerminalSession({
         action: "claim",
@@ -199,6 +208,7 @@ test("postTerminalSession, disconnectTerminal, fetchTerminalsOverview, and fetch
       assert.equal(claimed.ok, true);
       if (claimed.ok) {
         assert.equal(claimed.session?.terminalId, session.terminalId);
+        assert.equal(claimed.session?.leaseId, session.leaseId);
         assert.equal(claimed.terminals.activeCount, 1);
       }
 
@@ -208,8 +218,9 @@ test("postTerminalSession, disconnectTerminal, fetchTerminalsOverview, and fetch
         assert.equal(disconnected.terminals.activeCount, 0);
       }
 
-      const vision = await fetchVisionForTerminal(session.terminalId);
+      const vision = await fetchVisionForTerminal(session.terminalId, { adminToken: "admin-tok" });
       assert.equal(vision?.terminalId, session.terminalId);
+      assert.equal(sawVisionAuthHeader, "Bearer admin-tok");
     },
   );
 

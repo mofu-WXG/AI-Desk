@@ -1809,12 +1809,15 @@ export function isPadSpeechEvent(value: unknown): value is PadSpeechEvent {
   );
 }
 
-export function isTerminalSessionSnapshot(value: unknown): value is TerminalSessionSnapshot {
+export function isTerminalSessionSnapshot(
+  value: unknown,
+  requireLeaseId = false,
+): value is TerminalSessionSnapshot {
   if (!isPlainObject(value)) return false;
   return (
     isRemoteTerminalIdValue(value.terminalId) &&
     typeof value.leaseId === "string" &&
-    value.leaseId.trim().length > 0 &&
+    (!requireLeaseId || value.leaseId.trim().length > 0) &&
     typeof value.deviceLabel === "string" &&
     isEnumMember(TERMINAL_DEVICE_KINDS, value.deviceKind) &&
     isEnumMember(TERMINAL_SESSION_STATUSES, value.status) &&
@@ -1840,7 +1843,7 @@ export function isTerminalsOverview(value: unknown): value is TerminalsOverview 
     isFiniteNonNegative(value.activeCount) &&
     Math.trunc(value.activeCount as number) === value.activeCount &&
     Array.isArray(value.terminals) &&
-    value.terminals.every((item) => isTerminalSessionSnapshot(item))
+    value.terminals.every((item) => isTerminalSessionSnapshot(item, false))
   );
 }
 
@@ -2848,7 +2851,7 @@ export async function postTerminalSession(
     const session =
       body.session === null || body.session === undefined
         ? null
-        : isTerminalSessionSnapshot(body.session)
+        : isTerminalSessionSnapshot(body.session, true)
           ? body.session
           : undefined;
     const vision = parseVisionSnapshot(body.vision);
