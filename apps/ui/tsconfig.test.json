@@ -22,6 +22,7 @@
     "src/lib/console-navigation.ts",
     "src/lib/vision-desk.ts",
     "src/lib/pad-audio.ts",
-    "src/lib/pad-vision.ts"
+    "src/lib/pad-vision.ts",
+    "src/lib/quota-groups.ts"
   ]
 }
