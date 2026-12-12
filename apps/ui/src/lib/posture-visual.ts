@@ -241,7 +241,7 @@ export function evaluatePostureGauges(
       currentText:
         hasLive && live?.hasShoulderAngle
           ? `${live.shoulderAngleDeg.toFixed(1)}°（偏 ${shoulderDelta >= 0 ? "+" : ""}${shoulderDelta.toFixed(1)}°）`
-          : partial ? "等待双肩" : "未识别",
+          : partial ? "等待双肩" : hasLive ? "侧转/遮挡暂不可测" : "未识别",
       limitText: limits.shoulderAngleDeg === null ? "本档不提醒" : `偏差 ±${limits.shoulderAngleDeg}°${profile ? " · 25 秒" : ""}`,
       ratioToLimit: Math.abs(shoulderSigned),
       signedRatio: shoulderSigned,

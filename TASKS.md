@@ -282,3 +282,39 @@
 | `MIC-03` | Wave 2 | `apps/ui`：扩展 `api.ts` 响应校验，在 `ConsoleVoiceSection.tsx`（及经典版与视觉自检页）落地麦克风下拉选择、锁定/离线回退状态徽标与错误反馈，补齐前端单测 | OpenCode · Qwen4-35B-A3B Strata LAN（Local 串行接续） | ~20 min | 已排期（待启动） |
 | `MIC-04` | Wave 3 | 异厂交叉只读审查：Antigravity 审查 Swift CoreAudio 绑定/竞态与 Server/UI 产出及视口验收；Codex 6.2 Sol 复审 LAN 权限/脱敏/状态机安全边界 | Antigravity ⇄ Codex 6.2 Sol（只读并行双路） | ~15 min | 已排期（待启动） |
 | `MIC-05` | Wave 4 | 修复 P0/P1、全仓 `typecheck` / `build` / Node & Swift 测试、保留持久化代码签名打包 `AI Desk.app`、合入上线并实机验证锁麦与防抢占恢复 | 主控 + Codex 6.2 Sol | ~15 min | 已排期（待启动） |
+
+---
+
+### 平板无线终端（`V1.3 · PAD` · iPad Safari/Chrome & Android Pad Chrome · 已完成并部署 · 2026-12-12）
+
+> 详细设计：[docs/ai-desk-v1.3/pad-terminal-design.md](docs/ai-desk-v1.3/pad-terminal-design.md) · 契约：[SPEC.md §12](SPEC.md#12-v13平板无线终端-pad-satellite-terminal-契约)。目标：打通平板作为摄像头/麦克风/扬声器无线 I/O 终端，支持孩子书桌正视写作业护姿终端与全屋移动语音控家居两大场景，Mac mini M4 统一执行内存级 Apple Vision/Speech 推理与状态调度。
+> 模型升级记录（按 `AGENTS.md` §4.2）：`PAD-03` 原派发 `OpenCode · Qwen4-35B-A3B (Strata LAN)` 触发 300s 引擎超时无响应，熔断释放本地槽位后升级由 `Antigravity · Gemini 4 Neon` 直接接管实现并补全前端回归测试。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `PAD-00` | Wave 0 | 锁定设计文档、`SPEC.md`、`TASKS.md` 与 `packages/shared` 终端契约类型 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅（`393b27f`） |
+| `PAD-01` | Wave 1 | 本地两级 Root CA + 叶证书签发、`GET /api/v1/lan/ca.crt` 与 LAN 网关安全放行 | Codex 6.2 Sol（Cloud，独立 worktree） | 已完成 ✅（`f10f6f7`） |
+| `PAD-02` | Wave 1 | 服务端 Pad 租约状态机（原子回滚 + 会话归属隔离 + `clientSeq` 防乱序）、`(source, mode)` 校准迁移、`/api/v1/pad/*` 路由与回环 `native-bridge` WS | Codex 6.2 Sol + 主控收口 | 已完成 ✅（Server 216/216 绿） |
+| `PAD-03` | Wave 1 | `apps/ui` 跨浏览器 16kHz PCM16 WAV 录音器（Web Audio + VAD 自动断句 + 代次防竞态）、Pad 抽帧器（`video.play()` 前登记轨）、`PadSpeechPlayer`（iPadOS `interrupted` 恢复 + 播前复核）与回归单测 | OpenCode Qwen4-35B 超时 → 升级 Antigravity 接管 | 已完成 ✅（UI 15/15 Pad 单测绿） |
+| `PAD-04` | Wave 2 | `apps/desk-shell`（Swift 6）：`PadNativeBridge`（内存 PCM `SFSpeechRecognizer` + 远程 JPEG `VisionFrameAnalyzer`）、`activeSensorSource` 互斥灭灯与 `pad_speech` 路由隔离 | Codex 6.2 Sol（Cloud，独立 worktree） | 已完成 ✅（`82c30aa`，Swift 1,300/1,300 绿） |
+| `PAD-05` | Wave 2 | `apps/ui`：`/pad` 全屏终端页（一键激活音视频/WakeLock、写作业专注护姿与校准视图、全屋语音+90s 家居回执）及 `/console` Root CA 下载/信任指引与输入源切换 | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅ |
+| `PAD-06` | Wave 3 | 多分支集成、全仓 `typecheck` / `build` / Node + UI + Swift 6 全量测试 | 主控 | 已完成 ✅ |
+| `PAD-07` | Wave 3 | 异厂交叉只读终审（Codex 6.2 Sol R1/R2/R3 ⇄ Antigravity）：闭环全部 P0/P1/P2（麦/摄像头异步代次守卫、租约原子回滚与会话归属隔离、单调 `clientSeq`、解码后过期校验、92s 回执总超时与单次请求超时、断线冻结与校准来源区分） | Codex 6.2 Sol ⇄ Antigravity | 已完成 ✅ |
+| `PAD-08` | Wave 4 | 升级本机两级 Root CA + 叶证书、签名打包 `AI Desk.app`、合入主干、重启本机服务与健康自检，交付双平板真机验收（`P01～P06`） | 主控 | 已完成 ✅（待双平板真机走 `P01～P06`） |
+
+---
+
+### 多终端独立隔离架构（`V1.4 · MULTI-TERMINAL` · 主机 + 最多 N=3 台手机/Pad 并行 · 2026-12-12）
+
+> 详细设计：[docs/ai-desk-v1.4/multi-terminal-isolation-design.md](docs/ai-desk-v1.4/multi-terminal-isolation-design.md) · 契约：[SPEC.md §13](SPEC.md#13-v14多终端独立并行与完全隔离架构契约)。目标：彻底废止单租约抢占主机摄像头机制，实现 Mac mini 主机与最多 `N = 3`（可配）台手机/Pad 浏览器终端完全独立并行（收音/摄像头/坐姿/校准/播报按 `terminalId` 严格隔离，满额 `409` 拒绝并提醒，断线挂起 `2 分钟` 自动回收，沿用 `/pad` 自适应手机与平板，记忆/备忘全端共享、闹钟主机兜底双端响铃）。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `MT-00` | Wave 0 | 落盘 V1.4 设计文档、锁定 `SPEC.md` §13、`TASKS.md` 与 `packages/shared` 多终端契约类型 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅ |
+| `MT-01` | Wave 1 | `apps/server` 核心重构：`TerminalSessionRegistry`（`N=3` 配额/满额 409/`120s` 回收）、SQLite `terminal_id` 迁移、`VisionEnginePool`、`VoiceEngine` 按来源隔离与闹钟双端联动、定向 WS | Codex 6.2 Sol（Cloud，独立 worktree） | 已完成 ✅（219/219 单测，Antigravity 异厂审查 0 P0/0 P1） |
+| `MT-02` | Wave 1 | `apps/ui/src/lib` & 单测：多终端 API 客户端、稳定 `terminalId`、仅语音模式与 409 满额解析 | OpenCode · Qwen4-35B-A3B Strata LAN → Antigravity 收口（Local 触达轮次上限后移交） | 已完成 ✅ |
+| `MT-03` | Wave 2 | `apps/desk-shell`（Swift 6）：移除 `usesPadSensor` 停本机逻辑、拆分本机与 `RemoteTerminalVisionPool`、FIFO ASR 队列与 Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 已完成 ✅（1,381/1,381 Swift 检查，Antigravity 异厂审查 0 P0/0 P1） |
+| `MT-04` | Wave 2 | `apps/ui`：`/pad` 手机竖屏+平板自适应与纯语音/护姿独立模式、`/console` 多终端标签栏与强制断开、视口验收 | Antigravity · Gemini 4 Neon（Cloud UI，与 `MT-03` 并行） | 已完成 ✅（100/100 UI 单测） |
+| `MT-05` | Wave 3 | 集成合并 + 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）并闭环 P0/P1 | Antigravity ⇄ Codex 6.2 Sol | 已完成 ✅（三轮异厂复审 0 P0 收口，P1/P2 全数修复） |
+| `MT-06` | Wave 4 | 全仓门禁、持久化代码签名打包 `AI Desk.app`、PR 合入、生产部署与自检 | 主控 | 进行中 |
+

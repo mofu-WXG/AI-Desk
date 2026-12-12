@@ -5,7 +5,7 @@ import {
 } from "@ai-desk/ha-client";
 import {
   cleanDisplayText, cleanModelToken, DEFAULT_VISION_SETTINGS, failureReasons, homeHvacActions, homeInventoryDomains, homeInventoryMeasurements,
-  homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOUNDS,
+  homeInventoryStates, homeInventoryUnits, isTerminalId, resolveModelBrand, safeSummary, source, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOUNDS,
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
@@ -409,7 +409,7 @@ const voicePermissionStates = new Set<VoicePermissionState>([
 const voiceLlmStatuses = new Set<VoiceLlmStatus>([
   "configured", "unconfigured", "auth_failed", "error",
 ]);
-const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console"]);
+const voiceTriggerSources = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console", "pad"]);
 const voicePanelIds = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
 const voicePanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
 const voiceToolNames = new Set([
@@ -893,6 +893,8 @@ export function clampVisionSettings(value: unknown): VisionSettings {
       autoNightLightOffMinutes: DEFAULT_VISION_SETTINGS.autoNightLightOffMinutes,
       gesturesEnabled: DEFAULT_VISION_SETTINGS.gesturesEnabled,
       cameraRotate180: DEFAULT_VISION_SETTINGS.cameraRotate180,
+      activeSensorSource: "local",
+      padCameraRotate180: false,
       reminderLevels: defaultReminderLevels(),
       forwardDirections: {},
     };
@@ -917,6 +919,8 @@ export function clampVisionSettings(value: unknown): VisionSettings {
       ? row.gesturesEnabled : DEFAULT_VISION_SETTINGS.gesturesEnabled,
     cameraRotate180: typeof row.cameraRotate180 === "boolean"
       ? row.cameraRotate180 : DEFAULT_VISION_SETTINGS.cameraRotate180,
+    activeSensorSource: row.activeSensorSource === "pad" ? "pad" : "local",
+    padCameraRotate180: row.padCameraRotate180 === true,
     reminderLevels: clampReminderLevels(row.reminderLevels),
     forwardDirections: clampForwardDirections(row.forwardDirections),
   };
@@ -929,7 +933,9 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
     "computer", "homework", "muteWorkVoiceInHomework", "suppressFeishuWhenPresent",
     "homeworkFeishuReport", "autoNightLightOffMinutes", "gesturesEnabled",
   ];
-  const allowed = new Set([...required, "cameraRotate180", "reminderLevels", "forwardDirections"]);
+  const allowed = new Set([
+    ...required, "cameraRotate180", "reminderLevels", "forwardDirections", "activeSensorSource", "padCameraRotate180",
+  ]);
   const keys = Object.keys(row);
   if (keys.some((key) => !allowed.has(key)) || required.some((key) => !Object.hasOwn(row, key))) return;
   const computer = visionModeConfig("computer", row.computer);
@@ -941,6 +947,8 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
     || typeof row.homeworkFeishuReport !== "boolean"
     || typeof row.gesturesEnabled !== "boolean"
     || (row.cameraRotate180 !== undefined && typeof row.cameraRotate180 !== "boolean")
+    || (row.activeSensorSource !== undefined && row.activeSensorSource !== "local" && row.activeSensorSource !== "pad")
+    || (row.padCameraRotate180 !== undefined && typeof row.padCameraRotate180 !== "boolean")
     || !(night === null || visionInt(night, 1, 180))) return;
   // Legacy settings predate reminder tiers and forward directions. Missing fields default to
   // the two-mode relaxed baseline; an explicitly submitted document is validated strictly.
@@ -959,6 +967,8 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
     autoNightLightOffMinutes: night,
     gesturesEnabled: row.gesturesEnabled,
     cameraRotate180: row.cameraRotate180 ?? DEFAULT_VISION_SETTINGS.cameraRotate180,
+    activeSensorSource: row.activeSensorSource ?? "local",
+    padCameraRotate180: row.padCameraRotate180 ?? false,
     reminderLevels,
     forwardDirections,
   };
@@ -1061,7 +1071,9 @@ function safeVoiceReminderSummary(
     || (status === "ringing" && (ringCount === 0 || typeof nextRingAt !== "string" || !isTimestamp(nextRingAt)))) {
     return null;
   }
-  return { id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt };
+  const origin = summary.originTerminalId;
+  return { id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt,
+    ...(isTerminalId(origin) ? { originTerminalId: origin } : {}) };
 }
 
 export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {

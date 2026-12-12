@@ -4,9 +4,14 @@ import type {
   DeskSnapshotResponse,
   DeskVisualState,
   HostMetricsSnapshot,
+  PadLeaseSnapshot,
+  PadSpeechEvent,
   RunState,
   StoredEvent,
   StreamServerMessage,
+  TerminalsOverview,
+  TerminalEvictedEvent,
+  TerminalReminderEvent,
   VisionAlertBanner,
   VisionCommandEvent,
   VisionGestureEvent,
@@ -32,6 +37,17 @@ export interface FrozenDeskPresentation {
 
 export interface DeskClientState {
   snapshot: DeskSnapshotResponse | null;
+  /** Multi-terminal overview from `/api/v1/desk` or the `terminals` stream frame (optional, backward compatible). */
+  terminals: TerminalsOverview | null;
+  /**
+   * Isolated vision snapshots per remote terminal (V1.4). Keyed by terminalId;
+   * never pollutes `snapshot.vision` (the host vision).
+   */
+  remoteVisions: Record<string, VisionSnapshot>;
+  /** Last terminal eviction notice (console "副屏已断开" banner source). */
+  terminalEviction: TerminalEvictedEvent | null;
+  /** Last terminal reminder (ring/ack) for the console toasts. */
+  terminalReminder: TerminalReminderEvent | null;
   events: StoredEvent[];
   timelineLimit: number;
   timelineFloorReached: boolean;
@@ -43,6 +59,8 @@ export interface DeskClientState {
   needsResync: boolean;
   latestPanelCommand: DeskPanelCommandEvent | null;
   latestVisionCommand: VisionCommandEvent | null;
+  padLease: PadLeaseSnapshot | null;
+  latestPadSpeech: PadSpeechEvent | null;
   /** Alert ids already cleared because their expiry passed. They must not reappear. */
   expiredVisionAlertIds: readonly string[];
   /** Gesture toast ids already cleared because their expiry passed. They must not reappear. */
@@ -62,6 +80,10 @@ const TERMINAL_HIGHLIGHT_MS = 15_000;
 export function createInitialDeskClientState(): DeskClientState {
   return {
     snapshot: null,
+    terminals: null,
+    remoteVisions: {},
+    terminalEviction: null,
+    terminalReminder: null,
     events: [],
     timelineLimit: DEFAULT_TIMELINE_LIMIT,
     timelineFloorReached: false,
@@ -73,6 +95,8 @@ export function createInitialDeskClientState(): DeskClientState {
     needsResync: false,
     latestPanelCommand: null,
     latestVisionCommand: null,
+    padLease: null,
+    latestPadSpeech: null,
     expiredVisionAlertIds: [],
     expiredVisionGestureIds: [],
     expiredVisionGestureTimes: {},
@@ -440,6 +464,10 @@ export function applyDeskSnapshot(
     expiredVisionGestureTimes: settledVision?.expiredGestureTimes ?? state.expiredVisionGestureTimes,
     expiredVisionGestureFloorMs: settledVision?.expiredGestureFloorMs ?? state.expiredVisionGestureFloorMs,
     snapshot: effectiveSnapshot,
+    padLease: effectiveSnapshot.vision?.padLease ?? state.padLease,
+    // HTTP snapshots carry the terminals overview (optional field); a missing
+    // field keeps the last known overview instead of clearing it.
+    terminals: effectiveSnapshot.terminals ?? state.terminals,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
       : state.deskVoice,
@@ -536,6 +564,23 @@ function applyTaskEventToRuns(runs: readonly DeskRunCard[], event: StoredEvent):
   return nextRuns;
 }
 
+function mergeRemoteVision(
+  remoteVisions: Record<string, VisionSnapshot>,
+  terminalId: string,
+  incoming: VisionSnapshot,
+): Record<string, VisionSnapshot> {
+  const existing = remoteVisions[terminalId];
+  // Ignore strictly older snapshots arriving out of order; host `snapshot.vision` is never touched.
+  if (existing?.lastUpdatedAt && incoming.lastUpdatedAt) {
+    const existingMs = Date.parse(existing.lastUpdatedAt);
+    const incomingMs = Date.parse(incoming.lastUpdatedAt);
+    if (Number.isFinite(existingMs) && Number.isFinite(incomingMs) && incomingMs < existingMs) {
+      return remoteVisions;
+    }
+  }
+  return { ...remoteVisions, [terminalId]: incoming };
+}
+
 export function applyStreamMessage(
   state: DeskClientState,
   message: StreamServerMessage,
@@ -550,6 +595,36 @@ export function applyStreamMessage(
     }
     if (message.kind === "vision_command") {
       return { ...state, latestVisionCommand: message.command };
+    }
+    if (message.kind === "pad_lease") {
+      return { ...state, padLease: message.lease };
+    }
+    if (message.kind === "pad_speech") {
+      const expiresMs = Date.parse(message.speech.expiresAt);
+      if (Number.isFinite(expiresMs) && expiresMs > nowMs) {
+        return { ...state, latestPadSpeech: message.speech };
+      }
+      return state;
+    }
+    if (message.kind === "terminals") {
+      return { ...state, terminals: message.terminals };
+    }
+    if (message.kind === "terminal_vision") {
+      return {
+        ...state,
+        remoteVisions: mergeRemoteVision(state.remoteVisions, message.terminalId, message.vision),
+      };
+    }
+    if (message.kind === "terminal_evicted") {
+      const { [message.eviction.terminalId]: _removed, ...rest } = state.remoteVisions;
+      return {
+        ...state,
+        remoteVisions: rest,
+        terminalEviction: message.eviction,
+      };
+    }
+    if (message.kind === "terminal_reminder") {
+      return { ...state, terminalReminder: message.event };
     }
     return state;
   }
@@ -636,6 +711,7 @@ export function applyStreamMessage(
       expiredVisionGestureIds: settled.expiredGestureIds,
       expiredVisionGestureTimes: settled.expiredGestureTimes,
       expiredVisionGestureFloorMs: settled.expiredGestureFloorMs,
+      padLease: settled.vision.padLease ?? state.padLease,
       snapshot: {
         ...state.snapshot,
         vision: settled.vision,
@@ -648,6 +724,59 @@ export function applyStreamMessage(
       ...state,
       latestVisionCommand: message.command,
     };
+  }
+
+  if (message.kind === "pad_lease") {
+    return {
+      ...state,
+      padLease: message.lease,
+      snapshot: state.snapshot.vision
+        ? {
+            ...state.snapshot,
+            vision: {
+              ...state.snapshot.vision,
+              padLease: message.lease,
+            },
+          }
+        : state.snapshot,
+    };
+  }
+
+  if (message.kind === "pad_speech") {
+    const expiresMs = Date.parse(message.speech.expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return state;
+    return {
+      ...state,
+      latestPadSpeech: message.speech,
+    };
+  }
+
+  if (message.kind === "terminals") {
+    return { ...state, terminals: message.terminals };
+  }
+
+  if (message.kind === "terminal_vision") {
+    // Remote terminal vision is isolated in `remoteVisions` keyed by terminalId;
+    // it must never pollute the host `snapshot.vision`.
+    return {
+      ...state,
+      remoteVisions: mergeRemoteVision(state.remoteVisions, message.terminalId, message.vision),
+    };
+  }
+
+  if (message.kind === "terminal_evicted") {
+    // Eviction clears that terminal's isolated vision so the console can show
+    // the "副屏已断开" state instead of a stale frame.
+    const { [message.eviction.terminalId]: _removed, ...rest } = state.remoteVisions;
+    return {
+      ...state,
+      remoteVisions: rest,
+      terminalEviction: message.eviction,
+    };
+  }
+
+  if (message.kind === "terminal_reminder") {
+    return { ...state, terminalReminder: message.event };
   }
 
   if (message.kind === "health") {

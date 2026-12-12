@@ -15,6 +15,10 @@ type VoiceMessage = Extract<StreamServerMessage, { kind: "voice" }>;
 type PanelCommandMessage = Extract<StreamServerMessage, { kind: "panel_command" }>;
 type VisionMessage = Extract<StreamServerMessage, { kind: "vision" }>;
 type VisionCommandMessage = Extract<StreamServerMessage, { kind: "vision_command" }>;
+type TerminalsMessage = Extract<StreamServerMessage, { kind: "terminals" }>;
+type TerminalMessage = Extract<StreamServerMessage, {
+  kind: "terminal_vision" | "terminal_evicted" | "terminal_reminder" | "pad_speech";
+}>;
 
 interface StreamOptions {
   heartbeatMs: number;
@@ -29,6 +33,8 @@ interface StreamOptions {
   vision?: () => { revision: number; message: VisionMessage } | undefined;
   onVisionUpdate?: (listener: (revision: number, message: VisionMessage) => void) => () => void;
   onVisionCommand?: (listener: (message: VisionCommandMessage) => void) => () => void;
+  terminals?: () => TerminalsMessage;
+  onTerminalsUpdate?: (listener: (message: TerminalsMessage) => void) => () => void;
 }
 
 export async function streamEvents(socket: WebSocket, store: DeskStore, after: number, options: StreamOptions) {
@@ -47,6 +53,7 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   let detachPanelCommand: (() => void) | undefined;
   let detachVision: (() => void) | undefined;
   let detachVisionCommand: (() => void) | undefined;
+  let detachTerminals: (() => void) | undefined;
 
   function stop() {
     store.events.off("event", receive);
@@ -58,6 +65,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     detachVision = undefined;
     detachVisionCommand?.();
     detachVisionCommand = undefined;
+    detachTerminals?.();
+    detachTerminals = undefined;
     clearInterval(heartbeat);
   }
 
@@ -150,6 +159,7 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   detachPanelCommand = options.onPanelCommand?.(receivePanelCommand);
   detachVision = options.onVisionUpdate?.(receiveVision);
   detachVisionCommand = options.onVisionCommand?.(receiveVisionCommand);
+  detachTerminals = options.onTerminalsUpdate?.((message) => { if (!replaying) send(message); });
 
   try {
     const replayHead = store.highSequence();
@@ -178,6 +188,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     replaying = false;
 
     publishStatus();
+    const terminals = options.terminals?.();
+    if (terminals && !send(terminals)) return;
     for (const command of bufferedPanelCommands) {
       if (!send(command)) return;
     }
@@ -199,6 +211,34 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     heartbeat.unref();
   } catch {
     stop();
+    socket.close(1011, "stream_unavailable");
+  }
+}
+
+export function streamTerminal(
+  socket: WebSocket,
+  subscribe: (send: (message: TerminalMessage) => void, close: () => void) => () => void,
+  initial: () => TerminalMessage[],
+): void {
+  function send(message: TerminalMessage): void {
+    if (socket.readyState !== socket.OPEN) return;
+    if (socket.bufferedAmount >= maxBufferedBytes) {
+      socket.terminate();
+      return;
+    }
+    try {
+      socket.send(JSON.stringify(message));
+    } catch {
+      socket.terminate();
+    }
+  }
+
+  const detach = subscribe(send, () => socket.close(1008, "terminal_session_ended"));
+  socket.once("close", detach);
+  socket.once("error", () => socket.terminate());
+  try {
+    for (const message of initial()) send(message);
+  } catch {
     socket.close(1011, "stream_unavailable");
   }
 }

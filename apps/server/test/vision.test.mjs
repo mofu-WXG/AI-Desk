@@ -101,7 +101,7 @@ test("vision settings, calibrations and daily stats persist across restart and p
   const reader = fixture.reader();
   const columns = reader.prepare("PRAGMA table_info(vision_calibrations)").all().map(({ name }) => name);
   deepEqual(columns, [
-    "mode", "shoulder_angle_deg", "head_tilt_deg", "head_to_shoulder_ratio", "scale_metric",
+    "terminal_id", "source", "mode", "shoulder_angle_deg", "head_tilt_deg", "head_to_shoulder_ratio", "scale_metric",
     "forward_lean_offset", "calibrated_at", "device_name", "seat_json", "head_forward_json",
   ]);
   reader.prepare(`
@@ -2515,4 +2515,90 @@ test("cameraRotate180 persists in vision settings, clears stale preview frame, a
   const restored = await post(app, "/api/v1/vision/settings", { cameraRotate180: false });
   equal(restored.statusCode, 200);
   equal((await json(app, "/api/v1/vision")).settings.cameraRotate180, false);
+});
+
+test("spoken calibration variants, calibration status queries, and LLM phantom-calibration guard", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-11T14:40:00.000Z");
+  let llmCalls = 0;
+  const llmReplies = [
+    "按平时写字的姿势坐好，保持三秒。",
+    "坐姿校准已经启动，请坐稳。",
+    "你可以在控制台开始坐姿校准。",
+    "我没有开始坐姿校准。",
+  ];
+  const { app, stateHeaders } = await startApp(fixture, {
+    now: () => now,
+    voiceLlmCredentialProvider: {
+      async read() {
+        return { apiKey: "sk-synthetic-vision", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
+      },
+    },
+    voiceFetch: async () => {
+      const content = llmReplies[llmCalls] ?? "好的。";
+      llmCalls += 1;
+      return Response.json({
+        choices: [{ message: { role: "assistant", content } }],
+      });
+    },
+  });
+  const speak = async (text, advanceMs = 11_000) => {
+    now += advanceMs;
+    const res = await post(app, "/api/v1/voice/turn", { text, source: "wake_word" }, stateHeaders);
+    equal(res.statusCode, 200, res.body);
+    return res.json();
+  };
+
+  // Natural calibration phrases + ASR homophone '较准' bypass LLM and dispatch calibrate_posture
+  const hwCal = await speak("写作业模式校准");
+  equal(hwCal.turn.mode, "local_fallback");
+  equal(hwCal.turn.toolCalls[0].name, "calibrate_posture");
+  equal(hwCal.visionCommand.action, "calibrate");
+  equal(hwCal.visionCommand.targetMode, "homework");
+  equal(llmCalls, 0);
+
+  // Asking calibration status while calibrating reports in-progress (within 12s window)
+  const inProgress = await speak("你写作业模式的校准完成了没有", 2_000);
+  equal(inProgress.turn.toolCalls[0].name, "get_vision_status");
+  match(inProgress.replyText, /正在进行写作业模式坐姿校准/);
+  equal(llmCalls, 0);
+
+  // Save completed homework calibration, then ask again
+  const savedAt = "2026-12-11T14:42:17.750Z";
+  const saveRes = await post(app, "/api/v1/vision/state", stateReport({
+    mode: "homework",
+    calibrationId: hwCal.visionCommand.calibrationId,
+    completedCalibration: baseline("homework", savedAt),
+  }), stateHeaders);
+  equal(saveRes.statusCode, 200, saveRes.body);
+
+  const done = await speak("你写作业模式的校准完成了没有");
+  equal(done.turn.toolCalls[0].name, "get_vision_status");
+  match(done.replyText, /写作业模式已完成坐姿校准/);
+  equal(llmCalls, 0);
+
+  // Homophone variant routes cleanly to homework calibration
+  const homophone = await speak("写作业模式的姿态较准");
+  equal(homophone.turn.toolCalls[0].name, "calibrate_posture");
+  equal(homophone.visionCommand.targetMode, "homework");
+  equal(llmCalls, 0);
+
+  // Ambiguous utterances hitting LLM must block phantom calibration starts without breaking advice/negations
+  const hallucinated = await speak("写作业模式");
+  equal(llmCalls, 1);
+  equal(hallucinated.turn.toolCalls.length, 0);
+  match(hallucinated.replyText, /没有启动坐姿校准/);
+  ok(!hallucinated.replyText.includes("保持三秒"));
+
+  const startedClaim = await speak("写作业");
+  equal(llmCalls, 2);
+  match(startedClaim.replyText, /没有启动坐姿校准/);
+
+  const consoleAdvice = await speak("怎么校准");
+  equal(llmCalls, 3);
+  equal(consoleAdvice.replyText, "你可以在控制台开始坐姿校准。");
+
+  const negatedReply = await speak("刚才启动了吗");
+  equal(llmCalls, 4);
+  equal(negatedReply.replyText, "我没有开始坐姿校准。");
 });

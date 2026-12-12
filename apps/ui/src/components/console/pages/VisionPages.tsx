@@ -14,6 +14,7 @@ import {
   visionRuntimeStateLabel,
 } from "../../../lib/format";
 import { useDeskStream } from "../../../lib/useDeskStream";
+import { useSelectedTerminalVision } from "../../../lib/useSelectedTerminalVision";
 
 type DeskStream = ReturnType<typeof useDeskStream>;
 
@@ -23,17 +24,42 @@ interface VisionPageProps {
 }
 
 /**
- * vision/posture —— 坐姿护航与机位：实时姿态图形仪、摄像头机位预览自检、3 秒校准与双模式设置。
+ * vision/posture —— 坐姿护航与机位：多终端独立视图、实时姿态图形仪、本机摄像头机位自检、3 秒校准与双模式设置。
  */
 export function VisionPosturePage({ stream, shared }: VisionPageProps) {
   const { state, nowMs, refreshSnapshot } = stream;
-  const vision = state.snapshot?.vision;
+  const {
+    selectedTerminalId,
+    setSelectedTerminalId,
+    terminals,
+    selectedTerminalInfo,
+    effectiveVision: vision,
+    remoteAccessDenied,
+    disconnectBusyId,
+    terminalNotice,
+    refreshSelectedVision,
+    handleDisconnectTerminal,
+  } = useSelectedTerminalVision(state, shared.adminToken, refreshSnapshot);
   const connected = state.connectionStatus === "live";
+  const isHost = selectedTerminalId === "host";
   const previewExpiresMs = vision?.previewActiveUntil ? Date.parse(vision.previewActiveUntil) : NaN;
-  const isPreviewLive = Number.isFinite(previewExpiresMs) && previewExpiresMs > nowMs;
+  const isPreviewLive = isHost && Number.isFinite(previewExpiresMs) && previewExpiresMs > nowMs;
 
   return (
     <div className="space-y-5">
+      {terminalNotice && (
+        <p
+          role="status"
+          className={`rounded-xl border px-4 py-2.5 text-xs ${
+            terminalNotice.ok
+              ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]"
+              : "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"
+          }`}
+        >
+          {terminalNotice.text}
+        </p>
+      )}
+
       <ConsoleVisionSection
         sectionMode="posture"
         vision={vision}
@@ -41,35 +67,65 @@ export function VisionPosturePage({ stream, shared }: VisionPageProps) {
         adminToken={shared.adminToken}
         nowMs={nowMs}
         connected={connected}
-        onUpdated={refreshSnapshot}
+        onUpdated={refreshSelectedVision}
         hostPreviewCoordinator={shared.hostPreviewCoordinator}
+        terminalId={selectedTerminalId}
+        terminals={terminals}
+        remoteAccessDenied={remoteAccessDenied}
+        onSelectTerminal={setSelectedTerminalId}
+        onDisconnectTerminal={handleDisconnectTerminal}
+        disconnectBusyId={disconnectBusyId}
       />
 
       <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-2">
         <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
           <Camera className="h-4 w-4 text-[#4a6154]" />
-          摄像头设备与权限信息
+          {isHost
+            ? "Mac mini 摄像头设备与权限信息"
+            : `远程终端采集状态（${selectedTerminalInfo?.deviceLabel ?? selectedTerminalId}）`}
         </h2>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
-            <p className="text-[11px] text-[#66756d]">摄像头设备</p>
+            <p className="text-[11px] text-[#66756d]">{isHost ? "摄像头设备" : "终端类型"}</p>
             <p className="font-medium text-[#202928] truncate">
-              {vision?.deviceName ?? "未识别"}
+              {isHost
+                ? (vision?.deviceName ?? "未识别")
+                : selectedTerminalInfo?.deviceKind === "phone"
+                  ? "手机浏览器前置镜头"
+                  : selectedTerminalInfo?.deviceKind === "pad"
+                    ? "平板浏览器前置镜头"
+                    : "远程浏览器前置镜头"}
             </p>
           </div>
           <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
-            <p className="text-[11px] text-[#66756d]">权限状态</p>
-            <p className="font-medium text-[#202928]">{vision?.permission ?? "未知"}</p>
+            <p className="text-[11px] text-[#66756d]">{isHost ? "权限状态" : "终端会话"}</p>
+            <p className="font-medium text-[#202928]">
+              {isHost
+                ? (vision?.permission ?? "未知")
+                : selectedTerminalInfo?.status === "suspended"
+                  ? "已挂起（计时冻结）"
+                  : selectedTerminalInfo?.cameraActive
+                    ? "在线 · 镜头采集中"
+                    : "在线 · 纯语音待机"}
+            </p>
           </div>
           <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
             <p className="text-[11px] text-[#66756d]">画面预览</p>
             <p className="font-medium text-[#202928]">
-              {!vision ? "等待数据" : isPreviewLive ? "预览中" : "未开启"}
+              {!isHost
+                ? "仅限该终端本机查看"
+                : !vision
+                  ? "等待数据"
+                  : isPreviewLive
+                    ? "预览中"
+                    : "未开启"}
             </p>
           </div>
         </div>
         <p className="text-[11px] text-[#5b6864] leading-relaxed">
-          摄像头画面仅在本地处理，不上传任何图像；可对照上方实时姿态图形仪与机位画面微调角度并完成 3 秒个人坐姿校准。
+          {isHost
+            ? "摄像头画面仅在本地处理，不上传任何图像；可对照上方实时姿态图形仪与机位画面微调角度并完成 3 秒个人坐姿校准。"
+            : "手机/平板前置镜头画面仅用于 Mac mini 内存姿态推理，不会在控制台或其他终端回传图像，也不影响 Mac mini 本机视觉。"}
         </p>
       </section>
     </div>
@@ -77,11 +133,22 @@ export function VisionPosturePage({ stream, shared }: VisionPageProps) {
 }
 
 /**
- * vision/stats —— 坐姿统计：今日坐姿摘要、双模式统计明细与检测状态。
+ * vision/stats —— 坐姿统计：按终端隔离的今日坐姿摘要、双模式统计明细与检测状态。
  */
 export function VisionStatsPage({ stream, shared }: VisionPageProps) {
   const { state, nowMs, refreshSnapshot } = stream;
-  const vision = state.snapshot?.vision;
+  const {
+    selectedTerminalId,
+    setSelectedTerminalId,
+    terminals,
+    selectedTerminalInfo,
+    effectiveVision: vision,
+    remoteAccessDenied,
+    disconnectBusyId,
+    terminalNotice,
+    refreshSelectedVision,
+    handleDisconnectTerminal,
+  } = useSelectedTerminalVision(state, shared.adminToken, refreshSnapshot);
   const connected = state.connectionStatus === "live";
   const todayStats = vision
     ? Object.values(vision.todayStats ?? {}).sort(
@@ -92,11 +159,31 @@ export function VisionStatsPage({ stream, shared }: VisionPageProps) {
 
   return (
     <div className="space-y-5">
+      {terminalNotice && (
+        <p
+          role="status"
+          className={`rounded-xl border px-4 py-2.5 text-xs ${
+            terminalNotice.ok
+              ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]"
+              : "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"
+          }`}
+        >
+          {terminalNotice.text}
+        </p>
+      )}
+
       <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-3">
-        <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
-          <BarChart3 className="h-4 w-4 text-[#4a6154]" />
-          今日坐姿摘要
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
+            <BarChart3 className="h-4 w-4 text-[#4a6154]" />
+            今日坐姿摘要
+          </h2>
+          <span className="rounded-full border border-[#d6dbd3] bg-[#f4f6ef] px-2.5 py-0.5 text-[11px] text-[#364d3e]">
+            {selectedTerminalId === "host"
+              ? "Mac mini 本机"
+              : (selectedTerminalInfo?.deviceLabel ?? selectedTerminalId)}
+          </span>
+        </div>
         {todayStats ? (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div className="rounded-xl border border-[#e4e7df] bg-[#fafbf7] p-3 space-y-1">
@@ -125,7 +212,7 @@ export function VisionStatsPage({ stream, shared }: VisionPageProps) {
             </div>
           </div>
         ) : (
-          <p className="text-xs text-[#5b6864]">今日暂无坐姿统计数据。</p>
+          <p className="text-xs text-[#5b6864]">当前终端今日暂无坐姿统计数据。</p>
         )}
       </section>
 
@@ -136,7 +223,13 @@ export function VisionStatsPage({ stream, shared }: VisionPageProps) {
         adminToken={shared.adminToken}
         nowMs={nowMs}
         connected={connected}
-        onUpdated={refreshSnapshot}
+        onUpdated={refreshSelectedVision}
+        terminalId={selectedTerminalId}
+        terminals={terminals}
+        remoteAccessDenied={remoteAccessDenied}
+        onSelectTerminal={setSelectedTerminalId}
+        onDisconnectTerminal={handleDisconnectTerminal}
+        disconnectBusyId={disconnectBusyId}
       />
 
       <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-5 space-y-2">

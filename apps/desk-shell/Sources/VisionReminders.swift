@@ -362,6 +362,10 @@ struct VisionReminderCoordinator: Equatable, Sendable {
     private var recoveringFullPose = false
     private var previousWasFullRecovery = false
     private var lastExceededAt: [PostureIssueKind: TimeInterval] = [:]
+    private var shoulderAngleHistory: [Double] = []
+
+    private static let shoulderAngleWindowSize = 3
+    private static let minimumRelativeShoulderSpan = 0.55
 
     private struct Playback: Equatable, Sendable {
         var token: UUID
@@ -378,10 +382,37 @@ struct VisionReminderCoordinator: Equatable, Sendable {
         let input = selection.evidence
         seat.observe(input, at: time)
         let seated = seat.state == .present && input == .seated
-        let posture = selection.full
+        var posture = selection.full
+        var partialPose = selection.partial
         let wasPartial = currentPartialPose != nil
+        if seated, var sample = posture {
+            if let baseline {
+                if Self.hasReliableShoulderSpan(sample: sample, baseline: baseline) {
+                    sample.shoulderAngleDeg = smoothShoulderAngle(sample.shoulderAngleDeg, reference: baseline.shoulderAngleDeg)
+                } else {
+                    sample.hasShoulderAngle = false
+                    shoulderAngleHistory.removeAll()
+                }
+            } else if sample.hasShoulderAngle {
+                sample.shoulderAngleDeg = smoothShoulderAngle(sample.shoulderAngleDeg, reference: 0)
+            } else {
+                shoulderAngleHistory.removeAll()
+            }
+            posture = sample
+        } else if seated, var partial = partialPose {
+            if let angle = partial.shoulderAngle,
+               Self.hasReliableShoulderSpan(span: partial.shoulderHorizontalSpan, baseline: baseline) {
+                partial.shoulderAngle = smoothShoulderAngle(angle, reference: baseline?.shoulderAngleDeg ?? 0)
+            } else {
+                partial.shoulderAngle = nil
+                shoulderAngleHistory.removeAll()
+            }
+            partialPose = partial
+        } else {
+            shoulderAngleHistory.removeAll()
+        }
         currentPosture = seated ? posture : nil
-        currentPartialPose = seated ? selection.partial : nil
+        currentPartialPose = seated ? partialPose : nil
         headForwardDelta = nil
         if seated {
             if awayEpisodeActive { absenceEpoch += 1 }
@@ -542,6 +573,7 @@ struct VisionReminderCoordinator: Equatable, Sendable {
         headForwardDelta = nil
         priorPartialAnchor = nil
         previousWasFullRecovery = false
+        shoulderAngleHistory.removeAll()
         if seat.state == .unknown { resetPostureTracking() }
         else { updatePosture([], elapsed: 0) }
         wasConfirmedAway = false
@@ -554,6 +586,31 @@ struct VisionReminderCoordinator: Equatable, Sendable {
         issues = []
         durations = [:]
         lastExceededAt = [:]
+        shoulderAngleHistory = []
+    }
+
+    private mutating func smoothShoulderAngle(_ angle: Double, reference: Double) -> Double {
+        shoulderAngleHistory.append(angle)
+        if shoulderAngleHistory.count > Self.shoulderAngleWindowSize {
+            shoulderAngleHistory.removeFirst(shoulderAngleHistory.count - Self.shoulderAngleWindowSize)
+        }
+        let deltas = shoulderAngleHistory.map { VisionAngle.normalizeUndirected($0 - reference) }
+        guard let medianDelta = VisionStats.median(deltas) else { return angle }
+        return VisionAngle.normalizeUndirected(reference + medianDelta)
+    }
+
+    static func hasReliableShoulderSpan(sample: VisionPostureFrameSample, baseline: VisionCalibrationBaseline) -> Bool {
+        guard sample.hasShoulderAngle else { return false }
+        return hasReliableShoulderSpan(span: sample.shoulderHorizontalSpan, baseline: baseline)
+    }
+
+    static func hasReliableShoulderSpan(span: Double?, baseline: VisionCalibrationBaseline?) -> Bool {
+        guard let span else { return true }
+        let baseWidth = baseline?.seat?.shoulderWidth ?? 0
+        let minimumSpan = baseWidth >= 0.02
+            ? max(VisionPoseMetrics.minimumShoulderHorizontalSpan, baseWidth * minimumRelativeShoulderSpan)
+            : VisionPoseMetrics.minimumShoulderHorizontalSpan
+        return span >= minimumSpan
     }
 
     mutating func acknowledgePosture(_ issue: PostureIssueKind?, dismissSedentary: Bool) {

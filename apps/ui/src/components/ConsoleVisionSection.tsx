@@ -1,4 +1,7 @@
 import type {
+  RemoteTerminalId,
+  TerminalId,
+  TerminalsOverview,
   VisionActiveMode,
   VisionCustomSignPhrase,
   VisionCustomSignRecordRequest,
@@ -10,7 +13,7 @@ import type {
   VisionSettingsUpdateRequest,
   VisionSnapshot,
 } from "@ai-desk/shared";
-import { Camera, Coffee, ShieldCheck, Volume2 } from "lucide-react";
+import { Camera, Coffee, Laptop, Monitor, ShieldCheck, Smartphone, Tablet, Unplug, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { HostVisionPreviewCoordinator } from "../lib/camera-test";
 import { ConsoleCameraTester } from "./ConsoleCameraTester";
@@ -579,6 +582,12 @@ export function ConsoleVisionSection({
   onUpdated,
   sectionMode = "all",
   hostPreviewCoordinator,
+  terminalId = "host",
+  terminals,
+  remoteAccessDenied = false,
+  onSelectTerminal,
+  onDisconnectTerminal,
+  disconnectBusyId = null,
 }: {
   vision?: VisionSnapshot;
   voiceInputDeviceName?: string | null;
@@ -589,14 +598,29 @@ export function ConsoleVisionSection({
   /** 经典单页看板用 "all"（默认，保持既有全量渲染）；新版分页面按需裁剪为坐姿 / 摄像头 / 手势子页。 */
   sectionMode?: ConsoleVisionSectionMode;
   hostPreviewCoordinator?: HostVisionPreviewCoordinator;
+  /** V1.4 多终端隔离：当前选中的终端（默认 "host"） */
+  terminalId?: TerminalId;
+  terminals?: TerminalsOverview | null;
+  remoteAccessDenied?: boolean;
+  onSelectTerminal?: (next: TerminalId) => void;
+  onDisconnectTerminal?: (targetId: RemoteTerminalId) => Promise<void> | void;
+  disconnectBusyId?: RemoteTerminalId | null;
 }) {
   const token = adminToken.trim();
+  const isHostTerminal = terminalId === "host";
+  const targetTerminalParam = isHostTerminal ? {} : { terminalId };
   const lock = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [draft, setDraft] = useState<VisionSettings>(() => normalizeDraftSettings(vision?.settings));
   const [dirty, setDirty] = useState(false);
   const settingsKey = JSON.stringify(vision?.settings ?? null);
+
+  useEffect(() => {
+    setDirty(false);
+    setFeedback(null);
+    setDraft(normalizeDraftSettings(vision?.settings));
+  }, [terminalId]);
 
   useEffect(() => {
     if (dirty || !vision?.settings) return;
@@ -639,7 +663,7 @@ export function ConsoleVisionSection({
   function patchReminderLevel(mode: VisionActiveMode, level: VisionReminderLevel) {
     if (level === (vision?.settings.reminderLevels?.[mode] ?? "relaxed")) return;
     void run(`tier-${mode}`, async () => {
-      const result = await updateVisionSettings({ reminderLevels: { [mode]: level } }, token);
+      const result = await updateVisionSettings({ ...targetTerminalParam, reminderLevels: { [mode]: level } }, token);
       return result.ok
         ? { ...result, message: `${visionModeLabel(mode)}已保存为${visionReminderLevelLabel(level)}档` }
         : result;
@@ -657,13 +681,17 @@ export function ConsoleVisionSection({
     }));
   }
 
-  const disabled = busy !== null || !token;
+  const disabled = busy !== null || !token || (!isHostTerminal && remoteAccessDenied);
   const hasSnapshot = Boolean(vision);
+  const occupiedRemoteCount = terminals?.terminals.length ?? 0;
+  const activeRemoteCount = terminals?.activeCount ?? 0;
+  const suspendedRemoteCount = Math.max(0, occupiedRemoteCount - activeRemoteCount);
   const showPostureBlock = sectionMode === "all" || sectionMode === "posture";
   const showCameraTester = sectionMode === "all" || sectionMode === "posture";
   const showStatsBlock = sectionMode === "all" || sectionMode === "stats";
-  const showGesturesBlock = sectionMode === "all" || sectionMode === "gestures";
-  const standaloneGestureToggle = sectionMode === "gestures";
+  const showGesturesBlock = (sectionMode === "all" || sectionMode === "gestures") && isHostTerminal;
+  const showRemoteGestureHostOnlyNote = sectionMode === "all" && !isHostTerminal;
+  const standaloneGestureToggle = sectionMode === "gestures" && isHostTerminal;
   const sectionAriaLabel =
     sectionMode === "stats"
       ? "书桌视觉 · 坐姿统计"
@@ -784,16 +812,115 @@ export function ConsoleVisionSection({
         </div>
       )}
 
+      {(showPostureBlock || showStatsBlock) && (
+        <div className="rounded-xl border border-[#dce2d8] bg-[#f8faf5] px-3.5 py-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="space-y-0.5">
+              <div className="font-semibold text-[#23322a] flex flex-wrap items-center gap-2">
+                <span>多终端独立视觉</span>
+                <span className="rounded-full border border-[#c6d1c3] bg-[#eaf1e6] px-2 py-0.5 font-mono-tabular text-[11px] text-[#28482f]">
+                  远程槽位 {occupiedRemoteCount} / {terminals?.maxRemoteTerminals ?? 3}
+                  {suspendedRemoteCount > 0 ? `（活跃 ${activeRemoteCount} · 挂起 ${suspendedRemoteCount}）` : ""}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#56665d]">
+                Mac mini 本机与每台手机/平板完全独立运行，互不抢占摄像头或串音；点选下方终端可分别查看与控制。
+              </p>
+            </div>
+            <a href="/pad" className={BUTTON}>
+              打开 /pad 终端
+            </a>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onSelectTerminal?.("host")}
+              className={terminalId === "host" ? PRIMARY : BUTTON}
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              <span>Mac mini 本机</span>
+            </button>
+
+            {(terminals?.terminals ?? []).map((item) => {
+              const selected = terminalId === item.terminalId;
+              const DeviceIcon =
+                item.deviceKind === "phone"
+                  ? Smartphone
+                  : item.deviceKind === "pad"
+                    ? Tablet
+                    : Laptop;
+              return (
+                <div
+                  key={item.terminalId}
+                  className={`inline-flex items-center gap-1 rounded-lg border pr-1 transition-colors ${
+                    selected
+                      ? "border-[#26382f] bg-[#26382f] text-white"
+                      : "border-[#cdd2c9] bg-[#fffefa] text-[#27362d]"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectTerminal?.(item.terminalId)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                  >
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        item.status === "active" ? "bg-[#5cb85c]" : "bg-[#e2a148]"
+                      }`}
+                    />
+                    <DeviceIcon className="h-3.5 w-3.5" />
+                    <span className="max-w-[140px] truncate">{item.deviceLabel}</span>
+                    <span
+                      className={`text-[10px] ${
+                        selected ? "text-[#d5e8d9]" : "text-[#5b6864]"
+                      }`}
+                    >
+                      {item.status === "suspended" ? "挂起" : visionModeLabel(item.visionMode)}
+                    </span>
+                  </button>
+                  {onDisconnectTerminal && (
+                    <button
+                      type="button"
+                      title={`断开 ${item.deviceLabel}`}
+                      aria-label={`断开 ${item.deviceLabel}`}
+                      disabled={!token || disconnectBusyId === item.terminalId}
+                      onClick={() => void onDisconnectTerminal(item.terminalId)}
+                      className={`inline-flex items-center justify-center rounded-md p-1 text-[11px] disabled:opacity-40 cursor-pointer ${
+                        selected
+                          ? "text-[#f8d7be] hover:bg-white/15"
+                          : "text-[#8a3f19] hover:bg-[#fff0e4]"
+                      }`}
+                    >
+                      <Unplug className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {!isHostTerminal && remoteAccessDenied && (
+        <div
+          role="status"
+          className="rounded-xl border border-[#e8bf98] bg-[#fff5ec] px-3.5 py-2.5 text-xs text-[#7c3b16] leading-relaxed"
+        >
+          隐私隔离：当前局域网登录会话与该远程终端不同，无法读取或控制该设备的详细视觉状态；请在 Mac mini 本机控制台或该设备自身 `/pad` 页面操作，你仍可点击上方断开按钮释放该终端槽位。
+        </div>
+      )}
+
       {showPostureBlock && (
         <>
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("off", () => setVisionMode({ mode: "off", source: "console" }, token))}>
+        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("off", () => setVisionMode({ ...targetTerminalParam, mode: "off", source: "console" }, token))}>
           {busy === "off" ? "处理中..." : "关闭监控"}
         </button>
-        <button type="button" className={vision?.mode === "computer" ? PRIMARY : BUTTON} disabled={disabled} onClick={() => void run("computer", () => setVisionMode({ mode: "computer", source: "console" }, token))}>
+        <button type="button" className={vision?.mode === "computer" ? PRIMARY : BUTTON} disabled={disabled} onClick={() => void run("computer", () => setVisionMode({ ...targetTerminalParam, mode: "computer", source: "console" }, token))}>
           {busy === "computer" ? "处理中..." : "💻 电脑模式"}
         </button>
-        <button type="button" className={vision?.mode === "homework" ? PRIMARY : BUTTON} disabled={disabled} onClick={() => void run("homework", () => setVisionMode({ mode: "homework", source: "console" }, token))}>
+        <button type="button" className={vision?.mode === "homework" ? PRIMARY : BUTTON} disabled={disabled} onClick={() => void run("homework", () => setVisionMode({ ...targetTerminalParam, mode: "homework", source: "console" }, token))}>
           {busy === "homework" ? "处理中..." : "✏️ 写作业模式"}
         </button>
         {vision?.mode === "homework" && (
@@ -801,21 +928,21 @@ export function ConsoleVisionSection({
             type="button"
             className={BREAK_BUTTON}
             disabled={disabled}
-            onClick={() => void run("start-break", () => startVisionBreak(token))}
+            onClick={() => void run("start-break", () => startVisionBreak(token, terminalId))}
           >
             <Coffee className="h-3.5 w-3.5" />
             {busy === "start-break" ? "处理中..." : "开始休息"}
           </button>
         )}
-        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("pause", () => pauseVision({ minutes: 10, source: "console" }, token))}>
+        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("pause", () => pauseVision({ ...targetTerminalParam, minutes: 10, source: "console" }, token))}>
           {busy === "pause" ? "处理中..." : "暂停 10 分钟"}
         </button>
-        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("resume", () => resumeVision(token))}>
+        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("resume", () => resumeVision(token, terminalId))}>
           {busy === "resume" ? "处理中..." : "恢复检测"}
         </button>
-        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("test-voice", () => testVisionVoice(token))}>
+        <button type="button" className={BUTTON} disabled={disabled} onClick={() => void run("test-voice", () => testVisionVoice(token, terminalId))}>
           <Volume2 className="h-3.5 w-3.5" />
-          {busy === "test-voice" ? "发送中..." : "测试坐姿语音"}
+          {busy === "test-voice" ? "发送中..." : terminalId === "host" ? "测试本机坐姿语音" : "测试该终端坐姿语音"}
         </button>
       </div>
       {!token && <p className="text-xs text-[#8a4d16]">这些操作需要当前标签页里的管理员会话令牌。</p>}
@@ -873,7 +1000,7 @@ export function ConsoleVisionSection({
         </>
       )}
 
-      {showCameraTester && (
+      {showCameraTester && terminalId === "host" && (
       <ConsoleCameraTester
         vision={vision}
         adminToken={adminToken}
@@ -896,6 +1023,12 @@ export function ConsoleVisionSection({
           });
         }}
       />
+      )}
+
+      {showCameraTester && terminalId !== "host" && (
+        <div className="rounded-xl border border-[#dce2d8] bg-[#fafbf7] px-4 py-3 text-xs text-[#415246] leading-relaxed">
+          当前正在查看远程终端（<span className="font-mono-tabular">{terminalId}</span>）。为保护隐私，远程手机/平板的摄像头取景画面仅在该设备本地 <code>/pad</code> 页面中预览，不向控制台回传图像。
+        </div>
       )}
 
       {showPostureBlock && (
@@ -939,7 +1072,7 @@ export function ConsoleVisionSection({
                 type="button"
                 className={BUTTON}
                 disabled={disabled || Boolean(calibration)}
-                onClick={() => void run(`calibrate-${mode}`, () => startVisionCalibration({ mode, source: "console" }, token))}
+                onClick={() => void run(`calibrate-${mode}`, () => startVisionCalibration({ ...targetTerminalParam, mode, source: "console" }, token))}
               >
                 {busy === `calibrate-${mode}` ? "处理中..." : "开始 3 秒校准"}
               </button>
@@ -961,6 +1094,7 @@ export function ConsoleVisionSection({
             forwardDirections.homework = draft.forwardDirections.homework;
           }
           const payload: VisionSettingsUpdateRequest = {
+            ...targetTerminalParam,
             computer: clampMode(draft.computer, "computer"),
             homework: clampMode(draft.homework, "homework"),
             muteWorkVoiceInHomework: draft.muteWorkVoiceInHomework,
@@ -1003,15 +1137,17 @@ export function ConsoleVisionSection({
           <Toggle label="写作业结束推送脱敏飞书日报" checked={draft.homeworkFeishuReport} disabled={disabled || !hasSnapshot} onChange={(checked) => { setDirty(true); setDraft((current) => ({ ...current, homeworkFeishuReport: checked })); }} />
         </div>
         <div className="grid grid-cols-1 gap-2 min-[880px]:grid-cols-2">
-          <Toggle
-            label="启用本地手势控制（21 点手部骨骼 · 零录像）"
-            checked={draft.gesturesEnabled}
-            disabled={disabled || !hasSnapshot}
-            onChange={(checked) => {
-              setDirty(true);
-              setDraft((current) => ({ ...current, gesturesEnabled: checked }));
-            }}
-          />
+          {isHostTerminal && (
+            <Toggle
+              label="启用本地手势控制（21 点手部骨骼 · 零录像）"
+              checked={draft.gesturesEnabled}
+              disabled={disabled || !hasSnapshot}
+              onChange={(checked) => {
+                setDirty(true);
+                setDraft((current) => ({ ...current, gesturesEnabled: checked }));
+              }}
+            />
+          )}
           <Toggle
             label="摄像头画面旋转 180°（反装/倒装摄像头 · 同步作用于识别与预览）"
             checked={draft.cameraRotate180}
@@ -1036,7 +1172,7 @@ export function ConsoleVisionSection({
             checked={vision?.settings.gesturesEnabled ?? false}
             disabled={disabled || !hasSnapshot}
             onChange={(checked) => {
-              void run("gestures", () => updateVisionSettings({ gesturesEnabled: checked }, token));
+              void run("gestures", () => updateVisionSettings({ ...targetTerminalParam, gesturesEnabled: checked }, token));
             }}
           />
         </div>
@@ -1053,6 +1189,12 @@ export function ConsoleVisionSection({
         onToggle={(sign) => void run(`sign-${sign.id}`, () => updateVisionSign(sign.id, { enabled: !sign.enabled }, token))}
         onDelete={(sign) => void run(`sign-delete-${sign.id}`, () => deleteVisionSign(sign.id, token))}
       />
+      )}
+
+      {showRemoteGestureHostOnlyNote && (
+        <div className="rounded-xl border border-[#dce2d8] bg-[#f8faf5] px-3.5 py-2.5 text-xs text-[#56665d]">
+          静默手势与自定义手语录制仅作用于 Mac mini 本机视觉，切换回「Mac mini 本机」标签页可管理。
+        </div>
       )}
 
       {showStatsBlock && (

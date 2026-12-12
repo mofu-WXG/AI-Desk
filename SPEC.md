@@ -339,3 +339,45 @@
 - 单肩不可见或双肩投影宽度小于 0.02 时，暂停肩线、头肩比和距离估计。双眼或双耳有效时仍可判断歪头。鼻部与颈部可信、有前倾方向和个人基准时，沿校准方向同时检查鼻部位移和鼻颈相对位移，取较小偏差并按校准肩宽归一。前伸复用各档的前倾阈值、45 秒持续门槛和原语音冷却。写作业时上下低头不触发这条提醒，休息状态未知时冻结护眼检测。
 - 暂时缺点时仅暂停受影响指标，超过 2 秒失去证据则清除本次累计。控台用 `partialPose` 和 `missingKeypoints` 显示部分识别，不绘制完整实时骨架。可观测时用 `headForwardDelta` 显示侧向偏差。
 - 3 秒校准有足够可信的鼻部和颈部样本时，一并保存可选 `headForward` 基准。旧基准继续支持在席和完整姿势判断，头部前伸的降级判断待下一次个人校准启用。只保存校准数值。
+
+---
+
+## 12. V1.3（平板无线终端 Pad Satellite Terminal 契约）
+
+> 完整设计与分波次排期见 [docs/ai-desk-v1.3/pad-terminal-design.md](docs/ai-desk-v1.3/pad-terminal-design.md)。
+
+### 12.1 证书信任链与安全边界
+- 局域网 HTTPS 网关支持两级本地证书（`AI Desk Local Root CA` + 含局域网 IP 与 `.local` SAN 的服务端叶证书），新增公开只读端点 `GET /api/v1/lan/ca.crt` 仅分发 Root CA 公钥证书（严禁暴露任何私钥）。
+- 内部回环桥接 `WS /api/v1/pad/native-bridge` 与现有 `/api/v1/vision/state`、`/api/v1/voice/state` 一并列入 `loopbackOnlyPaths`，仅限回环 + `voice-bridge.token` 连接。
+- 面向平板浏览器的终端接口（`/api/v1/pad/lease`、`/api/v1/pad/vision-frame`、`/api/v1/pad/voice-turn`、`/api/v1/pad/home-receipts/:id`）全部要求有效的局域网管理员 Session（或本机回环管理员会话）与同源校验，并执行严格载荷上限与限流。
+
+### 12.2 单活跃视觉源租约、按源隔离校准与诚实挂起
+- `VisionSettings` 新增 `activeSensorSource: "local" | "pad"`（默认 `"local"`）与 `padCameraRotate180: boolean`（默认 `false`）；`VisionSnapshot` 新增 `activeSensorSource`、`padLease` 与 `padCalibrations`。
+- `vision_calibrations` 迁移为复合主键 `(source, mode)`（`source IN ('local', 'pad')`，存量自动归为 `'local'`），本机与平板各自保存独立坐姿基准，互不覆盖。
+- 仅当 `activeSensorSource === "pad"` 且存在有效 `leaseId` 时接受 `POST /api/v1/pad/vision-frame`（`image/jpeg`，`≤ 160 KB`，内存直推至 `AI Desk.app` 跑 Apple Vision，零落盘）。切换至 `pad` 时本机摄像头立即停流灭灯；平板上报 `suspend` 或超过 `6s` 未续租/无帧时，状态切为 `suspended` 并冻结专注与护眼计时。
+
+### 12.3 跨平台语音采集与声源定向路由
+- 平板端通过 Web Audio 采集 `16kHz 单声道 16-bit PCM WAV`（`≤ 15s` / `≤ 1 MB`）提交至 `POST /api/v1/pad/voice-turn`，由 `AI Desk.app` 经 `SFSpeechRecognizer` 内存离线转写后交由 `VoiceEngine.handleTurn` 处理，不写临时文件。
+- 语音触发来源 `VoiceTriggerSource` 扩展 `"pad"`；来自平板的语音回复、家居异步回执及 `activeSensorSource === "pad"` 下的坐姿/护眼/校准提醒（`WS pad_speech` 事件）仅定向路由至目标平板播放，不触发 Mac mini 本机扬声器。
+
+---
+
+## 13. V1.4（多终端独立并行与完全隔离架构契约）
+
+> 完整架构、M4 资源预算与分波次排期见 [docs/ai-desk-v1.4/multi-terminal-isolation-design.md](docs/ai-desk-v1.4/multi-terminal-isolation-design.md)。
+
+### 13.1 主机永久独立与多终端配额边界
+- **废止单租约互斥抢占**：Mac mini 主机固定为 `terminalId = "host"`，永久独立运行本机摄像头（Brio 505）、麦克风、扬声器与 `/desk` 副屏；任何手机或 Pad 接入、锁屏、断网或切换模式均不得关闭或挂起主机与其他远程终端。
+- **远程终端并发上限与满额拒绝**：除主机外，同时支持最多 `N` 台远程浏览器终端（环境变量 `AI_DESK_MAX_REMOTE_TERMINALS`，默认 `3`，范围 `1..8`）。新 `terminalId`（正则 `^t-[a-f0-9]{12}$`）申请接入时若已达上限，严格返回 **HTTP `409`**（`reason: "terminal_capacity_full"`）与当前在线脱敏终端列表，绝不自动踢出已在线设备；同 `terminalId + ownerKey` 刷新/重连幂等复用原槽位。
+- **挂起与自动回收**：远程终端上报 `suspend` 或 `6s` 无心跳/无帧后转入 `suspended` 并立即冻结该终端计时；持续 `suspended` 满 **`120s`（2 分钟）** 自动回收槽位释放名额；控制台管理员可随时调用 `POST /api/v1/terminals/:terminalId/disconnect` 立即断开指定远程终端。
+
+### 13.2 数据隔离与共享矩阵
+- **按 `terminalId` 严格隔离**：摄像头采集与模式（支持“仅语音模式”不开摄像头）、`vision_calibrations(terminal_id, mode)`、`vision_daily_stats(terminal_id, date, mode)`、`vision_terminal_settings(terminal_id)`、在席/伏案/护眼计时与坐姿提醒语音。存量 `local` 校准与统计无损迁移至 `terminal_id = "host"`。
+- **全端共享（不分用户）**：`voice_memories`、`memos`、智能家居 L0-L2 查询与控制、天气与研发状态查询；但对话回复、家居回执与提醒语音仅定向回传来源终端，不刷新 Mac mini `/desk` 副屏对话气泡，不触发主机扬声器。
+- **闹钟双端联动与主机兜底**：`voice_reminders` 增加 `origin_terminal_id`；闹钟到点响铃时，若发起远程终端在线则同步推送 `terminal_reminder(kind="ring")` 本地响铃，同时 Mac mini 主机**始终兜底响铃**；任一端确认后全局同步 `ack` 消音。
+
+### 13.3 接口、定向流与原生资源保护
+- **接口**：新增 `GET /api/v1/terminals`、`POST /api/v1/terminals/session`（`claim`/`heartbeat`/`suspend`/`release`）与 `POST /api/v1/terminals/:terminalId/disconnect`；所有 `/api/v1/vision/*`、`/api/v1/pad/vision-frame`、`/api/v1/pad/voice-turn` 与 `/api/v1/voice/turn` 均支持 `terminalId`（默认 `"host"` 向后兼容）；远程浏览器继续沿用 `/pad` 入口并自适应手机竖屏与平板。
+- **定向 WS 隔离**：`WS /api/v1/stream?after=<seq>&terminalId=<id>&leaseId=<leaseId>` 仅向该终端推送其自身 `terminal_vision`、`pad_speech`（按 `terminalId + leaseId` 过滤）、`terminal_evicted` 及所属闹钟的 `terminal_reminder`；`/console` 与 `/desk` 保持全量/主机流并接收 `terminals` 概览更新。
+- **M4 资源护栏（`apps/desk-shell`）**：本地 `Brio 505` 与远程 `RemoteTerminalVisionPool` 彻底分离；每台远程终端仅保留最新 1 帧覆盖槽（`≤ 160 KB` JPEG，零堆积、零落盘）并走公平轮询推理队列；`PadSpeechTranscriber` 升级为有界 FIFO 队列（深度 `4`，单请求 `8s` 超时）。
+

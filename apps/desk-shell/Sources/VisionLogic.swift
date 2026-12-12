@@ -13,6 +13,60 @@ enum VisionActiveMode: String, Codable, Equatable, Sendable {
     case homework
 }
 
+enum VisionSensorSource: String, Codable, Equatable, Sendable {
+    case local
+    case pad
+}
+
+enum PadLeaseStatus: String, Codable, Equatable, Sendable {
+    case inactive
+    case active
+    case suspended
+}
+
+struct PadLeaseSnapshot: Codable, Equatable, Sendable {
+    var status: PadLeaseStatus
+    var leaseId: String?
+    var deviceLabel: String?
+    var claimedAt: String?
+    var lastHeartbeatAt: String?
+    var expiresAt: String?
+    var recommendedIntervalMs: Int
+    var orientationAngle: Int? = nil
+    var frameWidth: Int? = nil
+    var frameHeight: Int? = nil
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(status, forKey: .status)
+        try container.encode(leaseId, forKey: .leaseId)
+        try container.encode(deviceLabel, forKey: .deviceLabel)
+        try container.encode(claimedAt, forKey: .claimedAt)
+        try container.encode(lastHeartbeatAt, forKey: .lastHeartbeatAt)
+        try container.encode(expiresAt, forKey: .expiresAt)
+        try container.encode(recommendedIntervalMs, forKey: .recommendedIntervalMs)
+        try container.encodeIfPresent(orientationAngle, forKey: .orientationAngle)
+        try container.encodeIfPresent(frameWidth, forKey: .frameWidth)
+        try container.encodeIfPresent(frameHeight, forKey: .frameHeight)
+    }
+}
+
+enum PadSpeechKind: String, Codable, Equatable, Sendable {
+    case posture, sedentary, away, calibration
+    case studyBreak = "study_break"
+    case voicePrompt = "voice_prompt"
+}
+
+struct PadSpeechEvent: Codable, Equatable, Sendable {
+    var id: String
+    var leaseId: String
+    var kind: PadSpeechKind
+    var text: String
+    var voice: String?
+    var issuedAt: String
+    var expiresAt: String
+}
+
 enum VisionRuntimeState: String, Codable, Equatable, Sendable {
     case off
     case starting
@@ -116,6 +170,7 @@ struct VisionCalibrationBaseline: Equatable, Sendable {
     var deviceName: String?
     var seat: VisionSeatAnchor? = nil
     var headForward: VisionHeadForward? = nil
+    var source: VisionSensorSource? = nil
 }
 
 extension VisionCalibrationBaseline: Codable {
@@ -130,6 +185,7 @@ extension VisionCalibrationBaseline: Codable {
         case deviceName
         case seat
         case headForward
+        case source
     }
 
     init(from decoder: Decoder) throws {
@@ -144,6 +200,7 @@ extension VisionCalibrationBaseline: Codable {
         deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
         seat = try container.decodeIfPresent(VisionSeatAnchor.self, forKey: .seat)
         headForward = try container.decodeIfPresent(VisionHeadForward.self, forKey: .headForward)
+        source = try container.decodeIfPresent(VisionSensorSource.self, forKey: .source)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -157,6 +214,7 @@ extension VisionCalibrationBaseline: Codable {
         try container.encode(calibratedAt, forKey: .calibratedAt)
         try container.encodeIfPresent(seat, forKey: .seat)
         try container.encodeIfPresent(headForward, forKey: .headForward)
+        try container.encodeIfPresent(source, forKey: .source)
         // The server treats a missing deviceName as "leave the previous camera", so nil must be explicit null.
         if let deviceName {
             try container.encode(deviceName, forKey: .deviceName)
@@ -183,6 +241,8 @@ struct VisionSettings: Codable, Equatable, Sendable {
     var autoNightLightOffMinutes: Int?
     var gesturesEnabled: Bool
     var cameraRotate180: Bool = false
+    var activeSensorSource: VisionSensorSource?
+    var padCameraRotate180: Bool?
     var reminderLevels: VisionModeValues<VisionReminderLevel>?
     var forwardDirections: VisionModeValues<VisionForwardDirection>?
 
@@ -195,6 +255,8 @@ struct VisionSettings: Codable, Equatable, Sendable {
         case autoNightLightOffMinutes
         case gesturesEnabled
         case cameraRotate180
+        case activeSensorSource
+        case padCameraRotate180
         case reminderLevels
         case forwardDirections
     }
@@ -208,6 +270,8 @@ struct VisionSettings: Codable, Equatable, Sendable {
         autoNightLightOffMinutes: Int?,
         gesturesEnabled: Bool,
         cameraRotate180: Bool = false,
+        activeSensorSource: VisionSensorSource? = .local,
+        padCameraRotate180: Bool? = false,
         reminderLevels: VisionModeValues<VisionReminderLevel>? = nil,
         forwardDirections: VisionModeValues<VisionForwardDirection>? = nil
     ) {
@@ -219,6 +283,8 @@ struct VisionSettings: Codable, Equatable, Sendable {
         self.autoNightLightOffMinutes = autoNightLightOffMinutes
         self.gesturesEnabled = gesturesEnabled
         self.cameraRotate180 = cameraRotate180
+        self.activeSensorSource = activeSensorSource
+        self.padCameraRotate180 = padCameraRotate180
         self.reminderLevels = reminderLevels
         self.forwardDirections = forwardDirections
     }
@@ -233,6 +299,8 @@ struct VisionSettings: Codable, Equatable, Sendable {
         autoNightLightOffMinutes = try container.decodeIfPresent(Int.self, forKey: .autoNightLightOffMinutes)
         gesturesEnabled = try container.decode(Bool.self, forKey: .gesturesEnabled)
         cameraRotate180 = try container.decodeIfPresent(Bool.self, forKey: .cameraRotate180) ?? false
+        activeSensorSource = try container.decodeIfPresent(VisionSensorSource.self, forKey: .activeSensorSource) ?? .local
+        padCameraRotate180 = try container.decodeIfPresent(Bool.self, forKey: .padCameraRotate180) ?? false
         reminderLevels = try container.decodeIfPresent(VisionModeValues<VisionReminderLevel>.self, forKey: .reminderLevels)
         forwardDirections = try container.decodeIfPresent(VisionModeValues<VisionForwardDirection>.self, forKey: .forwardDirections)
     }
@@ -387,6 +455,9 @@ struct VisionSnapshot: Codable, Equatable, Sendable {
     var lastGesture: VisionGestureEvent? = nil
     var calibration: VisionCalibrationProgress?
     var calibrations: VisionCalibrationStore
+    var padCalibrations: VisionCalibrationStore? = nil
+    var activeSensorSource: VisionSensorSource? = nil
+    var padLease: PadLeaseSnapshot? = nil
     var customSigns: [VisionCustomSignPhrase]? = nil
     var signRecording: VisionSignRecordingProgress? = nil
     var pauseUntil: String?
@@ -394,6 +465,18 @@ struct VisionSnapshot: Codable, Equatable, Sendable {
     var todayStats: VisionDailyStatStore
     var lastUpdatedAt: String?
     var reason: String?
+    var terminalId: String? = nil
+
+    var hostSnapshot: Self? {
+        guard terminalId == nil || terminalId == "host",
+              activeSensorSource != .pad, settings.activeSensorSource != .pad else { return nil }
+        var snapshot = self
+        snapshot.activeSensorSource = .local
+        snapshot.settings.activeSensorSource = .local
+        snapshot.padLease = nil
+        snapshot.padCalibrations = nil
+        return snapshot
+    }
 }
 
 struct VisionCommandEvent: Codable, Equatable, Sendable {
@@ -406,9 +489,21 @@ struct VisionCommandEvent: Codable, Equatable, Sendable {
     var previewSeconds: Int? = nil
     var settings: VisionSettings?
     var calibrations: VisionCalibrationStore?
+    var padCalibrations: VisionCalibrationStore? = nil
+    var sensorSource: VisionSensorSource? = nil
+    var padLeaseId: String? = nil
     var customSigns: [VisionCustomSignPhrase]? = nil
     var signRecord: VisionCustomSignRecordRequest? = nil
     var issuedAt: String
+    var terminalId: String? = nil
+
+    var hostCommand: Self? {
+        guard terminalId == nil || terminalId == "host", sensorSource != .pad, padLeaseId == nil else { return nil }
+        var command = self
+        command.settings?.activeSensorSource = .local
+        command.padCalibrations = nil
+        return command
+    }
 }
 
 struct VisionAlertEventPayload: Codable, Equatable, Sendable {
@@ -439,6 +534,8 @@ struct VisionStateReportRequest: Equatable, Sendable {
     var liveMetrics: VisionLiveMetrics? = nil
     var calibration: VisionCalibrationProgress?
     var completedCalibration: VisionCalibrationBaseline?
+    var sensorSource: VisionSensorSource? = nil
+    var padLeaseId: String? = nil
     var alertEvent: VisionAlertEventPayload?
     var gestureEvent: VisionGestureEventReport? = nil
     var signRecording: VisionSignRecordingProgress? = nil
@@ -470,6 +567,8 @@ extension VisionStateReportRequest: Codable {
         case liveMetrics
         case calibration
         case completedCalibration
+        case sensorSource
+        case padLeaseId
         case alertEvent
         case gestureEvent
         case signRecording
@@ -501,6 +600,8 @@ extension VisionStateReportRequest: Codable {
         liveMetrics = try container.decodeIfPresent(VisionLiveMetrics.self, forKey: .liveMetrics)
         calibration = try container.decodeIfPresent(VisionCalibrationProgress.self, forKey: .calibration)
         completedCalibration = try container.decodeIfPresent(VisionCalibrationBaseline.self, forKey: .completedCalibration)
+        sensorSource = try container.decodeIfPresent(VisionSensorSource.self, forKey: .sensorSource)
+        padLeaseId = try container.decodeIfPresent(String.self, forKey: .padLeaseId)
         alertEvent = try container.decodeIfPresent(VisionAlertEventPayload.self, forKey: .alertEvent)
         gestureEvent = try container.decodeIfPresent(VisionGestureEventReport.self, forKey: .gestureEvent)
         signRecording = try container.decodeIfPresent(VisionSignRecordingProgress.self, forKey: .signRecording)
@@ -534,6 +635,10 @@ extension VisionStateReportRequest: Codable {
         try container.encodeIfPresent(liveMetrics, forKey: .liveMetrics)
         try container.encode(calibration, forKey: .calibration)
         try container.encode(completedCalibration, forKey: .completedCalibration)
+        try container.encodeIfPresent(sensorSource, forKey: .sensorSource)
+        if sensorSource == .pad || padLeaseId != nil {
+            try container.encode(padLeaseId, forKey: .padLeaseId)
+        }
         try container.encode(alertEvent, forKey: .alertEvent)
         try container.encodeIfPresent(gestureEvent, forKey: .gestureEvent)
         try container.encodeIfPresent(signRecording, forKey: .signRecording)
@@ -624,12 +729,14 @@ struct VisionCapturePlan: Equatable, Sendable {
     static func resolve(
         mode: VisionMode,
         runtimeState: VisionRuntimeState,
-        previewActive: Bool = false
+        previewActive: Bool = false,
+        activeSensorSource: VisionSensorSource = .local
     ) -> VisionCapturePlan {
         let hardBlocked: Set<VisionRuntimeState> = [.permissionDenied, .deviceMissing, .error]
         let blocked: Set<VisionRuntimeState> = [.off, .permissionDenied, .deviceMissing, .error]
-        let running = (mode != .off && !blocked.contains(runtimeState))
-            || (previewActive && !hardBlocked.contains(runtimeState))
+        let running = activeSensorSource == .local && (
+            (mode != .off && !blocked.contains(runtimeState)) || (previewActive && !hardBlocked.contains(runtimeState))
+        )
         return VisionCapturePlan(
             running: running,
             videoInputOnly: true,
@@ -641,6 +748,7 @@ struct VisionCapturePlan: Equatable, Sendable {
 }
 
 enum VisionSampling {
+    static let maximumPadJpegBytes = 163_840
     static let calibrationInterval: TimeInterval = 0.2
     static let presentInterval: TimeInterval = 0.5
     static let awayInterval: TimeInterval = 2.0
@@ -760,6 +868,7 @@ struct VisionPoseMetricsInput: Equatable, Sendable {
     var leftShoulder: VisionJoint?
     var rightShoulder: VisionJoint?
     var faceWidth: Double?
+    var frameAspectRatio: Double = 1.0
 }
 
 struct VisionPostureFrameSample: Equatable, Sendable {
@@ -775,6 +884,7 @@ struct VisionPostureFrameSample: Equatable, Sendable {
     var hasForwardLean: Bool = true
     var hasShoulderAngle: Bool = true
     var headForward: VisionHeadForward? = nil
+    var shoulderHorizontalSpan: Double? = nil
 }
 
 struct VisionHeadForward: Codable, Equatable, Sendable {
@@ -794,10 +904,13 @@ struct VisionPartialPose: Equatable, Sendable {
     var headForward: VisionHeadForward?
     var headTilt: Double?
     var shoulderAngle: Double?
+    var shoulderHorizontalSpan: Double? = nil
 }
 
 enum VisionPoseMetrics {
     static let minimumConfidence = 0.30
+    static let shoulderAngleMinimumConfidence = 0.45
+    static let minimumShoulderHorizontalSpan = 0.08
     private static let minimumShoulderWidth = 0.02
 
     static func missingKeypoints(from input: VisionPoseMetricsInput?, personDetected: Bool) -> [String] {
@@ -831,17 +944,22 @@ enum VisionPoseMetrics {
         guard shoulderWidth >= minimumShoulderWidth else { return nil }
         let shoulderMidX = (left.x + right.x) / 2
         let shoulderMidY = (left.y + right.y) / 2
-        let shoulderAngle = VisionAngle.undirectedLine(from: left, to: right)
+        let aspectRatio = input.frameAspectRatio
+        let shoulderHorizontalSpan = abs(right.x - left.x)
+        let hasShoulderAngle = left.confidence >= shoulderAngleMinimumConfidence
+            && right.confidence >= shoulderAngleMinimumConfidence
+            && shoulderHorizontalSpan >= minimumShoulderHorizontalSpan
+        let shoulderAngle = VisionAngle.undirectedLine(from: left, to: right, aspectRatio: aspectRatio)
         let ratio = (head.y - shoulderMidY) / shoulderWidth
 
         var headTilt = 0.0
         var hasHeadTilt = false
         var tiltConfidence = 1.0
-        if let tilt = angle(input.leftEye, input.rightEye) {
+        if let tilt = angle(input.leftEye, input.rightEye, aspectRatio: aspectRatio) {
             headTilt = tilt.degrees
             hasHeadTilt = true
             tiltConfidence = min(input.leftEye?.confidence ?? 0, input.rightEye?.confidence ?? 0)
-        } else if let tilt = angle(input.leftEar, input.rightEar) {
+        } else if let tilt = angle(input.leftEar, input.rightEar, aspectRatio: aspectRatio) {
             headTilt = tilt.degrees
             hasHeadTilt = true
             tiltConfidence = min(input.leftEar?.confidence ?? 0, input.rightEar?.confidence ?? 0)
@@ -880,8 +998,9 @@ enum VisionPoseMetrics {
             hasReliableHead: head == input.nose,
             hasHeadTilt: hasHeadTilt,
             hasForwardLean: hasLean,
-            hasShoulderAngle: true,
-            headForward: headForward(from: input)
+            hasShoulderAngle: hasShoulderAngle,
+            headForward: headForward(from: input),
+            shoulderHorizontalSpan: shoulderHorizontalSpan
         )
     }
 
@@ -896,9 +1015,14 @@ enum VisionPoseMetrics {
         if right == nil { missing.append("right_shoulder") }
         if reliable(input.nose) == nil { missing.append("nose") }
         if neck == nil { missing.append("neck") }
+        let aspectRatio = input.frameAspectRatio
+        let shoulderHorizontalSpan: Double? = if let left, let right { abs(right.x - left.x) } else { nil }
         let shoulderAngle: Double? = if let left, let right,
+                                         left.confidence >= shoulderAngleMinimumConfidence,
+                                         right.confidence >= shoulderAngleMinimumConfidence,
+                                         abs(right.x - left.x) >= minimumShoulderHorizontalSpan,
                                          hypot(right.x - left.x, right.y - left.y) >= minimumShoulderWidth {
-            VisionAngle.undirectedLine(from: left, to: right)
+            VisionAngle.undirectedLine(from: left, to: right, aspectRatio: aspectRatio)
         } else {
             nil
         }
@@ -906,8 +1030,10 @@ enum VisionPoseMetrics {
             anchor: anchor,
             missingKeypoints: missing,
             headForward: headForward(from: input),
-            headTilt: (angle(input.leftEye, input.rightEye) ?? angle(input.leftEar, input.rightEar))?.degrees,
-            shoulderAngle: shoulderAngle
+            headTilt: (angle(input.leftEye, input.rightEye, aspectRatio: aspectRatio)
+                ?? angle(input.leftEar, input.rightEar, aspectRatio: aspectRatio))?.degrees,
+            shoulderAngle: shoulderAngle,
+            shoulderHorizontalSpan: shoulderHorizontalSpan
         )
     }
 
@@ -964,21 +1090,27 @@ enum VisionPoseMetrics {
         return candidates.max { $0.confidence < $1.confidence }
     }
 
-    private static func angle(_ left: VisionJoint?, _ right: VisionJoint?) -> (degrees: Double, confidence: Double)? {
+    private static func angle(
+        _ left: VisionJoint?,
+        _ right: VisionJoint?,
+        aspectRatio: Double = 1.0
+    ) -> (degrees: Double, confidence: Double)? {
         guard let left, let right,
               left.confidence >= minimumConfidence,
               right.confidence >= minimumConfidence else {
             return nil
         }
-        let degrees = VisionAngle.undirectedLine(from: left, to: right)
+        let degrees = VisionAngle.undirectedLine(from: left, to: right, aspectRatio: aspectRatio)
         return (degrees, min(left.confidence, right.confidence))
     }
 }
 
 enum VisionAngle {
     /// Undirected line angle in [-90°, +90°]. Swapping the endpoints does not flip the sign.
-    static func undirectedLine(from start: VisionJoint, to end: VisionJoint) -> Double {
-        let dx = end.x - start.x
+    /// `aspectRatio` (`width / height`) converts normalized `[0,1]x[0,1]` deltas into square pixel proportions.
+    static func undirectedLine(from start: VisionJoint, to end: VisionJoint, aspectRatio: Double = 1.0) -> Double {
+        let scaleX = aspectRatio.isFinite && aspectRatio > 0 ? aspectRatio : 1.0
+        let dx = (end.x - start.x) * scaleX
         let dy = end.y - start.y
         if dx < 0 || (dx == 0 && dy < 0) {
             return normalizeUndirected(atan2(-dy, -dx) * 180 / .pi)
@@ -1151,6 +1283,7 @@ struct VisionCalibrationSession: Equatable, Sendable {
     let calibrationId: String?
     let requiresSeat: Bool
     private var waitingForFirstFrame: Bool
+    private var samplingHoldUntil: Date?
     private(set) var acceptedCount = 0
     private var shoulder: [Double] = []
     private var tilt: [Double] = []
@@ -1161,16 +1294,38 @@ struct VisionCalibrationSession: Equatable, Sendable {
     private var headForwardSamples: [VisionHeadForward] = []
 
     init(mode: VisionActiveMode, startedAt: Date, deviceName: String?, calibrationId: String? = nil,
-         requiresSeat: Bool = false, waitingForFirstFrame: Bool = false) {
+         requiresSeat: Bool = false, waitingForFirstFrame: Bool = false, samplingHoldUntil: Date? = nil) {
         self.mode = mode
         self.startedAt = startedAt
         self.deviceName = deviceName
         self.calibrationId = calibrationId
         self.requiresSeat = requiresSeat
         self.waitingForFirstFrame = waitingForFirstFrame
+        self.samplingHoldUntil = samplingHoldUntil
+    }
+
+    func isHoldingSampling(at time: Date) -> Bool {
+        if let holdUntil = samplingHoldUntil {
+            return time < holdUntil
+        }
+        return false
+    }
+
+    mutating func releaseSamplingHold(at time: Date) -> Bool {
+        guard samplingHoldUntil != nil else { return false }
+        samplingHoldUntil = nil
+        startedAt = time
+        return true
     }
 
     mutating func noteFrame(at time: Date) {
+        if let holdUntil = samplingHoldUntil {
+            guard time >= holdUntil else { return }
+            samplingHoldUntil = nil
+            waitingForFirstFrame = false
+            startedAt = time
+            return
+        }
         guard waitingForFirstFrame, time >= startedAt else { return }
         waitingForFirstFrame = false
         startedAt = time
@@ -1191,7 +1346,8 @@ struct VisionCalibrationSession: Equatable, Sendable {
     }
 
     func progress(at now: Date) -> VisionCalibrationProgress {
-        let elapsed = waitingForFirstFrame ? 0 : max(0, now.timeIntervalSince(startedAt))
+        let holding = isHoldingSampling(at: now)
+        let elapsed = (waitingForFirstFrame || holding) ? 0 : max(0, now.timeIntervalSince(startedAt))
         let remaining = max(0, Self.duration - elapsed)
         let ceiled = remaining.isFinite ? ceil(remaining) : 0
         return VisionCalibrationProgress(
@@ -1205,6 +1361,11 @@ struct VisionCalibrationSession: Equatable, Sendable {
     }
 
     func finalize(at now: Date) -> VisionCalibrationResult {
+        if let holdUntil = samplingHoldUntil {
+            if now < holdUntil { return .pending }
+            // Hold expired without an intervening frame; wait for duration from holdUntil.
+            return now.timeIntervalSince(holdUntil) >= Self.duration ? .failed : .pending
+        }
         if waitingForFirstFrame {
             return now.timeIntervalSince(startedAt) >= 8 ? .failed : .pending
         }
@@ -1487,12 +1648,49 @@ enum VisionOfflineParser {
         "重新校准写作业坐姿": .calibrate(.homework),
         "校准写作业坐姿": .calibrate(.homework),
         "重新校准作业坐姿": .calibrate(.homework),
+        "重新校准写作业模式": .calibrate(.homework),
+        "校准写作业模式": .calibrate(.homework),
+        "重新校准写作业": .calibrate(.homework),
+        "校准写作业": .calibrate(.homework),
+        "写作业模式校准": .calibrate(.homework),
+        "写作业校准": .calibrate(.homework),
+        "作业模式校准": .calibrate(.homework),
+        "写作业坐姿校准": .calibrate(.homework),
+        "写作业姿态校准": .calibrate(.homework),
+        "写作业模式坐姿校准": .calibrate(.homework),
+        "写作业模式姿态校准": .calibrate(.homework),
+        "写作业模式的坐姿校准": .calibrate(.homework),
+        "写作业模式的姿态校准": .calibrate(.homework),
+        "开始写作业模式校准": .calibrate(.homework),
+        "开始校准写作业模式": .calibrate(.homework),
+        "开始校准写作业坐姿": .calibrate(.homework),
         "重新校准电脑坐姿": .calibrate(.computer),
         "校准电脑坐姿": .calibrate(.computer),
+        "重新校准电脑模式": .calibrate(.computer),
+        "校准电脑模式": .calibrate(.computer),
+        "重新校准电脑": .calibrate(.computer),
+        "校准电脑": .calibrate(.computer),
+        "电脑模式校准": .calibrate(.computer),
+        "电脑校准": .calibrate(.computer),
+        "电脑坐姿校准": .calibrate(.computer),
+        "电脑姿态校准": .calibrate(.computer),
+        "电脑模式坐姿校准": .calibrate(.computer),
+        "电脑模式姿态校准": .calibrate(.computer),
+        "电脑模式的坐姿校准": .calibrate(.computer),
+        "电脑模式的姿态校准": .calibrate(.computer),
+        "开始电脑模式校准": .calibrate(.computer),
+        "开始校准电脑模式": .calibrate(.computer),
+        "开始校准电脑坐姿": .calibrate(.computer),
         "校准坐姿": .calibrate(nil),
+        "坐姿校准": .calibrate(nil),
+        "姿态校准": .calibrate(nil),
         "重新校准坐姿": .calibrate(nil),
+        "重新坐姿校准": .calibrate(nil),
+        "重新姿态校准": .calibrate(nil),
         "重新校准": .calibrate(nil),
         "开始校准坐姿": .calibrate(nil),
+        "开始坐姿校准": .calibrate(nil),
+        "开始姿态校准": .calibrate(nil),
         "开始校准": .calibrate(nil),
         "恢复坐姿检测": .resume,
         "恢复检测": .resume,
@@ -1586,6 +1784,7 @@ enum VisionOfflineParser {
         }
         let prefixes = ["请你帮我", "请帮我", "帮我", "请你", "请", "嗯", "啊"]
         let suffixes = ["一下", "谢谢", "吧", "呀", "啊", "哦"]
+        text = text.replacingOccurrences(of: "较准", with: "校准")
         var guardCount = 0
         var changed = true
         while changed && guardCount < 4 {
@@ -1799,6 +1998,7 @@ struct VisionEngineEffect: Equatable, Sendable {
     var changed: Bool
     var gesture: VisionGestureEvent? = nil
     var gestureSideEffect: VisionGestureSideEffect? = nil
+    var speechKind: PadSpeechKind = .voicePrompt
 
     static let none = VisionEngineEffect(voicePrompt: nil, changed: false)
 }
@@ -1806,8 +2006,8 @@ struct VisionEngineEffect: Equatable, Sendable {
 struct VisionEngine: Equatable, Sendable {
     private(set) var mode: VisionMode = .off
     private(set) var runtimeState: VisionRuntimeState = .off
-    private(set) var permission: VisionPermissionState = .notDetermined
-    private(set) var deviceName: String?
+    private var localPermission: VisionPermissionState = .notDetermined
+    private var localDeviceName: String?
     private(set) var presence: VisionPresenceState = .unknown
     private(set) var postureState: VisionPostureState = .unknown
     private(set) var activeIssue: PostureIssueKind?
@@ -1815,6 +2015,8 @@ struct VisionEngine: Equatable, Sendable {
     private(set) var previewActiveUntil: Date?
     private(set) var settings = VisionSettings.defaults
     private(set) var calibrations = VisionCalibrationStore()
+    private(set) var padCalibrations = VisionCalibrationStore()
+    private(set) var padLease: PadLeaseSnapshot?
     private(set) var pauseUntil: String?
     private(set) var calibration: VisionCalibrationProgress?
     private(set) var activeAlert: VisionAlertBanner?
@@ -1822,7 +2024,7 @@ struct VisionEngine: Equatable, Sendable {
     private(set) var seatedSeconds = 0
     private(set) var awaySeconds = 0
     private(set) var goodPostureSeconds = 0
-    private(set) var todayStats = VisionDailyStatStore()
+    fileprivate(set) var todayStats = VisionDailyStatStore()
 
     private var occlusion = VisionOcclusionTracker()
     private var presenceDebouncer = VisionPresenceDebouncer()
@@ -1847,7 +2049,7 @@ struct VisionEngine: Equatable, Sendable {
     private var pendingAlert: VisionAlertEmission?
     private var pendingAlertTriggeredAt: String?
     private var pendingCompleted: VisionCalibrationBaseline?
-    private var captureEpoch = max(1, Int(Date().timeIntervalSince1970 * 1_000_000))
+    private(set) var captureEpoch = max(1, Int(Date().timeIntervalSince1970 * 1_000_000))
     private var reportSeq = 0
     private var pendingReportId: String?
     private var pendingReportFingerprint: String?
@@ -1879,6 +2081,21 @@ struct VisionEngine: Equatable, Sendable {
 
     var usesReminderLevels: Bool { settings.reminderLevels != nil }
 
+    var activeSensorSource: VisionSensorSource { settings.activeSensorSource ?? .local }
+    var activePadLeaseId: String? {
+        guard activeSensorSource == .pad, padLease?.status == .active else { return nil }
+        return padLease?.leaseId
+    }
+    var permission: VisionPermissionState {
+        activeSensorSource == .pad ? (activePadLeaseId == nil ? .unavailable : .granted) : localPermission
+    }
+    var deviceName: String? {
+        activeSensorSource == .pad ? padLease?.deviceLabel : localDeviceName
+    }
+    private var activeCalibrations: VisionCalibrationStore {
+        activeSensorSource == .pad ? padCalibrations : calibrations
+    }
+
     private var seatState: VisionSeatState? {
         guard usesReminderLevels else { return nil }
         return runtimeState == .active ? reminders.seat.state : .unknown
@@ -1896,7 +2113,7 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     func nextReminder(at now: TimeInterval) -> VisionReminderIntent? {
-        guard usesReminderLevels, let activeMode, runtimeState == .active else { return nil }
+        guard usesReminderLevels, !timingFrozen, let activeMode, runtimeState == .active else { return nil }
         return reminders.next(mode: activeMode, level: reminderLevel(for: activeMode), seatedSeconds: seatedSeconds,
                               sedentaryMinutes: config(for: activeMode).sedentaryMinutes, at: now)
     }
@@ -1963,7 +2180,8 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     var capturePlan: VisionCapturePlan {
-        VisionCapturePlan.resolve(mode: mode, runtimeState: runtimeState, previewActive: isPreviewActive)
+        VisionCapturePlan.resolve(mode: mode, runtimeState: runtimeState, previewActive: isPreviewActive,
+                                  activeSensorSource: activeSensorSource)
     }
 
     var mutesWorkVoice: Bool {
@@ -2031,30 +2249,36 @@ struct VisionEngine: Equatable, Sendable {
         case .denied, .restricted, .unavailable:
             applyPermissionGate()
         case .granted, .notDetermined:
-            runtimeState = .active
-            reason = nil
-            if lastValidFrameAt == nil { awaitingFrameSince = now }
+            if activeSensorSource == .pad {
+                applyPermissionGate()
+            } else {
+                runtimeState = .active
+                reason = nil
+                if lastValidFrameAt == nil { awaitingFrameSince = now }
+            }
         }
         if leavingPause { bumpCaptureEpoch() }
         return VisionSpeech.confirmation(for: .resume, engine: self)
     }
 
     mutating func beginCalibration(target: VisionActiveMode?, deviceName explicitDevice: String? = nil,
-                                   calibrationId: String? = nil, waitForCamera: Bool = false, at now: Date) -> String {
+                                   calibrationId: String? = nil, waitForCamera: Bool = false,
+                                   holdSamplingUntil: Date? = nil, at now: Date) -> String {
         guard let resolved = target ?? activeMode else {
             return "请先打开电脑模式或写作业模式。"
         }
+        guard activeSensorSource == .local || activePadLeaseId != nil else { return "" }
         if let existing = calibrationSession,
            existing.mode == resolved,
            existing.calibrationId == calibrationId,
            abs(existing.startedAt.timeIntervalSince(now)) < 0.001 {
             calibration = existing.progress(at: now)
             runtimeState = .calibrating
-            timingFrozen = false
+            timingFrozen = activeSensorSource == .pad
             lastClock = now
             return VisionSpeech.confirmation(for: .calibrate(resolved), engine: self)
         }
-        let cameraNeedsFrames = waitForCamera
+        let cameraNeedsFrames = (waitForCamera || activeSensorSource == .pad)
             && (mode == .off || lastValidFrameAt.map { now.timeIntervalSince($0) > 2 } ?? true)
         if mode == .off || activeMode != resolved {
             reminders = VisionReminderCoordinator()
@@ -2076,7 +2300,8 @@ struct VisionEngine: Equatable, Sendable {
             deviceName: explicitDevice ?? deviceName,
             calibrationId: calibrationId,
             requiresSeat: usesReminderLevels,
-            waitingForFirstFrame: cameraNeedsFrames
+            waitingForFirstFrame: cameraNeedsFrames,
+            samplingHoldUntil: holdSamplingUntil
         )
         calibrationSession = session
         reminders.freeze()
@@ -2086,13 +2311,23 @@ struct VisionEngine: Equatable, Sendable {
         runtimeState = .calibrating
         reason = nil
         lastClock = now
-        timingFrozen = false
+        timingFrozen = activeSensorSource == .pad
+        if timingFrozen { presence = .unknown }
         awaitingFrameSince = now
         bumpCaptureEpoch()
         return VisionSpeech.confirmation(for: .calibrate(resolved), engine: self)
     }
 
-    mutating func apply(_ command: VisionCommandEvent, at now: Date) -> String {
+    @discardableResult
+    mutating func releaseCalibrationHold(at now: Date) -> Bool {
+        guard var session = calibrationSession else { return false }
+        guard session.releaseSamplingHold(at: now) else { return false }
+        calibrationSession = session
+        calibration = session.progress(at: now)
+        return true
+    }
+
+    mutating func apply(_ command: VisionCommandEvent, holdSamplingUntil: Date? = nil, at now: Date) -> String {
         switch command.action {
         case .setMode:
             guard let requested = command.mode else { return "" }
@@ -2101,7 +2336,8 @@ struct VisionEngine: Equatable, Sendable {
             let issued = VisionTime.date(from: command.issuedAt) ?? now
             let started = command.calibrationId == nil ? issued : max(issued, now)
             return beginCalibration(target: command.targetMode, calibrationId: command.calibrationId,
-                                    waitForCamera: command.calibrationId != nil, at: started)
+                                    waitForCamera: command.calibrationId != nil,
+                                    holdSamplingUntil: holdSamplingUntil, at: started)
         case .pause:
             let minutes = min(60, max(1, command.pauseMinutes ?? 10))
             if let issued = VisionTime.date(from: command.issuedAt) {
@@ -2112,9 +2348,10 @@ struct VisionEngine: Equatable, Sendable {
         case .resume:
             return resume(at: now)
         case .updateSettings:
-            if let settings = command.settings { replaceSettings(settings) }
+            if let settings = command.settings { replaceSettings(settings, at: now) }
             if let incoming = command.customSigns { replaceCustomSigns(incoming) }
             if let incoming = command.calibrations { replaceCalibrations(incoming) }
+            if let incoming = command.padCalibrations { replaceCalibrations(incoming, source: .pad) }
             return ""
         case .recordSign:
             guard let request = command.signRecord else { return "" }
@@ -2163,9 +2400,11 @@ struct VisionEngine: Equatable, Sendable {
         customSigns = Array(signs.prefix(VisionCustomSignLimits.maxSigns))
     }
 
-    mutating func replaceSettings(_ next: VisionSettings) {
+    mutating func replaceSettings(_ next: VisionSettings, at now: Date = Date()) {
+        let previousSource = activeSensorSource
         let wasEnabled = settings.gesturesEnabled
-        let wasRotated = settings.cameraRotate180
+        let localRotationChanged = settings.cameraRotate180 != next.cameraRotate180
+        let padRotationChanged = (settings.padCameraRotate180 ?? false) != (next.padCameraRotate180 ?? false)
         if let activeMode, settings.reminderLevels?[activeMode] != next.reminderLevels?[activeMode]
             || settings.forwardDirections?[activeMode] != next.forwardDirections?[activeMode] {
             reminders.resetPostureTracking()
@@ -2175,8 +2414,14 @@ struct VisionEngine: Equatable, Sendable {
         }
         settings = next
         if wasEnabled && !next.gesturesEnabled { gestureTracker.reset() }
-        if wasRotated != next.cameraRotate180 {
-            calibrations = VisionCalibrationStore()
+        if localRotationChanged { calibrations = VisionCalibrationStore() }
+        if padRotationChanged { padCalibrations = VisionCalibrationStore() }
+        if previousSource != activeSensorSource {
+            padLease = nil
+            resetSensorObservation(at: now)
+        } else if activeSensorSource == .pad && padRotationChanged {
+            resetSensorObservation(at: now)
+        } else if activeSensorSource == .local && localRotationChanged {
             pendingCompleted = nil
             boundCalibrationId = nil
             reminders.freeze()
@@ -2194,19 +2439,83 @@ struct VisionEngine: Equatable, Sendable {
         }
     }
 
-    mutating func replaceCalibrations(_ store: VisionCalibrationStore) {
+    mutating func replaceCalibrations(_ store: VisionCalibrationStore, source: VisionSensorSource = .local) {
+        var currentStore = source == .pad ? padCalibrations : calibrations
         for mode in [VisionActiveMode.computer, .homework] {
-            guard let incoming = store[mode] else { continue }
-            if let current = calibrations[mode], let currentAt = VisionTime.date(from: current.calibratedAt),
+            guard let incoming = store[mode], incoming.source == nil || incoming.source == source else { continue }
+            if let current = currentStore[mode], let currentAt = VisionTime.date(from: current.calibratedAt),
                let incomingAt = VisionTime.date(from: incoming.calibratedAt), incomingAt < currentAt { continue }
-            if calibrations[mode] != incoming, activeMode == mode { reminders.freeze() }
-            calibrations[mode] = incoming
+            if currentStore[mode] != incoming, activeMode == mode, activeSensorSource == source { reminders.freeze() }
+            currentStore[mode] = incoming
+        }
+        if source == .pad { padCalibrations = currentStore } else { calibrations = currentStore }
+    }
+
+    mutating func notePadLease(_ lease: PadLeaseSnapshot?, at now: Date) {
+        let previousId = activePadLeaseId
+        padLease = lease
+        guard activeSensorSource == .pad, activePadLeaseId != previousId else { return }
+        resetSensorObservation(at: now)
+    }
+
+    mutating func notePadSuspended(at now: Date) {
+        guard activeSensorSource == .pad else { return }
+        resetSensorObservation(at: now)
+        if mode != .off, runtimeState != .paused {
+            reason = "pad_suspended"
+        }
+        awaitingFrameSince = nil
+    }
+
+    private mutating func resetSensorObservation(at now: Date) {
+        let oldBatch = inflightReport
+        cancelCalibrationSampling()
+        pendingCompleted = nil
+        boundCalibrationId = nil
+        cancelSignRecording()
+        bumpCaptureEpoch()
+        freezeTiming(at: now)
+        lastValidFrameAt = nil
+        awaitingFrameSince = nil
+        presenceDebouncer.reset()
+        presence = .unknown
+        postureState = .unknown
+        activeIssue = nil
+        activeAlert = nil
+        liveMetrics = nil
+        lastGesture = nil
+        pendingAlert = nil
+        lastPostureEval = nil
+        escalator.reset()
+        occlusion = VisionOcclusionTracker()
+        if sedentaryStage == .visual {
+            sedentaryStage = .idle
+            sedentaryVisualAt = nil
+        }
+        if mode != .off, runtimeState != .paused { applyPermissionGate() }
+        for mode in Array(stashedReports.keys) {
+            stashedReports[mode]?.completedCalibration = nil
+            stashedReports[mode]?.alertEvent = nil
+            if stashedReports[mode]?.hasUnsentContent == false { stashedReports[mode] = nil }
+        }
+        if let oldBatch, let presentDelta = oldBatch.deltaPresentSec, presentDelta > 0 {
+            // Preserve the timing receipt across a change of lease or source. A lost reply
+            // may have followed a successful commit, so retrying under a new ID could double-count.
+            var batch = makeReport(presentDelta: presentDelta, goodDelta: oldBatch.deltaGoodPostureSec ?? 0,
+                                   calibration: nil, alert: nil, gesture: nil, completedSign: nil, signRecording: nil)
+            batch.reportId = oldBatch.reportId
+            batch.reportSeq = 1
+            batch.captureEpoch = captureEpoch
+            reportSeq = 1
+            pendingReportId = batch.reportId
+            pendingReportFingerprint = reportFingerprint(batch)
+            inflightReport = batch
         }
     }
 
     mutating func notePermission(_ next: VisionPermissionState) {
-        permission = next
-        guard mode != .off else { return }
+        localPermission = next
+        guard activeSensorSource == .local, mode != .off else { return }
         switch next {
         case .denied, .restricted:
             runtimeState = .permissionDenied
@@ -2234,7 +2543,7 @@ struct VisionEngine: Equatable, Sendable {
 
     mutating func noteDevice(name: String?) {
         let cleaned = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        deviceName = (cleaned?.isEmpty == false) ? cleaned : nil
+        localDeviceName = (cleaned?.isEmpty == false) ? cleaned : nil
         guard mode != .off else { return }
         if runtimeState == .deviceMissing {
             runtimeState = .starting
@@ -2250,7 +2559,7 @@ struct VisionEngine: Equatable, Sendable {
 
     mutating func noteDeviceDisconnected(at now: Date) {
         guard mode != .off else { return }
-        deviceName = nil
+        localDeviceName = nil
         runtimeState = .deviceMissing
         reason = "未找到摄像头"
         presence = .unknown
@@ -2384,8 +2693,16 @@ struct VisionEngine: Equatable, Sendable {
         guard mode != .off, runtimeState != .paused, runtimeState != .permissionDenied else {
             return .none
         }
+        guard activeSensorSource == .local || activePadLeaseId != nil else { return .none }
         if frame.analysisFailed {
             return observeUncertainFrame(at: frame.at, monotonicAt: monotonicAt)
+        }
+        let padResumed = activeSensorSource == .pad && (runtimeState == .starting || timingFrozen)
+        if padResumed {
+            lastClock = frame.at
+            timingFrozen = false
+            if runtimeState == .starting { runtimeState = .active }
+            reason = nil
         }
         let recovered = recoverIfFrameReturned(at: frame.at)
         guard runtimeState != .deviceMissing, runtimeState != .error else {
@@ -2425,7 +2742,7 @@ struct VisionEngine: Equatable, Sendable {
         if usesReminderLevels {
             if calibrationSession == nil, frame.bodyPoseEvaluated, let activeMode {
                 if runtimeState == .starting { runtimeState = .active }
-                reminders.observe(frame: frame, mode: activeMode, baseline: calibrations[activeMode],
+                reminders.observe(frame: frame, mode: activeMode, baseline: activeCalibrations[activeMode],
                                   level: reminderLevel(for: activeMode), direction: settings.forwardDirections?[activeMode],
                                   at: monotonicAt ?? frame.at.timeIntervalSinceReferenceDate)
                 presence = reminders.seat.state.presence
@@ -2433,7 +2750,9 @@ struct VisionEngine: Equatable, Sendable {
         } else {
             presence = presenceDebouncer.observe(person: frame.personDetected, at: frame.at)
         }
-        let reminderChange = VisionEngineEffect(voicePrompt: nil, changed: previousSeat != seatState || previousStudy != studyProgress)
+        let reminderChange = VisionEngineEffect(
+            voicePrompt: nil, changed: padResumed || previousSeat != seatState || previousStudy != studyProgress
+        )
         let clockEffect = advanceClock(to: frame.at)
         let recordingEffect = advanceSignRecording(hand: frame.hand, at: frame.at)
         if let session = calibrationSession {
@@ -2459,6 +2778,7 @@ struct VisionEngine: Equatable, Sendable {
         let recordingEffect = advanceSignRecording(hand: nil, at: now)
         var changed = false
         var prompt: String?
+        var promptKind: PadSpeechKind = .voicePrompt
         if let deadline = previewActiveUntil, now >= deadline {
             previewActiveUntil = nil
             changed = true
@@ -2472,7 +2792,8 @@ struct VisionEngine: Equatable, Sendable {
             switch result {
             case .pending:
                 calibration = session.progress(at: now)
-            case .completed(let baseline):
+            case .completed(var baseline):
+                baseline.source = activeSensorSource
                 pendingCompleted = baseline
                 calibrationSession = nil
                 calibration = nil
@@ -2485,18 +2806,25 @@ struct VisionEngine: Equatable, Sendable {
                 if runtimeState == .calibrating { runtimeState = .active }
                 reason = "calibration_no_pose"
                 prompt = "没有看清坐姿，请再校准一次。"
+                promptKind = .calibration
                 changed = true
             }
         }
         if mode != .off, runtimeState != .occluded {
             let clock = advanceClock(to: now)
             changed = changed || clock.changed
-            if clock.voicePrompt != nil { prompt = clock.voicePrompt }
+            if clock.voicePrompt != nil {
+                prompt = clock.voicePrompt
+                promptKind = clock.speechKind
+            }
             let sedentary = evaluateSedentary(at: now)
             changed = changed || sedentary.changed
-            if sedentary.voicePrompt != nil { prompt = sedentary.voicePrompt }
+            if sedentary.voicePrompt != nil {
+                prompt = sedentary.voicePrompt
+                promptKind = sedentary.speechKind
+            }
         }
-        return merge(VisionEngineEffect(voicePrompt: prompt, changed: changed), recordingEffect)
+        return merge(VisionEngineEffect(voicePrompt: prompt, changed: changed, speechKind: promptKind), recordingEffect)
     }
 
     mutating func peekReport() -> VisionStateReportRequest {
@@ -2554,6 +2882,7 @@ struct VisionEngine: Equatable, Sendable {
         let livePresent = max(0, floored(cumulativePresentSeconds) - reportedPresent)
         let liveGood = max(0, floored(cumulativeGoodPostureSeconds) - reportedGood)
         let stash = stashedReports[mode]
+        let matchingScope = stash?.sensorSource == activeSensorSource && stash?.padLeaseId == activePadLeaseId
         let clamped = VisionStatDelta.clamp(
             present: (stash?.deltaPresentSec ?? 0) + livePresent,
             good: (stash?.deltaGoodPostureSec ?? 0) + liveGood
@@ -2561,8 +2890,8 @@ struct VisionEngine: Equatable, Sendable {
         var report = makeReport(
             presentDelta: clamped.present,
             goodDelta: clamped.good,
-            calibration: pendingCompleted ?? stash?.completedCalibration,
-            alert: pendingAlertPayload() ?? stash?.alertEvent,
+            calibration: pendingCompleted ?? (matchingScope ? stash?.completedCalibration : nil),
+            alert: pendingAlertPayload() ?? (matchingScope ? stash?.alertEvent : nil),
             gesture: pendingGesture,
             completedSign: pendingCompletedSign,
             signRecording: signRecording
@@ -2572,6 +2901,11 @@ struct VisionEngine: Equatable, Sendable {
             inflightReport = report
         }
         return report
+    }
+
+    fileprivate mutating func prepareReportRetry(_ report: VisionStateReportRequest) {
+        // A state-only report can use a fresh cursor if the server accepted it before the reply was lost.
+        if !report.hasUnsentContent, report.reportId == pendingReportId { pendingReportId = nil }
     }
 
     func stashedReport(for mode: VisionMode) -> VisionStateReportRequest? {
@@ -2603,9 +2937,11 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     mutating func confirmCalibrationPersistence(_ report: VisionStateReportRequest, saved: VisionCalibrationStore?) -> String? {
-        guard let sent = report.completedCalibration, pendingCompleted == sent, report.mode == mode else { return nil }
+        let source = report.sensorSource ?? .local
+        guard let sent = report.completedCalibration, pendingCompleted == sent, report.mode == mode,
+              source == activeSensorSource, report.padLeaseId == activePadLeaseId else { return nil }
         if let saved, saved[sent.mode]?.calibratedAt == sent.calibratedAt {
-            replaceCalibrations(saved)
+            replaceCalibrations(saved, source: source)
             return "坐姿校准完成。"
         }
         return "坐姿校准结果未保存，请再校准一次。"
@@ -2765,6 +3101,15 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     private mutating func applyPermissionGate() {
+        if activeSensorSource == .pad {
+            runtimeState = .starting
+            presence = .unknown
+            postureState = .unknown
+            timingFrozen = true
+            awaitingFrameSince = activePadLeaseId == nil ? nil : lastClock
+            reason = activePadLeaseId == nil ? "pad_suspended" : nil
+            return
+        }
         switch permission {
         case .denied, .restricted:
             runtimeState = .permissionDenied
@@ -2827,6 +3172,12 @@ struct VisionEngine: Equatable, Sendable {
 
     private mutating func noteStaleIfNeeded(at now: Date) -> VisionEngineEffect? {
         guard mode != .off, let interval = samplingInterval else { return nil }
+        if activeSensorSource == .pad {
+            guard runtimeState != .paused, let anchor = lastValidFrameAt ?? awaitingFrameSince,
+                  now.timeIntervalSince(anchor) >= VisionSampling.staleFloor else { return nil }
+            notePadSuspended(at: now)
+            return VisionEngineEffect(voicePrompt: nil, changed: true)
+        }
         guard !timingFrozen else { return nil }
         let anchor = lastValidFrameAt ?? awaitingFrameSince
         guard let anchor else { return nil }
@@ -2880,6 +3231,8 @@ struct VisionEngine: Equatable, Sendable {
             liveMetrics: runtimeState == .occluded ? nil : liveMetrics,
             calibration: calibration,
             completedCalibration: completed,
+            sensorSource: activeSensorSource,
+            padLeaseId: activePadLeaseId,
             alertEvent: alert,
             gestureEvent: gesture,
             signRecording: recording,
@@ -3012,6 +3365,9 @@ struct VisionEngine: Equatable, Sendable {
             lastGesture: lastGesture,
             calibration: calibration,
             calibrations: calibrations,
+            padCalibrations: padCalibrations,
+            activeSensorSource: activeSensorSource,
+            padLease: padLease,
             customSigns: customSigns,
             signRecording: signRecording,
             pauseUntil: pauseUntil,
@@ -3134,7 +3490,8 @@ struct VisionEngine: Equatable, Sendable {
     ) -> VisionEngineEffect {
         var session = session
         session.noteFrame(at: frame.at)
-        if frame.at >= session.startedAt, frame.personDetected, let posture = frame.posture {
+        if !session.isHoldingSampling(at: frame.at),
+           frame.at >= session.startedAt, frame.personDetected, let posture = frame.posture {
             session.add(posture)
         }
         calibrationSession = session
@@ -3142,7 +3499,8 @@ struct VisionEngine: Equatable, Sendable {
         case .pending:
             calibration = session.progress(at: frame.at)
             return VisionEngineEffect(voicePrompt: nil, changed: clockChanged)
-        case .completed(let baseline):
+        case .completed(var baseline):
+            baseline.source = activeSensorSource
             pendingCompleted = baseline
             calibrationSession = nil
             calibration = nil
@@ -3154,7 +3512,7 @@ struct VisionEngine: Equatable, Sendable {
             calibration = nil
             runtimeState = .active
             reason = "calibration_no_pose"
-            return VisionEngineEffect(voicePrompt: "没有看清坐姿，请再校准一次。", changed: true)
+            return VisionEngineEffect(voicePrompt: "没有看清坐姿，请再校准一次。", changed: true, speechKind: .calibration)
         }
     }
 
@@ -3208,7 +3566,7 @@ struct VisionEngine: Equatable, Sendable {
             return .none
         }
         if runtimeState == .starting { runtimeState = .active }
-        let baseline = calibrations[activeMode] ?? VisionPostureDefaults.baseline(for: activeMode, deviceName: deviceName)
+        let baseline = activeCalibrations[activeMode] ?? VisionPostureDefaults.baseline(for: activeMode, deviceName: deviceName)
         let issues = usesReminderLevels ? reminders.issues : posture.map {
             VisionPostureEvaluator.issues(sample: $0, baseline: baseline, mode: activeMode)
         } ?? []
@@ -3271,7 +3629,8 @@ struct VisionEngine: Equatable, Sendable {
         guard let emission else { return .none }
         record(emission, at: frame.at)
         postureState = .alert
-        return VisionEngineEffect(voicePrompt: emission.severity == .voice ? emission.message : nil, changed: true)
+        return VisionEngineEffect(voicePrompt: emission.severity == .voice ? emission.message : nil,
+                                  changed: true, speechKind: .posture)
     }
 
     private mutating func evaluateSedentary(at now: Date) -> VisionEngineEffect {
@@ -3313,7 +3672,7 @@ struct VisionEngine: Equatable, Sendable {
                 message: VisionAlertCopy.sedentary(severity: .voice)
             )
             record(emission, at: now)
-            return VisionEngineEffect(voicePrompt: emission.message, changed: true)
+            return VisionEngineEffect(voicePrompt: emission.message, changed: true, speechKind: .sedentary)
         case .cooling:
             return .none
         }
@@ -3341,7 +3700,8 @@ struct VisionEngine: Equatable, Sendable {
             publishDurations()
             return .none
         }
-        let delta = min(3600, max(0, now.timeIntervalSince(previous)))
+        guard now >= previous else { return .none }
+        let delta = min(3600, now.timeIntervalSince(previous))
         lastClock = now
         if timingFrozen {
             publishDurations()
@@ -3396,11 +3756,13 @@ struct VisionEngine: Equatable, Sendable {
     }
 
     private func merge(_ effects: VisionEngineEffect...) -> VisionEngineEffect {
-        VisionEngineEffect(
-            voicePrompt: effects.compactMap(\.voicePrompt).last,
+        let speech = effects.last { $0.voicePrompt != nil }
+        return VisionEngineEffect(
+            voicePrompt: speech?.voicePrompt,
             changed: effects.contains { $0.changed },
             gesture: effects.compactMap(\.gesture).last,
-            gestureSideEffect: effects.compactMap(\.gestureSideEffect).last
+            gestureSideEffect: effects.compactMap(\.gestureSideEffect).last,
+            speechKind: speech?.speechKind ?? .voicePrompt
         )
     }
 
@@ -3881,7 +4243,12 @@ final class VisionControlGate {
     }
 
     @discardableResult
-    func apply(command: VisionCommandEvent, to engine: inout VisionEngine, at now: Date) -> Bool {
+    func apply(command: VisionCommandEvent, holdSamplingUntil: Date? = nil, to engine: inout VisionEngine, at now: Date) -> Bool {
+        if command.action == .calibrate {
+            guard command.sensorSource == nil || command.sensorSource == engine.activeSensorSource,
+                  command.padLeaseId == nil || command.padLeaseId == engine.activePadLeaseId,
+                  engine.activeSensorSource == .local || engine.activePadLeaseId != nil else { return false }
+        }
         guard deduper.accept(command.id) else { return false }
         if isStaleAgainstSnapshot(command) {
             return false
@@ -3906,7 +4273,7 @@ final class VisionControlGate {
         if command.action == .calibrate, let id = command.calibrationId, calibrationKey == id { return false }
         epoch += 1
         inflightEpochs.removeAll()
-        _ = engine.apply(command, at: now)
+        _ = engine.apply(command, holdSamplingUntil: holdSamplingUntil, at: now)
         if (command.action == .setMode || command.action == .calibrate || command.action == .pause || command.action == .resume),
            let issued = VisionTime.date(from: command.issuedAt) {
             lastAppliedControlCommandAt = issued
@@ -3941,7 +4308,13 @@ final class VisionControlGate {
     }
 
     @discardableResult
-    func apply(snapshot: VisionSnapshot, requestedAt requested: UInt64, to engine: inout VisionEngine, at now: Date) -> Bool {
+    func apply(
+        snapshot: VisionSnapshot,
+        requestedAt requested: UInt64,
+        holdSamplingUntil: Date? = nil,
+        to engine: inout VisionEngine,
+        at now: Date
+    ) -> Bool {
         let canResumeForCalibration = snapshot.calibration.map {
             $0.active && canCalibrateAfterOff(issued: VisionTime.date(from: $0.startedAt))
         } ?? false
@@ -3953,13 +4326,23 @@ final class VisionControlGate {
         }
         if canResumeForCalibration { localOffGuard = false }
         var changed = false
-        if snapshot.settings != engine.settings {
-            engine.replaceSettings(snapshot.settings)
+        var settings = snapshot.settings
+        if let source = snapshot.activeSensorSource { settings.activeSensorSource = source }
+        if settings != engine.settings {
+            engine.replaceSettings(settings, at: now)
             changed = true
         }
+        let previousPadLease = engine.padLease
+        engine.notePadLease(snapshot.padLease, at: now)
+        if engine.padLease != previousPadLease { changed = true }
         let calibrationsBefore = engine.calibrations
         engine.replaceCalibrations(snapshot.calibrations)
         if engine.calibrations != calibrationsBefore { changed = true }
+        if let padCalibrations = snapshot.padCalibrations {
+            let previous = engine.padCalibrations
+            engine.replaceCalibrations(padCalibrations, source: .pad)
+            if engine.padCalibrations != previous { changed = true }
+        }
         if let signs = snapshot.customSigns, signs != engine.customSigns {
             engine.replaceCustomSigns(signs)
             changed = true
@@ -3974,7 +4357,7 @@ final class VisionControlGate {
             changed = true
         }
         if let progress = snapshot.calibration, progress.active {
-            if syncCalibration(progress, to: &engine, at: now) { changed = true }
+            if syncCalibration(progress, holdSamplingUntil: holdSamplingUntil, to: &engine, at: now) { changed = true }
         } else if syncPause(snapshot, to: &engine, at: now) {
             changed = true
         }
@@ -3997,8 +4380,14 @@ final class VisionControlGate {
         return false
     }
 
-    private func syncCalibration(_ progress: VisionCalibrationProgress, to engine: inout VisionEngine, at now: Date) -> Bool {
-        guard progress.active, let issued = VisionTime.date(from: progress.startedAt) else { return false }
+    private func syncCalibration(
+        _ progress: VisionCalibrationProgress,
+        holdSamplingUntil: Date? = nil,
+        to engine: inout VisionEngine,
+        at now: Date
+    ) -> Bool {
+        guard progress.active, let issued = VisionTime.date(from: progress.startedAt),
+              engine.activeSensorSource == .local || engine.activePadLeaseId != nil else { return false }
         let key = calibrationIdentity(progress)
         guard key != calibrationKey else { return false }
         if progress.calibrationId == nil, let legacy = legacyCalibrationCommand, progress.mode == legacy.mode,
@@ -4007,7 +4396,8 @@ final class VisionControlGate {
         legacyCalibrationCommand = nil
         let started = progress.calibrationId == nil ? issued : max(issued, now)
         _ = engine.beginCalibration(target: progress.mode, calibrationId: progress.calibrationId,
-                                    waitForCamera: progress.calibrationId != nil, at: started)
+                                    waitForCamera: progress.calibrationId != nil,
+                                    holdSamplingUntil: holdSamplingUntil, at: started)
         return true
     }
 }
@@ -4016,15 +4406,18 @@ enum VisionAPIRequestBuilder {
     static func stateRequest(
         origin: LoopbackOrigin,
         token: String,
-        payload: VisionStateReportRequest
+        payload: VisionStateReportRequest,
+        terminalId: String? = nil
     ) throws -> URLRequest {
-        try post(
+        var request = try post(
             origin: origin,
             path: "/api/v1/vision/state",
             token: token,
             body: JSONEncoder().encode(payload),
             timeout: 5
         )
+        request.setValue(terminalId, forHTTPHeaderField: "X-AI-Desk-Terminal-Id")
+        return request
     }
 
     static func previewIngestRequest(
@@ -4160,5 +4553,387 @@ enum VisionAPIRequestBuilder {
         request.setValue("Bearer \(validToken)", forHTTPHeaderField: "Authorization")
         request.setValue(nil, forHTTPHeaderField: "Origin")
         return request
+    }
+}
+
+// MARK: - Remote terminal vision
+
+struct PadVisionFrame: Decodable, Sendable {
+    let terminalId: String
+    let frameId: String
+    let leaseId: String
+    let width: Int?
+    let height: Int?
+    let orientationAngle: Int
+    let capturedAt: String
+    let jpeg: Data
+
+    private enum CodingKeys: String, CodingKey {
+        case terminalId, frameId, leaseId, width, height, orientationAngle, capturedAt
+        case jpeg = "jpegBase64"
+    }
+}
+
+struct PadTerminalSession: Decodable, Sendable {
+    let terminalId: String
+    let leaseId: String
+    let status: PadLeaseStatus
+    let cameraActive: Bool
+    let visionMode: VisionMode
+    let deviceLabel: String
+    let recommendedIntervalMs: Int
+    let orientationAngle: Int?
+
+    var canUseCamera: Bool { status == .active && cameraActive }
+
+    var cameraLease: PadLeaseSnapshot {
+        PadLeaseSnapshot(status: canUseCamera ? .active : .suspended, leaseId: leaseId, deviceLabel: deviceLabel,
+                         claimedAt: nil, lastHeartbeatAt: nil, expiresAt: nil,
+                         recommendedIntervalMs: recommendedIntervalMs, orientationAngle: orientationAngle)
+    }
+}
+
+struct PadTerminalState: Decodable, Sendable {
+    let terminalId: String
+    let leaseId: String
+    let session: PadTerminalSession?
+    let vision: VisionSnapshot?
+    let command: VisionCommandEvent?
+
+    private enum CodingKeys: String, CodingKey {
+        case terminalId, leaseId, session, vision, command
+    }
+}
+
+extension PadTerminalState {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        terminalId = try fields.decode(String.self, forKey: .terminalId)
+        leaseId = try fields.decode(String.self, forKey: .leaseId)
+        session = try fields.decode(PadTerminalSession?.self, forKey: .session)
+        vision = try fields.decodeIfPresent(VisionSnapshot.self, forKey: .vision)
+        command = try fields.decodeIfPresent(VisionCommandEvent.self, forKey: .command)
+    }
+}
+
+struct TerminalSpeech: Encodable, Sendable {
+    let kind = "terminal_speech"
+    let terminalId: String
+    let leaseId: String
+    let speechKind: PadSpeechKind
+    let text: String
+    let generation: UUID
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, terminalId, leaseId, speechKind, text
+    }
+}
+
+@MainActor
+final class RemoteTerminalVisionPool {
+    struct Inference: Sendable {
+        let frame: PadVisionFrame
+        let detailed: Bool
+        let runHandPose: Bool
+        let runBodyPose: Bool
+        let rotate180: Bool
+        fileprivate let generation: UUID
+        fileprivate let captureEpoch: Int
+        fileprivate let capturedAt: Date
+        fileprivate let receivedAt: Date
+        fileprivate let monotonicAt: TimeInterval
+    }
+
+    private struct PendingFrame {
+        let frame: PadVisionFrame
+        let capturedAt: Date
+        let receivedAt: Date
+        let monotonicAt: TimeInterval
+
+        func isFresh(at now: Date) -> Bool {
+            (0..<VisionSampling.staleFloor).contains(now.timeIntervalSince(capturedAt))
+        }
+    }
+
+    private final class Slot {
+        var session: PadTerminalSession
+        var generation = UUID()
+        var engine: VisionEngine
+        var commands = VisionCommandDeduper()
+        var calibrationKey: String?
+        var pending: PendingFrame?
+        var lastBodyPoseAt = Date.distantPast
+        var lastReportAt = Date.distantPast
+        var reportNeeded = false
+        var reportTask: Task<Void, Never>?
+
+        init(_ session: PadTerminalSession) {
+            self.session = session
+            var settings = VisionSettings.current
+            settings.activeSensorSource = .pad
+            engine = VisionEngine(settings: settings)
+        }
+
+        func invalidateWork() {
+            generation = UUID()
+            reportTask?.cancel()
+            reportTask = nil
+            lastReportAt = .distantPast
+            lastBodyPoseAt = .distantPast
+            calibrationKey = nil
+        }
+    }
+
+    typealias ReportSender = @MainActor (String, VisionStateReportRequest) async -> (VisionStateDelivery, VisionSnapshot?)
+    var onSpeech: ((TerminalSpeech) -> Void)?
+    private var slots: [String: Slot] = [:]
+    private var terminalOrder: [String] = []
+    private var lastServed: String?
+    private var inferenceInFlight = false
+
+    func apply(_ state: PadTerminalState, at now: Date) {
+        let id = state.terminalId
+        guard id.wholeMatch(of: /t-[a-f0-9]{12}/) != nil, !state.leaseId.isEmpty else { return }
+        guard let session = state.session else {
+            if slots[id]?.session.leaseId == state.leaseId { remove(id) }
+            return
+        }
+        guard session.terminalId == id, session.leaseId == state.leaseId else { return }
+        if slots[id]?.session.leaseId != session.leaseId { remove(id) }
+        let slot: Slot
+        if let existing = slots[id] {
+            slot = existing
+        } else {
+            slot = Slot(session)
+            slots[id] = slot
+            terminalOrder.append(id)
+        }
+        let previous = slot.session
+        if previous.status != session.status || previous.cameraActive != session.cameraActive {
+            discardFrame(for: id)
+            slot.invalidateWork()
+        }
+        slot.session = session
+        let previousEpoch = slot.engine.captureEpoch
+        let previousMode = slot.engine.mode
+        let previousPause = slot.engine.pauseUntil
+        slot.engine.notePadLease(session.cameraLease, at: now)
+
+        let vision = state.vision.flatMap { $0.terminalId == nil || $0.terminalId == id ? $0 : nil }
+        let mode = vision?.mode ?? session.visionMode
+        if mode != slot.engine.mode { _ = slot.engine.setMode(mode, at: now) }
+        if let vision {
+            applySnapshot(vision, to: slot, at: now)
+        }
+        if let command = state.command, (command.terminalId == nil || command.terminalId == id),
+           (command.padLeaseId == nil || command.padLeaseId == session.leaseId),
+           command.sensorSource != .local, slot.commands.accept(command.id) {
+            applyCommand(command, to: slot, snapshotPause: vision?.pauseUntil, at: now)
+        }
+        if slot.engine.captureEpoch != previousEpoch {
+            discardFrame(for: id)
+        }
+        if slot.engine.mode != previousMode || slot.engine.pauseUntil != previousPause
+            || slot.engine.captureEpoch != previousEpoch {
+            slot.reportNeeded = true
+        }
+    }
+
+    private func applySnapshot(_ vision: VisionSnapshot, to slot: Slot, at now: Date) {
+        var settings = vision.settings
+        settings.activeSensorSource = .pad
+        if settings != slot.engine.settings { slot.engine.replaceSettings(settings, at: now) }
+        slot.engine.replaceCalibrations(vision.padCalibrations ?? vision.calibrations, source: .pad)
+        slot.engine.todayStats = vision.todayStats
+        if let signs = vision.customSigns { slot.engine.replaceCustomSigns(signs) }
+
+        if let raw = vision.pauseUntil, let deadline = VisionTime.date(from: raw), deadline > now {
+            if slot.engine.pauseUntil != raw { _ = slot.engine.pause(until: deadline, raw: raw, at: now) }
+        } else if slot.engine.isPaused {
+            _ = slot.engine.resume(at: now)
+        }
+        if let calibration = vision.calibration, calibration.active {
+            let key = calibration.calibrationId ?? calibration.startedAt
+            beginCalibration(calibration.mode, id: calibration.calibrationId, key: key, in: slot, at: now)
+        }
+    }
+
+    private func applyCommand(_ incoming: VisionCommandEvent, to slot: Slot, snapshotPause: String?, at now: Date) {
+        if var settings = incoming.settings {
+            settings.activeSensorSource = .pad
+            if settings != slot.engine.settings { slot.engine.replaceSettings(settings, at: now) }
+        }
+        if let calibrations = incoming.padCalibrations ?? incoming.calibrations {
+            slot.engine.replaceCalibrations(calibrations, source: .pad)
+        }
+        switch incoming.action {
+        case .calibrate:
+            beginCalibration(incoming.targetMode, id: incoming.calibrationId, key: incoming.calibrationId ?? incoming.id,
+                             in: slot, at: now)
+        case .testVoice:
+            emit(slot.engine.apply(incoming, at: now), kind: .posture, from: slot)
+        case .pause:
+            if snapshotPause == nil || !slot.engine.isPaused { _ = slot.engine.apply(incoming, at: now) }
+        case .resume:
+            if slot.engine.isPaused { _ = slot.engine.apply(incoming, at: now) }
+        case .setMode, .startBreak, .recordSign, .updateSettings:
+            if incoming.action == .recordSign && !slot.session.canUseCamera { return }
+            var command = incoming
+            command.settings = nil
+            command.calibrations = nil
+            command.padCalibrations = nil
+            _ = slot.engine.apply(command, at: now)
+            slot.reportNeeded = true
+        case .startPreview, .stopPreview:
+            break
+        }
+    }
+
+    private func beginCalibration(_ mode: VisionActiveMode?, id: String?, key: String, in slot: Slot, at now: Date) {
+        guard slot.session.canUseCamera, slot.calibrationKey != key else { return }
+        let text = slot.engine.beginCalibration(target: mode, calibrationId: id, waitForCamera: true, at: now)
+        if slot.engine.calibration != nil { slot.calibrationKey = key }
+        emit(text, kind: .calibration, from: slot)
+    }
+
+    func enqueue(_ frame: PadVisionFrame, at now: Date, monotonicAt: TimeInterval) {
+        guard let slot = slots[frame.terminalId], slot.session.canUseCamera, slot.session.leaseId == frame.leaseId,
+              slot.engine.samplingInterval != nil, (1...VisionSampling.maximumPadJpegBytes).contains(frame.jpeg.count),
+              let capturedAt = VisionTime.date(from: frame.capturedAt) else { return }
+        let pending = PendingFrame(frame: frame, capturedAt: capturedAt, receivedAt: now, monotonicAt: monotonicAt)
+        guard pending.isFresh(at: now), slot.pending.map({ capturedAt >= $0.capturedAt }) ?? true else { return }
+        slot.pending = pending
+    }
+
+    func nextInference(at now: Date) -> Inference? {
+        guard !inferenceInFlight else { return nil }
+        let start = lastServed.flatMap { terminalOrder.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+        for offset in terminalOrder.indices {
+            let terminalId = terminalOrder[(start + offset) % terminalOrder.count]
+            guard let slot = slots[terminalId], let pending = slot.pending else { continue }
+            slot.pending = nil
+            guard pending.isFresh(at: now), slot.session.canUseCamera,
+                  let interval = slot.engine.samplingInterval else { continue }
+            let hand = slot.engine.shouldRunHandPose
+            let body = !hand || now.timeIntervalSince(slot.lastBodyPoseAt) >= 0.5
+            if body { slot.lastBodyPoseAt = now }
+            lastServed = terminalId
+            inferenceInFlight = true
+            return Inference(frame: pending.frame, detailed: interval <= VisionSampling.presentInterval || slot.engine.usesReminderLevels,
+                             runHandPose: hand, runBodyPose: body, rotate180: slot.engine.settings.padCameraRotate180 ?? false,
+                             generation: slot.generation, captureEpoch: slot.engine.captureEpoch, capturedAt: pending.capturedAt,
+                             receivedAt: pending.receivedAt, monotonicAt: pending.monotonicAt)
+        }
+        return nil
+    }
+
+    func finishInference(_ job: Inference, observation: VisionFrameObservation?, at now: Date) {
+        inferenceInFlight = false
+        guard var observation, let slot = slots[job.frame.terminalId], slot.generation == job.generation,
+              slot.engine.captureEpoch == job.captureEpoch, slot.session.canUseCamera,
+              (0..<VisionSampling.staleFloor).contains(now.timeIntervalSince(job.capturedAt)) else { return }
+        observation.at = job.receivedAt
+        let runtime = slot.engine.runtimeState
+        let effect = slot.engine.ingest(observation, monotonicAt: job.monotonicAt)
+        handle(effect, from: slot, at: now, monotonicAt: job.monotonicAt)
+        if slot.engine.runtimeState != runtime { slot.reportNeeded = true }
+    }
+
+    func tick(at now: Date, monotonicAt: TimeInterval) {
+        for slot in slots.values where slot.session.canUseCamera && slot.engine.mode != .off {
+            let effect = slot.engine.tick(at: now)
+            handle(effect, from: slot, at: now, monotonicAt: monotonicAt)
+        }
+    }
+
+    func flushReports(at now: Date, send: @escaping ReportSender) {
+        for (id, slot) in slots {
+            guard slot.session.canUseCamera, slot.reportTask == nil, slot.reportNeeded || slot.engine.mode != .off else { continue }
+            let active = slot.engine.runtimeState == .active && slot.engine.presence == .present
+            let cadence: TimeInterval = slot.reportNeeded || active ? 1 : 5
+            guard now.timeIntervalSince(slot.lastReportAt) >= cadence else { continue }
+            let generation = slot.generation
+            let payload = slot.engine.peekReport()
+            slot.reportNeeded = false
+            slot.lastReportAt = now
+            slot.reportTask = Task { [weak self, weak slot] in
+                guard !Task.isCancelled else { return }
+                let (delivery, snapshot) = await send(id, payload)
+                guard !Task.isCancelled, let self, let slot, slot.generation == generation else { return }
+                slot.reportTask = nil
+                switch delivery {
+                case .accepted:
+                    if let snapshot, snapshot.terminalId == nil || snapshot.terminalId == id {
+                        slot.engine.todayStats = snapshot.todayStats
+                        if let prompt = slot.engine.confirmCalibrationPersistence(
+                            payload, saved: snapshot.padCalibrations ?? snapshot.calibrations
+                        ) {
+                            self.emit(prompt, kind: .calibration, from: slot)
+                        }
+                    }
+                    slot.engine.acknowledge(payload)
+                case .permanentRejection:
+                    if let prompt = slot.engine.confirmCalibrationPersistence(payload, saved: nil) {
+                        self.emit(prompt, kind: .calibration, from: slot)
+                    }
+                    slot.engine.dropRejectedOneShot(payload)
+                case .retryable:
+                    slot.engine.prepareReportRetry(payload)
+                    slot.reportNeeded = true
+                }
+            }
+        }
+    }
+
+    private func handle(_ effect: VisionEngineEffect, from slot: Slot, at now: Date, monotonicAt: TimeInterval) {
+        if effect.changed { slot.reportNeeded = true }
+        if let prompt = effect.voicePrompt { emit(prompt, kind: effect.speechKind, from: slot) }
+        if case .speak(let text) = effect.gestureSideEffect { emit(text, kind: .voicePrompt, from: slot) }
+        guard effect.gesture?.kind != .okSign, effect.gesture?.kind != .openPalm,
+              let intent = slot.engine.nextReminder(at: monotonicAt), onSpeech != nil else { return }
+        let kind: PadSpeechKind
+        switch intent.kind {
+        case .away: kind = .away
+        case .study: kind = .studyBreak
+        case .posture: kind = .posture
+        case .sedentary: kind = .sedentary
+        }
+        let token = slot.engine.reserveReminder(intent)
+        slot.engine.reminderStarted(intent, at: now)
+        emit(intent.message, kind: kind, from: slot)
+        slot.engine.reminderFinished(token, played: true, at: monotonicAt)
+        slot.reportNeeded = true
+    }
+
+    private func emit(_ text: String, kind: PadSpeechKind, from slot: Slot) {
+        guard !text.isEmpty, slot.session.status == .active else { return }
+        onSpeech?(TerminalSpeech(terminalId: slot.session.terminalId, leaseId: slot.session.leaseId,
+                                 speechKind: kind, text: text, generation: slot.generation))
+    }
+
+    func canSend(_ speech: TerminalSpeech) -> Bool {
+        guard let slot = slots[speech.terminalId] else { return false }
+        return slot.session.status == .active && slot.session.leaseId == speech.leaseId && slot.generation == speech.generation
+    }
+
+    func snapshot(for terminalId: String, at now: Date) -> VisionSnapshot? {
+        slots[terminalId]?.engine.snapshot(at: now)
+    }
+
+    func removeAll() {
+        for slot in slots.values { slot.invalidateWork() }
+        slots.removeAll()
+        terminalOrder.removeAll()
+        lastServed = nil
+        // The running Vision request may finish, but its generation no longer exists.
+    }
+
+    private func remove(_ terminalId: String) {
+        slots.removeValue(forKey: terminalId)?.invalidateWork()
+        terminalOrder.removeAll { $0 == terminalId }
+    }
+
+    private func discardFrame(for terminalId: String) {
+        slots[terminalId]?.pending = nil
     }
 }

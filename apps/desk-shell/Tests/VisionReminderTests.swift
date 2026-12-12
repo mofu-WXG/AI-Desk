@@ -465,4 +465,74 @@ private func verifyPartialPoseTracking(at origin: Date) {
     }
     expect(writing.study.snapshot(at: 81).phase == .complete,
            "a visible person away from the seat can complete a planned break without a person rectangle")
+
+    // Regression: 3-frame median smoothing suppresses single-frame shoulder spikes while preserving real tilt,
+    // and baseline-relative foreshortening disables unstable shoulder angle in oblique writing posture.
+    var smoothed = VisionReminderCoordinator()
+    let hwSeat = VisionSeatAnchor(centerX: 0.58, centerY: 0.46, shoulderWidth: 0.24)
+    let hwBase = VisionCalibrationBaseline(
+        mode: .homework, shoulderAngleDeg: -2, headTiltDeg: 0, headToShoulderRatio: 0.6,
+        scaleMetric: 0.24, forwardLeanOffset: -0.35, calibratedAt: VisionTime.string(from: origin),
+        deviceName: "Brio 505", seat: hwSeat
+    )
+    func hwSample(angle: Double, span: Double = 0.22) -> VisionPostureFrameSample {
+        VisionPostureFrameSample(
+            confidence: 0.92, shoulderAngleDeg: angle, headTiltDeg: 0, headToShoulderRatio: 0.6,
+            scaleMetric: 0.24, forwardLeanOffset: -0.35, seat: hwSeat,
+            hasShoulderAngle: true, shoulderHorizontalSpan: span
+        )
+    }
+    for sec in 0...4 {
+        smoothed.observe(frame: frame(sec, full: hwSample(angle: -2)), mode: .homework, baseline: hwBase,
+                         level: .strict, direction: nil, at: Double(sec))
+    }
+    smoothed.observe(frame: frame(5, full: hwSample(angle: 20)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 5)
+    expect(smoothed.issues.isEmpty && abs((smoothed.currentPosture?.shoulderAngleDeg ?? 99) - (-2)) < 0.01,
+           "a single jitter frame (+20 deg) is rejected by 3-frame median smoothing")
+    smoothed.observe(frame: frame(6, full: hwSample(angle: -1)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 6)
+    expect(smoothed.issues.isEmpty, "returning to level shoulders keeps shoulderUneven clear")
+
+    smoothed.observe(frame: frame(7, full: hwSample(angle: 18)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 7)
+    smoothed.observe(frame: frame(8, full: hwSample(angle: 18)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 8)
+    expect(smoothed.issues.contains(.shoulderUneven),
+           "sustained uneven shoulders (>=2 of 3 frames) still trigger shoulderUneven in strict mode")
+
+    // Foreshortened horizontal span (< 55% of calibrated 0.24 = 0.132) disables shoulder angle instead of false alerting
+    smoothed.observe(frame: frame(9, full: hwSample(angle: 24, span: 0.10)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 9)
+    expect(smoothed.currentPosture?.hasShoulderAngle == false && !smoothed.issues.contains(.shoulderUneven),
+           "foreshortened oblique shoulders (<55% calibrated width) suspend shoulder angle instead of false alerting")
+
+    // Partial pose must ALSO obey the 55% baseline shoulder-width gate (not bypass it at 0.08)
+    let foreshortenedPartial = VisionPartialPose(
+        anchor: VisionJoint(x: 0.58, y: 0.46, confidence: 0.9),
+        missingKeypoints: ["nose"],
+        headForward: nil,
+        headTilt: nil,
+        shoulderAngle: 24,
+        shoulderHorizontalSpan: 0.10
+    )
+    smoothed.observe(frame: frame(10, full: hwSample(angle: -2)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 10)
+    smoothed.observe(frame: frame(11, partial: [foreshortenedPartial]), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 11)
+    smoothed.observe(frame: frame(12, partial: [foreshortenedPartial]), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 12)
+    expect(smoothed.currentPartialPose?.shoulderAngle == nil && !smoothed.issues.contains(.shoulderUneven),
+           "partial pose also disables foreshortened shoulders below 55% calibrated width")
+
+    // Brief unknown frame clears shoulder angle history so post-gap recovery starts fresh
+    smoothed.observe(frame: frame(13, full: hwSample(angle: 18)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 13)
+    smoothed.observe(frame: frame(14, full: hwSample(angle: 18)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 14)
+    smoothed.observeUnknown(at: 14.5)
+    smoothed.observe(frame: frame(15, full: hwSample(angle: -2)), mode: .homework, baseline: hwBase,
+                     level: .strict, direction: nil, at: 15)
+    expect(abs((smoothed.currentPosture?.shoulderAngleDeg ?? 99) - (-2)) < 0.01 && !smoothed.issues.contains(.shoulderUneven),
+           "unknown frame clears pre-gap shoulder history so recovery reflects current level posture")
 }

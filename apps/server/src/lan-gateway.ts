@@ -11,6 +11,8 @@ import {
   verifyLanCredentials,
 } from "./lan-auth.js";
 import type { AsyncMutexRunner, LanSessionRecord, LanSessionStore, LanUserCredential } from "./lan-auth.js";
+import { lanRootCertificate } from "./lan-tls.js";
+import { maxPadJpegBytes, maxPadWavBytes } from "./pad-terminal.js";
 import {
   defaultLanPort,
   isLoopbackIp,
@@ -34,6 +36,8 @@ const maxLoginBodyBytes = 4_096;
 const maxProxyBodyBytes = 4 * 1024 * 1024;
 const maxClientWsPayloadBytes = 4_096;
 const maxWsBufferedBytes = 1_048_576;
+const maxPendingWsUpgrades = 64;
+const upstreamWsHandshakeMs = 3_000;
 
 // Internal native Swift bridge & CLI credential endpoints are strictly loopback-only and never reachable via LAN.
 const loopbackOnlyPaths = [
@@ -41,6 +45,7 @@ const loopbackOnlyPaths = [
   "/api/v1/vision/preview-ingest",
   "/api/v1/voice/state",
   "/api/v1/voice/home-receipts",
+  "/api/v1/pad/native-bridge",
   "/api/v1/memos/voice",
   "/api/v1/lan/credentials/cli",
   "/api/v1/lan/credentials/cli/challenge",
@@ -52,6 +57,8 @@ const publicStaticExactPaths = new Set([
   "/desk/",
   "/console",
   "/console/",
+  "/pad",
+  "/pad/",
   "/favicon.svg",
   "/favicon.ico",
   "/favicon.png",
@@ -87,6 +94,7 @@ export interface LanGatewayOptions {
   lanGatewaySecret?: string;
   tlsCert: string | Buffer;
   tlsKey: string | Buffer;
+  caCert?: string | Buffer;
   mdnsHost?: string;
   now?: () => number;
   sessionTtlMs?: number;
@@ -317,6 +325,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
   }
 
   const now = options.now ?? (() => Date.now());
+  const caCert = options.caCert && lanRootCertificate(options.caCert);
   const sessionTtlMs = options.sessionTtlMs ?? defaultSessionTtlMs;
   const rememberSessionTtlMs = options.rememberSessionTtlMs ?? defaultRememberSessionTtlMs;
   const sessionSweepIntervalMs = options.sessionSweepIntervalMs ?? defaultSessionSweepIntervalMs;
@@ -342,6 +351,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     noServer: true,
     maxPayload: maxClientWsPayloadBytes,
   });
+  const pendingWsUpgrades = new Map<Duplex, WebSocket>();
   const activeWsPairs = new Set<{ sessionHash: string; expiresAt: number; client: WebSocket; upstream: WebSocket }>();
 
   function terminateSessionSockets(sessionHash: string) {
@@ -354,6 +364,11 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
   }
 
   function terminateAllSockets() {
+    for (const [socket, upstream] of pendingWsUpgrades) {
+      pendingWsUpgrades.delete(socket);
+      socket.destroy();
+      upstream.terminate();
+    }
     for (const pair of activeWsPairs) {
       activeWsPairs.delete(pair);
       pair.client.terminate();
@@ -523,6 +538,26 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       return;
     }
 
+    if (canonicalPath === "/api/v1/lan/ca.crt") {
+      if (!isReadMethod) {
+        sendJson(res, 405, { ok: false, error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        return;
+      }
+      if (!caCert) {
+        sendJson(res, 404, { ok: false, error: "not_found" });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/x-x509-ca-cert",
+        "Content-Disposition": 'attachment; filename="ai-desk-ca.crt"',
+        "Cache-Control": "no-store",
+        "Content-Length": String(caCert.length),
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(method === "GET" ? caCert : undefined);
+      return;
+    }
+
     // LAN session endpoints (over TLS only).
     if (canonicalPath === "/api/v1/lan/session") {
       if (method === "GET") {
@@ -682,7 +717,6 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       return;
     }
 
-    // All /api/v1/* endpoints require an active authenticated LAN TLS session.
     const lookup = lookupValidSession(req);
     if (!lookup.ok) {
       sendJson(res, 503, { ok: false, error: "session_store_unavailable" });
@@ -705,7 +739,11 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     let bodyBuffer: Buffer | undefined;
     if (!isReadMethod) {
       try {
-        bodyBuffer = await readBoundedBodyBuffer(req, maxProxyBodyBytes);
+        const limit = canonicalPath === "/api/v1/pad/vision-frame" ? maxPadJpegBytes
+          : canonicalPath === "/api/v1/pad/voice-turn" ? maxPadWavBytes
+          : canonicalPath === "/api/v1/pad/lease" || canonicalPath.startsWith("/api/v1/terminals/") ? 4_096
+          : maxProxyBodyBytes;
+        bodyBuffer = await readBoundedBodyBuffer(req, limit);
       } catch (error) {
         const code = error instanceof Error && error.message === "body_too_large" ? 413 : 400;
         sendJson(res, code, { ok: false, error: "invalid_request_body" });
@@ -802,6 +840,15 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       rejectUpgrade(socket, 403, "Forbidden");
       return;
     }
+    const parsed = canonicalizeGatewayUrl(req.url);
+    if (!parsed) {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (isLoopbackOnlyPath(parsed.canonicalPath)) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
     const lookup = lookupValidSession(req);
     if (!lookup.ok) {
       rejectUpgrade(socket, 503, "Service Unavailable");
@@ -813,77 +860,128 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       return;
     }
 
-    const parsed = canonicalizeGatewayUrl(req.url);
-    if (!parsed) {
-      rejectUpgrade(socket, 400, "Bad Request");
-      return;
-    }
     if (parsed.canonicalPath !== "/api/v1/stream") {
       rejectUpgrade(socket, 404, "Not Found");
       return;
     }
 
-    wss.handleUpgrade(req, socket, head, (clientWs) => {
-      const upstreamUrl = `ws://127.0.0.1:${options.upstreamPort}${parsed.forwardPath}${parsed.search}`;
-      let upstreamWs: WebSocket;
-      try {
-        upstreamWs = new WebSocket(upstreamUrl, {
-          headers: { origin: `http://127.0.0.1:${options.upstreamPort}` },
-          maxPayload: maxWsBufferedBytes,
-        });
-      } catch {
-        clientWs.terminate();
+    if (pendingWsUpgrades.size >= maxPendingWsUpgrades) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+
+    const upstreamUrl = `ws://127.0.0.1:${options.upstreamPort}${parsed.forwardPath}${parsed.search}`;
+    let upstreamWs: WebSocket;
+    try {
+      upstreamWs = new WebSocket(upstreamUrl, {
+        headers: {
+          origin: `http://127.0.0.1:${options.upstreamPort}`,
+          ...(lanGatewaySecret ? { [lanGatewayInternalHeader]: lanGatewaySecret } : {}),
+          [lanGatewaySessionHashHeader]: session.sessionHash,
+        },
+        handshakeTimeout: upstreamWsHandshakeMs,
+        maxPayload: maxWsBufferedBytes,
+      });
+    } catch {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+
+    pendingWsUpgrades.set(socket, upstreamWs);
+    const cancelPending = () => {
+      if (pendingWsUpgrades.delete(socket)) upstreamWs.terminate();
+    };
+    socket.once("close", cancelPending);
+    socket.once("error", cancelPending);
+    const upstreamError = () => {
+      if (pendingWsUpgrades.delete(socket)) rejectUpgrade(socket, 503, "Service Unavailable");
+    };
+    upstreamWs.once("error", upstreamError);
+    upstreamWs.once("unexpected-response", (_request, response) => {
+      response.resume();
+      if (pendingWsUpgrades.delete(socket)) {
+        const code = response.statusCode;
+        if (code === 400) rejectUpgrade(socket, 400, "Bad Request");
+        else if (code === 401) rejectUpgrade(socket, 401, "Unauthorized");
+        else if (code === 403) rejectUpgrade(socket, 403, "Forbidden");
+        else rejectUpgrade(socket, 503, "Service Unavailable");
+      }
+      upstreamWs.terminate();
+    });
+
+    upstreamWs.once("open", () => {
+      pendingWsUpgrades.delete(socket);
+      socket.off("close", cancelPending);
+      socket.off("error", cancelPending);
+      const recheck = lookupValidSession(req);
+      if (!recheck.ok || recheck.session?.sessionHash !== session.sessionHash || socket.destroyed) {
+        upstreamWs.terminate();
+        if (!socket.destroyed) {
+          if (recheck.ok) rejectUpgrade(socket, 401, "Unauthorized");
+          else rejectUpgrade(socket, 503, "Service Unavailable");
+        }
         return;
       }
-      const pair = { sessionHash: session.sessionHash, expiresAt: session.expiresAt, client: clientWs, upstream: upstreamWs };
-      activeWsPairs.add(pair);
+      let proxying = false;
+      wss.handleUpgrade(req, socket, head, (clientWs) => {
+        proxying = true;
+        upstreamWs.off("error", upstreamError);
+        const pair = { sessionHash: session.sessionHash, expiresAt: session.expiresAt, client: clientWs, upstream: upstreamWs };
+        activeWsPairs.add(pair);
 
-      const cleanup = () => {
-        activeWsPairs.delete(pair);
-        if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
-          clientWs.terminate();
-        }
-        if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
-          upstreamWs.terminate();
-        }
-      };
+        const cleanup = () => {
+          activeWsPairs.delete(pair);
+          if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+            clientWs.terminate();
+          }
+          if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
+            upstreamWs.terminate();
+          }
+        };
 
-      upstreamWs.on("message", (data, isBinary) => {
-        if (pair.expiresAt <= now()) {
-          cleanup();
-          return;
-        }
-        if (clientWs.readyState !== WebSocket.OPEN) return;
-        if (clientWs.bufferedAmount >= maxWsBufferedBytes) {
-          cleanup();
-          return;
-        }
-        try {
-          clientWs.send(data, { binary: isBinary });
-        } catch {
-          cleanup();
-        }
+        upstreamWs.on("message", (data, isBinary) => {
+          if (pair.expiresAt <= now()) {
+            cleanup();
+            return;
+          }
+          if (clientWs.readyState !== WebSocket.OPEN) return;
+          if (clientWs.bufferedAmount >= maxWsBufferedBytes) {
+            cleanup();
+            return;
+          }
+          try {
+            clientWs.send(data, { binary: isBinary });
+          } catch {
+            cleanup();
+          }
+        });
+        clientWs.on("message", (data, isBinary) => {
+          if (pair.expiresAt <= now()) {
+            cleanup();
+            return;
+          }
+          if (upstreamWs.readyState !== WebSocket.OPEN) return;
+          if (upstreamWs.bufferedAmount >= maxWsBufferedBytes) {
+            cleanup();
+            return;
+          }
+          try {
+            upstreamWs.send(data, { binary: isBinary });
+          } catch {
+            cleanup();
+          }
+        });
+        upstreamWs.on("close", (code) => {
+          activeWsPairs.delete(pair);
+          if (clientWs.readyState !== WebSocket.OPEN) return cleanup();
+          if (code === 1008 || code === 1000 || code === 1011) clientWs.close(code);
+          else cleanup();
+        });
+        upstreamWs.on("error", cleanup);
+        clientWs.on("close", cleanup);
+        clientWs.on("error", cleanup);
       });
-      clientWs.on("message", (data, isBinary) => {
-        if (pair.expiresAt <= now()) {
-          cleanup();
-          return;
-        }
-        if (upstreamWs.readyState !== WebSocket.OPEN) return;
-        if (upstreamWs.bufferedAmount >= maxWsBufferedBytes) {
-          cleanup();
-          return;
-        }
-        try {
-          upstreamWs.send(data, { binary: isBinary });
-        } catch {
-          cleanup();
-        }
-      });
-      upstreamWs.on("close", cleanup);
-      upstreamWs.on("error", cleanup);
-      clientWs.on("close", cleanup);
-      clientWs.on("error", cleanup);
+      if (!proxying) upstreamWs.terminate();
     });
   });
 

@@ -363,7 +363,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     var onPanelCommand: ((DeskPanelCommand) -> Void)?
     var onVisionCommand: ((VisionCommandEvent) -> Void)?
     var offlineVisionReply: ((VisionOfflineAction) -> String)?
+    var offlineVisionHandler: ((VisionOfflineAction) -> (speech: String, afterSpeech: (() -> Void)?))?
+    var onSpeechFinished: (() -> Void)?
     private var homeworkMutesWorkVoice = false
+    private var pendingPostSpeechAction: (() -> Void)?
 
     var statusMenuTitle: String {
         if isSpeechPaused { return "播报已暂停" }
@@ -854,20 +857,26 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             shouldOpenFollowUpAfterSpeech = false
             beginSpeaking(cleaned, voice: .edge(nil))
         case .listening, .thinking, .speaking:
-            pendingVisionPrompt = (cleaned, Date().addingTimeInterval(15))
+            pendingVisionPrompt = (cleaned, Date().addingTimeInterval(30))
         }
     }
 
-    private func drainPendingVisionPromptIfReady() {
+    @discardableResult
+    private func speakPendingVisionPromptIfReady() -> Bool {
         guard !isShutDown, !gestureAnnouncementsMuted, speakingReminderID == nil, !hasRingingReminder else {
-            return
+            return false
         }
-        guard state == .idle || state == .muted || state == .unavailable else { return }
-        guard let queued = pendingVisionPrompt else { return }
+        guard let queued = pendingVisionPrompt else { return false }
         pendingVisionPrompt = nil
-        guard queued.expiresAt > Date() else { return }
+        guard queued.expiresAt > Date() else { return false }
         shouldOpenFollowUpAfterSpeech = false
         beginSpeaking(queued.text, voice: .edge(nil))
+        return true
+    }
+
+    private func drainPendingVisionPromptIfReady() {
+        guard state == .idle || state == .muted || state == .unavailable else { return }
+        _ = speakPendingVisionPromptIfReady()
     }
 
     func toggleWakeWordEnabled() {
@@ -1248,14 +1257,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         }
 
         if let action = parseOfflineVisionCommand(capturedText), action != .queryStatus {
-            let reply = VoiceTextCleaner.clean(offlineVisionReply?(action) ?? "", maxLength: 200)
+            let outcome = offlineVisionHandler?(action) ?? (speech: offlineVisionReply?(action) ?? "", afterSpeech: nil)
+            let reply = VoiceTextCleaner.clean(outcome.speech, maxLength: 200)
             turnTask?.cancel()
             if reply.isEmpty {
                 liveTranscript = nil
+                outcome.afterSpeech?()
                 enterStandby()
             } else {
                 shouldOpenFollowUpAfterSpeech = false
                 beginSpeaking(reply, voice: .local)
+                pendingPostSpeechAction = outcome.afterSpeech
             }
             return
         }
@@ -1409,13 +1421,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             if let panelCmd = response.panelCommand?.deskPanelCommand {
                 onPanelCommand?(panelCmd)
             }
-            if let visionCommand = response.visionCommand {
+            let hostVisionCommand = response.visionCommand?.hostCommand
+            if let visionCommand = hostVisionCommand {
+                if visionCommand.action == .calibrate {
+                    shouldOpenFollowUpAfterSpeech = false
+                }
                 onVisionCommand?(visionCommand)
             }
             if VisionWorkVoicePolicy.shouldSuppress(
                 homeworkMute: homeworkMutesWorkVoice,
                 role: response.turn?.presentation?.role,
-                hasVisionCommand: response.visionCommand != nil
+                hasVisionCommand: hostVisionCommand != nil
             ) {
                 finishTurnWithoutPlayback(reason: response.reason)
                 return
@@ -1465,6 +1481,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         reminderID: String? = nil
     ) {
         guard !isShutDown else { return }
+        pendingPostSpeechAction = nil
         finishVisionReminder(played: false)
         stopWakeFeedback()
         // Replace general recognition with a local session restricted to playback controls;
@@ -1536,6 +1553,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func interruptSpeechWithoutResume() {
+        pendingPostSpeechAction = nil
         finishVisionReminder(played: false)
         stopWakeFeedback()
         cancelSpeechPauseTimeout()
@@ -1674,11 +1692,22 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             guard self.speechGeneration == generation, self.state == .speaking else { return }
             self.speakingReminderID = nil
             self.reminderChime = nil
+            let postAction = self.pendingPostSpeechAction
+            self.pendingPostSpeechAction = nil
+            self.onSpeechFinished?()
             self.refreshSystemStatus()
             let userStartedSpeaking = openFollowUp && self.audioTapBridge.heardAudio(within: .milliseconds(guardMilliseconds))
             if let ready, !userStartedSpeaking,
-               self.speakHomeReceipt(ready, afterSpeech: generation, openFollowUp: openFollowUp) { return }
+               self.speakHomeReceipt(ready, afterSpeech: generation, openFollowUp: openFollowUp) {
+                postAction?()
+                return
+            }
+            if !userStartedSpeaking, self.speakPendingVisionPromptIfReady() {
+                postAction?()
+                return
+            }
             if openFollowUp && self.canListenForFollowUp {
+                postAction?()
                 let tail = self.audioEngine?.isRunning == true ? bufferedTail : nil
                 self.enterListening(
                     source: .wakeWord,
@@ -1691,6 +1720,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             } else {
                 self.audioTapBridge.setPreRollBuffering(true, acceptFromNow: true)
                 self.enterStandby(transientReason: self.reason == "voice_playback_stopped" ? self.reason : nil)
+                postAction?()
             }
         }
     }

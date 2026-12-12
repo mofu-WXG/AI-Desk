@@ -283,6 +283,8 @@ export function voiceTriggerSourceLabel(source: VoiceTriggerSource): string {
       return "快捷键";
     case "console":
       return "控制台";
+    case "pad":
+      return "平板终端";
   }
 }
 

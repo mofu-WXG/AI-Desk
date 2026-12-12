@@ -121,11 +121,11 @@ test("reminder schema, persistent CRUD, validation, ordering and the active cap"
   deepEqual(store.getVoiceReminderSnapshotSummary(), {
     activeRemindersCount: 2,
     nextReminder: {
-      id: later.id, kind: "reminder", label: "喝水", fireAt: later.fireAt, status: "scheduled",
+      id: later.id, kind: "reminder", label: "喝水", fireAt: later.fireAt, status: "scheduled", originTerminalId: "host",
       ringCount: 0, repeatIntervalSec: 15, maxRepeats: 10, nextRingAt: null,
     },
     ringingReminder: {
-      id: first.id, kind: "alarm", label: "开会 准备", fireAt: first.fireAt, status: "ringing",
+      id: first.id, kind: "alarm", label: "开会 准备", fireAt: first.fireAt, status: "ringing", originTerminalId: "host",
       ringCount: 1, repeatIntervalSec: 5, maxRepeats: 20, nextRingAt: dateAt(baseTime + 8_000),
     },
   });

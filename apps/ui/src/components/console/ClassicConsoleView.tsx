@@ -29,6 +29,7 @@ import { LanCredentialsPanel } from "./LanCredentialsPanel";
 import type { ConsoleSharedActionContext } from "../../lib/console-types";
 import { acknowledgeRun } from "../../lib/api";
 import type { DeskClientState } from "../../lib/client-state";
+import { useSelectedTerminalVision } from "../../lib/useSelectedTerminalVision";
 import {
   eventTypeLabel,
   formatCompactTokens,
@@ -94,6 +95,17 @@ export function ClassicConsoleView({
   const [ackFeedback, setAckFeedback] = useState<string | null>(null);
   const [loadingEvents, setLoadingEvents] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
+  const {
+    selectedTerminalId,
+    setSelectedTerminalId,
+    terminals,
+    effectiveVision,
+    remoteAccessDenied,
+    disconnectBusyId,
+    terminalNotice,
+    refreshSelectedVision,
+    handleDisconnectTerminal,
+  } = useSelectedTerminalVision(state, adminToken, refreshSnapshot);
 
   const snapshot = state.snapshot;
   const health = snapshot?.health;
@@ -760,14 +772,33 @@ export function ClassicConsoleView({
           sharedSceneState={homeScene}
         />
 
+        {terminalNotice && (
+          <p
+            role="status"
+            className={`rounded-xl border px-4 py-2.5 text-xs ${
+              terminalNotice.ok
+                ? "border-[#c6d1c3] bg-[#eaf1e6] text-[#28482f]"
+                : "border-[#e8bf98] bg-[#fff0e4] text-[#8a3f19]"
+            }`}
+          >
+            {terminalNotice.text}
+          </p>
+        )}
+
         <ConsoleVisionSection
-          vision={snapshot?.vision}
+          vision={effectiveVision}
           voiceInputDeviceName={snapshot?.voice?.inputDeviceName}
           adminToken={adminToken}
           nowMs={nowMs}
           connected={state.connectionStatus === "live"}
-          onUpdated={refreshSnapshot}
+          onUpdated={refreshSelectedVision}
           hostPreviewCoordinator={hostPreviewCoordinator}
+          terminalId={selectedTerminalId}
+          terminals={terminals}
+          remoteAccessDenied={remoteAccessDenied}
+          onSelectTerminal={setSelectedTerminalId}
+          onDisconnectTerminal={handleDisconnectTerminal}
+          disconnectBusyId={disconnectBusyId}
         />
 
         {/* Event Timeline */}

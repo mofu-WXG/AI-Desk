@@ -12,11 +12,26 @@ import type {
   HomeSceneId,
   HomeSceneResult,
   NotifyTestResponse,
+  PadLeaseActionRequest,
+  PadLeaseSnapshot,
+  PadLeaseStatus,
+  PadSpeechEvent,
+  PadVoiceTurnResponse,
   PermissionLevel,
   PostureIssueKind,
+  RemoteTerminalId,
   SmartHomeDevice,
   SmartHomeSnapshot,
   StreamServerMessage,
+  TerminalDisconnectResponse,
+  TerminalDeviceKind,
+  TerminalEvictedEvent,
+  TerminalId,
+  TerminalReminderEvent,
+  TerminalSessionActionRequest,
+  TerminalSessionActionResponse,
+  TerminalSessionSnapshot,
+  TerminalsOverview,
   UncertainNotification,
   UncertainNotificationList,
   VoiceLifecycleState,
@@ -68,6 +83,7 @@ import type {
   VisionReminderLevel,
   VisionRuntimeState,
   VisionSeatState,
+  VisionSensorSource,
   VisionSettings,
   VisionSettingsUpdateRequest,
   VisionSignRecordingProgress,
@@ -200,6 +216,11 @@ export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotRespo
     const vision = parseVisionSnapshot(snapshot.vision);
     if (vision) snapshot.vision = vision;
     else delete snapshot.vision;
+  }
+  if (snapshot.terminals !== undefined) {
+    const terminals = parseTerminalsOverview(snapshot.terminals);
+    if (terminals) snapshot.terminals = terminals;
+    else delete snapshot.terminals;
   }
   return snapshot;
 }
@@ -644,9 +665,23 @@ export async function executeHomeAction(
   };
 }
 
-export function buildStreamUrl(after: number): string {
+export interface BuildStreamUrlOptions {
+  /** V1.4: remote terminal identity for this subscriber (optional). */
+  terminalId?: string;
+  /** V1.4: pad lease identity for this subscriber (optional). */
+  leaseId?: string;
+}
+
+export function buildStreamUrl(after: number, options: BuildStreamUrlOptions = {}): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/api/v1/stream?after=${Math.max(0, Math.floor(after))}`;
+  const params = new URLSearchParams({ after: String(Math.max(0, Math.floor(after))) });
+  if (options.terminalId !== undefined) {
+    params.set("terminalId", options.terminalId);
+  }
+  if (options.leaseId !== undefined) {
+    params.set("leaseId", options.leaseId);
+  }
+  return `${protocol}//${window.location.host}/api/v1/stream?${params.toString()}`;
 }
 
 const VALID_VOICE_STATES = new Set<VoiceLifecycleState>([
@@ -663,7 +698,7 @@ const VALID_VOICE_PERMISSIONS = new Set<VoicePermissionState>([
   "not_determined",
   "unavailable",
 ]);
-const VALID_VOICE_SOURCES = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console"]);
+const VALID_VOICE_SOURCES = new Set<VoiceTriggerSource>(["wake_word", "hotkey", "console", "pad"]);
 const VALID_VOICE_LLM_STATUSES = new Set<VoiceLlmStatus>([
   "configured",
   "unconfigured",
@@ -1037,6 +1072,7 @@ async function mutateVoiceReminder(
   method: "POST" | "DELETE",
   payload: VoiceReminderCreateRequest | { reason?: string } | undefined,
   signal?: AbortSignal,
+  terminalScope?: { terminalId?: RemoteTerminalId; leaseId?: string },
 ): Promise<VoiceReminderMutationResult> {
   let res: Response;
   try {
@@ -1045,6 +1081,8 @@ async function mutateVoiceReminder(
       headers: {
         ...(payload !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+        ...(terminalScope?.terminalId ? { "X-AI-Desk-Terminal-Id": terminalScope.terminalId } : {}),
+        ...(terminalScope?.leaseId ? { "X-AI-Desk-Pad-Lease": terminalScope.leaseId } : {}),
       },
       body: payload !== undefined ? JSON.stringify(payload) : undefined,
       signal,
@@ -1106,10 +1144,11 @@ export async function ackVoiceReminder(
   id: string,
   reason?: string,
   signal?: AbortSignal,
+  terminalScope?: { terminalId?: RemoteTerminalId; leaseId?: string },
 ): Promise<VoiceReminderMutationResult> {
   const path = voiceReminderPath(id);
   if (!path) return invalidReminderId;
-  return mutateVoiceReminder(adminToken, `${path}/ack`, "POST", { reason }, signal);
+  return mutateVoiceReminder(adminToken, `${path}/ack`, "POST", { reason }, signal, terminalScope);
 }
 
 export async function ackAllVoiceReminders(
@@ -1707,6 +1746,137 @@ function isVisionForwardDirection(value: unknown): value is VisionForwardDirecti
   return isEnumMember(VISION_FORWARD_DIRECTIONS, value);
 }
 
+const VISION_SENSOR_SOURCES = new Set<VisionSensorSource>(["local", "pad"]);
+const PAD_LEASE_STATUSES = new Set<PadLeaseStatus>(["inactive", "active", "suspended"]);
+const PAD_SPEECH_KINDS = new Set<PadSpeechEvent["kind"]>([
+  "posture",
+  "sedentary",
+  "away",
+  "study_break",
+  "calibration",
+  "voice_prompt",
+]);
+const PAD_SPEECH_VOICES = new Set<NonNullable<PadSpeechEvent["voice"]>>([
+  "macos",
+  "zh-CN-XiaoxiaoNeural",
+  "zh-CN-YunxiNeural",
+]);
+
+function isVisionSensorSource(value: unknown): value is VisionSensorSource {
+  return isEnumMember(VISION_SENSOR_SOURCES, value);
+}
+
+const REMOTE_TERMINAL_ID_RE = /^t-[a-f0-9]{12}$/;
+const HOST_TERMINAL_ID_VALUE = "host";
+const TERMINAL_DEVICE_KINDS = new Set<TerminalDeviceKind>(["phone", "pad", "browser"]);
+const TERMINAL_SESSION_STATUSES = new Set(["active", "suspended"]);
+const TERMINAL_EVICTION_REASONS = new Set(["disconnected_by_console", "evicted_timeout", "session_replaced"]);
+
+function isRemoteTerminalIdValue(value: unknown): value is RemoteTerminalId {
+  return typeof value === "string" && REMOTE_TERMINAL_ID_RE.test(value);
+}
+
+function isTerminalIdValue(value: unknown): value is TerminalId {
+  return value === HOST_TERMINAL_ID_VALUE || isRemoteTerminalIdValue(value);
+}
+
+export function isPadLeaseSnapshot(value: unknown): value is PadLeaseSnapshot {
+  if (!isPlainObject(value)) return false;
+  return (
+    isEnumMember(PAD_LEASE_STATUSES, value.status) &&
+    isStringOrNull(value.leaseId) &&
+    isStringOrNull(value.deviceLabel) &&
+    (value.claimedAt === null || isParseableTimestamp(value.claimedAt)) &&
+    (value.lastHeartbeatAt === null || isParseableTimestamp(value.lastHeartbeatAt)) &&
+    (value.expiresAt === null || isParseableTimestamp(value.expiresAt)) &&
+    (value.frameWidth === undefined || isFiniteNonNegative(value.frameWidth)) &&
+    (value.frameHeight === undefined || isFiniteNonNegative(value.frameHeight)) &&
+    (value.orientationAngle === undefined || isFiniteNumber(value.orientationAngle)) &&
+    (value.recommendedIntervalMs === undefined || isFiniteNonNegative(value.recommendedIntervalMs))
+  );
+}
+
+export function isPadSpeechEvent(value: unknown): value is PadSpeechEvent {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    value.id.trim().length > 0 &&
+    (value.terminalId === undefined || isRemoteTerminalIdValue(value.terminalId)) &&
+    typeof value.leaseId === "string" &&
+    value.leaseId.trim().length > 0 &&
+    isEnumMember(PAD_SPEECH_KINDS, value.kind) &&
+    typeof value.text === "string" &&
+    value.text.trim().length > 0 &&
+    (value.voice === undefined || isEnumMember(PAD_SPEECH_VOICES, value.voice)) &&
+    isParseableTimestamp(value.issuedAt) &&
+    isParseableTimestamp(value.expiresAt)
+  );
+}
+
+export function isTerminalSessionSnapshot(
+  value: unknown,
+  requireLeaseId = false,
+): value is TerminalSessionSnapshot {
+  if (!isPlainObject(value)) return false;
+  return (
+    isRemoteTerminalIdValue(value.terminalId) &&
+    typeof value.leaseId === "string" &&
+    (!requireLeaseId || value.leaseId.trim().length > 0) &&
+    typeof value.deviceLabel === "string" &&
+    isEnumMember(TERMINAL_DEVICE_KINDS, value.deviceKind) &&
+    isEnumMember(TERMINAL_SESSION_STATUSES, value.status) &&
+    typeof value.cameraActive === "boolean" &&
+    isEnumMember(VISION_MODES, value.visionMode) &&
+    isEnumMember(VISION_RUNTIME_STATES, value.visionRuntimeState) &&
+    (value.frameWidth === undefined || isFiniteNonNegative(value.frameWidth)) &&
+    (value.frameHeight === undefined || isFiniteNonNegative(value.frameHeight)) &&
+    (value.orientationAngle === undefined || isFiniteNumber(value.orientationAngle)) &&
+    isFiniteNonNegative(value.recommendedIntervalMs) &&
+    isParseableTimestamp(value.claimedAt) &&
+    isParseableTimestamp(value.lastHeartbeatAt) &&
+    isParseableTimestamp(value.expiresAt) &&
+    (value.evictAt === undefined || isParseableTimestamp(value.evictAt))
+  );
+}
+
+export function isTerminalsOverview(value: unknown): value is TerminalsOverview {
+  if (!isPlainObject(value)) return false;
+  return (
+    isFiniteNonNegative(value.maxRemoteTerminals) &&
+    Math.trunc(value.maxRemoteTerminals as number) === value.maxRemoteTerminals &&
+    isFiniteNonNegative(value.activeCount) &&
+    Math.trunc(value.activeCount as number) === value.activeCount &&
+    Array.isArray(value.terminals) &&
+    value.terminals.every((item) => isTerminalSessionSnapshot(item, false))
+  );
+}
+
+export function parseTerminalsOverview(value: unknown): TerminalsOverview | undefined {
+  return isTerminalsOverview(value) ? value : undefined;
+}
+
+export function isTerminalEvictedEvent(value: unknown): value is TerminalEvictedEvent {
+  if (!isPlainObject(value)) return false;
+  return (
+    isRemoteTerminalIdValue(value.terminalId) &&
+    typeof value.leaseId === "string" &&
+    value.leaseId.trim().length > 0 &&
+    isEnumMember(TERMINAL_EVICTION_REASONS, value.reason) &&
+    typeof value.message === "string" &&
+    isParseableTimestamp(value.evictedAt)
+  );
+}
+
+export function isTerminalReminderEvent(value: unknown): value is TerminalReminderEvent {
+  if (!isPlainObject(value)) return false;
+  return (
+    (value.kind === "ring" || value.kind === "ack") &&
+    isVoiceReminderSummary(value.reminder) &&
+    (value.originTerminalId === null || isTerminalIdValue(value.originTerminalId)) &&
+    isParseableTimestamp(value.issuedAt)
+  );
+}
+
 export function isVisionSettings(value: unknown): value is VisionSettings {
   if (!isPlainObject(value)) return false;
   return (
@@ -1718,6 +1888,8 @@ export function isVisionSettings(value: unknown): value is VisionSettings {
     (value.autoNightLightOffMinutes === null || isFiniteNonNegative(value.autoNightLightOffMinutes)) &&
     typeof value.gesturesEnabled === "boolean" &&
     (value.cameraRotate180 === undefined || typeof value.cameraRotate180 === "boolean") &&
+    (value.activeSensorSource === undefined || isVisionSensorSource(value.activeSensorSource)) &&
+    (value.padCameraRotate180 === undefined || typeof value.padCameraRotate180 === "boolean") &&
     (value.reminderLevels === undefined || isModeKeyedRecord(value.reminderLevels, isVisionReminderLevel)) &&
     (value.forwardDirections === undefined || isModeKeyedRecord(value.forwardDirections, isVisionForwardDirection))
   );
@@ -1778,6 +1950,7 @@ function isVisionCalibrationBaseline(value: unknown, mode?: VisionActiveMode): v
     isFiniteNumber(value.forwardLeanOffset) &&
     isParseableTimestamp(value.calibratedAt) &&
     isStringOrNull(value.deviceName) &&
+    (value.source === undefined || isVisionSensorSource(value.source)) &&
     (value.seat === undefined || isVisionCalibrationSeat(value.seat))
   );
 }
@@ -1984,6 +2157,9 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     (value.lastGesture === undefined || value.lastGesture === null || isVisionGestureEvent(value.lastGesture)) &&
     (value.calibration === null || isVisionCalibrationProgress(value.calibration)) &&
     isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline) &&
+    (value.padCalibrations === undefined || isModeKeyedRecord(value.padCalibrations, isVisionCalibrationBaseline)) &&
+    (value.activeSensorSource === undefined || isVisionSensorSource(value.activeSensorSource)) &&
+    (value.padLease === undefined || value.padLease === null || isPadLeaseSnapshot(value.padLease)) &&
     (value.customSigns === undefined || isVisionCustomSignList(value.customSigns)) &&
     (value.signRecording === undefined || value.signRecording === null || isVisionSignRecordingProgress(value.signRecording)) &&
     isStringOrNull(value.pauseUntil) &&
@@ -2013,6 +2189,15 @@ export function isVisionCommandEvent(value: unknown): value is VisionCommandEven
   if (value.previewSeconds !== undefined && !isIntegerInRange(value.previewSeconds, 15, 300)) return false;
   if (value.settings !== undefined && !isVisionSettings(value.settings)) return false;
   if (value.calibrations !== undefined && !isModeKeyedRecord(value.calibrations, isVisionCalibrationBaseline)) {
+    return false;
+  }
+  if (value.padCalibrations !== undefined && !isModeKeyedRecord(value.padCalibrations, isVisionCalibrationBaseline)) {
+    return false;
+  }
+  if (value.sensorSource !== undefined && !isVisionSensorSource(value.sensorSource)) {
+    return false;
+  }
+  if (value.padLeaseId !== undefined && value.padLeaseId !== null && typeof value.padLeaseId !== "string") {
     return false;
   }
   if (value.customSigns !== undefined && !isVisionCustomSignList(value.customSigns)) return false;
@@ -2068,14 +2253,21 @@ async function postVision(
   payload: unknown,
   adminToken: string,
   method: "POST" | "PATCH" | "DELETE" = "POST",
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
   let response: Response;
   try {
+    const payloadTerminalId =
+      isPlainObject(payload) && isRemoteTerminalIdValue(payload.terminalId)
+        ? payload.terminalId
+        : undefined;
     response = await apiFetch(path, {
       method,
       headers: {
         ...(method === "DELETE" ? {} : { "Content-Type": "application/json" }),
         ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+        ...(payloadTerminalId ? { "X-AI-Desk-Terminal-Id": payloadTerminalId } : {}),
+        ...(leaseId ? { "X-AI-Desk-Pad-Lease": leaseId } : {}),
       },
       ...(method === "DELETE" ? {} : { body: JSON.stringify(payload ?? {}) }),
     });
@@ -2125,30 +2317,50 @@ async function postVision(
   };
 }
 
-export function setVisionMode(payload: VisionModeRequest, adminToken: string): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/mode", payload, adminToken);
+export function setVisionMode(
+  payload: VisionModeRequest,
+  adminToken: string,
+  leaseId?: string,
+): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/mode", payload, adminToken, "POST", leaseId);
 }
 
 export function startVisionCalibration(
   payload: VisionCalibrateRequest,
   adminToken: string,
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/calibrate", payload, adminToken);
+  return postVision("/api/v1/vision/calibrate", payload, adminToken, "POST", leaseId);
 }
 
-export function pauseVision(payload: VisionPauseRequest, adminToken: string): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/pause", payload, adminToken);
+export function pauseVision(
+  payload: VisionPauseRequest,
+  adminToken: string,
+  leaseId?: string,
+): Promise<VisionWriteResult> {
+  return postVision("/api/v1/vision/pause", payload, adminToken, "POST", leaseId);
 }
 
-export function resumeVision(adminToken: string): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/resume", {}, adminToken);
+export function resumeVision(
+  adminToken: string,
+  terminalId?: TerminalId,
+  leaseId?: string,
+): Promise<VisionWriteResult> {
+  return postVision(
+    "/api/v1/vision/resume",
+    terminalId ? { terminalId } : {},
+    adminToken,
+    "POST",
+    leaseId,
+  );
 }
 
 export function updateVisionSettings(
   payload: VisionSettingsUpdateRequest,
   adminToken: string,
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/settings", payload, adminToken);
+  return postVision("/api/v1/vision/settings", payload, adminToken, "POST", leaseId);
 }
 
 export function startVisionPreview(seconds: number, adminToken: string): Promise<VisionWriteResult> {
@@ -2159,12 +2371,29 @@ export function stopVisionPreview(adminToken: string): Promise<VisionWriteResult
   return postVision("/api/v1/vision/preview/stop", {}, adminToken);
 }
 
-export function startVisionBreak(adminToken: string): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/break", {}, adminToken);
+export function startVisionBreak(
+  adminToken: string,
+  terminalId?: TerminalId,
+  leaseId?: string,
+): Promise<VisionWriteResult> {
+  return postVision(
+    "/api/v1/vision/break",
+    terminalId ? { terminalId } : {},
+    adminToken,
+    "POST",
+    leaseId,
+  );
 }
 
-export function testVisionVoice(adminToken: string): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/test-voice", {}, adminToken);
+export function testVisionVoice(
+  adminToken: string,
+  terminalId?: TerminalId,
+): Promise<VisionWriteResult> {
+  return postVision(
+    "/api/v1/vision/test-voice",
+    terminalId ? { terminalId } : {},
+    adminToken,
+  );
 }
 
 function visionSignPath(id: string): string | null {
@@ -2301,6 +2530,12 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "panel_command" ||
       kind === "vision" ||
       kind === "vision_command" ||
+      kind === "pad_lease" ||
+      kind === "pad_speech" ||
+      kind === "terminals" ||
+      kind === "terminal_vision" ||
+      kind === "terminal_evicted" ||
+      kind === "terminal_reminder" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
@@ -2335,6 +2570,33 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       if (kind === "vision_command") {
         const command = parseVisionCommand("command" in parsed ? parsed.command : undefined);
         return command ? { kind, command } : null;
+      }
+      if (kind === "pad_lease") {
+        const lease = "lease" in parsed && isPadLeaseSnapshot(parsed.lease) ? parsed.lease : null;
+        return lease ? { kind, lease } : null;
+      }
+      if (kind === "pad_speech") {
+        const speech = "speech" in parsed && isPadSpeechEvent(parsed.speech) ? parsed.speech : null;
+        return speech ? { kind, speech } : null;
+      }
+      if (kind === "terminals") {
+        const terminals = parseTerminalsOverview("terminals" in parsed ? parsed.terminals : undefined);
+        return terminals ? { kind, terminals } : null;
+      }
+      if (kind === "terminal_vision") {
+        if (!("terminalId" in parsed) || !isRemoteTerminalIdValue(parsed.terminalId)) return null;
+        const vision = parseVisionSnapshot("vision" in parsed ? parsed.vision : undefined);
+        return vision ? { kind, terminalId: parsed.terminalId, vision } : null;
+      }
+      if (kind === "terminal_evicted") {
+        const eviction =
+          "eviction" in parsed && isTerminalEvictedEvent(parsed.eviction) ? parsed.eviction : null;
+        return eviction ? { kind, eviction } : null;
+      }
+      if (kind === "terminal_reminder") {
+        const event =
+          "event" in parsed && isTerminalReminderEvent(parsed.event) ? parsed.event : null;
+        return event ? { kind, event } : null;
       }
       return parsed as StreamServerMessage;
     }
@@ -2515,4 +2777,446 @@ export function isLanTlsOrigin(): boolean {
     && window.location.hostname !== "127.0.0.1"
     && window.location.hostname !== "localhost"
   );
+}
+
+export interface PadLeaseCallResult {
+  ok: boolean;
+  status: number;
+  lease?: PadLeaseSnapshot;
+  vision?: VisionSnapshot;
+  reason?: string;
+  message?: string;
+}
+
+export async function postPadLease(
+  payload: PadLeaseActionRequest,
+  adminToken = "",
+  signal?: AbortSignal,
+): Promise<PadLeaseCallResult> {
+  try {
+    const res = await apiFetch("/api/v1/pad/lease", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const lease = isPadLeaseSnapshot(body.lease) ? body.lease : undefined;
+    const vision = parseVisionSnapshot(body.vision);
+    const reason = extractSafeReason(body);
+    if (res.ok && body.ok === true && lease) {
+      return { ok: true, status: res.status, lease, ...(vision ? { vision } : {}) };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      ...(lease ? { lease } : {}),
+      ...(vision ? { vision } : {}),
+      reason: reason ?? `http_${res.status}`,
+      message:
+        reason === "lease_conflict"
+          ? "已有另一台平板正在占用视觉通道，可确认后强制接管。"
+          : reason === "lease_invalid"
+            ? "当前平板租约已失效或已被其他设备接管。"
+            : res.status === 401
+              ? "需要有效的本机令牌或局域网登录会话。"
+              : "平板租约请求失败，请稍后重试。",
+    };
+  } catch {
+    return { ok: false, status: 0, reason: "network_error", message: "无法连接 Mac mini 后端服务。" };
+  }
+}
+
+export async function fetchTerminalsOverview(signal?: AbortSignal): Promise<TerminalsOverview | null> {
+  try {
+    const res = await apiFetch("/api/v1/terminals", { cache: "no-store", signal });
+    if (!res.ok) return null;
+    const body: unknown = await res.json().catch(() => null);
+    const overview = parseTerminalsOverview(body);
+    return overview ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export type TerminalSessionCallResult =
+  | ({ ok: true; status: number } & TerminalSessionActionResponse)
+  | {
+      ok: false;
+      status: number;
+      reason: string;
+      terminals?: TerminalsOverview;
+      message: string;
+    };
+
+export async function postTerminalSession(
+  payload: TerminalSessionActionRequest,
+  adminToken = "",
+  signal?: AbortSignal,
+): Promise<TerminalSessionCallResult> {
+  try {
+    const res = await apiFetch("/api/v1/terminals/session", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const terminals = parseTerminalsOverview(body.terminals);
+    const session =
+      body.session === null || body.session === undefined
+        ? null
+        : isTerminalSessionSnapshot(body.session, true)
+          ? body.session
+          : undefined;
+    const vision = parseVisionSnapshot(body.vision);
+    const reason = extractSafeReason(body);
+    const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+    const sessionValid = payload.action === "release" ? session !== undefined : session !== null && session !== undefined;
+    if (res.ok && body.ok === true && terminals && sessionValid) {
+      return {
+        ok: true,
+        status: res.status,
+        session,
+        terminals,
+        ...(vision ? { vision } : {}),
+        ...(reason ? { reason } : {}),
+        ...(rawMessage ? { message: rawMessage } : {}),
+      };
+    }
+    if (res.status === 409 && reason === "terminal_capacity_full") {
+      return {
+        ok: false,
+        status: res.status,
+        reason,
+        ...(terminals ? { terminals } : {}),
+        message: rawMessage ?? "远程终端数量已达上限，请先在控制台断开一台终端后重试。",
+      };
+    }
+    if (res.status === 409 && reason === "terminal_owner_mismatch") {
+      return {
+        ok: false,
+        status: res.status,
+        reason,
+        ...(terminals ? { terminals } : {}),
+        message: rawMessage ?? "当前终端已被其他设备占用，请刷新页面重新接入。",
+      };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      reason: reason ?? (res.ok ? "invalid_response" : `http_${res.status}`),
+      ...(terminals ? { terminals } : {}),
+      message:
+        rawMessage ??
+        (res.ok
+          ? "服务端返回异常响应，未确认终端会话状态。"
+          : res.status === 401
+            ? "需要有效的本机令牌或局域网登录会话。"
+            : "终端会话请求失败，请稍后重试。"),
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      reason: "network_error",
+      message: "无法连接 Mac mini 后端服务。",
+    };
+  }
+}
+
+export type TerminalDisconnectCallResult =
+  | ({ ok: true; status: number } & TerminalDisconnectResponse)
+  | {
+      ok: false;
+      status: number;
+      reason: string;
+      terminals?: TerminalsOverview;
+      message: string;
+    };
+
+export async function disconnectTerminal(
+  terminalId: RemoteTerminalId,
+  adminToken = "",
+  signal?: AbortSignal,
+): Promise<TerminalDisconnectCallResult> {
+  try {
+    const res = await apiFetch(`/api/v1/terminals/${encodeURIComponent(terminalId)}/disconnect`, {
+      method: "POST",
+      headers: {
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const terminals = parseTerminalsOverview(body.terminals);
+    const reason = extractSafeReason(body);
+    const rawMessage = typeof body.message === "string" && body.message.trim() ? body.message : undefined;
+    if (res.ok && body.ok === true && isRemoteTerminalIdValue(body.terminalId) && terminals) {
+      return {
+        ok: true,
+        status: res.status,
+        terminalId: body.terminalId,
+        terminals,
+        ...(reason ? { reason } : {}),
+        ...(rawMessage ? { message: rawMessage } : {}),
+      };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      reason: reason ?? (res.ok ? "invalid_response" : `http_${res.status}`),
+      ...(terminals ? { terminals } : {}),
+      message:
+        rawMessage ??
+        (res.ok
+          ? "服务端返回异常响应，未确认断开结果。"
+          : res.status === 401
+            ? "需要有效的本机管理员令牌。"
+            : res.status === 404
+              ? "该远程终端已离线或不存在。"
+              : "断开终端失败，请稍后重试。"),
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      reason: "network_error",
+      message: "无法连接 Mac mini 后端服务。",
+    };
+  }
+}
+
+export type FetchTerminalVisionResult =
+  | { ok: true; vision: VisionSnapshot }
+  | { ok: false; status: number; reason: string };
+
+export async function fetchVisionForTerminalDetailed(
+  terminalId: TerminalId,
+  optionsOrSignal?: AbortSignal | { adminToken?: string; leaseId?: string; signal?: AbortSignal },
+): Promise<FetchTerminalVisionResult> {
+  try {
+    const isSignal =
+      optionsOrSignal !== undefined &&
+      typeof optionsOrSignal === "object" &&
+      "aborted" in optionsOrSignal;
+    const signal = isSignal ? (optionsOrSignal as AbortSignal) : optionsOrSignal?.signal;
+    const adminToken = isSignal ? "" : (optionsOrSignal?.adminToken ?? "");
+    const leaseId = isSignal ? undefined : optionsOrSignal?.leaseId;
+    const params = new URLSearchParams({ terminalId });
+    const res = await apiFetch(`/api/v1/vision?${params.toString()}`, {
+      cache: "no-store",
+      headers: {
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+        ...(terminalId !== "host" ? { "X-AI-Desk-Terminal-Id": terminalId } : {}),
+        ...(leaseId ? { "X-AI-Desk-Pad-Lease": leaseId } : {}),
+      },
+      signal,
+    });
+    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        reason: (body && extractSafeReason(body)) ?? `http_${res.status}`,
+      };
+    }
+    const snapshot = parseVisionSnapshot(body);
+    return snapshot
+      ? { ok: true, vision: snapshot }
+      : { ok: false, status: res.status, reason: "invalid_response" };
+  } catch {
+    return { ok: false, status: 0, reason: "network_error" };
+  }
+}
+
+export async function fetchVisionForTerminal(
+  terminalId: TerminalId,
+  optionsOrSignal?: AbortSignal | { adminToken?: string; leaseId?: string; signal?: AbortSignal },
+): Promise<VisionSnapshot | null> {
+  const res = await fetchVisionForTerminalDetailed(terminalId, optionsOrSignal);
+  return res.ok ? res.vision : null;
+}
+
+export interface PadVisionFrameCallResult {
+  ok: boolean;
+  status: number;
+  recommendedIntervalMs?: number;
+  reason?: string;
+}
+
+export async function uploadPadVisionFrame(
+  jpeg: Blob,
+  options: {
+    leaseId: string;
+    width: number;
+    height: number;
+    orientationAngle: number;
+    adminToken?: string;
+    signal?: AbortSignal;
+    terminalId?: RemoteTerminalId;
+  },
+): Promise<PadVisionFrameCallResult> {
+  try {
+    const res = await apiFetch("/api/v1/pad/vision-frame", {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/jpeg",
+        "X-AI-Desk-Pad-Lease": options.leaseId,
+        ...(options.terminalId ? { "X-AI-Desk-Terminal-Id": options.terminalId } : {}),
+        "X-AI-Desk-Pad-Width": String(Math.max(1, Math.round(options.width))),
+        "X-AI-Desk-Pad-Height": String(Math.max(1, Math.round(options.height))),
+        "X-AI-Desk-Pad-Orientation": String(Math.round(options.orientationAngle)),
+        ...(options.adminToken ? { Authorization: `Bearer ${options.adminToken}` } : {}),
+      },
+      body: jpeg,
+      signal: options.signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const recommendedIntervalMs =
+      typeof body.recommendedIntervalMs === "number" && Number.isFinite(body.recommendedIntervalMs)
+        ? body.recommendedIntervalMs
+        : undefined;
+    const reason = extractSafeReason(body);
+    return {
+      ok: res.ok && body.ok === true,
+      status: res.status,
+      ...(recommendedIntervalMs !== undefined ? { recommendedIntervalMs } : {}),
+      ...(reason ? { reason } : {}),
+    };
+  } catch {
+    return { ok: false, status: 0, reason: "network_error" };
+  }
+}
+
+export async function submitPadVoiceTurn(
+  wav: Uint8Array,
+  adminToken = "",
+  signal?: AbortSignal,
+  options?: { terminalId?: RemoteTerminalId; leaseId?: string },
+): Promise<PadVoiceTurnResponse & { status: number }> {
+  try {
+    const blob = new Blob([wav.slice()], { type: "audio/wav" });
+    const res = await apiFetch("/api/v1/pad/voice-turn", {
+      method: "POST",
+      headers: {
+        "Content-Type": "audio/wav",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+        ...(options?.terminalId ? { "X-AI-Desk-Terminal-Id": options.terminalId } : {}),
+        ...(options?.leaseId ? { "X-AI-Desk-Pad-Lease": options.leaseId } : {}),
+      },
+      body: blob,
+      signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const replyText =
+      typeof body.replyText === "string" && body.replyText.trim()
+        ? body.replyText
+        : res.ok
+          ? "已收到。"
+          : res.status === 401
+            ? "需要重新登录平板终端或输入本机令牌。"
+            : res.status === 409
+              ? "Mac mini 正在处理上一条语音，请稍候。"
+              : res.status === 429
+                ? "Mac mini 语音识别队列较忙，请稍候再试。"
+                : res.status === 422
+                  ? "没有听清，请靠近麦克风再说一次。"
+                  : "暂时无法处理终端语音请求，请稍后再试。";
+    const speechText = typeof body.speechText === "string" && body.speechText.trim() ? body.speechText : replyText;
+    const reason = extractSafeReason(body);
+    const homeReceiptIds = Array.isArray(body.homeReceiptIds)
+      ? body.homeReceiptIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      : undefined;
+    return {
+      status: res.status,
+      ok: res.ok && body.ok === true,
+      replyText,
+      speechText,
+      ...(typeof body.transcript === "string" ? { transcript: body.transcript } : {}),
+      ...(typeof body.turn === "object" && body.turn !== null && isVoiceTurnRecord(body.turn)
+        ? { turn: body.turn }
+        : {}),
+      ...(homeReceiptIds && homeReceiptIds.length > 0 ? { homeReceiptIds } : {}),
+      ...(reason ? { reason } : {}),
+    };
+  } catch {
+    return {
+      status: 0,
+      ok: false,
+      replyText: "无法连接 Mac mini 后端，请检查局域网连接。",
+      speechText: "无法连接 Mac mini 后端，请检查局域网连接。",
+      reason: "network_error",
+    };
+  }
+}
+
+export interface PadHomeReceiptResult {
+  status: "pending" | "confirmed" | "expired" | "transient_error" | "auth_error";
+  text?: string;
+}
+
+export async function fetchPadHomeReceipt(
+  id: string,
+  adminToken = "",
+  signal?: AbortSignal,
+  terminalScope?: { terminalId?: RemoteTerminalId; leaseId?: string },
+): Promise<PadHomeReceiptResult> {
+  const trimmed = id.trim();
+  if (!trimmed) return { status: "expired" };
+  try {
+    const headers: Record<string, string> = {};
+    if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
+    if (terminalScope?.terminalId) headers["X-AI-Desk-Terminal-Id"] = terminalScope.terminalId;
+    if (terminalScope?.leaseId) headers["X-AI-Desk-Pad-Lease"] = terminalScope.leaseId;
+    const res = await apiFetch(`/api/v1/pad/home-receipts/${encodeURIComponent(trimmed)}`, {
+      cache: "no-store",
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
+      signal,
+    });
+    if (res.status === 401 || res.status === 403) return { status: "auth_error" };
+    if (!res.ok) return { status: "transient_error" };
+    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || (body.status !== "pending" && body.status !== "confirmed" && body.status !== "expired")) {
+      return { status: "transient_error" };
+    }
+    return {
+      status: body.status,
+      ...(typeof body.text === "string" && body.text.trim() ? { text: body.text } : {}),
+    };
+  } catch {
+    return { status: "transient_error" };
+  }
+}
+
+export async function fetchVoiceTtsAudio(
+  text: string,
+  voice?: string,
+  adminToken = "",
+  signal?: AbortSignal,
+): Promise<ArrayBuffer | null> {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const safeVoice = voice && isVoiceTtsVoiceId(voice) ? voice : undefined;
+  try {
+    const res = await apiFetch("/api/v1/voice/tts", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+      body: JSON.stringify({ text: trimmed, ...(safeVoice ? { voice: safeVoice } : {}) }),
+      signal,
+    });
+    if (!res.ok) return null;
+    return await res.arrayBuffer();
+  } catch {
+    return null;
+  }
 }

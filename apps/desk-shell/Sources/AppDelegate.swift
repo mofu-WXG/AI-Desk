@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let page: DeskPage
     private let voice: VoiceController
     private let vision: VisionController
+    private let padBridge: PadNativeBridge
     private let window: DeskWindow
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusMenu = NSMenu()
@@ -91,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         page = DeskPage(configuration: configuration)
         voice = VoiceController(origin: configuration.origin)
         vision = VisionController(origin: configuration.origin)
+        padBridge = PadNativeBridge(origin: configuration.origin)
         window = DeskWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
             styleMask: Self.windowStyle,
@@ -124,6 +126,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         voice.offlineVisionReply = { [weak self] action in
             self?.vision.applyOffline(action) ?? ""
+        }
+        voice.offlineVisionHandler = { [weak self] action in
+            guard let self else { return ("", nil) }
+            if case .calibrate(let target) = action {
+                let prepared = self.vision.prepareOfflineCalibration(target: target)
+                guard let resolved = prepared.resolvedTarget else {
+                    return (prepared.speech, nil)
+                }
+                let preparedEpoch = prepared.gateEpoch
+                return (prepared.speech, { [weak self] in
+                    guard let self else { return }
+                    self.vision.beginDeferredCalibration(target: resolved, preparedEpoch: preparedEpoch, source: "voice")
+                    self.refreshVisionMenu()
+                })
+            }
+            return (self.vision.applyOffline(action), nil)
+        }
+        voice.onSpeechFinished = { [weak self] in
+            self?.vision.notifyVoiceSpeechFinished()
+        }
+        vision.shouldHoldVoiceCalibration = { [weak self] in
+            guard let state = self?.voice.state else { return false }
+            return state == .thinking || state == .speaking
         }
         vision.onStateChanged = { [weak self] in
             self?.refreshVisionMenu()
@@ -213,10 +238,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         page.reload()
         voice.start()
         vision.start()
+        padBridge.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         vision.shutdownAndWait()
+        padBridge.shutdown()
         voice.shutdown()
         releaseDisplaySleepAssertion()
         if let keyMonitor {

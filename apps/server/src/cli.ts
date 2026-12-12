@@ -1,7 +1,7 @@
 import { randomBytes, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { createMacHostMetricsProvider } from "@ai-desk/host-metrics";
@@ -20,6 +20,7 @@ import { createT3ModelUsageProvider } from "./model-usage.js";
 import { createT3CodeAppProvider } from "./source-app.js";
 import { startLanGateway } from "./lan-gateway.js";
 import { monitorLanListener } from "./lan-listener.js";
+import { defaultLanTlsDirectory, ensureLanTls, readLanRootCertificate } from "./lan-tls.js";
 import { parseLanGatewayEnv, resolveLanBindAddress } from "./network-access.js";
 import { startServer } from "./server.js";
 import { acquireStoreProcessLock, StoreProcessLockBusyError, StoreProcessLockError } from "./store-lock.js";
@@ -164,15 +165,22 @@ try {
     process.stdout.write(`AI Desk 已在 http://127.0.0.1:${address.port} 监听\n`);
     const reportUnavailable = () => process.stderr.write("AI Desk 局域网控制台暂不可用，本机服务继续运行。\n");
     try {
-      const lanConfig = parseLanGatewayEnv(process.env);
+      const tlsDirectory = process.env.AI_DESK_LAN_TLS_DIR?.trim() || defaultLanTlsDirectory;
+      const lanConfig = parseLanGatewayEnv(process.env, tlsDirectory);
       if (lanConfig && lanAuthWriterLock && !lanWriterLockLost) {
         lanListener = monitorLanListener({
           address: () => resolveLanBindAddress(lanConfig),
           reportUnavailable,
           async start(host) {
-            const tlsCert = readFileSync(lanConfig.tlsCertPath);
+            const explicitTls = lanConfig.tlsCertPath && {
+              tlsCert: readFileSync(lanConfig.tlsCertPath),
+              tlsKey: readFileSync(lanConfig.tlsKeyPath),
+              caCert: readLanRootCertificate(resolve(dirname(lanConfig.tlsCertPath), "ca.crt"))
+                ?? readLanRootCertificate(resolve(tlsDirectory, "ca.crt")),
+            };
+            const tls = explicitTls || ensureLanTls({ ip: host, mdnsHost: lanConfig.mdnsHost!, directory: lanConfig.tlsDirectory });
             if ("interfaceName" in lanConfig
-              && !new X509Certificate(tlsCert).checkHost(lanConfig.mdnsHost, { subject: "never", wildcards: false })) {
+              && !new X509Certificate(tls.tlsCert).checkHost(lanConfig.mdnsHost, { subject: "never", wildcards: false })) {
               throw new Error("invalid_lan_tls_hostname");
             }
             const startEpoch = lanCredentialEpoch;
@@ -185,8 +193,8 @@ try {
               sessionStore: lanSessionStore,
               lanGatewaySecret,
               runWithAuthCommitLock: lanAuthCommitMutex,
-              tlsCert,
-              tlsKey: readFileSync(lanConfig.tlsKeyPath),
+              ...tls,
+              caCert: lanConfig.caCertPath ? readLanRootCertificate(lanConfig.caCertPath) : tls.caCert,
               mdnsHost: lanConfig.mdnsHost,
             });
             if (lanCredentialEpoch !== startEpoch) {

@@ -4,13 +4,14 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import Vision
 
 // Video-only capture. This type never opens an audio device, never adds an audio
 // output, and never writes image or video files. `off` stops the session and
 // removes inputs so the hardware indicator can turn off.
 
-private final class VisionNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+final class LoopbackNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -468,7 +469,9 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     }
 }
 
-private enum VisionFrameAnalyzer {
+enum VisionFrameAnalyzer {
+    static let maximumPadJpegBytes = VisionSampling.maximumPadJpegBytes
+
     static func observation(
         from sampleBuffer: CMSampleBuffer,
         detailed: Bool,
@@ -482,6 +485,41 @@ private enum VisionFrameAnalyzer {
         guard let luma = lumaStatistics(pixel) else {
             return VisionFrameAnalysis.failed(at: Date())
         }
+        return analyze(luma: luma, pixelWidth: CVPixelBufferGetWidth(pixel), pixelHeight: CVPixelBufferGetHeight(pixel),
+                       detailed: detailed, runHandPose: runHandPose, runBodyPose: runBodyPose, rotate180: rotate180) {
+            VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: $0, options: [:])
+        }
+    }
+
+    static func observation(
+        fromJpegData data: Data, detailed: Bool, runHandPose: Bool, runBodyPose: Bool, rotate180: Bool
+    ) -> VisionFrameObservation? {
+        guard data.count <= maximumPadJpegBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) == "public.jpeg" as CFString,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(width),
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(height) else { return nil }
+        let image: CGImage?
+        if max(width, height) > 2048 {
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                           kCGImageSourceThumbnailMaxPixelSize: 2048]
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        } else {
+            image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let image, let luma = lumaStatistics(image) else { return nil }
+        return analyze(luma: luma, pixelWidth: width, pixelHeight: height,
+                       detailed: detailed, runHandPose: runHandPose, runBodyPose: runBodyPose, rotate180: rotate180) {
+            VNImageRequestHandler(cgImage: image, orientation: $0, options: [:])
+        }
+    }
+
+    private static func analyze(
+        luma: (mean: Double, stdDev: Double), pixelWidth: Int, pixelHeight: Int, detailed: Bool,
+        runHandPose: Bool, runBodyPose: Bool, rotate180: Bool,
+        makeHandler: (CGImagePropertyOrientation) -> VNImageRequestHandler
+    ) -> VisionFrameObservation {
         let at = Date()
         if VisionOcclusionTracker.isDark(mean: luma.mean, stdDev: luma.stdDev) {
             return VisionFrameObservation(
@@ -511,12 +549,13 @@ private enum VisionFrameAnalyzer {
         let orientation = CGImagePropertyOrientation(
             rawValue: VisionFrameOrientation.resolve(rotate180: rotate180).rawValue
         ) ?? .up
-        let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: orientation, options: [:])
+        let handler = makeHandler(orientation)
         do {
             try handler.perform(requests)
         } catch {
             return VisionFrameAnalysis.failed(at: at)
         }
+        let frameAspectRatio = pixelHeight > 0 ? Double(pixelWidth) / Double(pixelHeight) : 1.0
         let poseInputs = (poseRequest?.results ?? []).map { pose in
             VisionPoseMetricsInput(
                 nose: joint(.nose, pose),
@@ -527,7 +566,8 @@ private enum VisionFrameAnalyzer {
                 neck: joint(.neck, pose),
                 leftShoulder: joint(.leftShoulder, pose),
                 rightShoulder: joint(.rightShoulder, pose),
-                faceWidth: faceRequest?.results?.first.map { Double($0.boundingBox.width) }
+                faceWidth: faceRequest?.results?.first.map { Double($0.boundingBox.width) },
+                frameAspectRatio: frameAspectRatio
             )
         }
         let poses = poseInputs.map { input in (input, VisionPoseMetrics.sample(from: input)) }
@@ -609,8 +649,24 @@ private enum VisionFrameAnalyzer {
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        return lumaStatistics(base: base, width: width, height: height, bytesPerRow: bytesPerRow, step: 8)
+    }
+
+    private static func lumaStatistics(_ image: CGImage) -> (mean: Double, stdDev: Double)? {
+        let width = min(160, image.width)
+        let height = min(160, image.height)
+        let layout = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: layout) else { return nil }
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let base = bitmap.data else { return nil }
+        return lumaStatistics(base: base, width: width, height: height, bytesPerRow: bitmap.bytesPerRow, step: 2)
+    }
+
+    private static func lumaStatistics(
+        base: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int, step: Int
+    ) -> (mean: Double, stdDev: Double)? {
         guard width > 0, height > 0, bytesPerRow >= width * 4 else { return nil }
-        let step = 8
         var count = 0
         var sum = 0.0
         var sumSquares = 0.0
@@ -664,7 +720,7 @@ final class VisionController {
     private let origin: LoopbackOrigin
     private let tokenURL: URL
     private let session: URLSession
-    private let sessionDelegate = VisionNoRedirectDelegate()
+    private let sessionDelegate = LoopbackNoRedirectDelegate()
     private let capture = VisionCaptureSession()
     private var engine = VisionEngine(settings: .current)
     private let gate = VisionControlGate()
@@ -691,6 +747,7 @@ final class VisionController {
     var onReminder: ((String, @escaping (Bool) -> Void) -> Bool)?
     var onWorkVoiceMuteChanged: ((Bool) -> Void)?
     var onGestureEffect: ((VisionGestureSideEffect) -> Void)?
+    var shouldHoldVoiceCalibration: (() -> Bool)?
 
     var mode: VisionMode { engine.mode }
     var runtimeState: VisionRuntimeState { engine.runtimeState }
@@ -887,7 +944,9 @@ final class VisionController {
 
     @discardableResult
     func beginCalibration(target: VisionActiveMode?, source: String = "shell") -> String {
-        guard let target = target ?? engine.activeMode else { return "请先打开电脑模式或写作业模式。" }
+        guard let target = target ?? engine.activeMode else {
+            return "请先打开电脑模式或写作业模式。"
+        }
         refreshPermission()
         let now = Date()
         let calibrationId = UUID().uuidString
@@ -906,9 +965,9 @@ final class VisionController {
             }
             let ok = delivery == .accepted && reply?.ok == true
             self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: ok)
-            guard self.gate.epoch == epoch else { return } // A stream command or newer local request already won.
+            guard self.gate.epoch == epoch else { return }
             if ok, let snapshot = reply?.snapshot {
-                if self.gate.apply(snapshot: snapshot, requestedAt: epoch, to: &self.engine, at: Date()) {
+                if self.applySnapshot(snapshot, requestedAt: epoch, at: Date()) {
                     self.publish(forceReport: true)
                 }
             } else {
@@ -941,9 +1000,34 @@ final class VisionController {
         setGesturesEnabled(!engine.settings.gesturesEnabled)
     }
 
-    func apply(_ command: VisionCommandEvent) {
+    func prepareOfflineCalibration(target: VisionActiveMode?) -> (speech: String, resolvedTarget: VisionActiveMode?, gateEpoch: UInt64) {
+        guard let resolved = target ?? engine.activeMode else {
+            return ("请先打开电脑模式或写作业模式。", nil, gate.epoch)
+        }
+        return (VisionSpeech.confirmation(for: .calibrate(resolved), engine: engine), resolved, gate.epoch)
+    }
+
+    func beginDeferredCalibration(target: VisionActiveMode, preparedEpoch: UInt64, source: String = "voice") {
+        // Abort if any vision control action (turn off, mode switch, pause, newer calibration) intervened during speech.
+        guard !isShutDown, gate.epoch == preparedEpoch, !gate.localOffGuard else { return }
+        _ = beginCalibration(target: target, source: source)
+    }
+
+    func notifyVoiceSpeechFinished() {
+        guard !isShutDown else { return }
+        if engine.releaseCalibrationHold(at: Date()) {
+            publish(forceReport: true)
+        }
+    }
+
+    func apply(_ incoming: VisionCommandEvent) {
+        guard !isShutDown, let command = incoming.hostCommand else { return }
         refreshPermission()
-        let changed = gate.apply(command: command, to: &engine, at: Date())
+        let now = Date()
+        let holdUntil: Date? = (command.action == .calibrate && shouldHoldVoiceCalibration?() == true)
+            ? now.addingTimeInterval(6.0)
+            : nil
+        let changed = gate.apply(command: command, holdSamplingUntil: holdUntil, to: &engine, at: now)
         if changed {
             if command.action == .testVoice {
                 onVoicePrompt?("坐姿语音提醒测试正常，如果姿势偏移，我会这样提醒你。")
@@ -1014,8 +1098,9 @@ final class VisionController {
     }
 
     private func deliverReminderIfReady() {
-        guard let intent = engine.nextReminder(at: ProcessInfo.processInfo.systemUptime),
-              let onReminder else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !sleepHeld, let intent = engine.nextReminder(at: now) else { return }
+        guard let onReminder else { return }
         let token = engine.reserveReminder(intent)
         let accepted = onReminder(intent.message) { [weak self] played in
             guard let self, !self.isShutDown else { return }
@@ -1215,11 +1300,17 @@ final class VisionController {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
             let snapshot = try JSONDecoder().decode(VisionSnapshot.self, from: data)
             refreshPermission()
-            let changed = gate.apply(snapshot: snapshot, requestedAt: requestedAt, to: &engine, at: Date())
-            if changed { publish(forceReport: true) }
+            if applySnapshot(snapshot, requestedAt: requestedAt, at: Date()) { publish(forceReport: true) }
         } catch {
             return
         }
+    }
+
+    private func applySnapshot(_ incoming: VisionSnapshot, requestedAt: UInt64, at now: Date) -> Bool {
+        guard let snapshot = incoming.hostSnapshot else { return false }
+        let holdUntil = snapshot.calibration?.active == true && shouldHoldVoiceCalibration?() == true
+            ? now.addingTimeInterval(6.0) : nil
+        return gate.apply(snapshot: snapshot, requestedAt: requestedAt, holdSamplingUntil: holdUntil, to: &engine, at: now)
     }
 
     private func startStream() {
@@ -1276,13 +1367,10 @@ final class VisionController {
         guard !isShutDown else { return }
         switch VisionStreamDecoder.decode(data) {
         case .command(let command):
-            refreshPermission()
-            let changed = gate.apply(command: command, to: &engine, at: Date())
-            if changed { publish(forceReport: true) }
+            apply(command)
         case .snapshot(let snapshot):
             refreshPermission()
-            let changed = gate.apply(snapshot: snapshot, requestedAt: gate.epoch, to: &engine, at: Date())
-            if changed { publish(forceReport: true) }
+            if applySnapshot(snapshot, requestedAt: gate.epoch, at: Date()) { publish(forceReport: true) }
         case .ignored:
             break
         }
@@ -1320,7 +1408,9 @@ final class VisionController {
 
     private func finishStatePost(_ payload: VisionStateReportRequest, rejectStaleReason: Bool) async {
         var saved: VisionCalibrationStore?
-        switch await deliver(rejectStaleReason: rejectStaleReason, onAction: { saved = $0.snapshot?.calibrations }, { token in
+        switch await deliver(rejectStaleReason: rejectStaleReason, onAction: {
+            saved = $0.snapshot?.hostSnapshot?.calibrations
+        }, { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
         }) {
         case .accepted:
