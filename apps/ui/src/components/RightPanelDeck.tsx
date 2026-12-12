@@ -145,15 +145,18 @@ function HostMetricsPanelBody({
 function ModelUsagePanelBody({
   modelUsage,
   nowMs,
+  activeSlideKey,
+  onChangeSlideKey,
 }: {
   modelUsage?: ModelUsageSnapshot;
   nowMs: number;
+  activeSlideKey: string | null;
+  onChangeSlideKey: (updater: string | null | ((prev: string | null) => string | null)) => void;
 }) {
   const slides = useMemo(
     () => buildDeskQuotaSlides(modelUsage?.quotas ?? []),
     [modelUsage?.quotas],
   );
-  const [activeSlideKey, setActiveSlideKey] = useState<string | null>(null);
   const [manualStepTick, setManualStepTick] = useState(0);
 
   const activeIndex = resolveQuotaSlideIndex(activeSlideKey, slides);
@@ -164,20 +167,28 @@ function ModelUsagePanelBody({
   const slidesRef = useRef(slides);
   slidesRef.current = slides;
 
+  // Reset stored key if the previously active slide vanished from the snapshot
+  // so it does not unexpectedly jump back if that provider reappears later.
+  useEffect(() => {
+    if (activeSlideKey !== null && !slides.some((slide) => slide.key === activeSlideKey)) {
+      onChangeSlideKey(activeSlideResolvedKey);
+    }
+  }, [activeSlideKey, activeSlideResolvedKey, onChangeSlideKey, slides]);
+
   const handleNextSlide = useCallback(() => {
-    setActiveSlideKey((prev) => stepQuotaSlideKey(prev, slidesRef.current, 1));
+    onChangeSlideKey((prev) => stepQuotaSlideKey(prev, slidesRef.current, 1));
     setManualStepTick((tick) => tick + 1);
-  }, []);
+  }, [onChangeSlideKey]);
 
   // Auto-rotate quota groups every 5s regardless of outer panel lock state;
   // resets cleanly when the active slide changes or after a manual step.
   useEffect(() => {
     if (!hasMultipleSlides) return;
     const timer = window.setTimeout(() => {
-      setActiveSlideKey((prev) => stepQuotaSlideKey(prev, slidesRef.current, 1));
+      onChangeSlideKey((prev) => stepQuotaSlideKey(prev, slidesRef.current, 1));
     }, DEFAULT_QUOTA_SLIDE_INTERVAL_MS);
     return () => window.clearTimeout(timer);
-  }, [activeSlideResolvedKey, hasMultipleSlides, manualStepTick]);
+  }, [activeSlideResolvedKey, hasMultipleSlides, manualStepTick, onChangeSlideKey]);
 
   if (!modelUsage) {
     return (
@@ -417,6 +428,7 @@ export function RightPanelDeck({
   const [deckState, setDeckState] = useState<PanelDeckState>(() =>
     createInitialPanelDeckState(enabledPanelIds),
   );
+  const [quotaSlideKey, setQuotaSlideKey] = useState<string | null>(null);
   const deckStateRef = useRef(deckState);
   deckStateRef.current = deckState;
   const lastAppliedCommandIdRef = useRef<string | null>(null);
@@ -630,7 +642,12 @@ export function RightPanelDeck({
       ) : activePanelId === "host_metrics" ? (
         <HostMetricsPanelBody metrics={metrics} cpuHistory={cpuHistory} />
       ) : activePanelId === "model_usage" ? (
-        <ModelUsagePanelBody modelUsage={modelUsage} nowMs={nowMs} />
+        <ModelUsagePanelBody
+          modelUsage={modelUsage}
+          nowMs={nowMs}
+          activeSlideKey={quotaSlideKey}
+          onChangeSlideKey={setQuotaSlideKey}
+        />
       ) : activePanelId === "smart_home" ? (
         <DeskSmartHomePanel
           home={home}

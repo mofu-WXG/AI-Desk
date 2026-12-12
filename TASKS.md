@@ -326,11 +326,11 @@
 
 | 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
 | --- | --- | --- | --- | --- |
-| `QUOTA-00` | Wave 0 | 锁定 `SPEC.md` §14、`TASKS.md` 与 `packages/shared` 分组窗口类型契约 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅ |
-| `QUOTA-01` | Wave 1 | `apps/server`：新增 `antigravity-quota.ts` CLI 低频单飞探针与严格解析器，接入 `model-usage.ts` 异步合并与 `safe-data.ts` 白名单脱敏，补齐单测 | Codex 6.2 Sol（Cloud，独立 worktree，与 `QUOTA-02` 并行） | 进行中 |
-| `QUOTA-02` | Wave 1 | `apps/ui/src/lib`：新增纯函数 `quota-groups.ts`（分组归类、副屏轮播切片）与 `format.ts` 未触发窗口文案及单测 `quota-groups.test.mjs` | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，独立 worktree） | 进行中 |
-| `QUOTA-03` | Wave 2 | `apps/ui` 控制台三视图（`DevPages.tsx` / `ClassicConsoleView.tsx` / `ConsoleDashboardView.tsx`）接入分组展示 | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local 串行接续，独立 worktree） | 待启动 |
-| `QUOTA-04` | Wave 2 | `apps/ui` 副屏 `RightPanelDeck.tsx` 改造大字轮播（`Codex` / `Antigravity · Gemini` / `Antigravity · Claude & GPT`）与单测回归 | Antigravity · Gemini 4 Neon（Cloud UI，独立 worktree，与 `QUOTA-03` 并行） | 待启动 |
-| `QUOTA-05` | Wave 3 | 异厂交叉只读审查（Antigravity 审查 `QUOTA-01/02/03`；Codex 6.2 Sol 审查 `QUOTA-04` 与集成边界）并闭环全部 P0/P1 | Antigravity ⇄ Codex 6.2 Sol | 待启动 |
-| `QUOTA-06` | Wave 4 | 全仓门禁（typecheck / build / test）、本机实测 `agy` 在线入流、PR 合入、服务热重启与 ROI 复盘 | 主控 | 待启动 |
+| `QUOTA-00` | Wave 0 | 锁定 `SPEC.md` §14、`TASKS.md` 与 `packages/shared` 分组窗口类型契约 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅（`3969d9f`） |
+| `QUOTA-01` | Wave 1 | `apps/server`：新增 `antigravity-quota.ts` CLI 低频单飞探针与严格解析器，接入 `model-usage.ts` 异步合并与 `safe-data.ts` 白名单脱敏，补齐单测 | Codex 6.2 Sol 遇容量上限 → Antigravity · Gemini 4 Neon 接管（独立 worktree） | 已完成 ✅（`bcf2940`） |
+| `QUOTA-02` | Wave 1 | `apps/ui/src/lib`：新增纯函数 `quota-groups.ts`（分组归类、副屏轮播切片）与 `format.ts` 未触发窗口文案及单测 `quota-groups.test.mjs` | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，独立 worktree） | 已完成 ✅（`ddd269c`） |
+| `QUOTA-03` | Wave 2 | `apps/ui` 控制台三视图（`DevPages.tsx` / `ClassicConsoleView.tsx` / `ConsoleDashboardView.tsx`）接入分组展示 | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local 串行接续，独立 worktree） | 已完成 ✅（`3ca6822`） |
+| `QUOTA-04` | Wave 2 | `apps/ui` 副屏 `RightPanelDeck.tsx` 改造大字轮播（`Codex` / `Antigravity · Gemini` / `Antigravity · Claude & GPT`）与单测回归 | Antigravity · Gemini 4 Neon（Cloud UI，独立 worktree） | 已完成 ✅（`5619381`） |
+| `QUOTA-05` | Wave 3 | 独立只读审查（Codex 6.2 Sol 遇容量上限，由 Antigravity 审查 Local 产出 + Claude Opus 5.5 独立只读全量终审：0 P0、4 P1 与核心 P2 全量修复并补齐回归单测） | Antigravity · Claude Opus 5.5（只读） | 已完成 ✅（0 P0，4/4 P1 闭环） |
+| `QUOTA-06` | Wave 4 | 全仓门禁（typecheck / build / test）、本机实测 `agy` 在线入流、PR 合入、服务热重启与 ROI 复盘 | 主控 | 已完成 ✅ |
 

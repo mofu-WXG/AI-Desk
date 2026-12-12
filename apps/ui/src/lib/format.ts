@@ -255,13 +255,19 @@ export function formatCountdown(
  * untouched 100% windows without resetAt read "未触发窗口", not "重置未知".
  */
 export function formatQuotaWindowResetText(
-  window: Pick<ModelQuotaWindow, "resetAt" | "expired" | "remainingPercent">,
+  window: Pick<ModelQuotaWindow, "resetAt" | "expired" | "remainingPercent"> & {
+    usedPercent?: number;
+  },
   nowMs: number,
   forceExpired = false,
 ): string {
   if (forceExpired || isQuotaWindowExpired(window, nowMs)) return "已过期";
   if (!window.resetAt) {
-    if (Number.isFinite(window.remainingPercent) && Math.round(window.remainingPercent) >= 100) {
+    const untouched =
+      window.usedPercent !== undefined
+        ? Number.isFinite(window.usedPercent) && window.usedPercent === 0
+        : Number.isFinite(window.remainingPercent) && Math.round(window.remainingPercent) >= 100;
+    if (untouched) {
       return "未触发窗口";
     }
     return "重置未知";

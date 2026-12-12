@@ -61,7 +61,7 @@ function positiveOrZero(value: unknown): number | undefined {
 }
 
 function isoTime(value: unknown): string | null {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
   const date = value.slice(0, 10);
   const midnight = new Date(`${date}T00:00:00.000Z`);
   if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(date)) return null;

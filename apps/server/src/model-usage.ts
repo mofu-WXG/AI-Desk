@@ -141,13 +141,20 @@ export class ModelUsageSampler implements ModelUsageProvider {
     const base = this.#baseSnapshot;
     const existingIndex = base.quotas.findIndex((quota) => quota.providerInstanceId === "antigravity");
     const existing = existingIndex >= 0 ? base.quotas[existingIndex] : undefined;
-    if (existing && existing.status !== "unavailable" && existing.windows.length > 0) {
+    if (existing && existing.status === "ok" && existing.windows.length > 0) {
       return base;
     }
     if (this.#antigravityDisabled || !this.#antigravityCache) {
       return base;
     }
     const evaluated = evaluateAntigravityQuota(this.#antigravityCache, nowMs);
+    if (existing && existing.status === "stale" && existing.windows.length > 0 && evaluated.status === "stale") {
+      const existingMs = existing.observedAt ? Date.parse(existing.observedAt) : -Infinity;
+      const evaluatedMs = evaluated.observedAt ? Date.parse(evaluated.observedAt) : -Infinity;
+      if (Number.isFinite(existingMs) && (!Number.isFinite(evaluatedMs) || existingMs >= evaluatedMs)) {
+        return base;
+      }
+    }
     const quotas = existingIndex >= 0
       ? base.quotas.map((quota, index) => (index === existingIndex ? evaluated : quota))
       : [...base.quotas, evaluated];
@@ -208,7 +215,7 @@ export class ModelUsageSampler implements ModelUsageProvider {
     const abort = new AbortController();
     this.#antigravityAbort = abort;
     try {
-      const status = await readAntigravityCacheStatus(this.#cachesDir);
+      const status = await readAntigravityCacheStatus(this.#cachesDir, this.#now());
       if (generation !== this.#generation || !this.#running) return;
       if (status === "disabled") {
         const hadCache = this.#antigravityCache !== null;

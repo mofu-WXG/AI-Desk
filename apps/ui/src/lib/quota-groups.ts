@@ -114,14 +114,20 @@ export function groupProviderWindows(quota: ProviderQuotaSummary): QuotaWindowGr
 }
 
 /**
- * Expands sorted readable providers into desk carousel slides.
+ * Expands readable providers into desk carousel slides.
+ * When at least one "ok" provider exists, only fresh "ok" providers populate the
+ * desk carousel so stale legacy caches do not crowd out active quotas; when all
+ * readable providers are "stale", stale slides remain visible for honest degradation.
  * Each slide renders at most 2 large quota bars.
  */
 export function buildDeskQuotaSlides(
   quotas: readonly ProviderQuotaSummary[],
 ): DeskQuotaSlide[] {
+  const sorted = sortReadableQuotas(quotas);
+  const okOnly = sorted.filter((q) => q.status === "ok");
+  const visible = okOnly.length > 0 ? okOnly : sorted;
   const slides: DeskQuotaSlide[] = [];
-  for (const quota of sortReadableQuotas(quotas)) {
+  for (const quota of visible) {
     for (const group of groupProviderWindows(quota)) {
       slides.push({
         key: group.key,

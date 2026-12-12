@@ -373,7 +373,7 @@ test("readAntigravityCacheStatus and probeAntigravityQuotaCli respect safety gua
       windows: [{ id: "primary", usedPercent: 12, windowDurationMins: 300, resetsAt: iso(now + 10 * minute) }],
     },
   });
-  equal(await readAntigravityCacheStatus(dirs.cachesDir), "native");
+  equal(await readAntigravityCacheStatus(dirs.cachesDir, now), "native");
 
   writeJson(dirs.cachesDir, "antigravity.json", {
     instanceId: "antigravity",
@@ -718,4 +718,143 @@ test("safeModelUsage preserves allowlisted grouped windows and strips untrusted 
   ok(!serialized.includes(markerPath));
   ok(!serialized.includes(markerToken));
   ok(!serialized.includes("evil-brand"));
+
+  // Partial or non-allowlisted groupId (e.g., "default") is stripped atomically
+  const partialSanitized = safeModelUsage({
+    sampledAt: iso(now),
+    timezone: "Asia/Shanghai",
+    coverage: "unavailable",
+    cacheObservedAt: null,
+    quotas: [{
+      providerInstanceId: "antigravity",
+      displayName: "Antigravity",
+      brand: "gemini",
+      status: "ok",
+      observedAt: iso(now),
+      windows: [
+        {
+          id: "collision-id",
+          label: "5小时窗口",
+          usedPercent: 10,
+          remainingPercent: 90,
+          windowMinutes: 300,
+          resetAt: null,
+          expired: false,
+          groupId: "default",
+          groupLabel: "Gemini",
+          groupBrand: "gemini",
+        },
+        {
+          id: "missing-label",
+          label: "5小时窗口",
+          usedPercent: 10,
+          remainingPercent: 90,
+          windowMinutes: 300,
+          resetAt: null,
+          expired: false,
+          groupId: "gemini",
+          groupBrand: "gemini",
+        },
+      ],
+    }],
+    usage: [],
+  });
+  for (const win of partialSanitized.quotas[0].windows) {
+    equal(win.groupId, undefined);
+    equal(win.groupLabel, undefined);
+    equal(win.groupBrand, undefined);
+  }
+});
+
+test("probeAntigravityQuotaCli kills SIGTERM-ignoring children via SIGKILL watchdog and stale native cache does not block CLI", async (t) => {
+  const dirs = directories(t);
+
+  // 1. SIGTERM-ignoring child must settle promptly via SIGKILL watchdog
+  const stubbornBin = join(dirs.root, "stubborn-agy");
+  writeFileSync(stubbornBin, "#!/bin/sh\ntrap '' TERM\nsleep 30\n");
+  chmodSync(stubbornBin, 0o755);
+  const startedAt = Date.now();
+  const killedResult = await probeAntigravityQuotaCli({
+    binaryPath: stubbornBin,
+    timeoutMs: 120,
+    nowMs: now,
+  });
+  equal(killedResult, null);
+  ok(Date.now() - startedAt < 2_500, "SIGKILL watchdog must settle stubborn child promptly");
+
+  // 2. Duplicate bucket ids across Gemini and Claude & GPT groups do not overwrite each other
+  const dupParsed = parseAntigravityUsageJson(JSON.stringify({
+    status: "SUCCESS",
+    groups: [
+      {
+        name: "Gemini Models",
+        buckets: [{ id: "5h", window: "5h", remaining_fraction: 0.9, reset_time: iso(now + 60 * minute) }],
+      },
+      {
+        name: "Claude and GPT models",
+        buckets: [{ id: "5h", window: "5h", remaining_fraction: 0.8, reset_time: iso(now + 120 * minute) }],
+      },
+    ],
+  }), now);
+  equal(dupParsed?.length, 2);
+  deepEqual(dupParsed?.map((w) => [w.groupId, w.id, w.remainingPercent]), [
+    ["gemini", "5h", 90],
+    ["claude-gpt", "5h", 80],
+  ]);
+
+  // 3. Microsecond native checkedAt is accepted consistently by Worker and readAntigravityCacheStatus
+  const microCheckedAt = "2026-12-02T17:29:00.123456Z";
+  writeJson(dirs.cachesDir, "antigravity.json", {
+    instanceId: "antigravity",
+    enabled: true,
+    installed: true,
+    usageLimits: {
+      checkedAt: microCheckedAt,
+      windows: [{ id: "native-5h", usedPercent: 15, windowDurationMins: 300, resetsAt: iso(now + 60 * minute) }],
+    },
+  });
+  equal(await readAntigravityCacheStatus(dirs.cachesDir, now), "native");
+
+  // 4. Stale native antigravity.json does NOT block fresh CLI probe
+  writeJson(dirs.cachesDir, "antigravity.json", {
+    instanceId: "antigravity",
+    enabled: true,
+    installed: true,
+    usageLimits: {
+      checkedAt: iso(now - 45 * minute),
+      windows: [{ id: "stale-native-5h", usedPercent: 50, windowDurationMins: 300, resetsAt: iso(now + 60 * minute) }],
+    },
+  });
+  equal(await readAntigravityCacheStatus(dirs.cachesDir, now), "probe_needed");
+
+  let probeCalls = 0;
+  const provider = start(t, {
+    ...dirs,
+    now: () => now,
+    pollMs: 10,
+    antigravityPollMs: 60_000,
+    antigravityProbe: async (probeNow) => {
+      probeCalls++;
+      return {
+        observedAt: iso(probeNow),
+        windows: [{
+          id: "gemini-5h",
+          label: "5小时窗口",
+          usedPercent: 4,
+          remainingPercent: 96,
+          windowMinutes: 300,
+          resetAt: iso(probeNow + 180 * minute),
+          expired: false,
+          groupId: "gemini",
+          groupLabel: "Gemini",
+          groupBrand: "gemini",
+        }],
+      };
+    },
+  });
+  const agy = (snapshot) => snapshot.quotas.find((q) => q.providerInstanceId === "antigravity");
+  const merged = await until(() => provider.getSnapshot(), (snapshot) => agy(snapshot)?.windows[0]?.id === "gemini-5h");
+  equal(probeCalls, 1);
+  equal(agy(merged).status, "ok");
+  equal(agy(merged).windows[0].remainingPercent, 96);
 });

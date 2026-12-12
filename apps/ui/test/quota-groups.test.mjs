@@ -140,6 +140,21 @@ test("formatQuotaWindowResetText handles expired, untouched, unknown and active 
     ),
     "重置未知",
   );
+  // Partially used window (0.4% used, rounded remaining 100%) without resetAt is unknown, not untouched
+  assert.equal(
+    formatQuotaWindowResetText(
+      { resetAt: null, expired: false, remainingPercent: 100, usedPercent: 0.4 },
+      NOW,
+    ),
+    "重置未知",
+  );
+  assert.equal(
+    formatQuotaWindowResetText(
+      { resetAt: null, expired: false, remainingPercent: 100, usedPercent: 0 },
+      NOW,
+    ),
+    "未触发窗口",
+  );
 });
 
 test("groupProviderWindows keeps Codex ungrouped and merges Antigravity groups in first-seen order", () => {
@@ -186,7 +201,7 @@ test("groupProviderWindows keeps mixed providers' ungrouped windows in a :defaul
   assert.deepEqual(mixed[0].windows.map((w) => w.id), ["plain", "plain2"]);
 });
 
-test("buildDeskQuotaSlides orders ok before stale, filters unavailable, caps 2 windows per slide", () => {
+test("buildDeskQuotaSlides keeps only ok slides when ok exists, falls back to stale otherwise, and caps 2 windows", () => {
   const staleQuota = makeQuota({
     providerInstanceId: "codex-stale",
     displayName: "Codex 旧数据",
@@ -209,11 +224,11 @@ test("buildDeskQuotaSlides orders ok before stale, filters unavailable, caps 2 w
     windows: [],
   });
 
+  // When ok providers exist, stale legacy caches do not crowd the desk carousel
   const slides = buildDeskQuotaSlides([unavailableQuota, antigravityQuota, staleQuota, emptyQuota]);
-  // ok providers lead; the stale provider follows; unavailable & empty never appear
   assert.deepEqual(
     slides.map((s) => s.title),
-    ["Antigravity · Gemini", "Antigravity · Claude & GPT", "Codex 旧数据 配额"],
+    ["Antigravity · Gemini", "Antigravity · Claude & GPT"],
   );
   assert.equal(slides[0].providerInstanceId, "antigravity");
   assert.equal(slides[0].key, "antigravity:gemini");
@@ -221,12 +236,15 @@ test("buildDeskQuotaSlides orders ok before stale, filters unavailable, caps 2 w
   assert.equal(slides[0].windows.length, 2);
   assert.equal(slides[1].key, "antigravity:claude-gpt");
   assert.equal(slides[1].windows.length, 1);
-  assert.equal(slides[2].key, "codex-stale");
-  assert.equal(slides[2].status, "stale");
-  assert.equal(slides[2].windows.length, 2);
-  // unavailable & empty never appear
+  assert.ok(!slides.some((s) => s.providerInstanceId === "codex-stale"));
   assert.ok(!slides.some((s) => s.providerInstanceId === "broken"));
   assert.ok(!slides.some((s) => s.providerInstanceId === "empty"));
+
+  // When ALL readable providers are stale, desk falls back to showing them honestly (max 2 bars)
+  const staleOnlySlides = buildDeskQuotaSlides([unavailableQuota, staleQuota, emptyQuota]);
+  assert.deepEqual(staleOnlySlides.map((s) => s.key), ["codex-stale"]);
+  assert.equal(staleOnlySlides[0].status, "stale");
+  assert.equal(staleOnlySlides[0].windows.length, 2);
 });
 
 test("buildDeskQuotaSlides on plain Codex yields a single ungrouped slide", () => {
