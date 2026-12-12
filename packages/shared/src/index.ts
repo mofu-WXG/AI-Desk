@@ -112,6 +112,9 @@ export interface ModelQuotaWindow {
   windowMinutes: number;
   resetAt: string | null;
   expired: boolean;
+  groupId?: string;
+  groupLabel?: string;
+  groupBrand?: ModelBrand;
 }
 
 export interface ProviderQuotaSummary {
