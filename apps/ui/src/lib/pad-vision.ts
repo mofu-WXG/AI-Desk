@@ -1,4 +1,4 @@
-import type { VisionRuntimeState } from "@ai-desk/shared";
+import type { RemoteTerminalId, TerminalDeviceKind, VisionRuntimeState } from "@ai-desk/shared";
 
 export const PAD_FRAME_MIN_INTERVAL_MS = 150;
 export const PAD_FRAME_MAX_INTERVAL_MS = 2_000;
@@ -411,4 +411,150 @@ export class PadCameraStreamer {
     }
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// V1.4 multi-terminal isolation: terminal identity & device utilities.
+// NOTE: `@ai-desk/shared` exports `isRemoteTerminalId` as a value; UI code may
+// only `import type` from shared, so the same regex is re-implemented locally.
+// ---------------------------------------------------------------------------
+
+const REMOTE_TERMINAL_ID_PATTERN = /^t-[a-f0-9]{12}$/;
+const TERMINAL_ID_STORAGE_KEY = "ai_desk_terminal_id";
+const TERMINAL_DEVICE_LABEL_STORAGE_KEY = "ai_desk_terminal_device_label";
+export const TERMINAL_DEVICE_LABEL_MAX_LEN = 32;
+
+export function isValidRemoteTerminalId(value: unknown): value is RemoteTerminalId {
+  return typeof value === "string" && REMOTE_TERMINAL_ID_PATTERN.test(value);
+}
+
+/** Generate `t-<12 lowercase hex>` using crypto.getRandomValues with a safe fallback. */
+export function generateTerminalId(randomBytes?: (bytes: Uint8Array) => void): RemoteTerminalId {
+  const bytes = new Uint8Array(6);
+  let randomAvailable = false;
+  if (typeof randomBytes === "function") {
+    randomBytes(bytes);
+    randomAvailable = true;
+  } else {
+    try {
+      if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+        crypto.getRandomValues(bytes);
+        randomAvailable = true;
+      }
+    } catch {
+      randomAvailable = false;
+    }
+  }
+  if (!randomAvailable) {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let hex = "";
+  for (const b of bytes) {
+    hex += b.toString(16).padStart(2, "0");
+  }
+  return `t-${hex}` as RemoteTerminalId;
+}
+
+function resolveStorage(
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): Pick<Storage, "getItem" | "setItem"> | null {
+  if (storage !== undefined) return storage;
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function readStorageItem(
+  key: string,
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): string | null {
+  try {
+    const store = resolveStorage(storage);
+    return store ? store.getItem(key) : null;
+  } catch {
+    // Private mode / storage disabled: degrade gracefully.
+    return null;
+  }
+}
+
+function writeStorageItem(
+  key: string,
+  value: string,
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): void {
+  try {
+    const store = resolveStorage(storage);
+    store?.setItem(key, value);
+  } catch {
+    // Storage unavailable: the id stays session-only (regenerated next load).
+  }
+}
+
+/**
+ * Read the persisted terminal id or create + persist a new one.
+ * Invalid stored values are discarded and replaced; storage failures degrade
+ * to a fresh in-memory id without throwing.
+ */
+export function readOrCreateTerminalId(
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+  randomBytes?: (bytes: Uint8Array) => void,
+): RemoteTerminalId {
+  const stored = readStorageItem(TERMINAL_ID_STORAGE_KEY, storage);
+  if (isValidRemoteTerminalId(stored)) {
+    return stored;
+  }
+  const generated = generateTerminalId(randomBytes);
+  writeStorageItem(TERMINAL_ID_STORAGE_KEY, generated, storage);
+  return generated;
+}
+
+/** Classify the device as phone/pad/browser from UA string + viewport width. */
+export function detectTerminalDeviceKind(
+  userAgent?: string,
+  viewportWidth?: number,
+): TerminalDeviceKind {
+  const ua =
+    typeof userAgent === "string" && userAgent.length > 0
+      ? userAgent
+      : typeof navigator !== "undefined"
+        ? navigator.userAgent
+        : "";
+  const normalizedUa = ua.toLowerCase();
+  const isMobileUa = /android.*mobile|iphone|ipod|webos.*mobile|blackberry|windows phone/.test(
+    normalizedUa,
+  );
+  const isTabletUa = /ipad|android(?!.*mobile)|playbook|silk|kindle|tablet/.test(normalizedUa);
+  if (isMobileUa) return "phone";
+  if (isTabletUa) return "pad";
+  if (typeof viewportWidth === "number" && Number.isFinite(viewportWidth)) {
+    // No tablet UA signal: narrow viewports (below the 600px phone breakpoint)
+    // are treated as phones.
+    if (viewportWidth < 600) return "phone";
+    if (viewportWidth < 1024) return "pad";
+  }
+  return "browser";
+}
+
+/** Read the user-editable device label (≤ 32 chars), or null when unset/invalid. */
+export function readTerminalDeviceLabel(
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): string | null {
+  const stored = readStorageItem(TERMINAL_DEVICE_LABEL_STORAGE_KEY, storage);
+  if (typeof stored !== "string" || stored.length === 0) return null;
+  const trimmed = stored.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, TERMINAL_DEVICE_LABEL_MAX_LEN);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** Persist the device label, truncated to 32 chars; no-op when storage throws. */
+export function writeTerminalDeviceLabel(
+  label: string,
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): void {
+  const trimmed = label.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, TERMINAL_DEVICE_LABEL_MAX_LEN);
+  if (trimmed.length === 0) return;
+  writeStorageItem(TERMINAL_DEVICE_LABEL_STORAGE_KEY, trimmed, storage);
 }

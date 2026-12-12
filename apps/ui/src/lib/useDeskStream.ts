@@ -1,4 +1,4 @@
-import type { PadSpeechEvent } from "@ai-desk/shared";
+import type { PadSpeechEvent, TerminalEvictedEvent, TerminalReminderEvent } from "@ai-desk/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   buildStreamUrl,
@@ -27,14 +27,39 @@ export interface UseDeskStreamOptions {
   onLanSessionExpired?: () => void;
   onStreamDisconnected?: () => void;
   onPadSpeech?: (speech: PadSpeechEvent) => void;
+  /** V1.4: optional remote terminal identity for the WS subscription (`/ws?terminalId=...`). */
+  terminalId?: string;
+  /** V1.4: optional pad lease id for the WS subscription (`/ws?leaseId=...`). */
+  leaseId?: string;
+  /** V1.4: fired when the server evicts a remote terminal session. */
+  onTerminalEvicted?: (eviction: TerminalEvictedEvent) => void;
+  /** V1.4: fired for terminal ring/ack reminders (console toasts). */
+  onTerminalReminder?: (event: TerminalReminderEvent) => void;
 }
 
 export function useDeskStream(options: UseDeskStreamOptions = {}) {
-  const { loadInitialTimeline = false, onLanSessionExpired, onStreamDisconnected, onPadSpeech } = options;
+  const {
+    loadInitialTimeline = false,
+    onLanSessionExpired,
+    onStreamDisconnected,
+    onPadSpeech,
+    terminalId,
+    leaseId,
+    onTerminalEvicted,
+    onTerminalReminder,
+  } = options;
   const onDisconnectRef = useRef(onStreamDisconnected);
   onDisconnectRef.current = onStreamDisconnected;
   const onPadSpeechRef = useRef(onPadSpeech);
   onPadSpeechRef.current = onPadSpeech;
+  const onTerminalEvictedRef = useRef(onTerminalEvicted);
+  onTerminalEvictedRef.current = onTerminalEvicted;
+  const onTerminalReminderRef = useRef(onTerminalReminder);
+  onTerminalReminderRef.current = onTerminalReminder;
+  const terminalIdRef = useRef(terminalId);
+  terminalIdRef.current = terminalId;
+  const leaseIdRef = useRef(leaseId);
+  leaseIdRef.current = leaseId;
   const [state, setState] = useState<DeskClientState>(createInitialDeskClientState);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [initialTimelineError, setInitialTimelineError] = useState<string | null>(null);
@@ -171,7 +196,12 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
           allowSeqReset ? 0 : (stateRef.current.snapshot?.seq ?? 0),
           snapshot.seq,
         );
-        const ws = new WebSocket(buildStreamUrl(effectiveSeq));
+        const ws = new WebSocket(
+          buildStreamUrl(effectiveSeq, {
+            terminalId: terminalIdRef.current,
+            leaseId: leaseIdRef.current,
+          }),
+        );
         wsRef.current = ws;
 
         ws.addEventListener("open", () => {
@@ -198,6 +228,12 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
             if (Number.isFinite(expiresMs) && expiresMs > Date.now()) {
               onPadSpeechRef.current?.(msg.speech);
             }
+          }
+          if (msg.kind === "terminal_evicted") {
+            onTerminalEvictedRef.current?.(msg.eviction);
+          }
+          if (msg.kind === "terminal_reminder") {
+            onTerminalReminderRef.current?.(msg.event);
           }
           setState((prev) => applyStreamMessage(prev, msg, Date.now()));
         });
@@ -384,7 +420,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
       wsRef.current = null;
       active?.close();
     };
-  }, [startSession]);
+  }, [startSession, terminalId, leaseId]);
 
   return {
     state,
