@@ -1,7 +1,20 @@
-import type { PadLeaseSnapshot, PadSpeechEvent, VoiceToolCallRecord } from "@ai-desk/shared";
+import type {
+  PadSpeechEvent,
+  RemoteTerminalId,
+  TerminalDeviceKind,
+  TerminalEvictedEvent,
+  TerminalReminderEvent,
+  TerminalSessionSnapshot,
+  TerminalsOverview,
+  VisionActiveMode,
+  VisionSnapshot,
+  VoiceReminderSummary,
+  VoiceToolCallRecord,
+} from "@ai-desk/shared";
 import {
   AlertTriangle,
   ArrowLeft,
+  Bell,
   BookOpen,
   Camera,
   CameraOff,
@@ -9,15 +22,20 @@ import {
   Coffee,
   Download,
   KeyRound,
+  Laptop,
   Lock,
   Mic,
   MicOff,
+  Monitor,
   Pause,
   Play,
   RefreshCw,
   RotateCw,
+  Smartphone,
   Sparkles,
   Square,
+  Tablet,
+  Unplug,
   Volume2,
   VolumeX,
   Wifi,
@@ -25,14 +43,16 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ackVoiceReminder,
   consumeLanSessionConfirmedExpired,
   fetchLanSession,
   fetchPadHomeReceipt,
+  fetchVisionForTerminal,
   fetchVoiceTtsAudio,
   isLanTlsOrigin,
   loginLanSession,
-  postPadLease,
   pauseVision,
+  postTerminalSession,
   resumeVision,
   setVisionMode,
   startVisionBreak,
@@ -48,6 +68,7 @@ import {
   formatTimeWithSeconds,
   postureIssueLabel,
   visionCalibrationRemainingSec,
+  visionModeLabel,
   visionPostureStateLabel,
   visionPresenceLabel,
   visionRuntimeStateLabel,
@@ -64,9 +85,14 @@ import {
 import {
   PadCameraStreamer,
   PadWakeLockGuard,
+  TERMINAL_DEVICE_LABEL_MAX_LEN,
+  detectTerminalDeviceKind,
   hasOrientationChanged90,
+  readOrCreateTerminalId,
   readScreenOrientationAngle,
+  readTerminalDeviceLabel,
   resolvePadFrameIntervalMs,
+  writeTerminalDeviceLabel,
 } from "../lib/pad-vision";
 import { useDeskStream } from "../lib/useDeskStream";
 import { voiceToolLabel } from "../lib/voice";
@@ -75,7 +101,7 @@ interface PadPageProps {
   onNavigate: (path: string) => void;
 }
 
-type PadTab = "homework" | "voice";
+type PadTab = "vision" | "voice";
 type PadVoiceStatus = "idle" | "listening" | "uploading" | "speaking";
 
 interface PadLocalTurn {
@@ -98,16 +124,24 @@ function readStoredToken(): string {
   }
 }
 
-function detectDeviceLabel(): string {
-  if (typeof navigator === "undefined") return "平板终端";
+function detectDefaultDeviceLabel(kind: TerminalDeviceKind): string {
+  if (typeof navigator === "undefined") {
+    return kind === "phone" ? "手机终端" : kind === "pad" ? "平板终端" : "浏览器终端";
+  }
   const ua = navigator.userAgent || "";
+  if (/iPhone/i.test(ua)) return /CriOS/i.test(ua) ? "iPhone · Chrome" : "iPhone · Safari";
   if (/iPad/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
     return /CriOS/i.test(ua) ? "iPad · Chrome" : "iPad · Safari";
   }
   if (/Android/i.test(ua)) {
+    if (kind === "phone") return /Chrome/i.test(ua) ? "Android 手机 · Chrome" : "Android 手机";
     return /Chrome/i.test(ua) ? "Android 平板 · Chrome" : "Android 平板";
   }
-  return "浏览器平板终端";
+  return kind === "phone" ? "手机浏览器终端" : kind === "pad" ? "平板浏览器终端" : "浏览器无线终端";
+}
+
+function deviceKindTitle(kind: TerminalDeviceKind): string {
+  return kind === "phone" ? "手机终端" : kind === "pad" ? "平板终端" : "无线终端";
 }
 
 function formatClockMmSs(seconds: number | null): string {
@@ -116,6 +150,20 @@ function formatClockMmSs(seconds: number | null): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function pickFresherVision(
+  live: VisionSnapshot | undefined,
+  fetched: VisionSnapshot | null,
+): VisionSnapshot | null {
+  if (!live) return fetched;
+  if (!fetched) return live;
+  const liveMs = live.lastUpdatedAt ? Date.parse(live.lastUpdatedAt) : NaN;
+  const fetchedMs = fetched.lastUpdatedAt ? Date.parse(fetched.lastUpdatedAt) : NaN;
+  if (Number.isFinite(liveMs) && Number.isFinite(fetchedMs)) {
+    return fetchedMs > liveMs ? fetched : live;
+  }
+  return live;
 }
 
 export function PadPage({ onNavigate }: PadPageProps) {
@@ -131,7 +179,7 @@ export function PadPage({ onNavigate }: PadPageProps) {
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginNotice, setLoginNotice] = useState<string | null>(
-    initialExpired ? "局域网会话已过期，请重新登录平板终端。" : null,
+    initialExpired ? "局域网会话已过期，请重新登录移动终端。" : null,
   );
   const [localAdminToken, setLocalAdminToken] = useState<string>(readStoredToken);
   const [authSessionEpoch, setAuthSessionEpoch] = useState(1);
@@ -236,8 +284,8 @@ export function PadPage({ onNavigate }: PadPageProps) {
               <Lock className="h-6 w-6" />
             </div>
             <div>
-              <h1 className="text-xl font-bold tracking-tight">AI Desk 平板终端</h1>
-              <p className="text-xs text-[#9cb2a4]">登录 Mac mini 加密网关以启用摄像头、麦克风与扬声器</p>
+              <h1 className="text-xl font-bold tracking-tight">AI Desk 移动终端</h1>
+              <p className="text-xs text-[#9cb2a4]">登录 Mac mini 加密网关，独立启用本机镜头、麦克风与播报</p>
             </div>
           </div>
 
@@ -278,7 +326,7 @@ export function PadPage({ onNavigate }: PadPageProps) {
                 onChange={(e) => setRememberLogin(e.target.checked)}
                 className="h-4 w-4 rounded accent-[#8fd47a]"
               />
-              在此平板保持 30 天登录
+              在此设备保持 30 天登录
             </label>
             {loginError && (
               <p className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
@@ -290,7 +338,7 @@ export function PadPage({ onNavigate }: PadPageProps) {
               disabled={loginBusy || !loginUsername.trim() || !loginPassword}
               className="w-full rounded-xl bg-[#a9df8d] py-3 text-sm font-semibold text-[#13231b] hover:bg-[#bce9a4] disabled:opacity-45 cursor-pointer"
             >
-              {loginBusy ? "正在登录…" : "登录平板终端"}
+              {loginBusy ? "正在登录…" : "登录移动终端"}
             </button>
           </form>
 
@@ -346,18 +394,28 @@ function PadTerminalWorkspace({
   onLanSessionExpired,
   onNavigate,
 }: PadTerminalWorkspaceProps) {
+  // Stable per-browser terminal identity (V1.4 multi-terminal isolation)
+  const [terminalId] = useState<RemoteTerminalId>(() => readOrCreateTerminalId());
+  const [deviceKind] = useState<TerminalDeviceKind>(() =>
+    detectTerminalDeviceKind(undefined, typeof window !== "undefined" ? window.innerWidth : undefined),
+  );
+  const [deviceLabel, setDeviceLabel] = useState<string>(
+    () => readTerminalDeviceLabel() ?? detectDefaultDeviceLabel(deviceKind),
+  );
+
   const [activated, setActivated] = useState(false);
-  const [activeTab, setActiveTab] = useState<PadTab>("homework");
+  const [activeTab, setActiveTab] = useState<PadTab>("vision");
   const [muted, setMuted] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [wakeLockSupported, setWakeLockSupported] = useState(true);
-  const [deviceLabel] = useState(detectDeviceLabel);
 
-  // Lease & camera state
+  // Independent remote terminal session & vision state (NEVER reads Mac mini host vision)
   const [myLeaseId, setMyLeaseId] = useState<string | null>(null);
-  const [leaseBusy, setLeaseBusy] = useState(false);
-  const [leaseConflict, setLeaseConflict] = useState<PadLeaseSnapshot | null>(null);
-  const [leaseBanner, setLeaseBanner] = useState<{ kind: "info" | "warn" | "error"; text: string } | null>(null);
+  const [claimedSession, setClaimedSession] = useState<TerminalSessionSnapshot | null>(null);
+  const [ownFetchedVision, setOwnFetchedVision] = useState<VisionSnapshot | null>(null);
+  const [sessionBusy, setSessionBusy] = useState(false);
+  const [capacityFullOverview, setCapacityFullOverview] = useState<TerminalsOverview | null>(null);
+  const [sessionBanner, setSessionBanner] = useState<{ kind: "info" | "warn" | "error"; text: string } | null>(null);
   const [cameraStreaming, setCameraStreaming] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
@@ -369,7 +427,11 @@ function PadTerminalWorkspace({
   const [visionActionBusy, setVisionActionBusy] = useState(false);
   const [lastSpeechToast, setLastSpeechToast] = useState<string | null>(null);
 
-  // Voice terminal state
+  // Local ringing reminder banner (origin terminal + Mac mini fallback; ack silences globally)
+  const [ringingReminder, setRingingReminder] = useState<VoiceReminderSummary | null>(null);
+  const [ackReminderBusy, setAckReminderBusy] = useState(false);
+
+  // Voice terminal state (isolated to this browser)
   const [voiceStatus, setVoiceStatus] = useState<PadVoiceStatus>("idle");
   const [voiceRms, setVoiceRms] = useState(0);
   const [holdToTalk, setHoldToTalk] = useState(false);
@@ -384,9 +446,12 @@ function PadTerminalWorkspace({
   mutedRef.current = muted;
   const myLeaseIdRef = useRef<string | null>(null);
   myLeaseIdRef.current = myLeaseId;
-  const leaseClaimedAtMsRef = useRef<number>(0);
-  const leaseClientSeqRef = useRef<number>(0);
-  const wantedLeaseRef = useRef(false);
+  const claimedAtClientMsRef = useRef<number>(0);
+  const seenInServerOverviewRef = useRef<boolean>(false);
+  const deviceLabelRef = useRef(deviceLabel);
+  deviceLabelRef.current = deviceLabel;
+  const sessionClientSeqRef = useRef<number>(0);
+  const wantedSessionRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const recordingSessionGenRef = useRef(0);
   const followUpTimerRef = useRef<number | undefined>(undefined);
@@ -397,8 +462,10 @@ function PadTerminalWorkspace({
   continuousModeRef.current = continuousMode;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
-  const holdsActiveLeaseRef = useRef(false);
+  const holdsActiveSessionRef = useRef(false);
   const streamLiveRef = useRef(false);
+  const cameraStreamingRef = useRef(false);
+  cameraStreamingRef.current = cameraStreaming;
   const runtimeStateRef = useRef<string | undefined>(undefined);
   const recommendedIntervalRef = useRef<number | undefined>(undefined);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -429,76 +496,195 @@ function PadTerminalWorkspace({
     });
   }
 
-  const handlePadSpeech = useCallback((speech: PadSpeechEvent) => {
-    const activeLease = myLeaseIdRef.current;
-    if (!activeLease || speech.leaseId !== activeLease || !holdsActiveLeaseRef.current) return;
-    const expiresAtMs = Date.parse(speech.expiresAt);
-    if (!Number.isFinite(expiresAtMs) || Date.now() >= expiresAtMs) return;
-    setLastSpeechToast(speech.text);
-    if (mutedRef.current) return;
-    void speechPlayerRef.current?.enqueue(speech.text, speech.voice, {
-      id: speech.id,
-      leaseId: speech.leaseId,
-      expiresAtMs,
-      isValid: () =>
-        mountedRef.current &&
-        !mutedRef.current &&
-        streamLiveRef.current &&
-        holdsActiveLeaseRef.current &&
-        myLeaseIdRef.current === speech.leaseId &&
-        document.visibilityState === "visible",
-    });
-  }, []);
-
-  const handleSessionExpired = useCallback(() => {
-    wantedLeaseRef.current = false;
-    activePointerIdRef.current = null;
-    window.clearTimeout(followUpTimerRef.current);
-    followUpTimerRef.current = undefined;
-    recordingSessionGenRef.current += 1;
-    streamerRef.current?.stop();
-    recorderRef.current?.cancel();
-    speechPlayerRef.current?.cancelAll();
-    onLanSessionExpired();
-  }, [onLanSessionExpired]);
-
-  const { state, nowMs, refreshSnapshot } = useDeskStream({
-    onLanSessionExpired: handleSessionExpired,
-    onPadSpeech: handlePadSpeech,
-  });
-
-  const vision = state.snapshot?.vision;
-  const serverLease = state.padLease ?? vision?.padLease ?? null;
-  const streamLive = state.connectionStatus === "live";
-  const holdsActiveLease = Boolean(
-    streamLive &&
-      myLeaseId &&
-      serverLease?.status === "active" &&
-      serverLease.leaseId === myLeaseId &&
-      vision?.activeSensorSource === "pad",
-  );
-  const isLivePadSession = Boolean(
-    holdsActiveLease &&
-      (vision?.runtimeState === "active" ||
-        vision?.runtimeState === "calibrating" ||
-        vision?.runtimeState === "starting"),
-  );
-
-  holdsActiveLeaseRef.current = holdsActiveLease;
-  streamLiveRef.current = streamLive;
-  runtimeStateRef.current = vision?.runtimeState;
-  recommendedIntervalRef.current = serverLease?.recommendedIntervalMs;
-
   const stopCameraTracks = useCallback(() => {
     streamerRef.current?.stop();
     setCameraStreaming(false);
   }, []);
 
+  const refreshOwnVision = useCallback(async () => {
+    const snap = await fetchVisionForTerminal(terminalId);
+    if (mountedRef.current && snap) {
+      setOwnFetchedVision(snap);
+    }
+    return snap;
+  }, [terminalId]);
+
+  const handlePadSpeech = useCallback(
+    (speech: PadSpeechEvent) => {
+      const activeLease = myLeaseIdRef.current;
+      if (!activeLease || speech.leaseId !== activeLease || !holdsActiveSessionRef.current) return;
+      if (speech.terminalId && speech.terminalId !== terminalId) return;
+      const expiresAtMs = Date.parse(speech.expiresAt);
+      if (!Number.isFinite(expiresAtMs) || Date.now() >= expiresAtMs) return;
+      setLastSpeechToast(speech.text);
+      if (mutedRef.current) return;
+      void speechPlayerRef.current?.enqueue(speech.text, speech.voice, {
+        id: speech.id,
+        leaseId: speech.leaseId,
+        expiresAtMs,
+        isValid: () =>
+          mountedRef.current &&
+          !mutedRef.current &&
+          streamLiveRef.current &&
+          holdsActiveSessionRef.current &&
+          myLeaseIdRef.current === speech.leaseId &&
+          document.visibilityState === "visible",
+      });
+    },
+    [terminalId],
+  );
+
+  const handleTerminalEvicted = useCallback(
+    (eviction: TerminalEvictedEvent) => {
+      if (eviction.terminalId !== terminalId) return;
+      if (myLeaseIdRef.current && eviction.leaseId && eviction.leaseId !== myLeaseIdRef.current) return;
+      wantedSessionRef.current = false;
+      activePointerIdRef.current = null;
+      window.clearTimeout(followUpTimerRef.current);
+      followUpTimerRef.current = undefined;
+      recordingSessionGenRef.current += 1;
+      stopCameraTracks();
+      recorderRef.current?.cancel();
+      speechPlayerRef.current?.cancelAll();
+      setMyLeaseId(null);
+      setClaimedSession(null);
+      setOwnFetchedVision(null);
+      setVoiceRms(0);
+      setVoiceStatus("idle");
+      setSessionBanner({
+        kind: "warn",
+        text:
+          eviction.message ||
+          (eviction.reason === "disconnected_by_console"
+            ? "控制台已断开本终端连接，本地镜头与语音已停止。"
+            : eviction.reason === "evicted_timeout"
+              ? "本终端挂起超过 2 分钟已自动释放名额，点击下方按钮可重新接入。"
+              : "本终端会话已重置，请重新接入。"),
+      });
+    },
+    [stopCameraTracks, terminalId],
+  );
+
+  const handleTerminalReminder = useCallback(
+    (event: TerminalReminderEvent) => {
+      if (event.kind === "ack") {
+        setRingingReminder((current) =>
+          current && current.id === event.reminder.id ? null : current,
+        );
+        speechPlayerRef.current?.cancelAll();
+        return;
+      }
+      if (event.kind === "ring") {
+        // Only ring on the originating remote terminal (Mac mini host always rings as fallback).
+        if (event.originTerminalId !== terminalId) return;
+        setRingingReminder(event.reminder);
+        const prompt = `提醒时间到了：${event.reminder.label}`;
+        setLastSpeechToast(prompt);
+        if (!mutedRef.current && document.visibilityState === "visible") {
+          void speechPlayerRef.current?.enqueue(prompt, undefined, {
+            id: `reminder:${event.reminder.id}:${event.reminder.ringCount}`,
+            isValid: () => mountedRef.current && !mutedRef.current && document.visibilityState === "visible",
+          });
+        }
+      }
+    },
+    [terminalId],
+  );
+
+  const handleSessionExpired = useCallback(() => {
+    wantedSessionRef.current = false;
+    activePointerIdRef.current = null;
+    window.clearTimeout(followUpTimerRef.current);
+    followUpTimerRef.current = undefined;
+    recordingSessionGenRef.current += 1;
+    stopCameraTracks();
+    recorderRef.current?.cancel();
+    speechPlayerRef.current?.cancelAll();
+    onLanSessionExpired();
+  }, [onLanSessionExpired, stopCameraTracks]);
+
+  const { state, nowMs, refreshSnapshot } = useDeskStream({
+    terminalId: myLeaseId ? terminalId : undefined,
+    leaseId: myLeaseId ?? undefined,
+    onLanSessionExpired: handleSessionExpired,
+    onPadSpeech: handlePadSpeech,
+    onTerminalEvicted: handleTerminalEvicted,
+    onTerminalReminder: handleTerminalReminder,
+  });
+
+  const terminalsOverview = state.terminals ?? state.snapshot?.terminals ?? null;
+  const overviewSession = useMemo<TerminalSessionSnapshot | null>(
+    () => terminalsOverview?.terminals.find((item) => item.terminalId === terminalId) ?? null,
+    [terminalId, terminalsOverview],
+  );
+  const serverSession = useMemo<TerminalSessionSnapshot | null>(() => {
+    if (overviewSession) return overviewSession;
+    if (myLeaseId && claimedSession?.leaseId === myLeaseId) {
+      const withinClaimGrace = !seenInServerOverviewRef.current && nowMs - claimedAtClientMsRef.current < 3_000;
+      if (!terminalsOverview || withinClaimGrace) {
+        return claimedSession;
+      }
+    }
+    return null;
+  }, [claimedSession, myLeaseId, nowMs, overviewSession, terminalsOverview]);
+
+  useEffect(() => {
+    if (!myLeaseId) return;
+    if (overviewSession && overviewSession.leaseId === myLeaseId) {
+      seenInServerOverviewRef.current = true;
+      return;
+    }
+    if (!terminalsOverview) return;
+    const withinClaimGrace = !seenInServerOverviewRef.current && Date.now() - claimedAtClientMsRef.current < 3_000;
+    if (overviewSession && overviewSession.leaseId !== myLeaseId) {
+      wantedSessionRef.current = false;
+      stopCameraTracks();
+      speechPlayerRef.current?.cancelAll();
+      setMyLeaseId(null);
+      setClaimedSession(null);
+      setSessionBanner({ kind: "warn", text: "本终端会话已在其他标签页重新接入，当前页面已停止采集。" });
+    } else if (!overviewSession && !withinClaimGrace) {
+      wantedSessionRef.current = false;
+      stopCameraTracks();
+      speechPlayerRef.current?.cancelAll();
+      setMyLeaseId(null);
+      setClaimedSession(null);
+      setSessionBanner((prev) =>
+        prev ?? { kind: "warn", text: "本终端会话已离线或被回收，点击下方按钮可重新接入。" },
+      );
+    }
+  }, [myLeaseId, overviewSession, stopCameraTracks, terminalsOverview]);
+
+  // STRICT ISOLATION: NEVER fall back to state.snapshot?.vision (that is Mac mini host vision!).
+  const ownVision = useMemo(
+    () => pickFresherVision(state.remoteVisions[terminalId], ownFetchedVision),
+    [ownFetchedVision, state.remoteVisions, terminalId],
+  );
+
+  const streamLive = state.connectionStatus === "live";
+  const holdsActiveSession = Boolean(
+    streamLive && myLeaseId && serverSession && serverSession.leaseId === myLeaseId && serverSession.status === "active",
+  );
+  const visionMode = ownVision?.mode ?? serverSession?.visionMode ?? "off";
+  const visionRuntimeState = ownVision?.runtimeState ?? serverSession?.visionRuntimeState ?? "off";
+  const isLiveVisionSession = Boolean(
+    holdsActiveSession &&
+      visionMode !== "off" &&
+      (visionRuntimeState === "active" ||
+        visionRuntimeState === "calibrating" ||
+        visionRuntimeState === "starting"),
+  );
+
+  holdsActiveSessionRef.current = holdsActiveSession;
+  streamLiveRef.current = streamLive;
+  runtimeStateRef.current = visionRuntimeState;
+  recommendedIntervalRef.current = serverSession?.recommendedIntervalMs;
+
   const ensureCameraStreaming = useCallback(async () => {
     const leaseId = myLeaseIdRef.current;
     if (!leaseId) return;
-    const interval = resolvePadFrameIntervalMs(vision?.runtimeState, serverLease?.recommendedIntervalMs);
-    if (interval === null) {
+    const interval = resolvePadFrameIntervalMs(visionRuntimeState, serverSession?.recommendedIntervalMs);
+    if (interval === null || visionMode === "off") {
       stopCameraTracks();
       return;
     }
@@ -515,6 +701,7 @@ function PadTerminalWorkspace({
           const currentLease = myLeaseIdRef.current;
           if (!currentLease) return { ok: false, stopStreaming: true, reason: "lease_missing" };
           const res = await uploadPadVisionFrame(jpeg, {
+            terminalId,
             leaseId: currentLease,
             width: metadata.width,
             height: metadata.height,
@@ -541,8 +728,8 @@ function PadTerminalWorkspace({
           if (!mountedRef.current) return;
           if (reason === "native_bridge_unavailable") {
             setCameraError("Mac mini 视觉引擎暂未连线，正在等待恢复…");
-          } else if (reason === "lease_inactive") {
-            setCameraError("视觉租约已停用或被其他设备接管");
+          } else if (reason === "lease_inactive" || reason === "terminal_not_found") {
+            setCameraError("本终端视觉会话已失效，请重新接入");
           }
         },
       });
@@ -575,7 +762,7 @@ function PadTerminalWorkspace({
             : "无法启动前置摄像头，请确认通过 HTTPS 信任证书访问。",
       );
     }
-  }, [serverLease?.recommendedIntervalMs, stopCameraTracks, vision?.runtimeState]);
+  }, [serverSession?.recommendedIntervalMs, stopCameraTracks, terminalId, visionMode, visionRuntimeState]);
 
   // Attach preview stream whenever the collapsible preview opens
   useEffect(() => {
@@ -584,85 +771,53 @@ function PadTerminalWorkspace({
     }
   }, [showPreview, cameraStreaming]);
 
-  // Sync camera tracks with authoritative lease + vision runtimeState
+  // Sync local camera tracks ONLY with this terminal's own session & vision mode/runtimeState
   useEffect(() => {
-    if (!activated || !myLeaseId) {
+    if (!activated || !myLeaseId || !streamLive || visionMode === "off" || visionRuntimeState === "off" || visionRuntimeState === "paused") {
       stopCameraTracks();
       return;
     }
-    const snapshotUpdatedMs = vision?.lastUpdatedAt ? Date.parse(vision.lastUpdatedAt) : 0;
-    const isFreshAfterClaim =
-      !Number.isFinite(snapshotUpdatedMs) || snapshotUpdatedMs >= leaseClaimedAtMsRef.current;
-
-    // Ignore stale pre-claim snapshots while waiting for WS / refreshSnapshot to catch up
-    if (vision?.activeSensorSource === "local" && isFreshAfterClaim) {
-      wantedLeaseRef.current = false;
-      setMyLeaseId(null);
-      stopCameraTracks();
-      speechPlayerRef.current?.cancelAll();
-      setLeaseBanner({ kind: "info", text: "控制台已将视觉输入切回 Mac mini 本机，平板镜头已自动停止。" });
-      return;
-    }
-    if (serverLease && serverLease.leaseId !== myLeaseId) {
-      const leaseEventMs = serverLease.claimedAt ? Date.parse(serverLease.claimedAt) : 0;
-      if (serverLease.status === "active" && (!Number.isFinite(leaseEventMs) || leaseEventMs >= leaseClaimedAtMsRef.current)) {
-        wantedLeaseRef.current = false;
-        setMyLeaseId(null);
-        stopCameraTracks();
-        speechPlayerRef.current?.cancelAll();
-        setLeaseBanner({
-          kind: "warn",
-          text: `平板视觉通道已被「${serverLease.deviceLabel ?? "其他设备"}」接管，本机镜头已关闭。`,
-        });
-        return;
-      }
-    }
-    if (!streamLive || vision?.runtimeState === "off" || vision?.runtimeState === "paused") {
-      stopCameraTracks();
-      return;
-    }
-    if (holdsActiveLease && document.visibilityState === "visible") {
+    if (holdsActiveSession && document.visibilityState === "visible") {
       void ensureCameraStreaming();
     }
-  }, [
-    activated,
-    ensureCameraStreaming,
-    holdsActiveLease,
-    myLeaseId,
-    serverLease,
-    stopCameraTracks,
-    streamLive,
-    vision?.activeSensorSource,
-    vision?.lastUpdatedAt,
-    vision?.runtimeState,
-  ]);
+  }, [activated, ensureCameraStreaming, holdsActiveSession, myLeaseId, stopCameraTracks, streamLive, visionMode, visionRuntimeState]);
 
-  // Heartbeat keep-alive when lease is active even while paused/off so lease doesn't drop unexpectedly
+  // Heartbeat keep-alive when terminal session is held (keeps pure-voice or paused terminals alive)
   useEffect(() => {
     if (!activated || !myLeaseId) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
       const leaseId = myLeaseIdRef.current;
       if (!leaseId) return;
-      if (streamerRef.current?.isRunning) return; // Vision frames already renew heartbeat
-      const clientSeq = ++leaseClientSeqRef.current;
-      void postPadLease(
-        { action: "heartbeat", leaseId, orientationAngle: readScreenOrientationAngle(), clientSeq },
+      if (streamerRef.current?.isRunning) return; // Vision frames already renew server heartbeat
+      const clientSeq = ++sessionClientSeqRef.current;
+      void postTerminalSession(
+        {
+          action: "heartbeat",
+          terminalId,
+          leaseId,
+          cameraActive: false,
+          orientationAngle: readScreenOrientationAngle(),
+          clientSeq,
+        },
         adminTokenRef.current,
       ).then((res) => {
         if (!mountedRef.current) return;
-        if (!res.ok && res.reason === "lease_invalid") {
-          wantedLeaseRef.current = false;
+        if (!res.ok && res.reason !== "lease_stale_seq" && res.status !== 0) {
+          wantedSessionRef.current = false;
           setMyLeaseId(null);
+          setClaimedSession(null);
           stopCameraTracks();
-          setLeaseBanner({ kind: "warn", text: "平板租约已过期或被接管，请重新接管视觉通道。" });
+          setSessionBanner({ kind: "warn", text: res.message || "终端会话已过期，请重新接入。" });
+        } else if (res.ok && res.session) {
+          setClaimedSession(res.session);
         }
       });
     }, 2_500);
     return () => window.clearInterval(timer);
-  }, [activated, myLeaseId, stopCameraTracks]);
+  }, [activated, myLeaseId, stopCameraTracks, terminalId]);
 
-  // Visibility & pagehide suspend/resume (serialized via monotonic server-enforced clientSeq + AbortController)
+  // Visibility & pagehide suspend/resume
   useEffect(() => {
     const onVisibility = () => {
       const leaseId = myLeaseIdRef.current;
@@ -682,25 +837,42 @@ function PadTerminalWorkspace({
         setVoiceRms(0);
         setVoiceStatus((prev) => (prev === "listening" || prev === "speaking" ? "idle" : prev));
         if (leaseId) {
-          const clientSeq = ++leaseClientSeqRef.current;
-          void postPadLease({ action: "suspend", leaseId, clientSeq }, adminTokenRef.current, ac.signal);
+          const clientSeq = ++sessionClientSeqRef.current;
+          void postTerminalSession(
+            { action: "suspend", terminalId, leaseId, cameraActive: false, clientSeq },
+            adminTokenRef.current,
+            ac.signal,
+          );
         }
-      } else if (document.visibilityState === "visible" && wantedLeaseRef.current) {
+      } else if (document.visibilityState === "visible" && wantedSessionRef.current) {
         if (leaseId) {
-          const clientSeq = ++leaseClientSeqRef.current;
-          void postPadLease(
-            { action: "heartbeat", leaseId, orientationAngle: readScreenOrientationAngle(), clientSeq },
+          const clientSeq = ++sessionClientSeqRef.current;
+          void postTerminalSession(
+            {
+              action: "heartbeat",
+              terminalId,
+              leaseId,
+              cameraActive: false,
+              orientationAngle: readScreenOrientationAngle(),
+              clientSeq,
+            },
             adminTokenRef.current,
             ac.signal,
           ).then((res) => {
             if (!mountedRef.current || ac.signal.aborted || seq !== visibilitySeqRef.current) return;
             if (!res.ok && res.reason !== "lease_stale_seq") {
               setMyLeaseId(null);
-              wantedLeaseRef.current = false;
+              setClaimedSession(null);
+              wantedSessionRef.current = false;
               speechPlayerRef.current?.cancelAll();
-              setLeaseBanner({ kind: "warn", text: "切回前台时租约已失效，请重新点击接管。" });
+              if (res.reason === "terminal_capacity_full" && res.terminals) {
+                setCapacityFullOverview(res.terminals);
+              }
+              setSessionBanner({ kind: "warn", text: res.message || "切回前台时会话已失效，请重新接入。" });
             } else if (res.ok) {
-              void refreshSnapshot();
+              if (res.session) setClaimedSession(res.session);
+              if (res.vision) setOwnFetchedVision(res.vision);
+              void refreshOwnVision();
             }
           });
         }
@@ -717,16 +889,16 @@ function PadTerminalWorkspace({
       speechPlayerRef.current?.cancelAll();
       const leaseId = myLeaseIdRef.current;
       if (leaseId) {
-        const clientSeq = ++leaseClientSeqRef.current;
+        const clientSeq = ++sessionClientSeqRef.current;
         try {
-          void fetch("/api/v1/pad/lease", {
+          void fetch("/api/v1/terminals/session", {
             method: "POST",
             keepalive: true,
             headers: {
               "Content-Type": "application/json",
               ...(adminTokenRef.current ? { Authorization: `Bearer ${adminTokenRef.current}` } : {}),
             },
-            body: JSON.stringify({ action: "suspend", leaseId, clientSeq }),
+            body: JSON.stringify({ action: "suspend", terminalId, leaseId, cameraActive: false, clientSeq }),
           });
         } catch {
           // Best-effort suspend on page unload.
@@ -740,7 +912,7 @@ function PadTerminalWorkspace({
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
     };
-  }, [refreshSnapshot, stopCameraTracks]);
+  }, [refreshOwnVision, stopCameraTracks, terminalId]);
 
   // Orientation change detection (90° portrait <-> landscape warning)
   useEffect(() => {
@@ -776,67 +948,103 @@ function PadTerminalWorkspace({
     };
   }, []);
 
+  const handleClaimSession = useCallback(
+    async (desiredVisionMode?: VisionActiveMode | "off") => {
+      if (sessionBusy) return;
+      await speechPlayerRef.current?.unlock();
+      setSessionBusy(true);
+      setCapacityFullOverview(null);
+      setSessionBanner(null);
+      setCameraError(null);
+      try {
+        const angle = readScreenOrientationAngle();
+        setOrientationAngle(angle);
+        const label = deviceLabelRef.current.trim() || detectDefaultDeviceLabel(deviceKind);
+        writeTerminalDeviceLabel(label);
+        const startCamera = desiredVisionMode !== undefined && desiredVisionMode !== "off";
+        const clientSeq = ++sessionClientSeqRef.current;
+        const res = await postTerminalSession(
+          {
+            action: "claim",
+            terminalId,
+            deviceLabel: label,
+            deviceKind,
+            cameraActive: startCamera,
+            orientationAngle: angle,
+            clientSeq,
+          },
+          adminTokenRef.current,
+        );
+        if (!mountedRef.current) return;
+        if (!res.ok || !res.session?.leaseId) {
+          if (res.status === 409 && res.reason === "terminal_capacity_full") {
+            setCapacityFullOverview(res.terminals ?? terminalsOverview);
+            return;
+          }
+          setSessionBanner({ kind: "error", text: res.message || "接入多终端会话失败，请稍后重试。" });
+          return;
+        }
+        wantedSessionRef.current = true;
+        claimedAtClientMsRef.current = Date.now();
+        seenInServerOverviewRef.current = false;
+        setMyLeaseId(res.session.leaseId);
+        setClaimedSession(res.session);
+        if (res.vision) setOwnFetchedVision(res.vision);
+        baselineOrientationRef.current = angle;
+        setOrientationChangedWarn(false);
+
+        if (desiredVisionMode !== undefined && (res.vision?.mode ?? res.session.visionMode) !== desiredVisionMode) {
+          const modeRes = await setVisionMode(
+            { terminalId, mode: desiredVisionMode, source: "console" },
+            adminTokenRef.current,
+          );
+          if (!modeRes.ok && modeRes.message && mountedRef.current) {
+            setSessionBanner({ kind: "warn", text: modeRes.message });
+          }
+        }
+        await refreshOwnVision();
+      } finally {
+        if (mountedRef.current) setSessionBusy(false);
+      }
+    },
+    [deviceKind, refreshOwnVision, sessionBusy, terminalId, terminalsOverview],
+  );
+
   async function handleActivateTerminal() {
+    const trimmedLabel = deviceLabel.trim() || detectDefaultDeviceLabel(deviceKind);
+    setDeviceLabel(trimmedLabel);
+    writeTerminalDeviceLabel(trimmedLabel);
     await speechPlayerRef.current?.unlock();
     const wakeGuard = wakeLockRef.current!;
     setWakeLockSupported(wakeGuard.supported);
     const locked = await wakeGuard.enable();
     setWakeLockActive(locked);
     setActivated(true);
+    // Register this terminal slot immediately (pure-voice ready; camera stays off until user starts vision mode)
+    void handleClaimSession();
   }
 
-  async function handleClaimLease(force = false, startHomework = false) {
-    if (leaseBusy) return;
-    await speechPlayerRef.current?.unlock();
-    setLeaseBusy(true);
-    setLeaseConflict(null);
-    setLeaseBanner(null);
-    setCameraError(null);
-    try {
-      const angle = readScreenOrientationAngle();
-      setOrientationAngle(angle);
-      const res = await postPadLease(
-        { action: "claim", deviceLabel, force, orientationAngle: angle },
-        adminToken,
-      );
-      if (!res.ok || !res.lease?.leaseId) {
-        if (res.reason === "lease_conflict" && res.lease) {
-          setLeaseConflict(res.lease);
-          return;
-        }
-        setLeaseBanner({ kind: "error", text: res.message ?? "接管平板视觉通道失败" });
-        return;
-      }
-      wantedLeaseRef.current = true;
-      const claimedMs = res.lease.claimedAt ? Date.parse(res.lease.claimedAt) : Date.now();
-      leaseClaimedAtMsRef.current = Number.isFinite(claimedMs) ? claimedMs : Date.now();
-      leaseClientSeqRef.current = 0;
-      setMyLeaseId(res.lease.leaseId);
-      baselineOrientationRef.current = angle;
-      setOrientationChangedWarn(false);
-
-      if (startHomework && (res.vision?.mode ?? vision?.mode) !== "homework") {
-        await setVisionMode({ mode: "homework" }, adminToken);
-      }
-      await refreshSnapshot();
-    } finally {
-      setLeaseBusy(false);
-    }
-  }
-
-  async function handleReleaseLease() {
+  async function handleReleaseSession() {
     const leaseId = myLeaseIdRef.current;
-    wantedLeaseRef.current = false;
+    wantedSessionRef.current = false;
     stopCameraTracks();
     speechPlayerRef.current?.cancelAll();
     setMyLeaseId(null);
-    setLeaseConflict(null);
+    setClaimedSession(null);
+    setOwnFetchedVision(null);
+    setCapacityFullOverview(null);
     setOrientationChangedWarn(false);
     if (leaseId) {
-      const clientSeq = ++leaseClientSeqRef.current;
-      await postPadLease({ action: "release", leaseId, clientSeq }, adminToken);
+      const clientSeq = ++sessionClientSeqRef.current;
+      await postTerminalSession(
+        { action: "release", terminalId, leaseId, cameraActive: false, clientSeq },
+        adminToken,
+      );
     }
-    setLeaseBanner({ kind: "info", text: "已释放平板镜头，视觉输入已归还 Mac mini 本机。" });
+    setSessionBanner({
+      kind: "info",
+      text: "已断开本终端连接（Mac mini 本机及其他终端继续独立运行，不受影响）。",
+    });
     await refreshSnapshot();
   }
 
@@ -847,87 +1055,99 @@ function PadTerminalWorkspace({
     try {
       const result = await action();
       if (!result.ok && result.message) {
-        setLeaseBanner({ kind: "warn", text: result.message });
+        setSessionBanner({ kind: "warn", text: result.message });
       } else {
         after?.();
       }
-      await refreshSnapshot();
+      await refreshOwnVision();
     } finally {
-      setVisionActionBusy(false);
+      if (mountedRef.current) setVisionActionBusy(false);
     }
   }
 
-  // Poll HA async confirmation receipts for Pad voice turns across the server's 90s TTL window
-  const pollHomeReceipts = useCallback(
-    (turnId: string, receiptIds: readonly string[]) => {
-      for (const receiptId of receiptIds) {
-        const controller = new AbortController();
-        receiptControllersRef.current.add(controller);
-        const deadlineTimer = window.setTimeout(() => controller.abort(), 92_000);
-        void (async () => {
-          try {
-            const deadlineMs = Date.now() + 92_000;
-            let attempt = 0;
-            while (Date.now() < deadlineMs) {
-              if (controller.signal.aborted || !mountedRef.current) return;
-              const delayMs = attempt < 20 ? 500 : 1_500;
-              attempt += 1;
-              await new Promise<void>((resolve) => {
-                const t = window.setTimeout(() => {
-                  controller.signal.removeEventListener("abort", onAbort);
-                  resolve();
-                }, delayMs);
-                const onAbort = () => {
-                  window.clearTimeout(t);
-                  resolve();
-                };
-                controller.signal.addEventListener("abort", onAbort, { once: true });
-              });
-              if (controller.signal.aborted || !mountedRef.current) return;
-              // Bound each single poll attempt so a hung HTTP request cannot stall past the deadline.
-              const attemptAc = new AbortController();
-              const onParentAbort = () => attemptAc.abort();
-              controller.signal.addEventListener("abort", onParentAbort, { once: true });
-              const attemptTimeout = window.setTimeout(
-                () => attemptAc.abort(),
-                Math.max(500, Math.min(5_000, deadlineMs - Date.now())),
-              );
-              let receipt;
-              try {
-                receipt = await fetchPadHomeReceipt(receiptId, adminTokenRef.current, attemptAc.signal);
-              } finally {
-                window.clearTimeout(attemptTimeout);
-                controller.signal.removeEventListener("abort", onParentAbort);
-              }
-              if (controller.signal.aborted || !mountedRef.current) return;
-              if (receipt.status === "expired" || receipt.status === "auth_error") return;
-              if (receipt.status === "transient_error") continue;
-              if (receipt.status === "confirmed") {
-                if (receipt.text) {
-                  setLocalTurns((prev) =>
-                    prev.map((item) =>
-                      item.id === turnId ? { ...item, receipts: [...item.receipts, receipt.text!] } : item,
-                    ),
-                  );
-                  if (!mutedRef.current) {
-                    await speechPlayerRef.current?.enqueue(receipt.text, undefined, {
-                      id: `receipt:${receiptId}`,
-                      isValid: () => mountedRef.current && !mutedRef.current,
-                    });
-                  }
-                }
-                return;
-              }
-            }
-          } finally {
-            window.clearTimeout(deadlineTimer);
-            receiptControllersRef.current.delete(controller);
-          }
-        })();
+  async function handleAckRingingReminder() {
+    if (!ringingReminder || ackReminderBusy) return;
+    setAckReminderBusy(true);
+    speechPlayerRef.current?.cancelAll();
+    try {
+      const res = await ackVoiceReminder(adminToken, ringingReminder.id, "terminal_ui");
+      if (res.ok) {
+        setRingingReminder(null);
+      } else {
+        setSessionBanner({ kind: "warn", text: res.message });
       }
-    },
-    [],
-  );
+    } finally {
+      if (mountedRef.current) setAckReminderBusy(false);
+    }
+  }
+
+  // Poll HA async confirmation receipts for this terminal's voice turns across the server's 90s TTL window
+  const pollHomeReceipts = useCallback((turnId: string, receiptIds: readonly string[]) => {
+    for (const receiptId of receiptIds) {
+      const controller = new AbortController();
+      receiptControllersRef.current.add(controller);
+      const deadlineTimer = window.setTimeout(() => controller.abort(), 92_000);
+      void (async () => {
+        try {
+          const deadlineMs = Date.now() + 92_000;
+          let attempt = 0;
+          while (Date.now() < deadlineMs) {
+            if (controller.signal.aborted || !mountedRef.current) return;
+            const delayMs = attempt < 20 ? 500 : 1_500;
+            attempt += 1;
+            await new Promise<void>((resolve) => {
+              const t = window.setTimeout(() => {
+                controller.signal.removeEventListener("abort", onAbort);
+                resolve();
+              }, delayMs);
+              const onAbort = () => {
+                window.clearTimeout(t);
+                resolve();
+              };
+              controller.signal.addEventListener("abort", onAbort, { once: true });
+            });
+            if (controller.signal.aborted || !mountedRef.current) return;
+            const attemptAc = new AbortController();
+            const onParentAbort = () => attemptAc.abort();
+            controller.signal.addEventListener("abort", onParentAbort, { once: true });
+            const attemptTimeout = window.setTimeout(
+              () => attemptAc.abort(),
+              Math.max(500, Math.min(5_000, deadlineMs - Date.now())),
+            );
+            let receipt;
+            try {
+              receipt = await fetchPadHomeReceipt(receiptId, adminTokenRef.current, attemptAc.signal);
+            } finally {
+              window.clearTimeout(attemptTimeout);
+              controller.signal.removeEventListener("abort", onParentAbort);
+            }
+            if (controller.signal.aborted || !mountedRef.current) return;
+            if (receipt.status === "expired" || receipt.status === "auth_error") return;
+            if (receipt.status === "transient_error") continue;
+            if (receipt.status === "confirmed") {
+              if (receipt.text) {
+                setLocalTurns((prev) =>
+                  prev.map((item) =>
+                    item.id === turnId ? { ...item, receipts: [...item.receipts, receipt.text!] } : item,
+                  ),
+                );
+                if (!mutedRef.current) {
+                  await speechPlayerRef.current?.enqueue(receipt.text, undefined, {
+                    id: `receipt:${receiptId}`,
+                    isValid: () => mountedRef.current && !mutedRef.current,
+                  });
+                }
+              }
+              return;
+            }
+          }
+        } finally {
+          window.clearTimeout(deadlineTimer);
+          receiptControllersRef.current.delete(controller);
+        }
+      })();
+    }
+  }, []);
 
   const handleUploadRecording = useCallback(
     async (recording: PadRecordingResult | null, stopReason: PadVadStopReason | "manual") => {
@@ -948,13 +1168,16 @@ function PadTerminalWorkspace({
 
       setVoiceStatus("uploading");
       setVoiceNotice("正在发送到 Mac mini 本地识别与推理…");
-      const response = await submitPadVoiceTurn(recording.wav, adminTokenRef.current);
+      const response = await submitPadVoiceTurn(recording.wav, adminTokenRef.current, undefined, {
+        terminalId,
+        ...(myLeaseIdRef.current ? { leaseId: myLeaseIdRef.current } : {}),
+      });
       if (!mountedRef.current) return;
 
-      const turnId = response.turn?.id ?? `pad-${Date.now()}`;
+      const turnId = response.turn?.id ?? `term-${Date.now()}`;
       const turnEntry: PadLocalTurn = {
         id: turnId,
-        userText: response.transcript || response.turn?.userText || "（平板语音）",
+        userText: response.transcript || response.turn?.userText || "（终端语音）",
         replyText: response.replyText,
         receipts: [],
         toolCalls: response.turn?.toolCalls ?? [],
@@ -981,7 +1204,6 @@ function PadTerminalWorkspace({
         activeTabRef.current === "voice" &&
         document.visibilityState === "visible"
       ) {
-        // Brief pause after TTS finishes to avoid echo pickup before opening follow-up listen window.
         window.clearTimeout(followUpTimerRef.current);
         followUpTimerRef.current = window.setTimeout(() => {
           followUpTimerRef.current = undefined;
@@ -996,7 +1218,7 @@ function PadTerminalWorkspace({
         }, 350);
       }
     },
-    [pollHomeReceipts],
+    [pollHomeReceipts, terminalId],
   );
 
   const startRecording = useCallback(
@@ -1006,12 +1228,10 @@ function PadTerminalWorkspace({
       window.clearTimeout(followUpTimerRef.current);
       followUpTimerRef.current = undefined;
       const recGen = ++recordingSessionGenRef.current;
-      // Barge-in: immediately interrupt any playing TTS when user begins speaking
       speechPlayerRef.current?.cancelAll();
       setVoiceNotice(null);
       setVoiceStatus("listening");
       await speechPlayerRef.current?.unlock();
-      // Abort before touching getUserMedia if cancelled/released/backgrounded while unlock() was pending.
       if (!mountedRef.current || recGen !== recordingSessionGenRef.current || document.visibilityState !== "visible") {
         if (mountedRef.current) {
           setVoiceStatus((prev) => (prev === "listening" ? "idle" : prev));
@@ -1086,44 +1306,49 @@ function PadTerminalWorkspace({
     void startRecording(true);
   }
 
-  // Computed study & calibration display values
-  const padCalibrationHomework = vision?.padCalibrations?.homework ?? (vision?.activeSensorSource === "pad" ? vision?.calibrations?.homework : undefined);
-  const studyFocusedMin = vision?.study ? visionStudyFocusedMinutes(vision.study.focusedSeconds) : 0;
-  const studyRemainingSec = vision?.study ? visionStudyRemainingSeconds(vision.study.remainingSeconds) : null;
-  const calibrationRemainingSec = vision?.calibration
-    ? visionCalibrationRemainingSec(vision.calibration, nowMs, state.connectionStatus === "live")
+  // Computed study & calibration display values ONLY from this terminal's ownVision
+  const activeVisionMode: VisionActiveMode = visionMode === "computer" ? "computer" : "homework";
+  const ownCalibration = ownVision?.calibrations?.[activeVisionMode];
+  const studyFocusedMin = ownVision?.study ? visionStudyFocusedMinutes(ownVision.study.focusedSeconds) : 0;
+  const studyRemainingSec = ownVision?.study ? visionStudyRemainingSeconds(ownVision.study.remainingSeconds) : null;
+  const calibrationRemainingSec = ownVision?.calibration
+    ? visionCalibrationRemainingSec(ownVision.calibration, nowMs, streamLive)
     : null;
+  const activeTodayStats = ownVision?.todayStats?.[activeVisionMode];
 
-  const recentDisplayTurns = useMemo<PadLocalTurn[]>(() => {
-    if (localTurns.length > 0) return localTurns;
-    return (state.snapshot?.voice?.turns ?? [])
-      .filter((t) => t.source === "pad")
-      .slice(0, 8)
-      .map((t) => ({
-        id: t.id,
-        userText: t.userText,
-        replyText: t.replyText,
-        receipts: [],
-        toolCalls: t.toolCalls,
-        createdAt: t.createdAt,
-        ok: true,
-      }));
-  }, [localTurns, state.snapshot?.voice?.turns]);
+  const DeviceIcon = deviceKind === "phone" ? Smartphone : deviceKind === "pad" ? Tablet : Laptop;
+  const kindTitle = deviceKindTitle(deviceKind);
 
-  // One-tap activation screen (unlocks iPadOS Safari / Chrome audio & WakeLock)
+  // One-tap activation screen (unlocks mobile/iPadOS Safari/Chrome audio & WakeLock)
   if (!activated) {
     return (
-      <div className="min-h-screen bg-[#131e19] text-[#edf4eb] flex items-center justify-center p-6">
-        <div className="w-full max-w-lg rounded-3xl border border-white/10 bg-[#1a2923] p-8 shadow-2xl space-y-6 text-center">
-          <div className="mx-auto h-16 w-16 rounded-2xl bg-[#a9df8d]/15 text-[#b6e89d] flex items-center justify-center">
-            <Sparkles className="h-8 w-8" />
+      <div className="min-h-screen bg-[#131e19] text-[#edf4eb] flex items-center justify-center p-5">
+        <div className="w-full max-w-lg rounded-3xl border border-white/10 bg-[#1a2923] p-6 sm:p-8 shadow-2xl space-y-5 text-center">
+          <div className="mx-auto h-14 w-14 sm:h-16 sm:w-16 rounded-2xl bg-[#a9df8d]/15 text-[#b6e89d] flex items-center justify-center">
+            <DeviceIcon className="h-7 w-7 sm:h-8 sm:w-8" />
           </div>
           <div className="space-y-2">
-            <h1 className="text-2xl font-bold tracking-tight">AI Desk 无线平板终端</h1>
-            <p className="text-sm text-[#a6bbb0] leading-relaxed">
-              用本平板的前置摄像头、麦克风与扬声器直连 Mac mini M4：
-              支持<strong className="text-[#e1f4d6]">写作业专注护姿</strong>与<strong className="text-[#e1f4d6]">全屋移动语音中控</strong>，所有画面与录音仅在内存中推理，不落盘。
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight">AI Desk 独立{kindTitle}</h1>
+            <p className="text-xs sm:text-sm text-[#a6bbb0] leading-relaxed">
+              用本设备的摄像头、麦克风与扬声器独立接入 Mac mini M4：
+              <strong className="text-[#e1f4d6]">仅作用于本机，绝不影响 Mac mini 主机或其他手机/平板</strong>。
+              长期记忆与备忘录全局共享，所有画面与录音仅在本地内存推理。
             </p>
+          </div>
+
+          <div className="rounded-2xl border border-white/10 bg-[#121d18] p-3.5 text-left space-y-1.5">
+            <label className="flex items-center justify-between text-xs text-[#a6bbb0]">
+              <span>本机终端名称（用于控制台区分不同手机/平板）</span>
+              <span className="font-mono-tabular text-[10px] text-[#7c9587]">{terminalId}</span>
+            </label>
+            <input
+              type="text"
+              maxLength={TERMINAL_DEVICE_LABEL_MAX_LEN}
+              value={deviceLabel}
+              onChange={(e) => setDeviceLabel(e.target.value)}
+              placeholder="例如：书房 iPad / 卧室手机"
+              className="w-full rounded-xl border border-white/15 bg-[#0e1612] px-3 py-2 text-sm text-white focus:border-[#a9df8d] focus:outline-none"
+            />
           </div>
 
           {!isLanTls && (
@@ -1145,13 +1370,13 @@ function PadTerminalWorkspace({
           <button
             type="button"
             onClick={() => void handleActivateTerminal()}
-            className="w-full rounded-2xl bg-[#a9df8d] px-6 py-4 text-base font-bold text-[#13231b] hover:bg-[#bdeaa5] active:scale-[0.99] transition cursor-pointer shadow-lg"
+            className="w-full rounded-2xl bg-[#a9df8d] px-6 py-4 text-sm sm:text-base font-bold text-[#13231b] hover:bg-[#bdeaa5] active:scale-[0.99] transition cursor-pointer shadow-lg"
           >
-            启动平板终端（解锁语音播报与屏幕常亮）
+            接入本机{kindTitle}（解锁语音播报与屏幕常亮）
           </button>
 
-          <div className="flex items-center justify-center gap-4 text-xs text-[#91a99c]">
-            <span>当前设备：{deviceLabel}</span>
+          <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-[#91a99c]">
+            <span>设备：{deviceLabel.trim() || detectDefaultDeviceLabel(deviceKind)}</span>
             {lanUsername && <span>· 账号：{lanUsername}</span>}
             <button
               type="button"
@@ -1168,68 +1393,72 @@ function PadTerminalWorkspace({
 
   return (
     <div className="min-h-screen bg-[#121c18] text-[#eef4ec] flex flex-col select-none">
-      {/* Compact Top Bar */}
-      <header className="sticky top-0 z-20 border-b border-white/10 bg-[#16231e]/95 backdrop-blur px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+      {/* Compact Responsive Top Bar */}
+      <header className="sticky top-0 z-20 border-b border-white/10 bg-[#16231e]/95 backdrop-blur px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => onNavigate("/console")}
             aria-label="返回控制台"
-            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-[#cde0d4] hover:bg-white/10 cursor-pointer"
+            className="inline-flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-[#cde0d4] hover:bg-white/10 cursor-pointer"
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
-          <div>
-            <div className="text-sm font-bold leading-tight flex items-center gap-2">
-              <span>AI Desk 平板终端</span>
+          <div className="min-w-0">
+            <div className="text-sm font-bold leading-tight flex items-center gap-1.5 flex-wrap">
+              <DeviceIcon className="h-3.5 w-3.5 text-[#a9df8d] shrink-0" />
+              <span className="truncate max-w-[140px] sm:max-w-[200px]">{deviceLabel}</span>
               <span
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                  state.connectionStatus === "live"
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium shrink-0 ${
+                  streamLive
                     ? "bg-[#254430] text-[#b7ebb0]"
                     : "bg-amber-500/20 text-amber-200"
                 }`}
               >
-                {state.connectionStatus === "live" ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-                {state.connectionStatus === "live" ? "已连 Mac mini" : "重连中"}
+                {streamLive ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+                {streamLive ? "已连 Mac mini" : "重连中"}
               </span>
             </div>
-            <div className="text-[11px] text-[#95aca0]">
-              {holdsActiveLease
-                ? `视觉已接管 · ${cameraStreaming ? "前置镜头采集中" : "待机"}`
-                : vision?.activeSensorSource === "pad" && serverLease?.status === "active"
-                  ? `视觉占用：${serverLease.deviceLabel ?? "其他平板"}`
-                  : "视觉输入：Mac mini 本机"}
-              {!wakeLockSupported ? " · 建议系统设置延长息屏" : wakeLockActive ? " · 屏幕常亮已开" : ""}
+            <div className="text-[11px] text-[#95aca0] truncate">
+              {holdsActiveSession
+                ? `独立通道已就绪 · ${cameraStreaming ? `镜头采集中（${visionModeLabel(visionMode)}）` : "纯语音待机"}`
+                : serverSession?.status === "suspended"
+                  ? "终端已挂起（计时冻结）"
+                  : "未占用终端槽位"}
+              {terminalsOverview
+                ? ` · 名额 ${terminalsOverview.activeCount}/${terminalsOverview.maxRemoteTerminals}`
+                : ""}
+              {!wakeLockSupported ? " · 建议延长息屏" : wakeLockActive ? " · 常亮" : ""}
             </div>
           </div>
         </div>
 
         {/* Mode Switcher */}
-        <div className="flex items-center gap-1.5 rounded-2xl border border-white/10 bg-[#0e1713] p-1">
+        <div className="flex items-center gap-1 rounded-2xl border border-white/10 bg-[#0e1713] p-1">
           <button
             type="button"
-            onClick={() => setActiveTab("homework")}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition cursor-pointer ${
-              activeTab === "homework" ? "bg-[#a9df8d] text-[#13231b]" : "text-[#b6cabf] hover:text-white"
+            onClick={() => setActiveTab("vision")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 sm:px-4 py-1.5 sm:py-2 text-xs font-semibold transition cursor-pointer ${
+              activeTab === "vision" ? "bg-[#a9df8d] text-[#13231b]" : "text-[#b6cabf] hover:text-white"
             }`}
           >
-            <BookOpen className="h-4 w-4" />
-            写作业护姿
+            <BookOpen className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+            视觉护姿
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("voice")}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 sm:px-4 py-1.5 sm:py-2 text-xs font-semibold transition cursor-pointer ${
               activeTab === "voice" ? "bg-[#a9df8d] text-[#13231b]" : "text-[#b6cabf] hover:text-white"
             }`}
           >
-            <Mic className="h-4 w-4" />
+            <Mic className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
             语音中控
           </button>
         </div>
 
         {/* Mute & Refresh */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={() => {
@@ -1238,20 +1467,23 @@ function PadTerminalWorkspace({
                 return !prev;
               });
             }}
-            className={`inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium cursor-pointer ${
+            className={`inline-flex h-9 sm:h-10 items-center gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-medium cursor-pointer ${
               muted
                 ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
                 : "border-white/10 bg-white/5 text-[#d7e8dc] hover:bg-white/10"
             }`}
           >
             {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-            {muted ? "已静音" : "平板播报"}
+            <span className="hidden sm:inline">{muted ? "已静音" : "本机播报"}</span>
           </button>
           <button
             type="button"
-            onClick={() => void refreshSnapshot()}
+            onClick={() => {
+              void refreshSnapshot();
+              void refreshOwnVision();
+            }}
             aria-label="刷新状态"
-            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-[#cde0d4] hover:bg-white/10 cursor-pointer"
+            className="inline-flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-[#cde0d4] hover:bg-white/10 cursor-pointer"
           >
             <RefreshCw className="h-4 w-4" />
           </button>
@@ -1259,66 +1491,127 @@ function PadTerminalWorkspace({
       </header>
 
       {/* Banners */}
-      <div className="px-4 pt-3 space-y-2 max-w-5xl w-full mx-auto">
-        {leaseConflict && (
-          <div className="rounded-2xl border border-amber-400/35 bg-amber-500/15 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
-              <span>
-                「{leaseConflict.deviceLabel ?? "另一台平板"}」正在使用视觉通道，是否强制接管到本设备？
-              </span>
+      <div className="px-3 sm:px-4 pt-3 space-y-2 max-w-5xl w-full mx-auto">
+        {/* Ringing Reminder Banner (Origin terminal + Mac mini fallback; Ack silences globally) */}
+        {ringingReminder && (
+          <div
+            role="alert"
+            className="rounded-2xl border border-amber-400/50 bg-amber-500/20 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-amber-100 shadow-lg"
+          >
+            <div className="flex items-center gap-2.5">
+              <Bell className="h-5 w-5 text-amber-300 shrink-0 animate-bounce" />
+              <div>
+                <div className="font-bold">
+                  闹钟提醒响铃中：{ringingReminder.label}
+                </div>
+                <div className="text-[11px] text-amber-200/80">
+                  第 {ringingReminder.ringCount}/{ringingReminder.maxRepeats} 次（本机与 Mac mini 主机同步兜底，任意一处点确认即全局停响）
+                </div>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={ackReminderBusy}
+              onClick={() => void handleAckRingingReminder()}
+              className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-[#1d1504] hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+            >
+              {ackReminderBusy ? "正在停止…" : "知道了（全局停止响铃）"}
+            </button>
+          </div>
+        )}
+
+        {/* 409 Capacity Full Banner (NEVER auto-kicks active terminals) */}
+        {capacityFullOverview && (
+          <div
+            role="alert"
+            className="rounded-2xl border border-amber-400/40 bg-amber-500/15 px-4 py-3.5 space-y-3 text-xs text-amber-100"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-semibold text-sm">
+                  远程终端名额已满（{capacityFullOverview.activeCount}/{capacityFullOverview.maxRemoteTerminals}）
+                </div>
+                <p className="text-amber-100/85 leading-relaxed">
+                  当前已有 {capacityFullOverview.activeCount} 台远程终端在线，系统不会自动踢掉使用中的设备。
+                  请先在控制台断开一台闲置终端，或等待已挂起设备满 2 分钟自动释放后再重试。
+                </p>
+              </div>
+            </div>
+
+            {capacityFullOverview.terminals.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {capacityFullOverview.terminals.map((item) => (
+                  <span
+                    key={item.terminalId}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/25 bg-black/20 px-2.5 py-1 text-[11px] text-amber-100"
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        item.status === "active" ? "bg-emerald-400" : "bg-amber-400"
+                      }`}
+                    />
+                    <span>{item.deviceLabel}</span>
+                    <span className="text-amber-200/70">
+                      ({item.status === "suspended" ? "挂起" : visionModeLabel(item.visionMode)})
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => setLeaseConflict(null)}
-                className="rounded-lg border border-white/15 px-3 py-1.5 text-xs hover:bg-white/10 cursor-pointer"
+                disabled={sessionBusy}
+                onClick={() => void handleClaimSession()}
+                className="rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-semibold text-[#1d1708] hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
               >
-                取消
+                {sessionBusy ? "正在重试…" : "重新尝试接入"}
               </button>
               <button
                 type="button"
-                onClick={() => void handleClaimLease(true, activeTab === "homework")}
-                className="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-[#1d1708] hover:bg-amber-300 cursor-pointer"
+                onClick={() => onNavigate("/console#/vision/posture")}
+                className="rounded-xl border border-amber-300/35 bg-white/5 px-3.5 py-2 text-xs font-medium text-amber-100 hover:bg-white/10 cursor-pointer"
               >
-                确认强制接管
+                前往控制台管理终端
               </button>
             </div>
           </div>
         )}
 
-        {leaseBanner && (
+        {sessionBanner && (
           <div
             className={`rounded-2xl border px-4 py-2.5 text-xs flex items-center justify-between gap-2 ${
-              leaseBanner.kind === "error"
+              sessionBanner.kind === "error"
                 ? "border-rose-400/35 bg-rose-500/15 text-rose-100"
-                : leaseBanner.kind === "warn"
+                : sessionBanner.kind === "warn"
                   ? "border-amber-400/35 bg-amber-500/15 text-amber-100"
                   : "border-emerald-400/25 bg-emerald-500/10 text-emerald-100"
             }`}
           >
-            <span>{leaseBanner.text}</span>
+            <span>{sessionBanner.text}</span>
             <button
               type="button"
-              onClick={() => setLeaseBanner(null)}
-              className="text-white/70 hover:text-white cursor-pointer"
+              onClick={() => setSessionBanner(null)}
+              className="text-white/70 hover:text-white shrink-0 cursor-pointer"
             >
               关闭
             </button>
           </div>
         )}
 
-        {orientationChangedWarn && holdsActiveLease && (
+        {orientationChangedWarn && holdsActiveSession && visionMode !== "off" && (
           <div className="rounded-2xl border border-amber-400/35 bg-amber-500/15 px-4 py-2.5 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5">
-              <RotateCw className="h-4 w-4 text-amber-300" />
-              检测到平板横竖屏切换（当前 {orientationAngle}°），建议重新执行 3 秒坐姿校准。
+              <RotateCw className="h-4 w-4 text-amber-300 shrink-0" />
+              检测到设备横竖屏切换（当前 {orientationAngle}°），建议重新执行本机 3 秒坐姿校准。
             </span>
             <button
               type="button"
               onClick={() =>
                 void runVisionAction(
-                  () => startVisionCalibration({ mode: "homework" }, adminToken),
+                  () => startVisionCalibration({ terminalId, mode: activeVisionMode }, adminToken),
                   () => {
                     baselineOrientationRef.current = readScreenOrientationAngle();
                     setOrientationChangedWarn(false);
@@ -1340,105 +1633,114 @@ function PadTerminalWorkspace({
       </div>
 
       {/* Main Content */}
-      <main className="flex-1 px-4 py-4 max-w-5xl w-full mx-auto flex flex-col gap-4">
-        {activeTab === "homework" ? (
+      <main className="flex-1 px-3 sm:px-4 py-4 max-w-5xl w-full mx-auto flex flex-col gap-4">
+        {activeTab === "vision" ? (
           <section className="flex-1 flex flex-col gap-4">
-            {/* Hero Study & Posture Card */}
-            <div className="rounded-3xl border border-white/10 bg-[#192822] p-6 sm:p-8 shadow-xl flex flex-col justify-between gap-6">
+            {/* Hero Posture & Study Card (Strictly isolated to this terminal) */}
+            <div className="rounded-3xl border border-white/10 bg-[#192822] p-5 sm:p-7 shadow-xl flex flex-col justify-between gap-5">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium tracking-wide text-[#9db6a8]">
-                    {vision?.study ? visionStudyPhaseLabel(vision.study.phase) : "写作业专注护姿"}
+                    {visionMode === "homework" && ownVision?.study
+                      ? visionStudyPhaseLabel(ownVision.study.phase)
+                      : visionMode === "computer"
+                        ? "电脑办公独立护姿"
+                        : "本机独立视觉护姿"}
                     {!streamLive
                       ? " · 实时流断开（计时已冻结）"
-                      : vision
-                        ? ` · ${visionRuntimeStateLabel(vision.runtimeState)}${!isLivePadSession ? "（计时已冻结）" : ""}`
-                        : ""}
+                      : ` · ${visionRuntimeStateLabel(visionRuntimeState)}${visionMode !== "off" && !isLiveVisionSession ? "（计时已冻结）" : ""}`}
                   </div>
-                  <div className="font-mono-tabular text-5xl sm:text-6xl font-bold tracking-tight text-[#f4faf1]">
-                    {formatClockMmSs(studyRemainingSec)}
+                  <div className="font-mono-tabular text-4xl sm:text-6xl font-bold tracking-tight text-[#f4faf1]">
+                    {visionMode === "homework"
+                      ? formatClockMmSs(studyRemainingSec)
+                      : ownVision && visionMode === "computer"
+                        ? formatDuration(ownVision.seatedSeconds)
+                        : "--:--"}
                   </div>
-                  <div className="text-sm text-[#adc5b7]">
-                    已专注学习 <strong className="text-white font-mono-tabular">{studyFocusedMin}</strong> 分钟
-                    {!isLivePadSession
-                      ? " · 状态：未知 / 已暂停"
-                      : vision
-                        ? ` · 在席状态：${visionPresenceLabel(vision.presence)}`
-                        : ""}
+                  <div className="text-xs sm:text-sm text-[#adc5b7]">
+                    {visionMode === "homework" ? (
+                      <>
+                        本机已专注 <strong className="text-white font-mono-tabular">{studyFocusedMin}</strong> 分钟
+                      </>
+                    ) : visionMode === "computer" ? (
+                      <>本机电脑办公护姿（不影响 Mac mini）</>
+                    ) : (
+                      <>本机镜头未开启（纯语音仍可随时使用）</>
+                    )}
+                    {isLiveVisionSession && ownVision
+                      ? ` · 在席状态：${visionPresenceLabel(ownVision.presence)}`
+                      : ""}
                   </div>
                 </div>
 
                 {/* Posture Status Pill */}
-                <div className="flex flex-col items-end gap-2">
+                <div className="flex flex-col items-start sm:items-end gap-1.5">
                   <div
-                    className={`inline-flex items-center gap-2 rounded-2xl border px-4 py-2.5 text-sm font-semibold ${
-                      !isLivePadSession
+                    className={`inline-flex items-center gap-2 rounded-2xl border px-3.5 py-2 text-xs sm:text-sm font-semibold ${
+                      !isLiveVisionSession
                         ? "border-white/10 bg-white/5 text-[#a8bdb1]"
-                        : vision?.postureState === "good"
+                        : ownVision?.postureState === "good"
                           ? "border-emerald-400/30 bg-emerald-500/15 text-emerald-200"
-                          : vision?.postureState === "warning" || vision?.postureState === "alert"
+                          : ownVision?.postureState === "warning" || ownVision?.postureState === "alert"
                             ? "border-amber-400/40 bg-amber-500/20 text-amber-100"
                             : "border-white/10 bg-white/5 text-[#cadad0]"
                     }`}
                   >
-                    <CheckCircle2 className="h-4 w-4" />
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
                     {!streamLive
                       ? "连接中断（姿势未知）"
-                      : !holdsActiveLease
-                        ? serverLease?.status === "suspended" && serverLease.leaseId === myLeaseId
-                          ? "平板已挂起（计时冻结）"
-                          : "未接管平板镜头"
-                        : !isLivePadSession
-                          ? vision
-                            ? `${visionRuntimeStateLabel(vision.runtimeState)}（姿势未知）`
-                            : "等待检测"
-                          : vision?.activeIssue
-                            ? postureIssueLabel(vision.activeIssue)
-                            : vision
-                              ? visionPostureStateLabel(vision.postureState)
-                              : "等待检测"}
+                      : !holdsActiveSession
+                        ? serverSession?.status === "suspended"
+                          ? "本终端已挂起（计时冻结）"
+                          : "未接入终端通道"
+                        : visionMode === "off"
+                          ? "镜头已关闭（仅语音）"
+                          : !isLiveVisionSession
+                            ? `${visionRuntimeStateLabel(visionRuntimeState)}（姿势未知）`
+                            : ownVision?.activeIssue
+                              ? postureIssueLabel(ownVision.activeIssue)
+                              : ownVision
+                                ? visionPostureStateLabel(ownVision.postureState)
+                                : "等待检测"}
                   </div>
                   <span className="text-[11px] text-[#90a99b]">
-                    {padCalibrationHomework
-                      ? `平板基准已校准（${formatTimeWithSeconds(padCalibrationHomework.calibratedAt)}）`
-                      : "尚未校准平板坐姿基准"}
+                    {ownCalibration
+                      ? `本机${visionModeLabel(activeVisionMode)}基准已校准（${formatTimeWithSeconds(ownCalibration.calibratedAt)}）`
+                      : `尚未校准本机${visionModeLabel(activeVisionMode)}坐姿基准`}
                   </span>
                 </div>
               </div>
 
-              {/* Active Alert / Calibration Countdown / Last Pad Speech */}
-              {calibrationRemainingSec !== null && vision?.calibration?.active && streamLive && (
-                <div className="rounded-2xl border border-sky-400/35 bg-sky-500/15 px-5 py-4 flex items-center justify-between">
-                  <div className="text-sm font-semibold text-sky-100">
-                    {holdsActiveLease && vision.activeSensorSource === "pad"
-                      ? "正在进行平板坐姿基准校准，请保持自然写字端正姿势…"
-                      : vision.activeSensorSource === "pad"
-                        ? `其他平板（${serverLease?.deviceLabel ?? "平板终端"}）正在进行坐姿校准…`
-                        : "Mac mini 本机摄像头正在进行坐姿校准…"}
+              {/* Calibration Countdown (ONLY this terminal's calibration) */}
+              {calibrationRemainingSec !== null && ownVision?.calibration?.active && streamLive && holdsActiveSession && (
+                <div className="rounded-2xl border border-sky-400/35 bg-sky-500/15 px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3">
+                  <div className="text-xs sm:text-sm font-semibold text-sky-100">
+                    正在校准本机{visionModeLabel(activeVisionMode)}坐姿基准，请保持端正自然姿势…
                   </div>
-                  <span className="font-mono-tabular text-2xl font-bold text-sky-200">
+                  <span className="font-mono-tabular text-2xl font-bold text-sky-200 shrink-0">
                     {calibrationRemainingSec}s
                   </span>
                 </div>
               )}
 
-              {vision?.activeAlert && isLivePadSession && (
-                <div className="rounded-2xl border border-amber-400/40 bg-amber-500/18 px-5 py-4 text-base font-semibold text-amber-100 flex items-center gap-3">
+              {/* Active Posture Alert (ONLY this terminal) */}
+              {ownVision?.activeAlert && isLiveVisionSession && (
+                <div className="rounded-2xl border border-amber-400/40 bg-amber-500/18 px-4 sm:px-5 py-3.5 text-sm sm:text-base font-semibold text-amber-100 flex items-center gap-3">
                   <AlertTriangle className="h-5 w-5 shrink-0 text-amber-300" />
-                  <span>{vision.activeAlert.message}</span>
+                  <span>{ownVision.activeAlert.message}</span>
                 </div>
               )}
 
               {lastSpeechToast && (
                 <div className="rounded-2xl border border-white/10 bg-[#121e19] px-4 py-3 text-xs text-[#c7dcd0] flex items-center justify-between gap-3">
-                  <span className="inline-flex items-center gap-2">
+                  <span className="inline-flex items-center gap-2 min-w-0">
                     <Volume2 className="h-4 w-4 text-[#a9df8d] shrink-0" />
-                    平板最近播报：{lastSpeechToast}
+                    <span className="truncate">本机最近播报：{lastSpeechToast}</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => setLastSpeechToast(null)}
-                    className="text-white/50 hover:text-white cursor-pointer"
+                    className="text-white/50 hover:text-white shrink-0 cursor-pointer"
                   >
                     忽略
                   </button>
@@ -1446,110 +1748,159 @@ function PadTerminalWorkspace({
               )}
 
               {/* Primary Action Controls */}
-              <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-white/10">
-                {!holdsActiveLease ? (
-                  <button
-                    type="button"
-                    disabled={leaseBusy}
-                    onClick={() => void handleClaimLease(false, true)}
-                    className="inline-flex items-center gap-2 rounded-2xl bg-[#a9df8d] px-5 py-3.5 text-sm font-bold text-[#13231b] hover:bg-[#bceaa5] disabled:opacity-50 cursor-pointer"
-                  >
-                    <Camera className="h-4 w-4" />
-                    {leaseBusy ? "正在接管…" : "接管平板镜头并开始写作业护姿"}
-                  </button>
+              <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-white/10">
+                {!holdsActiveSession ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={sessionBusy}
+                      onClick={() => void handleClaimSession("homework")}
+                      className="inline-flex items-center gap-2 rounded-2xl bg-[#a9df8d] px-4 sm:px-5 py-3 text-xs sm:text-sm font-bold text-[#13231b] hover:bg-[#bceaa5] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Camera className="h-4 w-4" />
+                      {sessionBusy ? "正在接入…" : "开启本机写作业护姿"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sessionBusy}
+                      onClick={() => void handleClaimSession("computer")}
+                      className="inline-flex items-center gap-2 rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-xs sm:text-sm font-semibold text-[#d7e7dd] hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Monitor className="h-4 w-4" />
+                      开启本机电脑护姿
+                    </button>
+                  </>
                 ) : (
                   <>
-                    {vision?.mode !== "homework" && (
-                      <button
-                        type="button"
-                        disabled={visionActionBusy}
-                        onClick={() => void runVisionAction(() => setVisionMode({ mode: "homework" }, adminToken))}
-                        className="inline-flex items-center gap-1.5 rounded-2xl bg-[#a9df8d] px-4 py-3 text-xs font-bold text-[#13231b] hover:bg-[#bceaa5] disabled:opacity-50 cursor-pointer"
-                      >
-                        <Play className="h-4 w-4" />
-                        切入写作业模式
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={visionActionBusy}
+                      onClick={() =>
+                        void runVisionAction(() => setVisionMode({ terminalId, mode: "homework", source: "console" }, adminToken))
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        visionMode === "homework"
+                          ? "bg-[#a9df8d] text-[#13231b]"
+                          : "border border-white/15 bg-white/5 text-[#d7e7dd] hover:bg-white/10"
+                      }`}
+                    >
+                      <BookOpen className="h-3.5 w-3.5" />
+                      写作业模式
+                    </button>
 
                     <button
                       type="button"
                       disabled={visionActionBusy}
                       onClick={() =>
-                        void runVisionAction(
-                          () => startVisionCalibration({ mode: "homework" }, adminToken),
-                          () => {
-                            baselineOrientationRef.current = readScreenOrientationAngle();
-                            setOrientationChangedWarn(false);
-                          },
-                        )
+                        void runVisionAction(() => setVisionMode({ terminalId, mode: "computer", source: "console" }, adminToken))
                       }
-                      className="inline-flex items-center gap-1.5 rounded-2xl border border-[#a9df8d]/40 bg-[#a9df8d]/15 px-4 py-3 text-xs font-semibold text-[#d9f5c8] hover:bg-[#a9df8d]/25 disabled:opacity-50 cursor-pointer"
+                      className={`inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        visionMode === "computer"
+                          ? "bg-[#a9df8d] text-[#13231b]"
+                          : "border border-white/15 bg-white/5 text-[#d7e7dd] hover:bg-white/10"
+                      }`}
                     >
-                      <Sparkles className="h-4 w-4" />
-                      3 秒坐姿校准
+                      <Monitor className="h-3.5 w-3.5" />
+                      电脑模式
                     </button>
 
-                    {vision?.runtimeState === "paused" ? (
-                      <button
-                        type="button"
-                        disabled={visionActionBusy}
-                        onClick={() => void runVisionAction(() => resumeVision(adminToken))}
-                        className="inline-flex items-center gap-1.5 rounded-2xl border border-emerald-400/35 bg-emerald-500/15 px-4 py-3 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/25 cursor-pointer"
-                      >
-                        <Play className="h-4 w-4" />
-                        恢复检测
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={visionActionBusy || vision?.mode === "off"}
-                        onClick={() => void runVisionAction(() => pauseVision({ minutes: 5 }, adminToken))}
-                        className="inline-flex items-center gap-1.5 rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-xs font-medium text-[#d7e7dd] hover:bg-white/10 disabled:opacity-45 cursor-pointer"
-                      >
-                        <Pause className="h-4 w-4" />
-                        暂停 5 分钟
-                      </button>
-                    )}
+                    {visionMode !== "off" && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={visionActionBusy}
+                          onClick={() =>
+                            void runVisionAction(
+                              () => startVisionCalibration({ terminalId, mode: activeVisionMode }, adminToken),
+                              () => {
+                                baselineOrientationRef.current = readScreenOrientationAngle();
+                                setOrientationChangedWarn(false);
+                              },
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-2xl border border-[#a9df8d]/40 bg-[#a9df8d]/15 px-3.5 py-2.5 text-xs font-semibold text-[#d9f5c8] hover:bg-[#a9df8d]/25 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          3 秒校准
+                        </button>
 
-                    {vision?.mode === "homework" && (
-                      <button
-                        type="button"
-                        disabled={visionActionBusy}
-                        onClick={() => void runVisionAction(() => startVisionBreak(adminToken))}
-                        className="inline-flex items-center gap-1.5 rounded-2xl border border-emerald-400/35 bg-emerald-600/25 px-4 py-3 text-xs font-semibold text-emerald-100 hover:bg-emerald-600/35 cursor-pointer"
-                      >
-                        <Coffee className="h-4 w-4" />
-                        开始护眼休息
-                      </button>
+                        {visionRuntimeState === "paused" ? (
+                          <button
+                            type="button"
+                            disabled={visionActionBusy}
+                            onClick={() => void runVisionAction(() => resumeVision(adminToken, terminalId))}
+                            className="inline-flex items-center gap-1.5 rounded-2xl border border-emerald-400/35 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/25 cursor-pointer"
+                          >
+                            <Play className="h-3.5 w-3.5" />
+                            恢复检测
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={visionActionBusy}
+                            onClick={() =>
+                              void runVisionAction(() => pauseVision({ terminalId, minutes: 5, source: "console" }, adminToken))
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-2xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-xs font-medium text-[#d7e7dd] hover:bg-white/10 disabled:opacity-45 cursor-pointer"
+                          >
+                            <Pause className="h-3.5 w-3.5" />
+                            暂停 5 分钟
+                          </button>
+                        )}
+
+                        {visionMode === "homework" && (
+                          <button
+                            type="button"
+                            disabled={visionActionBusy}
+                            onClick={() => void runVisionAction(() => startVisionBreak(adminToken, terminalId))}
+                            className="inline-flex items-center gap-1.5 rounded-2xl border border-emerald-400/35 bg-emerald-600/25 px-3.5 py-2.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-600/35 cursor-pointer"
+                          >
+                            <Coffee className="h-3.5 w-3.5" />
+                            护眼休息
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => setShowPreview((prev) => !prev)}
+                          className="inline-flex items-center gap-1.5 rounded-2xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-xs font-medium text-[#d7e7dd] hover:bg-white/10 cursor-pointer"
+                        >
+                          <Camera className="h-3.5 w-3.5" />
+                          {showPreview ? "收起取景" : "镜头预览"}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={visionActionBusy}
+                          onClick={() =>
+                            void runVisionAction(() => setVisionMode({ terminalId, mode: "off", source: "console" }, adminToken))
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-2xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-xs font-medium text-[#d7e7dd] hover:bg-white/10 cursor-pointer"
+                        >
+                          <CameraOff className="h-3.5 w-3.5" />
+                          关闭镜头
+                        </button>
+                      </>
                     )}
 
                     <button
                       type="button"
-                      onClick={() => setShowPreview((prev) => !prev)}
-                      className="inline-flex items-center gap-1.5 rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-xs font-medium text-[#d7e7dd] hover:bg-white/10 cursor-pointer"
+                      onClick={() => void handleReleaseSession()}
+                      className="inline-flex items-center gap-1.5 rounded-2xl border border-rose-400/30 bg-rose-500/12 px-3.5 py-2.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 cursor-pointer ml-auto"
                     >
-                      <Camera className="h-4 w-4" />
-                      {showPreview ? "收起取景框" : "镜头对齐预览"}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => void handleReleaseLease()}
-                      className="inline-flex items-center gap-1.5 rounded-2xl border border-rose-400/30 bg-rose-500/12 px-4 py-3 text-xs font-medium text-rose-200 hover:bg-rose-500/20 cursor-pointer ml-auto"
-                    >
-                      <CameraOff className="h-4 w-4" />
-                      停止并归还 Mac mini
+                      <Unplug className="h-3.5 w-3.5" />
+                      断开本终端
                     </button>
                   </>
                 )}
               </div>
             </div>
 
-            {/* Collapsible Front Camera Alignment Preview (CSS mirrored for natural alignment) */}
-            {showPreview && holdsActiveLease && (
+            {/* Collapsible Front Camera Alignment Preview */}
+            {showPreview && holdsActiveSession && visionMode !== "off" && (
               <div className="rounded-3xl border border-white/10 bg-[#182620] p-4 space-y-3">
-                <div className="flex items-center justify-between text-xs text-[#9eb5a8]">
-                  <span>前置摄像头对齐预览（仅本机屏幕镜像，不保存录像）</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9eb5a8]">
+                  <span>本机前置镜头对齐预览（仅本机镜像，不上传录像，不影响 Mac mini）</span>
                   {frameStats && (
                     <span className="font-mono-tabular">
                       {frameStats.width}×{frameStats.height} · {(frameStats.bytes / 1024).toFixed(1)} KB ·{" "}
@@ -1565,7 +1916,6 @@ function PadTerminalWorkspace({
                     autoPlay
                     className="h-full w-full object-cover -scale-x-100"
                   />
-                  {/* Subtle center alignment reticle */}
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                     <div className="h-[72%] w-[62%] rounded-3xl border border-dashed border-[#a9df8d]/60" />
                   </div>
@@ -1573,35 +1923,35 @@ function PadTerminalWorkspace({
               </div>
             )}
 
-            {/* Today Stats Footer */}
-            {vision?.todayStats?.homework && (
-              <div className="grid grid-cols-3 gap-3 text-center">
+            {/* Today Stats Footer (Isolated to this terminal) */}
+            {activeTodayStats && (
+              <div className="grid grid-cols-3 gap-2.5 sm:gap-3 text-center">
                 <div className="rounded-2xl border border-white/10 bg-[#182620] px-3 py-3">
-                  <div className="text-[11px] text-[#95aca0]">今日在座</div>
-                  <div className="font-mono-tabular text-lg font-bold text-white mt-0.5">
-                    {formatDuration(vision.todayStats.homework.presentSeconds)}
+                  <div className="text-[11px] text-[#95aca0]">本机今日在座</div>
+                  <div className="font-mono-tabular text-base sm:text-lg font-bold text-white mt-0.5">
+                    {formatDuration(activeTodayStats.presentSeconds)}
                   </div>
                 </div>
                 <div className="rounded-2xl border border-white/10 bg-[#182620] px-3 py-3">
-                  <div className="text-[11px] text-[#95aca0]">坐姿提醒</div>
-                  <div className="font-mono-tabular text-lg font-bold text-white mt-0.5">
-                    {vision.todayStats.homework.postureAlertCount} 次
+                  <div className="text-[11px] text-[#95aca0]">本机坐姿提醒</div>
+                  <div className="font-mono-tabular text-base sm:text-lg font-bold text-white mt-0.5">
+                    {activeTodayStats.postureAlertCount} 次
                   </div>
                 </div>
                 <div className="rounded-2xl border border-white/10 bg-[#182620] px-3 py-3">
                   <div className="text-[11px] text-[#95aca0]">护眼休息</div>
-                  <div className="font-mono-tabular text-lg font-bold text-white mt-0.5">
-                    {vision.todayStats.homework.breakCount} 次
+                  <div className="font-mono-tabular text-base sm:text-lg font-bold text-white mt-0.5">
+                    {activeTodayStats.breakCount} 次
                   </div>
                 </div>
               </div>
             )}
           </section>
         ) : (
-          /* Scenario B: Portable Voice & Smart Home Control */
+          /* Independent Portable Voice & Smart Home Control */
           <section className="flex-1 flex flex-col gap-4">
-            <div className="rounded-3xl border border-white/10 bg-[#192822] p-6 sm:p-8 shadow-xl flex flex-col items-center gap-5 text-center">
-              <div className="flex flex-wrap items-center justify-center gap-3 text-xs">
+            <div className="rounded-3xl border border-white/10 bg-[#192822] p-5 sm:p-8 shadow-xl flex flex-col items-center gap-5 text-center">
+              <div className="flex flex-wrap items-center justify-center gap-2.5 text-xs">
                 <label className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3.5 py-1.5 cursor-pointer">
                   <input
                     type="checkbox"
@@ -1705,7 +2055,7 @@ function PadTerminalWorkspace({
                 )}
               </div>
 
-              <p className="text-xs text-[#9fb6aa]">
+              <p className="text-xs text-[#9fb6aa] max-w-md leading-relaxed">
                 {voiceNotice
                   ? voiceNotice
                   : voiceStatus === "listening"
@@ -1713,31 +2063,31 @@ function PadTerminalWorkspace({
                       ? "正在录音，松开按钮立即发送到 Mac mini…"
                       : "正在聆听，说完停顿约 1 秒会自动发送…"
                     : voiceStatus === "speaking"
-                      ? "正在通过本平板扬声器播报（Mac mini 保持静音）"
-                      : "你可以说：「关掉书房灯」「客厅空调设 26 度」「现在有哪些任务在跑」「今天天气怎么样」"}
+                      ? "正在仅通过本设备扬声器播报（Mac mini 与其他终端不受影响）"
+                      : "你可以说：「关掉书房灯」「10 分钟后提醒我喝水」「记一条备忘」「现在有哪些任务在跑」"}
               </p>
             </div>
 
-            {/* Conversation History */}
-            <div className="rounded-3xl border border-white/10 bg-[#182620] p-5 space-y-3">
-              <div className="flex items-center justify-between text-xs text-[#9cb2a5]">
-                <span className="font-semibold text-[#dcebe1]">最近对话记录</span>
-                <span>所有回复与家居确认回执仅在本平板播报</span>
+            {/* Conversation History (STRICTLY isolated to this terminal's own turns) */}
+            <div className="rounded-3xl border border-white/10 bg-[#182620] p-4 sm:p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9cb2a5]">
+                <span className="font-semibold text-[#dcebe1]">本机对话记录</span>
+                <span>所有语音回复与家居回执仅在本机播报；记忆与备忘录全局共享</span>
               </div>
-              {recentDisplayTurns.length === 0 ? (
+              {localTurns.length === 0 ? (
                 <p className="text-xs text-[#839b8e] py-4 text-center">
-                  暂无平板语音记录，点击上方麦克风开始对话。
+                  本设备尚未发起语音对话，点击上方麦克风开始说话。
                 </p>
               ) : (
                 <div className="space-y-3">
-                  {recentDisplayTurns.map((turn) => (
+                  {localTurns.map((turn) => (
                     <div
                       key={turn.id}
                       className="rounded-2xl border border-white/8 bg-[#121e19] p-3.5 space-y-2 text-xs"
                     >
                       <div className="flex items-baseline justify-between gap-2">
                         <span className="font-semibold text-[#cde7c0]">你：{turn.userText}</span>
-                        <span className="font-mono-tabular text-[10px] text-[#7f968a]">
+                        <span className="font-mono-tabular text-[10px] text-[#7f968a] shrink-0">
                           {formatTimeWithSeconds(turn.createdAt)}
                         </span>
                       </div>

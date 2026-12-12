@@ -3064,9 +3064,11 @@ export async function submitPadVoiceTurn(
             ? "需要重新登录平板终端或输入本机令牌。"
             : res.status === 409
               ? "Mac mini 正在处理上一条语音，请稍候。"
-              : res.status === 422
-                ? "没有听清，请靠近麦克风再说一次。"
-                : "暂时无法处理平板语音请求，请稍后再试。";
+              : res.status === 429
+                ? "Mac mini 语音识别队列较忙，请稍候再试。"
+                : res.status === 422
+                  ? "没有听清，请靠近麦克风再说一次。"
+                  : "暂时无法处理终端语音请求，请稍后再试。";
     const speechText = typeof body.speechText === "string" && body.speechText.trim() ? body.speechText : replyText;
     const reason = extractSafeReason(body);
     const homeReceiptIds = Array.isArray(body.homeReceiptIds)

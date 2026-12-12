@@ -68,6 +68,7 @@ export function ConsoleDashboardView({
   const home = snapshot?.home;
   const voice = snapshot?.voice;
   const vision = snapshot?.vision;
+  const terminals = state.terminals ?? snapshot?.terminals ?? null;
 
   const sourceApp = resolveSourceAppPresentation(
     health?.sourceApp,
@@ -257,7 +258,8 @@ export function ConsoleDashboardView({
             {goodPosturePct !== null ? `好坐姿 ${goodPosturePct}%` : vision ? visionRuntimeStateLabel(vision.runtimeState) : "—"}
           </div>
           <div className="text-xs text-[#5b6864] truncate">
-            语音：{voice ? voiceStateLabel(voice.state) : "未知"} · 待响提醒 {voice?.activeRemindersCount ?? 0} 条
+            远程终端 {terminals?.activeCount ?? 0}/{terminals?.maxRemoteTerminals ?? 3} · 语音：
+            {voice ? voiceStateLabel(voice.state) : "未知"} · 提醒 {voice?.activeRemindersCount ?? 0}
           </div>
         </button>
       </section>
@@ -555,7 +557,8 @@ export function ConsoleDashboardView({
               )}
             </div>
             <p className="text-xs text-[#5b6864]">
-              连续在席 {vision ? formatDuration(vision.seatedSeconds) : "—"} · 飞书待发{" "}
+              连续在席 {vision ? formatDuration(vision.seatedSeconds) : "—"} · 远程终端{" "}
+              {terminals?.activeCount ?? 0}/{terminals?.maxRemoteTerminals ?? 3} · 飞书待发{" "}
               {health?.notifier.pendingCount ?? 0}
             </p>
           </div>
