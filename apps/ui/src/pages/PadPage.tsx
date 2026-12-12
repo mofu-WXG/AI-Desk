@@ -835,6 +835,18 @@ function PadTerminalWorkspace({
     return () => window.clearInterval(timer);
   }, [activated, clearLocalSessionState, myLeaseId, terminalId]);
 
+  // Keep topbar slot overview fresh while camera streaming skips the 2.5s HTTP heartbeat
+  useEffect(() => {
+    if (!activated || !holdsActiveSession || !cameraStreaming) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void fetchTerminalsOverview().then((overview) => {
+        if (mountedRef.current && overview) setLatestTerminalsOverview(overview);
+      });
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [activated, cameraStreaming, holdsActiveSession]);
+
   // Visibility & pagehide suspend/resume
   useEffect(() => {
     const onVisibility = () => {
@@ -1240,6 +1252,7 @@ function PadTerminalWorkspace({
               if (
                 controller.signal.aborted ||
                 !mountedRef.current ||
+                !streamLiveRef.current ||
                 myLeaseIdRef.current !== scope.leaseId ||
                 terminalIdRef.current !== scope.terminalId
               ) {
@@ -1381,7 +1394,7 @@ function PadTerminalWorkspace({
       setLocalTurns((prev) => [turnEntry, ...prev].slice(0, 12));
       setVoiceNotice(response.ok ? null : response.replyText);
 
-      if (response.homeReceiptIds && response.homeReceiptIds.length > 0) {
+      if (response.homeReceiptIds && response.homeReceiptIds.length > 0 && streamLiveRef.current) {
         pollHomeReceipts(turnId, response.homeReceiptIds, {
           terminalId: reqTerminalId,
           leaseId: reqLeaseId,
@@ -1467,18 +1480,19 @@ function PadTerminalWorkspace({
             if (mountedRef.current) setVoiceRms(rms);
           },
           onAutoStop: (result, reason) => {
+            if (recGen !== recordingSessionGenRef.current) return;
             activePointerIdRef.current = null;
             recordingScopeRef.current = null;
             void handleUploadRecording(result, reason, capturedScope);
           },
         });
-        if (!started && mountedRef.current) {
+        if (!started && mountedRef.current && recGen === recordingSessionGenRef.current) {
           recordingScopeRef.current = null;
           setVoiceStatus("idle");
           setVoiceRms(0);
         }
       } catch (error) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || recGen !== recordingSessionGenRef.current) return;
         recordingScopeRef.current = null;
         activePointerIdRef.current = null;
         setVoiceStatus("idle");
@@ -2201,6 +2215,33 @@ function PadTerminalWorkspace({
         ) : (
           /* Independent Portable Voice & Smart Home Control */
           <section className="flex-1 flex flex-col gap-4">
+            {holdsActiveSession && cameraWanted && visionMode !== "off" && (
+              <div className="rounded-2xl border border-emerald-400/25 bg-emerald-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-100">
+                <span className="inline-flex items-center gap-1.5">
+                  <Camera className="h-3.5 w-3.5 text-[#a9df8d] shrink-0" />
+                  本机前置镜头正在后台运行（{visionModeLabel(visionMode)}）
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={visionActionBusy}
+                    onClick={() => void handleSwitchOwnVisionMode("off")}
+                    className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-[#d7e7dd] hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+                  >
+                    <CameraOff className="h-3.5 w-3.5" />
+                    关闭镜头
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleReleaseSession()}
+                    className="inline-flex items-center gap-1 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+                  >
+                    <Unplug className="h-3.5 w-3.5" />
+                    断开本终端
+                  </button>
+                </div>
+              </div>
+            )}
             {!holdsActiveSession && (
               <div className="rounded-2xl border border-amber-400/35 bg-amber-500/12 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100">
                 <span>当前尚未接入有效终端会话（仅接入语音不会打开摄像头）。</span>

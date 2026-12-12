@@ -33,6 +33,8 @@ export function useSelectedTerminalVision(
   const selectionEpochRef = useRef(0);
   const selectedTerminalIdRef = useRef<TerminalId>(selectedTerminalId);
   selectedTerminalIdRef.current = selectedTerminalId;
+  const adminTokenRef = useRef(adminToken);
+  adminTokenRef.current = adminToken;
 
   const terminals: TerminalsOverview | null = state.terminals ?? state.snapshot?.terminals ?? null;
   const isLive = state.connectionStatus === "live";
@@ -131,17 +133,22 @@ export function useSelectedTerminalVision(
   }, [selectedTerminalId, terminals]);
 
   const refreshSelectedVision = useCallback(async () => {
-    if (selectedTerminalId === "host") {
+    const reqTerminalId = selectedTerminalIdRef.current;
+    if (reqTerminalId === "host") {
       await refreshSnapshot();
       return;
     }
-    const reqTerminalId = selectedTerminalId;
     const reqEpoch = selectionEpochRef.current;
+    const reqToken = adminTokenRef.current.trim();
     const [, remoteRes] = await Promise.all([
       refreshSnapshot(),
-      fetchVisionForTerminalDetailed(reqTerminalId, { adminToken: adminToken.trim() }),
+      fetchVisionForTerminalDetailed(reqTerminalId, { adminToken: reqToken }),
     ]);
-    if (reqEpoch !== selectionEpochRef.current || selectedTerminalIdRef.current !== reqTerminalId) {
+    if (
+      reqEpoch !== selectionEpochRef.current ||
+      selectedTerminalIdRef.current !== reqTerminalId ||
+      adminTokenRef.current.trim() !== reqToken
+    ) {
       return;
     }
     if (remoteRes.ok) {
@@ -153,7 +160,7 @@ export function useSelectedTerminalVision(
     } else if (remoteRes.status === 403 || remoteRes.reason === "terminal_owner_mismatch") {
       setRemoteAccessDenied(true);
     }
-  }, [adminToken, refreshSnapshot, selectedTerminalId]);
+  }, [refreshSnapshot]);
 
   const handleDisconnectTerminal = useCallback(
     async (targetId: RemoteTerminalId) => {

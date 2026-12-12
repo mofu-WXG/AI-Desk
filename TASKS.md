@@ -311,10 +311,10 @@
 | 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
 | --- | --- | --- | --- | --- |
 | `MT-00` | Wave 0 | 落盘 V1.4 设计文档、锁定 `SPEC.md` §13、`TASKS.md` 与 `packages/shared` 多终端契约类型 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅ |
-| `MT-01` | Wave 1 | `apps/server` 核心重构：`TerminalSessionRegistry`（`N=3` 配额/满额 409/`120s` 回收）、SQLite `terminal_id` 迁移、`VisionEnginePool`、`VoiceEngine` 按来源隔离与闹钟双端联动、定向 WS | Codex 6.2 Sol（Cloud，独立 worktree） | 进行中 |
-| `MT-02` | Wave 1 | `apps/ui/src/lib` & 单测：多终端 API 客户端、稳定 `terminalId`、仅语音模式与 409 满额解析 | OpenCode · Qwen4-35B-A3B Strata LAN（Local `max=1`，与 `MT-01` 并行） | 进行中 |
-| `MT-03` | Wave 2 | `apps/desk-shell`（Swift 6）：移除 `usesPadSensor` 停本机逻辑、拆分本机与 `RemoteTerminalVisionPool`、FIFO ASR 队列与 Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 待启动 |
-| `MT-04` | Wave 2 | `apps/ui`：`/pad` 手机竖屏+平板自适应与纯语音/护姿独立模式、`/console` 多终端标签栏与强制断开、视口验收 | Antigravity · Gemini 4 Neon（Cloud UI，与 `MT-03` 并行） | 待启动 |
-| `MT-05` | Wave 3 | 集成合并 + 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）并闭环 P0/P1 | Antigravity ⇄ Codex 6.2 Sol | 待启动 |
-| `MT-06` | Wave 4 | 全仓门禁、持久化代码签名打包 `AI Desk.app`、PR 合入、生产部署与自检 | 主控 + Codex 6.2 Sol | 待启动 |
+| `MT-01` | Wave 1 | `apps/server` 核心重构：`TerminalSessionRegistry`（`N=3` 配额/满额 409/`120s` 回收）、SQLite `terminal_id` 迁移、`VisionEnginePool`、`VoiceEngine` 按来源隔离与闹钟双端联动、定向 WS | Codex 6.2 Sol（Cloud，独立 worktree） | 已完成 ✅（219/219 单测，Antigravity 异厂审查 0 P0/0 P1） |
+| `MT-02` | Wave 1 | `apps/ui/src/lib` & 单测：多终端 API 客户端、稳定 `terminalId`、仅语音模式与 409 满额解析 | OpenCode · Qwen4-35B-A3B Strata LAN → Antigravity 收口（Local 触达轮次上限后移交） | 已完成 ✅ |
+| `MT-03` | Wave 2 | `apps/desk-shell`（Swift 6）：移除 `usesPadSensor` 停本机逻辑、拆分本机与 `RemoteTerminalVisionPool`、FIFO ASR 队列与 Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 已完成 ✅（1,381/1,381 Swift 检查，Antigravity 异厂审查 0 P0/0 P1） |
+| `MT-04` | Wave 2 | `apps/ui`：`/pad` 手机竖屏+平板自适应与纯语音/护姿独立模式、`/console` 多终端标签栏与强制断开、视口验收 | Antigravity · Gemini 4 Neon（Cloud UI，与 `MT-03` 并行） | 已完成 ✅（100/100 UI 单测） |
+| `MT-05` | Wave 3 | 集成合并 + 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）并闭环 P0/P1 | Antigravity ⇄ Codex 6.2 Sol | 已完成 ✅（三轮异厂复审 0 P0 收口，P1/P2 全数修复） |
+| `MT-06` | Wave 4 | 全仓门禁、持久化代码签名打包 `AI Desk.app`、PR 合入、生产部署与自检 | 主控 | 进行中 |
 
