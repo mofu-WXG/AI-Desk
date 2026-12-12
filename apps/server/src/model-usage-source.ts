@@ -25,6 +25,11 @@ export interface ModelUsageSampleInput {
   nowMs: number;
 }
 
+export interface ModelUsageSampleOutput {
+  snapshot: ModelUsageSnapshot;
+  antigravityDisabled: boolean;
+}
+
 interface UsageRow {
   stamp: number;
   provider: string;
@@ -126,6 +131,7 @@ async function readQuotas(directory: string, nowMs: number) {
   const configured = new Set<string>(residentProviders.keys());
   const disabled = new Set<string>();
   const enabled = new Set<string>();
+  let antigravityDisabled = false;
   const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
   entries.sort((a, b) => a.name.localeCompare(b.name));
   let scanned = 0;
@@ -138,10 +144,17 @@ async function readQuotas(directory: string, nowMs: number) {
     const result = await readJson(join(directory, file.name), MiB);
     if (!result) continue;
     const { document } = result;
-    if (document.instanceId === undefined && document.driver === undefined && document.usageLimits === undefined) continue;
+    if (
+      document.instanceId === undefined
+      && document.driver === undefined
+      && document.usageLimits === undefined
+      && document.enabled === undefined
+      && document.installed === undefined
+    ) continue;
     if (document.instanceId !== undefined && document.instanceId !== instance) continue;
     const driver = providerFamily(cleanPublicModelToken(document.driver) ?? instance);
     if (document.enabled === false || document.installed === false) {
+      if (instance === "antigravity") antigravityDisabled = true;
       disabled.add(driver);
       continue;
     }
@@ -160,7 +173,9 @@ async function readQuotas(directory: string, nowMs: number) {
     if (observedAt && windowsById.size) {
       const windows = [...windowsById.values()];
       const age = nowMs - Date.parse(observedAt);
-      const stale = age < 0 || age >= quotaFreshMs || windows.every((window) => window.expired);
+      const timed = windows.filter((window) => window.resetAt !== null);
+      const allTimedExpired = timed.length > 0 && timed.every((window) => window.expired);
+      const stale = age < 0 || age >= quotaFreshMs || allTimedExpired;
       quotas.set(instance, {
         ...quota, status: stale ? "stale" : "ok", observedAt, windows,
         reason: stale ? "snapshot_stale" : undefined,
@@ -170,7 +185,7 @@ async function readQuotas(directory: string, nowMs: number) {
     }
   }
   for (const driver of disabled) if (!enabled.has(driver)) configured.delete(driver);
-  return { quotas: [...quotas.values()], configured };
+  return { quotas: [...quotas.values()], configured, antigravityDisabled };
 }
 
 function nonnegativeInteger(value: unknown): value is number {
@@ -265,7 +280,7 @@ function usageCoverage(scan: JsonObject, configured: Set<string>, start: number,
   return configured.size > 0 && [...configured].every((driver) => covered.has(driver)) ? "complete" : "partial";
 }
 
-async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput): Promise<ModelUsageSnapshot> {
+async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput): Promise<ModelUsageSampleOutput> {
   const [quotaResult, cache, ratesFile] = await Promise.all([
     readQuotas(cachesDir, nowMs),
     readJson(join(userdataDir, "usage-scan-cache-v17.json"), 32 * MiB),
@@ -278,7 +293,7 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
   const scan = cache?.document;
   const files = object(scan?.files);
   if (!cache || scan?.version !== 17 || !files || !Array.isArray(scan.models) || !Array.isArray(scan.sessions)) {
-    return unavailable;
+    return { snapshot: unavailable, antigravityDisabled: quotaResult.antigravityDisabled };
   }
   const parts = localDay.formatToParts(nowMs);
   const dayPart = (type: "year" | "month" | "day") => parts.find((part) => part.type === type)?.value;
@@ -323,7 +338,7 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
       }
     }
   }
-  if (damaged && !readable) return unavailable;
+  if (damaged && !readable) return { snapshot: unavailable, antigravityDisabled: quotaResult.antigravityDisabled };
   for (const row of tails) {
     if (!row.key) unkeyed.push(row);
     else {
@@ -332,14 +347,17 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
     }
   }
   return {
-    ...common,
-    coverage: usageCoverage(scan, quotaResult.configured, start, damaged),
-    cacheObservedAt: cache.observedAt,
-    usage: aggregate([...keyed.values(), ...unkeyed], object(ratesFile?.document.document) ?? {}, today),
+    snapshot: {
+      ...common,
+      coverage: usageCoverage(scan, quotaResult.configured, start, damaged),
+      cacheObservedAt: cache.observedAt,
+      usage: aggregate([...keyed.values(), ...unkeyed], object(ratesFile?.document.document) ?? {}, today),
+    },
+    antigravityDisabled: quotaResult.antigravityDisabled,
   };
 }
 
 if (parentPort) {
   const port = parentPort;
-  void sample(workerData as ModelUsageSampleInput).then((snapshot) => port.postMessage(snapshot));
+  void sample(workerData as ModelUsageSampleInput).then((result) => port.postMessage(result));
 }
