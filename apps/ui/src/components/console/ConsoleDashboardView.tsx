@@ -18,11 +18,11 @@ import type { DeskClientState } from "../../lib/client-state";
 import type { ConsoleBadges, ConsolePageId } from "../../lib/console-types";
 import {
   formatCompactTokens,
-  formatCountdown,
   formatDuration,
   formatGiB,
   formatPercent,
   formatQuotaWindowLabel,
+  formatQuotaWindowResetText,
   formatRunKey,
   formatTimeWithSeconds,
   freshnessStatusLabel,
@@ -35,6 +35,7 @@ import {
   visionRuntimeStateLabel,
 } from "../../lib/format";
 import { formatModelShortName, hasModelMetadata } from "../../lib/model-brand";
+import { groupProviderWindows, sortReadableQuotas } from "../../lib/quota-groups";
 import { homeStatusLabel } from "../../lib/smart-home";
 import { voiceStateLabel, voiceTtsVoiceLabel } from "../../lib/voice";
 import { ModelBrandBadge, ModelBrandIcon } from "../ModelBrandIcon";
@@ -82,9 +83,7 @@ export function ConsoleDashboardView({
     health?.notifier.status,
   ].filter((s) => s === "healthy").length;
 
-  const readableQuotas = (modelUsage?.quotas ?? [])
-    .filter((q) => q.status !== "unavailable" && q.windows.length > 0)
-    .sort((a, b) => (a.status === "ok" ? 0 : 1) - (b.status === "ok" ? 0 : 1));
+  const readableQuotas = sortReadableQuotas(modelUsage?.quotas ?? []);
   const sortedUsage = [...(modelUsage?.usage ?? [])].sort(
     (a, b) => b.weekTokens - a.weekTokens || b.todayTokens - a.todayTokens,
   );
@@ -389,7 +388,7 @@ export function ConsoleDashboardView({
 
             {readableQuotas.length > 0 ? (
               <div className="space-y-3">
-                {readableQuotas.slice(0, 2).map((quota) => (
+                {readableQuotas.slice(0, 3).map((quota) => (
                   <div key={quota.providerInstanceId} className="space-y-2">
                     <div className="flex items-center justify-between text-xs font-semibold text-[#202928]">
                       <span className="inline-flex items-center gap-1.5">
@@ -405,26 +404,50 @@ export function ConsoleDashboardView({
                         {quota.status === "stale" ? "已过期" : "本地可读"}
                       </span>
                     </div>
-                    {quota.windows.slice(0, 2).map((win) => {
-                      const expired = quota.status === "stale" || isQuotaWindowExpired(win, nowMs);
-                      const remainingPct = Number.isFinite(win.remainingPercent)
-                        ? Math.max(0, Math.min(100, Math.round(win.remainingPercent)))
-                        : 0;
-                      const isWarn = expired || remainingPct <= 15;
+                    {groupProviderWindows(quota).map((group) => {
+                      const windowBars = group.windows.slice(0, 2).map((win) => {
+                        const expired = quota.status === "stale" || isQuotaWindowExpired(win, nowMs);
+                        const remainingPct = Number.isFinite(win.remainingPercent)
+                          ? Math.max(0, Math.min(100, Math.round(win.remainingPercent)))
+                          : 0;
+                        const isWarn = expired || remainingPct <= 15;
+                        return (
+                          <div key={win.id} className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-[#45554d]">{formatQuotaWindowLabel(win)}</span>
+                              <span className={`font-mono-tabular ${isWarn ? "text-[#9c4a1a] font-semibold" : "text-[#24322b]"}`}>
+                                剩余 {remainingPct}% · {formatQuotaWindowResetText(win, nowMs, expired)}
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-[#e3e7de] overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${isWarn ? "bg-[#d47d3b]" : "bg-[#4f8652]"}`}
+                                style={{ width: `${remainingPct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      });
+                      if (group.groupLabel !== null) {
+                        return (
+                          <div key={group.key} className="space-y-1.5">
+                            <div className="flex items-center gap-1.5">
+                              <ModelBrandIcon
+                                brand={group.brand}
+                                tone="light"
+                                className="w-3 h-3 shrink-0"
+                              />
+                              <span className="text-[11px] font-medium text-[#384942]">
+                                {group.groupLabel}
+                              </span>
+                            </div>
+                            <div className="space-y-1">{windowBars}</div>
+                          </div>
+                        );
+                      }
                       return (
-                        <div key={win.id} className="space-y-1">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="text-[#45554d]">{formatQuotaWindowLabel(win)}</span>
-                            <span className={`font-mono-tabular ${isWarn ? "text-[#9c4a1a] font-semibold" : "text-[#24322b]"}`}>
-                              剩余 {remainingPct}% · {expired ? "已过期" : formatCountdown(win.resetAt, nowMs, expired)}
-                            </span>
-                          </div>
-                          <div className="h-1.5 rounded-full bg-[#e3e7de] overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${isWarn ? "bg-[#d47d3b]" : "bg-[#4f8652]"}`}
-                              style={{ width: `${remainingPct}%` }}
-                            />
-                          </div>
+                        <div key={group.key} className="space-y-2">
+                          {windowBars}
                         </div>
                       );
                     })}
