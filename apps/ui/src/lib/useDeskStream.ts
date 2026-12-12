@@ -4,6 +4,7 @@ import {
   buildStreamUrl,
   fetchDesk,
   fetchEvents,
+  fetchTerminalsOverview,
   isLanSessionExpiredError,
   parseStreamMessage,
 } from "./api";
@@ -31,6 +32,8 @@ export interface UseDeskStreamOptions {
   terminalId?: string;
   /** V1.4: optional pad lease id for the WS subscription (`/ws?leaseId=...`). */
   leaseId?: string;
+  /** V1.4: when true (e.g. /pad), never fetch /api/v1/desk or open host WS streams. */
+  terminalOnly?: boolean;
   /** V1.4: fired when the server evicts a remote terminal session. */
   onTerminalEvicted?: (eviction: TerminalEvictedEvent) => void;
   /** V1.4: fired for terminal ring/ack reminders (console toasts). */
@@ -45,6 +48,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     onPadSpeech,
     terminalId,
     leaseId,
+    terminalOnly = false,
     onTerminalEvicted,
     onTerminalReminder,
   } = options;
@@ -60,6 +64,8 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   terminalIdRef.current = terminalId;
   const leaseIdRef = useRef(leaseId);
   leaseIdRef.current = leaseId;
+  const terminalOnlyRef = useRef(terminalOnly);
+  terminalOnlyRef.current = terminalOnly;
   const [state, setState] = useState<DeskClientState>(createInitialDeskClientState);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [initialTimelineError, setInitialTimelineError] = useState<string | null>(null);
@@ -167,6 +173,77 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
       const prevWs = wsRef.current;
       wsRef.current = null;
       prevWs?.close();
+
+      if (terminalOnlyRef.current) {
+        const activeTerminalId = terminalIdRef.current;
+        const activeLeaseId = leaseIdRef.current;
+        if (!activeTerminalId || !activeLeaseId) {
+          setState((prev) => applyConnectionState(prev, "disconnected", null, Date.now()));
+          return;
+        }
+        try {
+          const ws = new WebSocket(
+            buildStreamUrl(0, {
+              terminalId: activeTerminalId,
+              leaseId: activeLeaseId,
+            }),
+          );
+          wsRef.current = ws;
+
+          ws.addEventListener("open", () => {
+            if (generation !== generationRef.current || wsRef.current !== ws) return;
+            attemptRef.current = 0;
+            setState((prev) => applyConnectionState(prev, "live", null, Date.now()));
+          });
+
+          ws.addEventListener("message", (evt) => {
+            if (generation !== generationRef.current || wsRef.current !== ws || typeof evt.data !== "string") {
+              return;
+            }
+            const msg = parseStreamMessage(evt.data);
+            if (!msg) return;
+            if (msg.kind === "pad_speech") {
+              const expiresMs = Date.parse(msg.speech.expiresAt);
+              if (Number.isFinite(expiresMs) && expiresMs > Date.now()) {
+                onPadSpeechRef.current?.(msg.speech);
+              }
+            }
+            if (msg.kind === "terminal_evicted") {
+              onTerminalEvictedRef.current?.(msg.eviction);
+            }
+            if (msg.kind === "terminal_reminder") {
+              onTerminalReminderRef.current?.(msg.event);
+            }
+            setState((prev) => applyStreamMessage(prev, msg, Date.now()));
+          });
+
+          ws.addEventListener("error", () => {
+            ws.close();
+          });
+
+          ws.addEventListener("close", () => {
+            if (generation !== generationRef.current || wsRef.current !== ws) return;
+            wsRef.current = null;
+            setState((prev) =>
+              applyConnectionState(prev, "disconnected", "实时流连接已中断，正在重连", Date.now()),
+            );
+            onDisconnectRef.current?.();
+            if (terminalIdRef.current && leaseIdRef.current) {
+              scheduleReconnect(generation, false);
+            }
+          });
+        } catch {
+          if (!mountedRef.current || generation !== generationRef.current) return;
+          setState((prev) =>
+            applyConnectionState(prev, "disconnected", "无法连接本机 AI Desk 终端流", Date.now()),
+          );
+          onDisconnectRef.current?.();
+          if (terminalIdRef.current && leaseIdRef.current) {
+            scheduleReconnect(generation, false);
+          }
+        }
+        return;
+      }
 
       try {
         const snapshot = await fetchDesk(ac.signal);
@@ -284,6 +361,15 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
    */
   const refreshSnapshot = useCallback(async (): Promise<boolean> => {
     const generation = generationRef.current;
+    if (terminalOnlyRef.current) {
+      const overview = await fetchTerminalsOverview();
+      if (!mountedRef.current || generation !== generationRef.current) return false;
+      if (overview) {
+        setState((prev) => applyStreamMessage(prev, { kind: "terminals", terminals: overview }, Date.now()));
+        return true;
+      }
+      return false;
+    }
     const previousVoice = stateRef.current.snapshot?.voice;
     try {
       const snapshot = await fetchDesk();

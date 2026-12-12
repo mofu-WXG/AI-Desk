@@ -1072,6 +1072,7 @@ async function mutateVoiceReminder(
   method: "POST" | "DELETE",
   payload: VoiceReminderCreateRequest | { reason?: string } | undefined,
   signal?: AbortSignal,
+  terminalScope?: { terminalId?: RemoteTerminalId; leaseId?: string },
 ): Promise<VoiceReminderMutationResult> {
   let res: Response;
   try {
@@ -1080,6 +1081,8 @@ async function mutateVoiceReminder(
       headers: {
         ...(payload !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+        ...(terminalScope?.terminalId ? { "X-AI-Desk-Terminal-Id": terminalScope.terminalId } : {}),
+        ...(terminalScope?.leaseId ? { "X-AI-Desk-Pad-Lease": terminalScope.leaseId } : {}),
       },
       body: payload !== undefined ? JSON.stringify(payload) : undefined,
       signal,
@@ -1141,10 +1144,11 @@ export async function ackVoiceReminder(
   id: string,
   reason?: string,
   signal?: AbortSignal,
+  terminalScope?: { terminalId?: RemoteTerminalId; leaseId?: string },
 ): Promise<VoiceReminderMutationResult> {
   const path = voiceReminderPath(id);
   if (!path) return invalidReminderId;
-  return mutateVoiceReminder(adminToken, `${path}/ack`, "POST", { reason }, signal);
+  return mutateVoiceReminder(adminToken, `${path}/ack`, "POST", { reason }, signal, terminalScope);
 }
 
 export async function ackAllVoiceReminders(
@@ -2249,14 +2253,21 @@ async function postVision(
   payload: unknown,
   adminToken: string,
   method: "POST" | "PATCH" | "DELETE" = "POST",
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
   let response: Response;
   try {
+    const payloadTerminalId =
+      isPlainObject(payload) && isRemoteTerminalIdValue(payload.terminalId)
+        ? payload.terminalId
+        : undefined;
     response = await apiFetch(path, {
       method,
       headers: {
         ...(method === "DELETE" ? {} : { "Content-Type": "application/json" }),
         ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+        ...(payloadTerminalId ? { "X-AI-Desk-Terminal-Id": payloadTerminalId } : {}),
+        ...(leaseId ? { "X-AI-Desk-Pad-Lease": leaseId } : {}),
       },
       ...(method === "DELETE" ? {} : { body: JSON.stringify(payload ?? {}) }),
     });
@@ -2309,40 +2320,47 @@ async function postVision(
 export function setVisionMode(
   payload: VisionModeRequest,
   adminToken: string,
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/mode", payload, adminToken);
+  return postVision("/api/v1/vision/mode", payload, adminToken, "POST", leaseId);
 }
 
 export function startVisionCalibration(
   payload: VisionCalibrateRequest,
   adminToken: string,
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/calibrate", payload, adminToken);
+  return postVision("/api/v1/vision/calibrate", payload, adminToken, "POST", leaseId);
 }
 
 export function pauseVision(
   payload: VisionPauseRequest,
   adminToken: string,
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/pause", payload, adminToken);
+  return postVision("/api/v1/vision/pause", payload, adminToken, "POST", leaseId);
 }
 
 export function resumeVision(
   adminToken: string,
   terminalId?: TerminalId,
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
   return postVision(
     "/api/v1/vision/resume",
     terminalId ? { terminalId } : {},
     adminToken,
+    "POST",
+    leaseId,
   );
 }
 
 export function updateVisionSettings(
   payload: VisionSettingsUpdateRequest,
   adminToken: string,
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
-  return postVision("/api/v1/vision/settings", payload, adminToken);
+  return postVision("/api/v1/vision/settings", payload, adminToken, "POST", leaseId);
 }
 
 export function startVisionPreview(seconds: number, adminToken: string): Promise<VisionWriteResult> {
@@ -2356,11 +2374,14 @@ export function stopVisionPreview(adminToken: string): Promise<VisionWriteResult
 export function startVisionBreak(
   adminToken: string,
   terminalId?: TerminalId,
+  leaseId?: string,
 ): Promise<VisionWriteResult> {
   return postVision(
     "/api/v1/vision/break",
     terminalId ? { terminalId } : {},
     adminToken,
+    "POST",
+    leaseId,
   );
 }
 
@@ -2972,10 +2993,14 @@ export async function disconnectTerminal(
   }
 }
 
-export async function fetchVisionForTerminal(
+export type FetchTerminalVisionResult =
+  | { ok: true; vision: VisionSnapshot }
+  | { ok: false; status: number; reason: string };
+
+export async function fetchVisionForTerminalDetailed(
   terminalId: TerminalId,
-  optionsOrSignal?: AbortSignal | { adminToken?: string; signal?: AbortSignal },
-): Promise<VisionSnapshot | null> {
+  optionsOrSignal?: AbortSignal | { adminToken?: string; leaseId?: string; signal?: AbortSignal },
+): Promise<FetchTerminalVisionResult> {
   try {
     const isSignal =
       optionsOrSignal !== undefined &&
@@ -2983,18 +3008,40 @@ export async function fetchVisionForTerminal(
       "aborted" in optionsOrSignal;
     const signal = isSignal ? (optionsOrSignal as AbortSignal) : optionsOrSignal?.signal;
     const adminToken = isSignal ? "" : (optionsOrSignal?.adminToken ?? "");
+    const leaseId = isSignal ? undefined : optionsOrSignal?.leaseId;
     const params = new URLSearchParams({ terminalId });
     const res = await apiFetch(`/api/v1/vision?${params.toString()}`, {
       cache: "no-store",
-      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
+      headers: {
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+        ...(terminalId !== "host" ? { "X-AI-Desk-Terminal-Id": terminalId } : {}),
+        ...(leaseId ? { "X-AI-Desk-Pad-Lease": leaseId } : {}),
+      },
       signal,
     });
-    if (!res.ok) return null;
-    const snapshot = parseVisionSnapshot(await res.json());
-    return snapshot ?? null;
+    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        reason: (body && extractSafeReason(body)) ?? `http_${res.status}`,
+      };
+    }
+    const snapshot = parseVisionSnapshot(body);
+    return snapshot
+      ? { ok: true, vision: snapshot }
+      : { ok: false, status: res.status, reason: "invalid_response" };
   } catch {
-    return null;
+    return { ok: false, status: 0, reason: "network_error" };
   }
+}
+
+export async function fetchVisionForTerminal(
+  terminalId: TerminalId,
+  optionsOrSignal?: AbortSignal | { adminToken?: string; leaseId?: string; signal?: AbortSignal },
+): Promise<VisionSnapshot | null> {
+  const res = await fetchVisionForTerminalDetailed(terminalId, optionsOrSignal);
+  return res.ok ? res.vision : null;
 }
 
 export interface PadVisionFrameCallResult {
@@ -3119,13 +3166,18 @@ export async function fetchPadHomeReceipt(
   id: string,
   adminToken = "",
   signal?: AbortSignal,
+  terminalScope?: { terminalId?: RemoteTerminalId; leaseId?: string },
 ): Promise<PadHomeReceiptResult> {
   const trimmed = id.trim();
   if (!trimmed) return { status: "expired" };
   try {
+    const headers: Record<string, string> = {};
+    if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
+    if (terminalScope?.terminalId) headers["X-AI-Desk-Terminal-Id"] = terminalScope.terminalId;
+    if (terminalScope?.leaseId) headers["X-AI-Desk-Pad-Lease"] = terminalScope.leaseId;
     const res = await apiFetch(`/api/v1/pad/home-receipts/${encodeURIComponent(trimmed)}`, {
       cache: "no-store",
-      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
       signal,
     });
     if (res.status === 401 || res.status === 403) return { status: "auth_error" };

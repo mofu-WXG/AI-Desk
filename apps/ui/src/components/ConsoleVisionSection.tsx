@@ -584,6 +584,7 @@ export function ConsoleVisionSection({
   hostPreviewCoordinator,
   terminalId = "host",
   terminals,
+  remoteAccessDenied = false,
   onSelectTerminal,
   onDisconnectTerminal,
   disconnectBusyId = null,
@@ -600,6 +601,7 @@ export function ConsoleVisionSection({
   /** V1.4 多终端隔离：当前选中的终端（默认 "host"） */
   terminalId?: TerminalId;
   terminals?: TerminalsOverview | null;
+  remoteAccessDenied?: boolean;
   onSelectTerminal?: (next: TerminalId) => void;
   onDisconnectTerminal?: (targetId: RemoteTerminalId) => Promise<void> | void;
   disconnectBusyId?: RemoteTerminalId | null;
@@ -679,13 +681,17 @@ export function ConsoleVisionSection({
     }));
   }
 
-  const disabled = busy !== null || !token;
+  const disabled = busy !== null || !token || (!isHostTerminal && remoteAccessDenied);
   const hasSnapshot = Boolean(vision);
+  const occupiedRemoteCount = terminals?.terminals.length ?? 0;
+  const activeRemoteCount = terminals?.activeCount ?? 0;
+  const suspendedRemoteCount = Math.max(0, occupiedRemoteCount - activeRemoteCount);
   const showPostureBlock = sectionMode === "all" || sectionMode === "posture";
   const showCameraTester = sectionMode === "all" || sectionMode === "posture";
   const showStatsBlock = sectionMode === "all" || sectionMode === "stats";
-  const showGesturesBlock = sectionMode === "all" || sectionMode === "gestures";
-  const standaloneGestureToggle = sectionMode === "gestures";
+  const showGesturesBlock = (sectionMode === "all" || sectionMode === "gestures") && isHostTerminal;
+  const showRemoteGestureHostOnlyNote = sectionMode === "all" && !isHostTerminal;
+  const standaloneGestureToggle = sectionMode === "gestures" && isHostTerminal;
   const sectionAriaLabel =
     sectionMode === "stats"
       ? "书桌视觉 · 坐姿统计"
@@ -813,7 +819,8 @@ export function ConsoleVisionSection({
               <div className="font-semibold text-[#23322a] flex flex-wrap items-center gap-2">
                 <span>多终端独立视觉</span>
                 <span className="rounded-full border border-[#c6d1c3] bg-[#eaf1e6] px-2 py-0.5 font-mono-tabular text-[11px] text-[#28482f]">
-                  远程终端 {terminals?.activeCount ?? 0} / {terminals?.maxRemoteTerminals ?? 3}
+                  远程槽位 {occupiedRemoteCount} / {terminals?.maxRemoteTerminals ?? 3}
+                  {suspendedRemoteCount > 0 ? `（活跃 ${activeRemoteCount} · 挂起 ${suspendedRemoteCount}）` : ""}
                 </span>
               </div>
               <p className="text-[11px] text-[#56665d]">
@@ -892,6 +899,15 @@ export function ConsoleVisionSection({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {!isHostTerminal && remoteAccessDenied && (
+        <div
+          role="status"
+          className="rounded-xl border border-[#e8bf98] bg-[#fff5ec] px-3.5 py-2.5 text-xs text-[#7c3b16] leading-relaxed"
+        >
+          隐私隔离：当前局域网登录会话与该远程终端不同，无法读取或控制该设备的详细视觉状态；请在 Mac mini 本机控制台或该设备自身 `/pad` 页面操作，你仍可点击上方断开按钮释放该终端槽位。
         </div>
       )}
 
@@ -1171,6 +1187,12 @@ export function ConsoleVisionSection({
         onToggle={(sign) => void run(`sign-${sign.id}`, () => updateVisionSign(sign.id, { enabled: !sign.enabled }, token))}
         onDelete={(sign) => void run(`sign-delete-${sign.id}`, () => deleteVisionSign(sign.id, token))}
       />
+      )}
+
+      {showRemoteGestureHostOnlyNote && (
+        <div className="rounded-xl border border-[#dce2d8] bg-[#f8faf5] px-3.5 py-2.5 text-xs text-[#56665d]">
+          静默手势与自定义手语录制仅作用于 Mac mini 本机视觉，切换回「Mac mini 本机」标签页可管理。
+        </div>
       )}
 
       {showStatsBlock && (

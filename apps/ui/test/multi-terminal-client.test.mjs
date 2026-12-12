@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ackVoiceReminder,
   buildStreamUrl,
   disconnectTerminal,
+  fetchPadHomeReceipt,
   fetchTerminalsOverview,
   fetchVisionForTerminal,
+  fetchVisionForTerminalDetailed,
   parseStreamMessage,
   postTerminalSession,
+  setVisionMode,
 } from "../dist-test/src/lib/api.js";
 import {
   applyConnectionState,
@@ -427,4 +431,58 @@ test("buildStreamUrl appends terminalId and leaseId only when provided", () => {
   } finally {
     globalThis.window = prevWindow;
   }
+});
+
+test("terminal-scoped vision writes, home receipts, reminder ack, and detailed vision fetch bind terminalId and leaseId headers", async () => {
+  const captured = [];
+  const terminalId = "t-a1b2c3d4e5f6";
+  const leaseId = "11111111-1111-4111-8111-111111111111";
+
+  await withMockFetch(
+    async (url, init) => {
+      captured.push({ url: String(url), headers: init?.headers ?? {} });
+      const target = String(url);
+      if (target === "/api/v1/vision/mode") {
+        return new Response(
+          JSON.stringify({ ok: true, snapshot: makeVisionSnapshot({ terminalId, mode: "homework" }) }),
+          { status: 200 },
+        );
+      }
+      if (target.startsWith("/api/v1/pad/home-receipts/")) {
+        return new Response(JSON.stringify({ status: "confirmed", text: "书房灯已关闭" }), { status: 200 });
+      }
+      if (target === "/api/v1/voice/reminders/rem-1/ack") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (target.startsWith("/api/v1/vision?terminalId=")) {
+        return new Response(JSON.stringify({ ok: false, reason: "terminal_owner_mismatch" }), { status: 403 });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    async () => {
+      const modeRes = await setVisionMode({ terminalId, mode: "homework", source: "console" }, "tok", leaseId);
+      assert.equal(modeRes.ok, true);
+
+      const receipt = await fetchPadHomeReceipt("rcpt-1", "tok", undefined, { terminalId, leaseId });
+      assert.equal(receipt.status, "confirmed");
+
+      const ackRes = await ackVoiceReminder("tok", "rem-1", "terminal_ui", undefined, { terminalId, leaseId });
+      assert.equal(ackRes.ok, true);
+
+      const denied = await fetchVisionForTerminalDetailed(terminalId, { adminToken: "tok" });
+      assert.equal(denied.ok, false);
+      if (!denied.ok) {
+        assert.equal(denied.status, 403);
+        assert.equal(denied.reason, "terminal_owner_mismatch");
+      }
+    },
+  );
+
+  assert.equal(captured[0].headers["X-AI-Desk-Terminal-Id"], terminalId);
+  assert.equal(captured[0].headers["X-AI-Desk-Pad-Lease"], leaseId);
+  assert.equal(captured[1].headers["X-AI-Desk-Terminal-Id"], terminalId);
+  assert.equal(captured[1].headers["X-AI-Desk-Pad-Lease"], leaseId);
+  assert.equal(captured[2].headers["X-AI-Desk-Terminal-Id"], terminalId);
+  assert.equal(captured[2].headers["X-AI-Desk-Pad-Lease"], leaseId);
+  assert.equal(captured[3].headers["X-AI-Desk-Terminal-Id"], terminalId);
 });

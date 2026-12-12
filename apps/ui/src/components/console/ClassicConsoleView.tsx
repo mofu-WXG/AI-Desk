@@ -100,6 +100,7 @@ export function ClassicConsoleView({
     setSelectedTerminalId,
     terminals,
     effectiveVision,
+    remoteAccessDenied,
     disconnectBusyId,
     terminalNotice,
     refreshSelectedVision,
@@ -794,6 +795,7 @@ export function ClassicConsoleView({
           hostPreviewCoordinator={hostPreviewCoordinator}
           terminalId={selectedTerminalId}
           terminals={terminals}
+          remoteAccessDenied={remoteAccessDenied}
           onSelectTerminal={setSelectedTerminalId}
           onDisconnectTerminal={handleDisconnectTerminal}
           disconnectBusyId={disconnectBusyId}

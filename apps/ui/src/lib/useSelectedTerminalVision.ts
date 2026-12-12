@@ -1,7 +1,9 @@
 import type { RemoteTerminalId, TerminalId, TerminalsOverview, VisionSnapshot } from "@ai-desk/shared";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { disconnectTerminal, fetchVisionForTerminal } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { disconnectTerminal, fetchVisionForTerminalDetailed } from "./api";
 import type { DeskClientState } from "./client-state";
+
+const REMOTE_VISION_POLL_INTERVAL_MS = 2_000;
 
 function pickFresherVision(
   live: VisionSnapshot | undefined,
@@ -24,10 +26,13 @@ export function useSelectedTerminalVision(
 ) {
   const [selectedTerminalId, setSelectedTerminalId] = useState<TerminalId>("host");
   const [fetchedRemoteVisions, setFetchedRemoteVisions] = useState<Record<string, VisionSnapshot>>({});
+  const [remoteAccessDenied, setRemoteAccessDenied] = useState(false);
   const [disconnectBusyId, setDisconnectBusyId] = useState<RemoteTerminalId | null>(null);
   const [terminalNotice, setTerminalNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const pollInFlightRef = useRef(false);
 
   const terminals: TerminalsOverview | null = state.terminals ?? state.snapshot?.terminals ?? null;
+  const isLive = state.connectionStatus === "live";
 
   // Auto-fallback to Mac mini host if the currently selected remote terminal was disconnected or evicted.
   useEffect(() => {
@@ -35,35 +40,78 @@ export function useSelectedTerminalVision(
     const stillPresent = terminals.terminals.some((item) => item.terminalId === selectedTerminalId);
     if (!stillPresent) {
       setSelectedTerminalId("host");
+      setRemoteAccessDenied(false);
     }
   }, [selectedTerminalId, terminals]);
 
-  // Hydrate the selected remote terminal's vision snapshot immediately on tab switch.
+  // Reset access-denied state whenever the user switches terminal tabs or updates token.
+  useEffect(() => {
+    setRemoteAccessDenied(false);
+  }, [selectedTerminalId, adminToken]);
+
+  // Hydrate and periodically refresh the selected remote terminal's vision snapshot while live.
   useEffect(() => {
     if (selectedTerminalId === "host") return;
-    const controller = new AbortController();
-    void fetchVisionForTerminal(selectedTerminalId, {
-      adminToken: adminToken.trim(),
-      signal: controller.signal,
-    }).then((snapshot) => {
-      if (controller.signal.aborted || !snapshot) return;
-      setFetchedRemoteVisions((prev) => ({
-        ...prev,
-        [selectedTerminalId]: snapshot,
-      }));
-    });
-    return () => controller.abort();
-  }, [adminToken, selectedTerminalId]);
+    let cancelled = false;
+    let currentController: AbortController | null = null;
+    let denied = false;
+
+    const loadOnce = async () => {
+      if (cancelled || denied || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      currentController = new AbortController();
+      try {
+        const res = await fetchVisionForTerminalDetailed(selectedTerminalId, {
+          adminToken: adminToken.trim(),
+          signal: currentController.signal,
+        });
+        if (cancelled || currentController.signal.aborted) return;
+        if (res.ok) {
+          setRemoteAccessDenied(false);
+          setFetchedRemoteVisions((prev) => ({
+            ...prev,
+            [selectedTerminalId]: res.vision,
+          }));
+        } else if (res.status === 403 || res.reason === "terminal_owner_mismatch") {
+          denied = true;
+          setRemoteAccessDenied(true);
+        }
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    };
+
+    void loadOnce();
+    if (!isLive) {
+      return () => {
+        cancelled = true;
+        currentController?.abort();
+      };
+    }
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadOnce();
+      }
+    }, REMOTE_VISION_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      currentController?.abort();
+    };
+  }, [adminToken, isLive, selectedTerminalId]);
 
   const effectiveVision: VisionSnapshot | undefined = useMemo(() => {
     if (selectedTerminalId === "host") {
       return state.snapshot?.vision;
     }
+    if (remoteAccessDenied) return undefined;
     return pickFresherVision(
       state.remoteVisions[selectedTerminalId],
       fetchedRemoteVisions[selectedTerminalId],
     );
-  }, [fetchedRemoteVisions, selectedTerminalId, state.remoteVisions, state.snapshot?.vision]);
+  }, [fetchedRemoteVisions, remoteAccessDenied, selectedTerminalId, state.remoteVisions, state.snapshot?.vision]);
 
   const selectedTerminalInfo = useMemo(() => {
     if (selectedTerminalId === "host") return null;
@@ -75,17 +123,20 @@ export function useSelectedTerminalVision(
       await refreshSnapshot();
       return;
     }
-    const [, remoteSnap] = await Promise.all([
+    const [, remoteRes] = await Promise.all([
       refreshSnapshot(),
-      fetchVisionForTerminal(selectedTerminalId, { adminToken: adminToken.trim() }),
+      fetchVisionForTerminalDetailed(selectedTerminalId, { adminToken: adminToken.trim() }),
     ]);
-    if (remoteSnap) {
+    if (remoteRes.ok) {
+      setRemoteAccessDenied(false);
       setFetchedRemoteVisions((prev) => ({
         ...prev,
-        [selectedTerminalId]: remoteSnap,
+        [selectedTerminalId]: remoteRes.vision,
       }));
+    } else if (remoteRes.status === 403 || remoteRes.reason === "terminal_owner_mismatch") {
+      setRemoteAccessDenied(true);
     }
-  }, [refreshSnapshot, selectedTerminalId]);
+  }, [adminToken, refreshSnapshot, selectedTerminalId]);
 
   const handleDisconnectTerminal = useCallback(
     async (targetId: RemoteTerminalId) => {
@@ -104,6 +155,7 @@ export function useSelectedTerminalVision(
           });
           if (selectedTerminalId === targetId) {
             setSelectedTerminalId("host");
+            setRemoteAccessDenied(false);
           }
           await refreshSnapshot();
         } else {
@@ -122,6 +174,7 @@ export function useSelectedTerminalVision(
     terminals,
     selectedTerminalInfo,
     effectiveVision,
+    remoteAccessDenied,
     disconnectBusyId,
     terminalNotice,
     setTerminalNotice,

@@ -34,6 +34,7 @@ export function VisionPosturePage({ stream, shared }: VisionPageProps) {
     terminals,
     selectedTerminalInfo,
     effectiveVision: vision,
+    remoteAccessDenied,
     disconnectBusyId,
     terminalNotice,
     refreshSelectedVision,
@@ -70,6 +71,7 @@ export function VisionPosturePage({ stream, shared }: VisionPageProps) {
         hostPreviewCoordinator={shared.hostPreviewCoordinator}
         terminalId={selectedTerminalId}
         terminals={terminals}
+        remoteAccessDenied={remoteAccessDenied}
         onSelectTerminal={setSelectedTerminalId}
         onDisconnectTerminal={handleDisconnectTerminal}
         disconnectBusyId={disconnectBusyId}
@@ -141,6 +143,7 @@ export function VisionStatsPage({ stream, shared }: VisionPageProps) {
     terminals,
     selectedTerminalInfo,
     effectiveVision: vision,
+    remoteAccessDenied,
     disconnectBusyId,
     terminalNotice,
     refreshSelectedVision,
@@ -223,6 +226,7 @@ export function VisionStatsPage({ stream, shared }: VisionPageProps) {
         onUpdated={refreshSelectedVision}
         terminalId={selectedTerminalId}
         terminals={terminals}
+        remoteAccessDenied={remoteAccessDenied}
         onSelectTerminal={setSelectedTerminalId}
         onDisconnectTerminal={handleDisconnectTerminal}
         disconnectBusyId={disconnectBusyId}

@@ -419,6 +419,7 @@ function PadTerminalWorkspace({
   const [sessionBusy, setSessionBusy] = useState(false);
   const [capacityFullOverview, setCapacityFullOverview] = useState<TerminalsOverview | null>(null);
   const [sessionBanner, setSessionBanner] = useState<{ kind: "info" | "warn" | "error"; text: string } | null>(null);
+  const [cameraWanted, setCameraWanted] = useState(false);
   const [cameraStreaming, setCameraStreaming] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
@@ -467,6 +468,8 @@ function PadTerminalWorkspace({
   activeTabRef.current = activeTab;
   const holdsActiveSessionRef = useRef(false);
   const streamLiveRef = useRef(false);
+  const cameraWantedRef = useRef(cameraWanted);
+  cameraWantedRef.current = cameraWanted;
   const cameraStreamingRef = useRef(false);
   cameraStreamingRef.current = cameraStreaming;
   const runtimeStateRef = useRef<string | undefined>(undefined);
@@ -504,13 +507,52 @@ function PadTerminalWorkspace({
     setCameraStreaming(false);
   }, []);
 
-  const refreshOwnVision = useCallback(async (targetId: RemoteTerminalId = terminalIdRef.current) => {
-    const snap = await fetchVisionForTerminal(targetId, { adminToken: adminTokenRef.current });
-    if (mountedRef.current && snap && targetId === terminalIdRef.current) {
-      setOwnFetchedVision(snap);
-    }
-    return snap;
+  const abortReceiptPolls = useCallback(() => {
+    for (const ac of receiptControllersRef.current) ac.abort();
+    receiptControllersRef.current.clear();
   }, []);
+
+  const clearLocalSessionState = useCallback(() => {
+    wantedSessionRef.current = false;
+    cameraWantedRef.current = false;
+    setCameraWanted(false);
+    activePointerIdRef.current = null;
+    window.clearTimeout(followUpTimerRef.current);
+    followUpTimerRef.current = undefined;
+    recordingSessionGenRef.current += 1;
+    stopCameraTracks();
+    recorderRef.current?.cancel();
+    speechPlayerRef.current?.cancelAll();
+    abortReceiptPolls();
+    setRingingReminder(null);
+    setMyLeaseId(null);
+    setClaimedSession(null);
+    setOwnFetchedVision(null);
+    setVoiceRms(0);
+    setVoiceStatus("idle");
+  }, [abortReceiptPolls, stopCameraTracks]);
+
+  const refreshOwnVision = useCallback(
+    async (
+      targetId: RemoteTerminalId = terminalIdRef.current,
+      targetLeaseId: string | null = myLeaseIdRef.current,
+    ) => {
+      const snap = await fetchVisionForTerminal(targetId, {
+        adminToken: adminTokenRef.current,
+        ...(targetLeaseId ? { leaseId: targetLeaseId } : {}),
+      });
+      if (
+        mountedRef.current &&
+        snap &&
+        targetId === terminalIdRef.current &&
+        (!targetLeaseId || myLeaseIdRef.current === targetLeaseId)
+      ) {
+        setOwnFetchedVision(snap);
+      }
+      return snap;
+    },
+    [],
+  );
 
   const handlePadSpeech = useCallback(
     (speech: PadSpeechEvent) => {
@@ -541,19 +583,7 @@ function PadTerminalWorkspace({
     (eviction: TerminalEvictedEvent) => {
       if (eviction.terminalId !== terminalId) return;
       if (myLeaseIdRef.current && eviction.leaseId && eviction.leaseId !== myLeaseIdRef.current) return;
-      wantedSessionRef.current = false;
-      activePointerIdRef.current = null;
-      window.clearTimeout(followUpTimerRef.current);
-      followUpTimerRef.current = undefined;
-      recordingSessionGenRef.current += 1;
-      stopCameraTracks();
-      recorderRef.current?.cancel();
-      speechPlayerRef.current?.cancelAll();
-      setMyLeaseId(null);
-      setClaimedSession(null);
-      setOwnFetchedVision(null);
-      setVoiceRms(0);
-      setVoiceStatus("idle");
+      clearLocalSessionState();
       setSessionBanner({
         kind: "warn",
         text:
@@ -565,7 +595,7 @@ function PadTerminalWorkspace({
               : "本终端会话已重置，请重新接入。"),
       });
     },
-    [stopCameraTracks, terminalId],
+    [clearLocalSessionState, terminalId],
   );
 
   const handleTerminalReminder = useCallback(
@@ -579,14 +609,18 @@ function PadTerminalWorkspace({
       }
       if (event.kind === "ring") {
         // Only ring on the originating remote terminal (Mac mini host always rings as fallback).
-        if (event.originTerminalId !== terminalId) return;
+        if (event.originTerminalId !== terminalId || !myLeaseIdRef.current) return;
         setRingingReminder(event.reminder);
         const prompt = `提醒时间到了：${event.reminder.label}`;
         setLastSpeechToast(prompt);
         if (!mutedRef.current && document.visibilityState === "visible") {
           void speechPlayerRef.current?.enqueue(prompt, undefined, {
             id: `reminder:${event.reminder.id}:${event.reminder.ringCount}`,
-            isValid: () => mountedRef.current && !mutedRef.current && document.visibilityState === "visible",
+            isValid: () =>
+              mountedRef.current &&
+              !mutedRef.current &&
+              Boolean(myLeaseIdRef.current) &&
+              document.visibilityState === "visible",
           });
         }
       }
@@ -595,18 +629,12 @@ function PadTerminalWorkspace({
   );
 
   const handleSessionExpired = useCallback(() => {
-    wantedSessionRef.current = false;
-    activePointerIdRef.current = null;
-    window.clearTimeout(followUpTimerRef.current);
-    followUpTimerRef.current = undefined;
-    recordingSessionGenRef.current += 1;
-    stopCameraTracks();
-    recorderRef.current?.cancel();
-    speechPlayerRef.current?.cancelAll();
+    clearLocalSessionState();
     onLanSessionExpired();
-  }, [onLanSessionExpired, stopCameraTracks]);
+  }, [clearLocalSessionState, onLanSessionExpired]);
 
   const { state, nowMs, refreshSnapshot } = useDeskStream({
+    terminalOnly: true,
     terminalId: myLeaseId ? terminalId : undefined,
     leaseId: myLeaseId ?? undefined,
     onLanSessionExpired: handleSessionExpired,
@@ -621,11 +649,20 @@ function PadTerminalWorkspace({
     [terminalId, terminalsOverview],
   );
   const serverSession = useMemo<TerminalSessionSnapshot | null>(() => {
+    const ownedClaimed = myLeaseId && claimedSession?.leaseId === myLeaseId ? claimedSession : null;
+    if (overviewSession && ownedClaimed) {
+      const overviewHb = Date.parse(overviewSession.lastHeartbeatAt);
+      const claimedHb = Date.parse(ownedClaimed.lastHeartbeatAt);
+      if (Number.isFinite(claimedHb) && (!Number.isFinite(overviewHb) || claimedHb >= overviewHb)) {
+        return ownedClaimed;
+      }
+      return overviewSession;
+    }
     if (overviewSession) return overviewSession;
-    if (myLeaseId && claimedSession?.leaseId === myLeaseId) {
+    if (ownedClaimed) {
       const withinClaimGrace = !seenInServerOverviewRef.current && nowMs - claimedAtClientMsRef.current < 3_000;
       if (!terminalsOverview || withinClaimGrace) {
-        return claimedSession;
+        return ownedClaimed;
       }
     }
     return null;
@@ -640,23 +677,15 @@ function PadTerminalWorkspace({
     if (!terminalsOverview) return;
     const withinClaimGrace = !seenInServerOverviewRef.current && Date.now() - claimedAtClientMsRef.current < 3_000;
     if (overviewSession && overviewSession.leaseId && overviewSession.leaseId !== myLeaseId) {
-      wantedSessionRef.current = false;
-      stopCameraTracks();
-      speechPlayerRef.current?.cancelAll();
-      setMyLeaseId(null);
-      setClaimedSession(null);
+      clearLocalSessionState();
       setSessionBanner({ kind: "warn", text: "本终端会话已在其他标签页重新接入，当前页面已停止采集。" });
     } else if (!overviewSession && !withinClaimGrace) {
-      wantedSessionRef.current = false;
-      stopCameraTracks();
-      speechPlayerRef.current?.cancelAll();
-      setMyLeaseId(null);
-      setClaimedSession(null);
+      clearLocalSessionState();
       setSessionBanner((prev) =>
         prev ?? { kind: "warn", text: "本终端会话已离线或被回收，点击下方按钮可重新接入。" },
       );
     }
-  }, [myLeaseId, overviewSession, stopCameraTracks, terminalsOverview]);
+  }, [clearLocalSessionState, myLeaseId, overviewSession, terminalsOverview]);
 
   // STRICT ISOLATION: NEVER fall back to state.snapshot?.vision (that is Mac mini host vision!).
   const ownVision = useMemo(
@@ -678,6 +707,7 @@ function PadTerminalWorkspace({
   const visionRuntimeState = ownVision?.runtimeState ?? serverSession?.visionRuntimeState ?? "off";
   const isLiveVisionSession = Boolean(
     holdsActiveSession &&
+      cameraWanted &&
       visionMode !== "off" &&
       (visionRuntimeState === "active" ||
         visionRuntimeState === "calibrating" ||
@@ -780,16 +810,24 @@ function PadTerminalWorkspace({
     }
   }, [showPreview, cameraStreaming]);
 
-  // Sync local camera tracks ONLY with this terminal's own session & vision mode/runtimeState
+  // Sync local camera tracks ONLY with this terminal's own session, explicit cameraWanted intent, & vision mode
   useEffect(() => {
-    if (!activated || !myLeaseId || !streamLive || visionMode === "off" || visionRuntimeState === "off" || visionRuntimeState === "paused") {
+    if (
+      !activated ||
+      !myLeaseId ||
+      !streamLive ||
+      !cameraWanted ||
+      visionMode === "off" ||
+      visionRuntimeState === "off" ||
+      visionRuntimeState === "paused"
+    ) {
       stopCameraTracks();
       return;
     }
     if (holdsActiveSession && document.visibilityState === "visible") {
       void ensureCameraStreaming();
     }
-  }, [activated, ensureCameraStreaming, holdsActiveSession, myLeaseId, stopCameraTracks, streamLive, visionMode, visionRuntimeState]);
+  }, [activated, cameraWanted, ensureCameraStreaming, holdsActiveSession, myLeaseId, stopCameraTracks, streamLive, visionMode, visionRuntimeState]);
 
   // Heartbeat keep-alive when terminal session is held (keeps pure-voice or paused terminals alive)
   useEffect(() => {
@@ -805,18 +843,15 @@ function PadTerminalWorkspace({
           action: "heartbeat",
           terminalId,
           leaseId,
-          cameraActive: visionModeRef.current !== "off",
+          cameraActive: cameraWantedRef.current && visionModeRef.current !== "off",
           orientationAngle: readScreenOrientationAngle(),
           clientSeq,
         },
         adminTokenRef.current,
       ).then((res) => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || myLeaseIdRef.current !== leaseId) return;
         if (!res.ok && res.reason !== "lease_stale_seq" && res.status !== 0) {
-          wantedSessionRef.current = false;
-          setMyLeaseId(null);
-          setClaimedSession(null);
-          stopCameraTracks();
+          clearLocalSessionState();
           setSessionBanner({ kind: "warn", text: res.message || "终端会话已过期，请重新接入。" });
         } else if (res.ok && res.session) {
           setClaimedSession(res.session);
@@ -824,7 +859,7 @@ function PadTerminalWorkspace({
       });
     }, 2_500);
     return () => window.clearInterval(timer);
-  }, [activated, myLeaseId, stopCameraTracks, terminalId]);
+  }, [activated, clearLocalSessionState, myLeaseId, terminalId]);
 
   // Visibility & pagehide suspend/resume
   useEffect(() => {
@@ -861,27 +896,33 @@ function PadTerminalWorkspace({
               action: "heartbeat",
               terminalId,
               leaseId,
-              cameraActive: visionModeRef.current !== "off",
+              cameraActive: cameraWantedRef.current && visionModeRef.current !== "off",
               orientationAngle: readScreenOrientationAngle(),
               clientSeq,
             },
             adminTokenRef.current,
             ac.signal,
           ).then((res) => {
-            if (!mountedRef.current || ac.signal.aborted || seq !== visibilitySeqRef.current) return;
-            if (!res.ok && res.reason !== "lease_stale_seq") {
-              setMyLeaseId(null);
-              setClaimedSession(null);
-              wantedSessionRef.current = false;
-              speechPlayerRef.current?.cancelAll();
+            if (
+              !mountedRef.current ||
+              ac.signal.aborted ||
+              seq !== visibilitySeqRef.current ||
+              myLeaseIdRef.current !== leaseId
+            ) {
+              return;
+            }
+            if (!res.ok) {
+              // Keep recoverable lease intact on transient network failure or stale clientSeq.
+              if (res.status === 0 || res.reason === "lease_stale_seq") return;
+              clearLocalSessionState();
               if (res.reason === "terminal_capacity_full" && res.terminals) {
                 setCapacityFullOverview(res.terminals);
               }
               setSessionBanner({ kind: "warn", text: res.message || "切回前台时会话已失效，请重新接入。" });
-            } else if (res.ok) {
+            } else {
               if (res.session) setClaimedSession(res.session);
               if (res.vision) setOwnFetchedVision(res.vision);
-              void refreshOwnVision();
+              void refreshOwnVision(terminalId, leaseId);
             }
           });
         }
@@ -1014,7 +1055,10 @@ function PadTerminalWorkspace({
         sessionClientSeqRef.current = 0;
         claimedAtClientMsRef.current = Date.now();
         seenInServerOverviewRef.current = false;
-        setMyLeaseId(res.session.leaseId);
+        cameraWantedRef.current = startCamera;
+        setCameraWanted(startCamera);
+        const nextLeaseId = res.session.leaseId;
+        setMyLeaseId(nextLeaseId);
         setClaimedSession(res.session);
         if (res.vision) setOwnFetchedVision(res.vision);
         baselineOrientationRef.current = angle;
@@ -1024,12 +1068,13 @@ function PadTerminalWorkspace({
           const modeRes = await setVisionMode(
             { terminalId: activeTerminalId, mode: desiredVisionMode, source: "console" },
             adminTokenRef.current,
+            nextLeaseId,
           );
           if (!modeRes.ok && modeRes.message && mountedRef.current) {
             setSessionBanner({ kind: "warn", text: modeRes.message });
           }
         }
-        await refreshOwnVision(activeTerminalId);
+        await refreshOwnVision(activeTerminalId, nextLeaseId);
       } finally {
         if (mountedRef.current) setSessionBusy(false);
       }
@@ -1040,25 +1085,44 @@ function PadTerminalWorkspace({
   async function handleSwitchOwnVisionMode(mode: VisionActiveMode | "off") {
     const activeTerminalId = terminalIdRef.current;
     const leaseId = myLeaseIdRef.current;
+    if (!leaseId) {
+      setSessionBanner({ kind: "warn", text: "本终端尚未接入有效会话，请先重新接入。" });
+      return;
+    }
+    const wantCamera = mode !== "off";
     await runVisionAction(async () => {
-      if (leaseId) {
-        const clientSeq = ++sessionClientSeqRef.current;
-        const hb = await postTerminalSession(
-          {
-            action: "heartbeat",
-            terminalId: activeTerminalId,
-            leaseId,
-            cameraActive: mode !== "off",
-            orientationAngle: readScreenOrientationAngle(),
-            clientSeq,
-          },
-          adminTokenRef.current,
-        );
-        if (hb.ok && hb.session && mountedRef.current) {
-          setClaimedSession(hb.session);
-        }
+      const clientSeq = ++sessionClientSeqRef.current;
+      const hb = await postTerminalSession(
+        {
+          action: "heartbeat",
+          terminalId: activeTerminalId,
+          leaseId,
+          cameraActive: wantCamera,
+          orientationAngle: readScreenOrientationAngle(),
+          clientSeq,
+        },
+        adminTokenRef.current,
+      );
+      if (!mountedRef.current || myLeaseIdRef.current !== leaseId || terminalIdRef.current !== activeTerminalId) {
+        return { ok: false };
       }
-      return setVisionMode({ terminalId: activeTerminalId, mode, source: "console" }, adminTokenRef.current);
+      if (!hb.ok) {
+        if (hb.status !== 0 && hb.reason !== "lease_stale_seq") {
+          clearLocalSessionState();
+        }
+        return { ok: false, message: hb.message || "终端会话已失效，未切换视觉模式。" };
+      }
+      if (hb.session) setClaimedSession(hb.session);
+      const modeRes = await setVisionMode(
+        { terminalId: activeTerminalId, mode, source: "console" },
+        adminTokenRef.current,
+        leaseId,
+      );
+      if (modeRes.ok && mountedRef.current && myLeaseIdRef.current === leaseId) {
+        cameraWantedRef.current = wantCamera;
+        setCameraWanted(wantCamera);
+      }
+      return modeRes;
     });
   }
 
@@ -1072,46 +1136,67 @@ function PadTerminalWorkspace({
     const locked = await wakeGuard.enable();
     setWakeLockActive(locked);
     setActivated(true);
-    // Register this terminal slot immediately (pure-voice ready; camera stays off until user starts vision mode)
+    // Register this terminal slot immediately (pure-voice ready; camera stays off until user explicitly opts in)
     void handleClaimSession();
   }
 
   async function handleReleaseSession() {
+    const activeTerminalId = terminalIdRef.current;
     const leaseId = myLeaseIdRef.current;
-    wantedSessionRef.current = false;
-    stopCameraTracks();
-    speechPlayerRef.current?.cancelAll();
-    setMyLeaseId(null);
-    setClaimedSession(null);
-    setOwnFetchedVision(null);
+    clearLocalSessionState();
     setCapacityFullOverview(null);
     setOrientationChangedWarn(false);
     if (leaseId) {
       const clientSeq = ++sessionClientSeqRef.current;
-      await postTerminalSession(
-        { action: "release", terminalId, leaseId, cameraActive: false, clientSeq },
+      const res = await postTerminalSession(
+        { action: "release", terminalId: activeTerminalId, leaseId, cameraActive: false, clientSeq },
         adminToken,
       );
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setSessionBanner({
+          kind: "info",
+          text: "已断开本终端连接并释放槽位（Mac mini 本机及其他终端继续独立运行，不受影响）。",
+        });
+      } else {
+        setSessionBanner({
+          kind: "warn",
+          text: "已停止本机摄像头与语音，但尚未收到服务端释放确认（若网络中断，槽位将在超时后自动回收）。",
+        });
+      }
+    } else {
+      setSessionBanner({
+        kind: "info",
+        text: "已停止本机采集（Mac mini 本机及其他终端不受影响）。",
+      });
     }
-    setSessionBanner({
-      kind: "info",
-      text: "已断开本终端连接（Mac mini 本机及其他终端继续独立运行，不受影响）。",
-    });
     await refreshSnapshot();
   }
 
-  async function runVisionAction(action: () => Promise<{ ok: boolean; message?: string }>, after?: () => void) {
+  async function runVisionAction(
+    action: (scope: { terminalId: RemoteTerminalId; leaseId: string }) => Promise<{ ok: boolean; message?: string }>,
+    after?: () => void,
+  ) {
     if (visionActionBusy) return;
+    const reqTerminalId = terminalIdRef.current;
+    const reqLeaseId = myLeaseIdRef.current;
+    if (!reqLeaseId) {
+      setSessionBanner({ kind: "warn", text: "本终端会话已断开，请先重新接入。" });
+      return;
+    }
     await speechPlayerRef.current?.unlock();
     setVisionActionBusy(true);
     try {
-      const result = await action();
+      const result = await action({ terminalId: reqTerminalId, leaseId: reqLeaseId });
+      if (!mountedRef.current || myLeaseIdRef.current !== reqLeaseId || terminalIdRef.current !== reqTerminalId) {
+        return;
+      }
       if (!result.ok && result.message) {
         setSessionBanner({ kind: "warn", text: result.message });
-      } else {
+      } else if (result.ok) {
         after?.();
       }
-      await refreshOwnVision();
+      await refreshOwnVision(reqTerminalId, reqLeaseId);
     } finally {
       if (mountedRef.current) setVisionActionBusy(false);
     }
@@ -1119,10 +1204,23 @@ function PadTerminalWorkspace({
 
   async function handleAckRingingReminder() {
     if (!ringingReminder || ackReminderBusy) return;
+    const reqTerminalId = terminalIdRef.current;
+    const reqLeaseId = myLeaseIdRef.current;
+    if (!reqLeaseId) {
+      setRingingReminder(null);
+      setSessionBanner({ kind: "warn", text: "本终端会话已断开，请在 Mac mini 控制台或重新接入后确认提醒。" });
+      return;
+    }
     setAckReminderBusy(true);
     speechPlayerRef.current?.cancelAll();
     try {
-      const res = await ackVoiceReminder(adminToken, ringingReminder.id, "terminal_ui");
+      const res = await ackVoiceReminder(adminToken, ringingReminder.id, "terminal_ui", undefined, {
+        terminalId: reqTerminalId,
+        leaseId: reqLeaseId,
+      });
+      if (!mountedRef.current || myLeaseIdRef.current !== reqLeaseId || terminalIdRef.current !== reqTerminalId) {
+        return;
+      }
       if (res.ok) {
         setRingingReminder(null);
       } else {
@@ -1134,72 +1232,109 @@ function PadTerminalWorkspace({
   }
 
   // Poll HA async confirmation receipts for this terminal's voice turns across the server's 90s TTL window
-  const pollHomeReceipts = useCallback((turnId: string, receiptIds: readonly string[]) => {
-    for (const receiptId of receiptIds) {
-      const controller = new AbortController();
-      receiptControllersRef.current.add(controller);
-      const deadlineTimer = window.setTimeout(() => controller.abort(), 92_000);
-      void (async () => {
-        try {
-          const deadlineMs = Date.now() + 92_000;
-          let attempt = 0;
-          while (Date.now() < deadlineMs) {
-            if (controller.signal.aborted || !mountedRef.current) return;
-            const delayMs = attempt < 20 ? 500 : 1_500;
-            attempt += 1;
-            await new Promise<void>((resolve) => {
-              const t = window.setTimeout(() => {
-                controller.signal.removeEventListener("abort", onAbort);
-                resolve();
-              }, delayMs);
-              const onAbort = () => {
-                window.clearTimeout(t);
-                resolve();
-              };
-              controller.signal.addEventListener("abort", onAbort, { once: true });
-            });
-            if (controller.signal.aborted || !mountedRef.current) return;
-            const attemptAc = new AbortController();
-            const onParentAbort = () => attemptAc.abort();
-            controller.signal.addEventListener("abort", onParentAbort, { once: true });
-            const attemptTimeout = window.setTimeout(
-              () => attemptAc.abort(),
-              Math.max(500, Math.min(5_000, deadlineMs - Date.now())),
-            );
-            let receipt;
-            try {
-              receipt = await fetchPadHomeReceipt(receiptId, adminTokenRef.current, attemptAc.signal);
-            } finally {
-              window.clearTimeout(attemptTimeout);
-              controller.signal.removeEventListener("abort", onParentAbort);
-            }
-            if (controller.signal.aborted || !mountedRef.current) return;
-            if (receipt.status === "expired" || receipt.status === "auth_error") return;
-            if (receipt.status === "transient_error") continue;
-            if (receipt.status === "confirmed") {
-              if (receipt.text) {
-                setLocalTurns((prev) =>
-                  prev.map((item) =>
-                    item.id === turnId ? { ...item, receipts: [...item.receipts, receipt.text!] } : item,
-                  ),
-                );
-                if (!mutedRef.current) {
-                  await speechPlayerRef.current?.enqueue(receipt.text, undefined, {
-                    id: `receipt:${receiptId}`,
-                    isValid: () => mountedRef.current && !mutedRef.current,
-                  });
-                }
+  const pollHomeReceipts = useCallback(
+    (
+      turnId: string,
+      receiptIds: readonly string[],
+      scope: { terminalId: RemoteTerminalId; leaseId: string },
+    ) => {
+      for (const receiptId of receiptIds) {
+        const controller = new AbortController();
+        receiptControllersRef.current.add(controller);
+        const deadlineTimer = window.setTimeout(() => controller.abort(), 92_000);
+        void (async () => {
+          try {
+            const deadlineMs = Date.now() + 92_000;
+            let attempt = 0;
+            while (Date.now() < deadlineMs) {
+              if (
+                controller.signal.aborted ||
+                !mountedRef.current ||
+                myLeaseIdRef.current !== scope.leaseId ||
+                terminalIdRef.current !== scope.terminalId
+              ) {
+                return;
               }
-              return;
+              const delayMs = attempt < 20 ? 500 : 1_500;
+              attempt += 1;
+              await new Promise<void>((resolve) => {
+                const t = window.setTimeout(() => {
+                  controller.signal.removeEventListener("abort", onAbort);
+                  resolve();
+                }, delayMs);
+                const onAbort = () => {
+                  window.clearTimeout(t);
+                  resolve();
+                };
+                controller.signal.addEventListener("abort", onAbort, { once: true });
+              });
+              if (
+                controller.signal.aborted ||
+                !mountedRef.current ||
+                myLeaseIdRef.current !== scope.leaseId ||
+                terminalIdRef.current !== scope.terminalId
+              ) {
+                return;
+              }
+              const attemptAc = new AbortController();
+              const onParentAbort = () => attemptAc.abort();
+              controller.signal.addEventListener("abort", onParentAbort, { once: true });
+              const attemptTimeout = window.setTimeout(
+                () => attemptAc.abort(),
+                Math.max(500, Math.min(5_000, deadlineMs - Date.now())),
+              );
+              let receipt;
+              try {
+                receipt = await fetchPadHomeReceipt(
+                  receiptId,
+                  adminTokenRef.current,
+                  attemptAc.signal,
+                  scope,
+                );
+              } finally {
+                window.clearTimeout(attemptTimeout);
+                controller.signal.removeEventListener("abort", onParentAbort);
+              }
+              if (
+                controller.signal.aborted ||
+                !mountedRef.current ||
+                myLeaseIdRef.current !== scope.leaseId ||
+                terminalIdRef.current !== scope.terminalId
+              ) {
+                return;
+              }
+              if (receipt.status === "expired" || receipt.status === "auth_error") return;
+              if (receipt.status === "transient_error") continue;
+              if (receipt.status === "confirmed") {
+                if (receipt.text) {
+                  setLocalTurns((prev) =>
+                    prev.map((item) =>
+                      item.id === turnId ? { ...item, receipts: [...item.receipts, receipt.text!] } : item,
+                    ),
+                  );
+                  if (!mutedRef.current) {
+                    await speechPlayerRef.current?.enqueue(receipt.text, undefined, {
+                      id: `receipt:${receiptId}`,
+                      isValid: () =>
+                        mountedRef.current &&
+                        !mutedRef.current &&
+                        myLeaseIdRef.current === scope.leaseId &&
+                        terminalIdRef.current === scope.terminalId,
+                    });
+                  }
+                }
+                return;
+              }
             }
+          } finally {
+            window.clearTimeout(deadlineTimer);
+            receiptControllersRef.current.delete(controller);
           }
-        } finally {
-          window.clearTimeout(deadlineTimer);
-          receiptControllersRef.current.delete(controller);
-        }
-      })();
-    }
-  }, []);
+        })();
+      }
+    },
+    [],
+  );
 
   const handleUploadRecording = useCallback(
     async (recording: PadRecordingResult | null, stopReason: PadVadStopReason | "manual") => {
@@ -1217,14 +1352,23 @@ function PadTerminalWorkspace({
         setVoiceNotice("未检测到说话声，已停止聆听。");
         return;
       }
+      const reqTerminalId = terminalIdRef.current;
+      const reqLeaseId = myLeaseIdRef.current;
+      if (!reqLeaseId) {
+        setVoiceStatus("idle");
+        setVoiceNotice("本终端尚未接入有效会话，请先接入后再说话。");
+        return;
+      }
 
       setVoiceStatus("uploading");
       setVoiceNotice("正在发送到 Mac mini 本地识别与推理…");
       const response = await submitPadVoiceTurn(recording.wav, adminTokenRef.current, undefined, {
-        terminalId,
-        ...(myLeaseIdRef.current ? { leaseId: myLeaseIdRef.current } : {}),
+        terminalId: reqTerminalId,
+        leaseId: reqLeaseId,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || myLeaseIdRef.current !== reqLeaseId || terminalIdRef.current !== reqTerminalId) {
+        return;
+      }
 
       const turnId = response.turn?.id ?? `term-${Date.now()}`;
       const turnEntry: PadLocalTurn = {
@@ -1240,15 +1384,27 @@ function PadTerminalWorkspace({
       setVoiceNotice(response.ok ? null : response.replyText);
 
       if (response.homeReceiptIds && response.homeReceiptIds.length > 0) {
-        pollHomeReceipts(turnId, response.homeReceiptIds);
+        pollHomeReceipts(turnId, response.homeReceiptIds, {
+          terminalId: reqTerminalId,
+          leaseId: reqLeaseId,
+        });
       }
 
       if (!mutedRef.current && response.speechText) {
         setVoiceStatus("speaking");
-        await speechPlayerRef.current?.enqueue(response.speechText);
+        await speechPlayerRef.current?.enqueue(response.speechText, undefined, {
+          id: `turn:${turnId}`,
+          isValid: () =>
+            mountedRef.current &&
+            !mutedRef.current &&
+            myLeaseIdRef.current === reqLeaseId &&
+            terminalIdRef.current === reqTerminalId,
+        });
       }
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || myLeaseIdRef.current !== reqLeaseId || terminalIdRef.current !== reqTerminalId) {
+        return;
+      }
       setVoiceStatus("idle");
       if (
         response.ok &&
@@ -1261,6 +1417,7 @@ function PadTerminalWorkspace({
           followUpTimerRef.current = undefined;
           if (
             mountedRef.current &&
+            myLeaseIdRef.current === reqLeaseId &&
             continuousModeRef.current &&
             activeTabRef.current === "voice" &&
             document.visibilityState === "visible"
@@ -1270,13 +1427,17 @@ function PadTerminalWorkspace({
         }, 350);
       }
     },
-    [pollHomeReceipts, terminalId],
+    [pollHomeReceipts],
   );
 
   const startRecording = useCallback(
     async (useVad: boolean) => {
       const recorder = recorderRef.current;
       if (!recorder || recorder.isRecording || document.visibilityState !== "visible") return;
+      if (!myLeaseIdRef.current) {
+        setVoiceNotice("本终端尚未接入有效会话，请先接入后再使用语音。");
+        return;
+      }
       window.clearTimeout(followUpTimerRef.current);
       followUpTimerRef.current = undefined;
       const recGen = ++recordingSessionGenRef.current;
@@ -1478,7 +1639,11 @@ function PadTerminalWorkspace({
                   ? "终端已挂起（计时冻结）"
                   : "未占用终端槽位"}
               {terminalsOverview
-                ? ` · 名额 ${terminalsOverview.activeCount}/${terminalsOverview.maxRemoteTerminals}`
+                ? ` · 槽位 ${terminalsOverview.terminals.length}/${terminalsOverview.maxRemoteTerminals}${
+                    terminalsOverview.terminals.length > terminalsOverview.activeCount
+                      ? `（活跃 ${terminalsOverview.activeCount} · 挂起 ${terminalsOverview.terminals.length - terminalsOverview.activeCount}）`
+                      : ""
+                  }`
                 : ""}
               {!wakeLockSupported ? " · 建议延长息屏" : wakeLockActive ? " · 常亮" : ""}
             </div>
@@ -1573,7 +1738,11 @@ function PadTerminalWorkspace({
         )}
 
         {/* 409 Capacity Full Banner (NEVER auto-kicks active terminals) */}
-        {capacityFullOverview && (
+        {capacityFullOverview && (() => {
+          const occupied = capacityFullOverview.terminals.length;
+          const active = capacityFullOverview.activeCount;
+          const suspended = Math.max(0, occupied - active);
+          return (
           <div
             role="alert"
             className="rounded-2xl border border-amber-400/40 bg-amber-500/15 px-4 py-3.5 space-y-3 text-xs text-amber-100"
@@ -1582,10 +1751,11 @@ function PadTerminalWorkspace({
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300 mt-0.5" />
               <div className="space-y-1">
                 <div className="font-semibold text-sm">
-                  远程终端名额已满（{capacityFullOverview.activeCount}/{capacityFullOverview.maxRemoteTerminals}）
+                  远程终端名额已满（已占用 {occupied}/{capacityFullOverview.maxRemoteTerminals} · 活跃 {active}
+                  {suspended > 0 ? ` · 挂起 ${suspended}` : ""}）
                 </div>
                 <p className="text-amber-100/85 leading-relaxed">
-                  当前已有 {capacityFullOverview.activeCount} 台远程终端在线，系统不会自动踢掉使用中的设备。
+                  当前共有 {occupied} 台远程终端占用槽位（活跃 {active} 台{suspended > 0 ? `，挂起 ${suspended} 台` : ""}），系统不会自动踢掉已接入设备。
                   请先在控制台断开一台闲置终端，或等待已挂起设备满 2 分钟自动释放后再重试。
                 </p>
               </div>
@@ -1630,7 +1800,8 @@ function PadTerminalWorkspace({
               </button>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {sessionBanner && (
           <div
@@ -1653,7 +1824,7 @@ function PadTerminalWorkspace({
           </div>
         )}
 
-        {orientationChangedWarn && holdsActiveSession && visionMode !== "off" && (
+        {orientationChangedWarn && holdsActiveSession && cameraWanted && visionMode !== "off" && (
           <div className="rounded-2xl border border-amber-400/35 bg-amber-500/15 px-4 py-2.5 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5">
               <RotateCw className="h-4 w-4 text-amber-300 shrink-0" />
@@ -1663,7 +1834,8 @@ function PadTerminalWorkspace({
               type="button"
               onClick={() =>
                 void runVisionAction(
-                  () => startVisionCalibration({ terminalId, mode: activeVisionMode }, adminToken),
+                  ({ terminalId: reqId, leaseId }) =>
+                    startVisionCalibration({ terminalId: reqId, mode: activeVisionMode }, adminToken, leaseId),
                   () => {
                     baselineOrientationRef.current = readScreenOrientationAngle();
                     setOrientationChangedWarn(false);
@@ -1745,8 +1917,8 @@ function PadTerminalWorkspace({
                         ? serverSession?.status === "suspended"
                           ? "本终端已挂起（计时冻结）"
                           : "未接入终端通道"
-                        : visionMode === "off"
-                          ? "镜头已关闭（仅语音）"
+                        : !cameraWanted || visionMode === "off"
+                          ? "镜头未开启（仅语音）"
                           : !isLiveVisionSession
                             ? `${visionRuntimeStateLabel(visionRuntimeState)}（姿势未知）`
                             : ownVision?.activeIssue
@@ -1829,7 +2001,7 @@ function PadTerminalWorkspace({
                       disabled={visionActionBusy}
                       onClick={() => void handleSwitchOwnVisionMode("homework")}
                       className={`inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
-                        visionMode === "homework"
+                        cameraWanted && visionMode === "homework"
                           ? "bg-[#a9df8d] text-[#13231b]"
                           : "border border-white/15 bg-white/5 text-[#d7e7dd] hover:bg-white/10"
                       }`}
@@ -1843,7 +2015,7 @@ function PadTerminalWorkspace({
                       disabled={visionActionBusy}
                       onClick={() => void handleSwitchOwnVisionMode("computer")}
                       className={`inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
-                        visionMode === "computer"
+                        cameraWanted && visionMode === "computer"
                           ? "bg-[#a9df8d] text-[#13231b]"
                           : "border border-white/15 bg-white/5 text-[#d7e7dd] hover:bg-white/10"
                       }`}
@@ -1852,14 +2024,15 @@ function PadTerminalWorkspace({
                       电脑模式
                     </button>
 
-                    {visionMode !== "off" && (
+                    {cameraWanted && visionMode !== "off" && (
                       <>
                         <button
                           type="button"
                           disabled={visionActionBusy}
                           onClick={() =>
                             void runVisionAction(
-                              () => startVisionCalibration({ terminalId, mode: activeVisionMode }, adminToken),
+                              ({ terminalId: reqId, leaseId }) =>
+                                startVisionCalibration({ terminalId: reqId, mode: activeVisionMode }, adminToken, leaseId),
                               () => {
                                 baselineOrientationRef.current = readScreenOrientationAngle();
                                 setOrientationChangedWarn(false);
@@ -1876,7 +2049,11 @@ function PadTerminalWorkspace({
                           <button
                             type="button"
                             disabled={visionActionBusy}
-                            onClick={() => void runVisionAction(() => resumeVision(adminToken, terminalId))}
+                            onClick={() =>
+                              void runVisionAction(({ terminalId: reqId, leaseId }) =>
+                                resumeVision(adminToken, reqId, leaseId),
+                              )
+                            }
                             className="inline-flex items-center gap-1.5 rounded-2xl border border-emerald-400/35 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/25 cursor-pointer"
                           >
                             <Play className="h-3.5 w-3.5" />
@@ -1887,7 +2064,9 @@ function PadTerminalWorkspace({
                             type="button"
                             disabled={visionActionBusy}
                             onClick={() =>
-                              void runVisionAction(() => pauseVision({ terminalId, minutes: 5, source: "console" }, adminToken))
+                              void runVisionAction(({ terminalId: reqId, leaseId }) =>
+                                pauseVision({ terminalId: reqId, minutes: 5, source: "console" }, adminToken, leaseId),
+                              )
                             }
                             className="inline-flex items-center gap-1.5 rounded-2xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-xs font-medium text-[#d7e7dd] hover:bg-white/10 disabled:opacity-45 cursor-pointer"
                           >
@@ -1900,7 +2079,11 @@ function PadTerminalWorkspace({
                           <button
                             type="button"
                             disabled={visionActionBusy}
-                            onClick={() => void runVisionAction(() => startVisionBreak(adminToken, terminalId))}
+                            onClick={() =>
+                              void runVisionAction(({ terminalId: reqId, leaseId }) =>
+                                startVisionBreak(adminToken, reqId, leaseId),
+                              )
+                            }
                             className="inline-flex items-center gap-1.5 rounded-2xl border border-emerald-400/35 bg-emerald-600/25 px-3.5 py-2.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-600/35 cursor-pointer"
                           >
                             <Coffee className="h-3.5 w-3.5" />
@@ -1943,7 +2126,7 @@ function PadTerminalWorkspace({
             </div>
 
             {/* Collapsible Front Camera Alignment Preview */}
-            {showPreview && holdsActiveSession && visionMode !== "off" && (
+            {showPreview && holdsActiveSession && cameraWanted && visionMode !== "off" && (
               <div className="rounded-3xl border border-white/10 bg-[#182620] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9eb5a8]">
                   <span>本机前置镜头对齐预览（仅本机镜像，不上传录像，不影响 Mac mini）</span>
