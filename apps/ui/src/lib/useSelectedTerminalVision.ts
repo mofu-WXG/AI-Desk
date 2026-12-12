@@ -42,7 +42,10 @@ export function useSelectedTerminalVision(
   useEffect(() => {
     if (selectedTerminalId === "host") return;
     const controller = new AbortController();
-    void fetchVisionForTerminal(selectedTerminalId, controller.signal).then((snapshot) => {
+    void fetchVisionForTerminal(selectedTerminalId, {
+      adminToken: adminToken.trim(),
+      signal: controller.signal,
+    }).then((snapshot) => {
       if (controller.signal.aborted || !snapshot) return;
       setFetchedRemoteVisions((prev) => ({
         ...prev,
@@ -50,7 +53,7 @@ export function useSelectedTerminalVision(
       }));
     });
     return () => controller.abort();
-  }, [selectedTerminalId]);
+  }, [adminToken, selectedTerminalId]);
 
   const effectiveVision: VisionSnapshot | undefined = useMemo(() => {
     if (selectedTerminalId === "host") {
@@ -74,7 +77,7 @@ export function useSelectedTerminalVision(
     }
     const [, remoteSnap] = await Promise.all([
       refreshSnapshot(),
-      fetchVisionForTerminal(selectedTerminalId),
+      fetchVisionForTerminal(selectedTerminalId, { adminToken: adminToken.trim() }),
     ]);
     if (remoteSnap) {
       setFetchedRemoteVisions((prev) => ({

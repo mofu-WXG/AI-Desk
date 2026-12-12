@@ -91,6 +91,7 @@ import {
   readOrCreateTerminalId,
   readScreenOrientationAngle,
   readTerminalDeviceLabel,
+  resetTerminalId,
   resolvePadFrameIntervalMs,
   writeTerminalDeviceLabel,
 } from "../lib/pad-vision";
@@ -395,7 +396,9 @@ function PadTerminalWorkspace({
   onNavigate,
 }: PadTerminalWorkspaceProps) {
   // Stable per-browser terminal identity (V1.4 multi-terminal isolation)
-  const [terminalId] = useState<RemoteTerminalId>(() => readOrCreateTerminalId());
+  const [terminalId, setTerminalId] = useState<RemoteTerminalId>(() => readOrCreateTerminalId());
+  const terminalIdRef = useRef<RemoteTerminalId>(terminalId);
+  terminalIdRef.current = terminalId;
   const [deviceKind] = useState<TerminalDeviceKind>(() =>
     detectTerminalDeviceKind(undefined, typeof window !== "undefined" ? window.innerWidth : undefined),
   );
@@ -501,13 +504,13 @@ function PadTerminalWorkspace({
     setCameraStreaming(false);
   }, []);
 
-  const refreshOwnVision = useCallback(async () => {
-    const snap = await fetchVisionForTerminal(terminalId);
-    if (mountedRef.current && snap) {
+  const refreshOwnVision = useCallback(async (targetId: RemoteTerminalId = terminalIdRef.current) => {
+    const snap = await fetchVisionForTerminal(targetId, { adminToken: adminTokenRef.current });
+    if (mountedRef.current && snap && targetId === terminalIdRef.current) {
       setOwnFetchedVision(snap);
     }
     return snap;
-  }, [terminalId]);
+  }, []);
 
   const handlePadSpeech = useCallback(
     (speech: PadSpeechEvent) => {
@@ -630,13 +633,13 @@ function PadTerminalWorkspace({
 
   useEffect(() => {
     if (!myLeaseId) return;
-    if (overviewSession && overviewSession.leaseId === myLeaseId) {
+    if (overviewSession && (!overviewSession.leaseId || overviewSession.leaseId === myLeaseId)) {
       seenInServerOverviewRef.current = true;
       return;
     }
     if (!terminalsOverview) return;
     const withinClaimGrace = !seenInServerOverviewRef.current && Date.now() - claimedAtClientMsRef.current < 3_000;
-    if (overviewSession && overviewSession.leaseId !== myLeaseId) {
+    if (overviewSession && overviewSession.leaseId && overviewSession.leaseId !== myLeaseId) {
       wantedSessionRef.current = false;
       stopCameraTracks();
       speechPlayerRef.current?.cancelAll();
@@ -663,9 +666,15 @@ function PadTerminalWorkspace({
 
   const streamLive = state.connectionStatus === "live";
   const holdsActiveSession = Boolean(
-    streamLive && myLeaseId && serverSession && serverSession.leaseId === myLeaseId && serverSession.status === "active",
+    streamLive &&
+      myLeaseId &&
+      serverSession &&
+      (!serverSession.leaseId || serverSession.leaseId === myLeaseId) &&
+      serverSession.status === "active",
   );
   const visionMode = ownVision?.mode ?? serverSession?.visionMode ?? "off";
+  const visionModeRef = useRef(visionMode);
+  visionModeRef.current = visionMode;
   const visionRuntimeState = ownVision?.runtimeState ?? serverSession?.visionRuntimeState ?? "off";
   const isLiveVisionSession = Boolean(
     holdsActiveSession &&
@@ -796,7 +805,7 @@ function PadTerminalWorkspace({
           action: "heartbeat",
           terminalId,
           leaseId,
-          cameraActive: false,
+          cameraActive: visionModeRef.current !== "off",
           orientationAngle: readScreenOrientationAngle(),
           clientSeq,
         },
@@ -852,7 +861,7 @@ function PadTerminalWorkspace({
               action: "heartbeat",
               terminalId,
               leaseId,
-              cameraActive: false,
+              cameraActive: visionModeRef.current !== "off",
               orientationAngle: readScreenOrientationAngle(),
               clientSeq,
             },
@@ -962,19 +971,36 @@ function PadTerminalWorkspace({
         const label = deviceLabelRef.current.trim() || detectDefaultDeviceLabel(deviceKind);
         writeTerminalDeviceLabel(label);
         const startCamera = desiredVisionMode !== undefined && desiredVisionMode !== "off";
-        const clientSeq = ++sessionClientSeqRef.current;
-        const res = await postTerminalSession(
+        let activeTerminalId = terminalIdRef.current;
+        let res = await postTerminalSession(
           {
             action: "claim",
-            terminalId,
+            terminalId: activeTerminalId,
             deviceLabel: label,
             deviceKind,
             cameraActive: startCamera,
             orientationAngle: angle,
-            clientSeq,
           },
           adminTokenRef.current,
         );
+        // After re-logging into a fresh LAN session cookie, an old persisted terminalId returns
+        // 409 terminal_owner_mismatch; seamlessly rotate once to a new terminalId for this browser.
+        if (mountedRef.current && !res.ok && res.status === 409 && res.reason === "terminal_owner_mismatch") {
+          activeTerminalId = resetTerminalId();
+          terminalIdRef.current = activeTerminalId;
+          setTerminalId(activeTerminalId);
+          res = await postTerminalSession(
+            {
+              action: "claim",
+              terminalId: activeTerminalId,
+              deviceLabel: label,
+              deviceKind,
+              cameraActive: startCamera,
+              orientationAngle: angle,
+            },
+            adminTokenRef.current,
+          );
+        }
         if (!mountedRef.current) return;
         if (!res.ok || !res.session?.leaseId) {
           if (res.status === 409 && res.reason === "terminal_capacity_full") {
@@ -985,6 +1011,7 @@ function PadTerminalWorkspace({
           return;
         }
         wantedSessionRef.current = true;
+        sessionClientSeqRef.current = 0;
         claimedAtClientMsRef.current = Date.now();
         seenInServerOverviewRef.current = false;
         setMyLeaseId(res.session.leaseId);
@@ -995,20 +1022,45 @@ function PadTerminalWorkspace({
 
         if (desiredVisionMode !== undefined && (res.vision?.mode ?? res.session.visionMode) !== desiredVisionMode) {
           const modeRes = await setVisionMode(
-            { terminalId, mode: desiredVisionMode, source: "console" },
+            { terminalId: activeTerminalId, mode: desiredVisionMode, source: "console" },
             adminTokenRef.current,
           );
           if (!modeRes.ok && modeRes.message && mountedRef.current) {
             setSessionBanner({ kind: "warn", text: modeRes.message });
           }
         }
-        await refreshOwnVision();
+        await refreshOwnVision(activeTerminalId);
       } finally {
         if (mountedRef.current) setSessionBusy(false);
       }
     },
-    [deviceKind, refreshOwnVision, sessionBusy, terminalId, terminalsOverview],
+    [deviceKind, refreshOwnVision, sessionBusy, terminalsOverview],
   );
+
+  async function handleSwitchOwnVisionMode(mode: VisionActiveMode | "off") {
+    const activeTerminalId = terminalIdRef.current;
+    const leaseId = myLeaseIdRef.current;
+    await runVisionAction(async () => {
+      if (leaseId) {
+        const clientSeq = ++sessionClientSeqRef.current;
+        const hb = await postTerminalSession(
+          {
+            action: "heartbeat",
+            terminalId: activeTerminalId,
+            leaseId,
+            cameraActive: mode !== "off",
+            orientationAngle: readScreenOrientationAngle(),
+            clientSeq,
+          },
+          adminTokenRef.current,
+        );
+        if (hb.ok && hb.session && mountedRef.current) {
+          setClaimedSession(hb.session);
+        }
+      }
+      return setVisionMode({ terminalId: activeTerminalId, mode, source: "console" }, adminTokenRef.current);
+    });
+  }
 
   async function handleActivateTerminal() {
     const trimmedLabel = deviceLabel.trim() || detectDefaultDeviceLabel(deviceKind);
@@ -1775,9 +1827,7 @@ function PadTerminalWorkspace({
                     <button
                       type="button"
                       disabled={visionActionBusy}
-                      onClick={() =>
-                        void runVisionAction(() => setVisionMode({ terminalId, mode: "homework", source: "console" }, adminToken))
-                      }
+                      onClick={() => void handleSwitchOwnVisionMode("homework")}
                       className={`inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
                         visionMode === "homework"
                           ? "bg-[#a9df8d] text-[#13231b]"
@@ -1791,9 +1841,7 @@ function PadTerminalWorkspace({
                     <button
                       type="button"
                       disabled={visionActionBusy}
-                      onClick={() =>
-                        void runVisionAction(() => setVisionMode({ terminalId, mode: "computer", source: "console" }, adminToken))
-                      }
+                      onClick={() => void handleSwitchOwnVisionMode("computer")}
                       className={`inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
                         visionMode === "computer"
                           ? "bg-[#a9df8d] text-[#13231b]"
@@ -1872,9 +1920,7 @@ function PadTerminalWorkspace({
                         <button
                           type="button"
                           disabled={visionActionBusy}
-                          onClick={() =>
-                            void runVisionAction(() => setVisionMode({ terminalId, mode: "off", source: "console" }, adminToken))
-                          }
+                          onClick={() => void handleSwitchOwnVisionMode("off")}
                           className="inline-flex items-center gap-1.5 rounded-2xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-xs font-medium text-[#d7e7dd] hover:bg-white/10 cursor-pointer"
                         >
                           <CameraOff className="h-3.5 w-3.5" />

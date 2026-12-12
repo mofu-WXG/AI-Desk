@@ -512,6 +512,16 @@ export function readOrCreateTerminalId(
   return generated;
 }
 
+/** Generate and persist a brand-new remote terminal id (e.g. after LAN session re-login). */
+export function resetTerminalId(
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+  randomBytes?: (bytes: Uint8Array) => void,
+): RemoteTerminalId {
+  const generated = generateTerminalId(randomBytes);
+  writeStorageItem(TERMINAL_ID_STORAGE_KEY, generated, storage);
+  return generated;
+}
+
 /** Classify the device as phone/pad/browser from UA string + viewport width. */
 export function detectTerminalDeviceKind(
   userAgent?: string,

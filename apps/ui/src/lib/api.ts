@@ -2971,11 +2971,21 @@ export async function disconnectTerminal(
 
 export async function fetchVisionForTerminal(
   terminalId: TerminalId,
-  signal?: AbortSignal,
+  optionsOrSignal?: AbortSignal | { adminToken?: string; signal?: AbortSignal },
 ): Promise<VisionSnapshot | null> {
   try {
+    const isSignal =
+      optionsOrSignal !== undefined &&
+      typeof optionsOrSignal === "object" &&
+      "aborted" in optionsOrSignal;
+    const signal = isSignal ? (optionsOrSignal as AbortSignal) : optionsOrSignal?.signal;
+    const adminToken = isSignal ? "" : (optionsOrSignal?.adminToken ?? "");
     const params = new URLSearchParams({ terminalId });
-    const res = await apiFetch(`/api/v1/vision?${params.toString()}`, { cache: "no-store", signal });
+    const res = await apiFetch(`/api/v1/vision?${params.toString()}`, {
+      cache: "no-store",
+      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
+      signal,
+    });
     if (!res.ok) return null;
     const snapshot = parseVisionSnapshot(await res.json());
     return snapshot ?? null;
