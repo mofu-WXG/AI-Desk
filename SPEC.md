@@ -360,3 +360,24 @@
 - 平板端通过 Web Audio 采集 `16kHz 单声道 16-bit PCM WAV`（`≤ 15s` / `≤ 1 MB`）提交至 `POST /api/v1/pad/voice-turn`，由 `AI Desk.app` 经 `SFSpeechRecognizer` 内存离线转写后交由 `VoiceEngine.handleTurn` 处理，不写临时文件。
 - 语音触发来源 `VoiceTriggerSource` 扩展 `"pad"`；来自平板的语音回复、家居异步回执及 `activeSensorSource === "pad"` 下的坐姿/护眼/校准提醒（`WS pad_speech` 事件）仅定向路由至目标平板播放，不触发 Mac mini 本机扬声器。
 
+---
+
+## 13. V1.4（多终端独立并行与完全隔离架构契约）
+
+> 完整架构、M4 资源预算与分波次排期见 [docs/ai-desk-v1.4/multi-terminal-isolation-design.md](docs/ai-desk-v1.4/multi-terminal-isolation-design.md)。
+
+### 13.1 主机永久独立与多终端配额边界
+- **废止单租约互斥抢占**：Mac mini 主机固定为 `terminalId = "host"`，永久独立运行本机摄像头（Brio 505）、麦克风、扬声器与 `/desk` 副屏；任何手机或 Pad 接入、锁屏、断网或切换模式均不得关闭或挂起主机与其他远程终端。
+- **远程终端并发上限与满额拒绝**：除主机外，同时支持最多 `N` 台远程浏览器终端（环境变量 `AI_DESK_MAX_REMOTE_TERMINALS`，默认 `3`，范围 `1..8`）。新 `terminalId`（正则 `^t-[a-f0-9]{12}$`）申请接入时若已达上限，严格返回 **HTTP `409`**（`reason: "terminal_capacity_full"`）与当前在线脱敏终端列表，绝不自动踢出已在线设备；同 `terminalId + ownerKey` 刷新/重连幂等复用原槽位。
+- **挂起与自动回收**：远程终端上报 `suspend` 或 `6s` 无心跳/无帧后转入 `suspended` 并立即冻结该终端计时；持续 `suspended` 满 **`120s`（2 分钟）** 自动回收槽位释放名额；控制台管理员可随时调用 `POST /api/v1/terminals/:terminalId/disconnect` 立即断开指定远程终端。
+
+### 13.2 数据隔离与共享矩阵
+- **按 `terminalId` 严格隔离**：摄像头采集与模式（支持“仅语音模式”不开摄像头）、`vision_calibrations(terminal_id, mode)`、`vision_daily_stats(terminal_id, date, mode)`、`vision_terminal_settings(terminal_id)`、在席/伏案/护眼计时与坐姿提醒语音。存量 `local` 校准与统计无损迁移至 `terminal_id = "host"`。
+- **全端共享（不分用户）**：`voice_memories`、`memos`、智能家居 L0-L2 查询与控制、天气与研发状态查询；但对话回复、家居回执与提醒语音仅定向回传来源终端，不刷新 Mac mini `/desk` 副屏对话气泡，不触发主机扬声器。
+- **闹钟双端联动与主机兜底**：`voice_reminders` 增加 `origin_terminal_id`；闹钟到点响铃时，若发起远程终端在线则同步推送 `terminal_reminder(kind="ring")` 本地响铃，同时 Mac mini 主机**始终兜底响铃**；任一端确认后全局同步 `ack` 消音。
+
+### 13.3 接口、定向流与原生资源保护
+- **接口**：新增 `GET /api/v1/terminals`、`POST /api/v1/terminals/session`（`claim`/`heartbeat`/`suspend`/`release`）与 `POST /api/v1/terminals/:terminalId/disconnect`；所有 `/api/v1/vision/*`、`/api/v1/pad/vision-frame`、`/api/v1/pad/voice-turn` 与 `/api/v1/voice/turn` 均支持 `terminalId`（默认 `"host"` 向后兼容）；远程浏览器继续沿用 `/pad` 入口并自适应手机竖屏与平板。
+- **定向 WS 隔离**：`WS /api/v1/stream?after=<seq>&terminalId=<id>&leaseId=<leaseId>` 仅向该终端推送其自身 `terminal_vision`、`pad_speech`（按 `terminalId + leaseId` 过滤）、`terminal_evicted` 及所属闹钟的 `terminal_reminder`；`/console` 与 `/desk` 保持全量/主机流并接收 `terminals` 概览更新。
+- **M4 资源护栏（`apps/desk-shell`）**：本地 `Brio 505` 与远程 `RemoteTerminalVisionPool` 彻底分离；每台远程终端仅保留最新 1 帧覆盖槽（`≤ 160 KB` JPEG，零堆积、零落盘）并走公平轮询推理队列；`PadSpeechTranscriber` 升级为有界 FIFO 队列（深度 `4`，单请求 `8s` 超时）。
+

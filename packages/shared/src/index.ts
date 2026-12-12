@@ -427,6 +427,7 @@ export interface VoiceReminderRecord {
   acknowledgedAt: string | null;
   ackReason: string | null;
   source: "voice" | "console";
+  originTerminalId?: TerminalId | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -441,6 +442,7 @@ export interface VoiceReminderSummary {
   maxRepeats: number;
   repeatIntervalSec: number;
   nextRingAt: string | null;
+  originTerminalId?: TerminalId | null;
 }
 
 export interface VoiceReminderCreateRequest {
@@ -451,6 +453,7 @@ export interface VoiceReminderCreateRequest {
   repeatIntervalSec?: number;
   maxRepeats?: number;
   source?: "voice" | "console";
+  originTerminalId?: TerminalId | null;
 }
 
 export interface VoiceReminderListResponse {
@@ -545,6 +548,7 @@ export interface VoiceStateUpdateRequest {
 export interface VoiceTurnRequest {
   text: string;
   source: VoiceTriggerSource;
+  terminalId?: TerminalId;
   homeReceipts?: boolean;
 }
 
@@ -676,16 +680,108 @@ export interface VisionCustomSignsResponse {
   signs: VisionCustomSignPhrase[];
 }
 
+export const HOST_TERMINAL_ID = "host" as const;
+export const DEFAULT_MAX_REMOTE_TERMINALS = 3;
+export const MAX_REMOTE_TERMINALS_LIMIT = 8;
+export const TERMINAL_SUSPEND_AFTER_MS = 6_000;
+export const TERMINAL_EVICT_AFTER_MS = 120_000;
+
+export type RemoteTerminalId = `t-${string}`;
+export type TerminalId = typeof HOST_TERMINAL_ID | RemoteTerminalId;
+export type TerminalDeviceKind = "phone" | "pad" | "browser";
+export type TerminalSessionStatus = "active" | "suspended";
+
+const REMOTE_TERMINAL_ID_RE = /^t-[a-f0-9]{12}$/;
+
+export function isRemoteTerminalId(value: unknown): value is RemoteTerminalId {
+  return typeof value === "string" && REMOTE_TERMINAL_ID_RE.test(value);
+}
+
+export function isTerminalId(value: unknown): value is TerminalId {
+  return value === HOST_TERMINAL_ID || isRemoteTerminalId(value);
+}
+
+export interface TerminalSessionSnapshot {
+  terminalId: RemoteTerminalId;
+  leaseId: string;
+  deviceLabel: string;
+  deviceKind: TerminalDeviceKind;
+  status: TerminalSessionStatus;
+  cameraActive: boolean;
+  visionMode: VisionMode;
+  visionRuntimeState: VisionRuntimeState;
+  frameWidth?: number;
+  frameHeight?: number;
+  orientationAngle?: number;
+  recommendedIntervalMs: number;
+  claimedAt: string;
+  lastHeartbeatAt: string;
+  expiresAt: string;
+  evictAt?: string;
+}
+
+export interface TerminalsOverview {
+  maxRemoteTerminals: number;
+  activeCount: number;
+  terminals: TerminalSessionSnapshot[];
+}
+
+export interface TerminalSessionActionRequest {
+  action: "claim" | "heartbeat" | "suspend" | "release";
+  terminalId: RemoteTerminalId;
+  leaseId?: string;
+  deviceLabel?: string;
+  deviceKind?: TerminalDeviceKind;
+  cameraActive?: boolean;
+  orientationAngle?: number;
+  clientSeq?: number;
+}
+
+export interface TerminalSessionActionResponse {
+  ok: boolean;
+  session?: TerminalSessionSnapshot | null;
+  terminals: TerminalsOverview;
+  vision?: VisionSnapshot;
+  reason?: string;
+  message?: string;
+}
+
+export interface TerminalDisconnectResponse {
+  ok: boolean;
+  terminalId: RemoteTerminalId;
+  terminals: TerminalsOverview;
+  reason?: string;
+  message?: string;
+}
+
+export interface TerminalEvictedEvent {
+  terminalId: RemoteTerminalId;
+  leaseId: string;
+  reason: "disconnected_by_console" | "evicted_timeout" | "session_replaced";
+  message: string;
+  evictedAt: string;
+}
+
+export interface TerminalReminderEvent {
+  kind: "ring" | "ack";
+  reminder: VoiceReminderSummary;
+  originTerminalId: TerminalId | null;
+  issuedAt: string;
+}
+
 export type VisionSensorSource = "local" | "pad";
 export type PadLeaseStatus = "inactive" | "active" | "suspended";
 
 export interface PadLeaseSnapshot {
   status: PadLeaseStatus;
   leaseId: string | null;
+  terminalId?: RemoteTerminalId | null;
   deviceLabel: string | null;
+  deviceKind?: TerminalDeviceKind;
   claimedAt: string | null;
   lastHeartbeatAt: string | null;
   expiresAt: string | null;
+  evictAt?: string | null;
   recommendedIntervalMs: number;
   orientationAngle?: number;
   frameWidth?: number;
@@ -694,6 +790,7 @@ export interface PadLeaseSnapshot {
 
 export interface PadSpeechEvent {
   id: string;
+  terminalId?: RemoteTerminalId;
   leaseId: string;
   kind: "posture" | "sedentary" | "away" | "study_break" | "calibration" | "voice_prompt";
   text: string;
@@ -704,8 +801,11 @@ export interface PadSpeechEvent {
 
 export interface PadLeaseActionRequest {
   action: "claim" | "heartbeat" | "suspend" | "release";
+  terminalId?: RemoteTerminalId;
   leaseId?: string;
   deviceLabel?: string;
+  deviceKind?: TerminalDeviceKind;
+  cameraActive?: boolean;
   force?: boolean;
   orientationAngle?: number;
   clientSeq?: number;
@@ -714,6 +814,8 @@ export interface PadLeaseActionRequest {
 export interface PadLeaseActionResponse {
   ok: boolean;
   lease: PadLeaseSnapshot;
+  session?: TerminalSessionSnapshot | null;
+  terminals?: TerminalsOverview;
   vision?: VisionSnapshot;
   reason?: string;
   message?: string;
@@ -725,6 +827,7 @@ export interface PadVoiceTurnResponse extends VoiceTurnResponse {
 
 export interface VisionCalibrationBaseline {
   mode: VisionActiveMode;
+  terminalId?: TerminalId;
   source?: VisionSensorSource;
   shoulderAngleDeg: number;
   headTiltDeg: number;
@@ -870,6 +973,7 @@ export interface VisionLiveMetrics {
 }
 
 export interface VisionSnapshot {
+  terminalId?: TerminalId;
   mode: VisionMode;
   runtimeState: VisionRuntimeState;
   permission: VisionPermissionState;
@@ -901,6 +1005,7 @@ export interface VisionSnapshot {
 
 export interface VisionCommandEvent {
   id: string;
+  terminalId?: TerminalId;
   action:
     | "set_mode"
     | "calibrate"
@@ -928,6 +1033,7 @@ export interface VisionCommandEvent {
 }
 
 export interface VisionStateReportRequest {
+  terminalId?: TerminalId;
   reportId?: string;
   reportSeq?: number;
   captureEpoch?: number;
@@ -975,22 +1081,26 @@ export interface VisionStateReportRequest {
 }
 
 export interface VisionModeRequest {
+  terminalId?: TerminalId;
   mode: VisionMode;
   sendReportOnEnd?: boolean;
-  source?: "voice" | "console" | "shell";
+  source?: "voice" | "console" | "shell" | "pad";
 }
 
 export interface VisionCalibrateRequest {
+  terminalId?: TerminalId;
   mode?: VisionActiveMode;
-  source?: "voice" | "console" | "shell";
+  source?: "voice" | "console" | "shell" | "pad";
 }
 
 export interface VisionPauseRequest {
+  terminalId?: TerminalId;
   minutes: number;
-  source?: "voice" | "console" | "shell";
+  source?: "voice" | "console" | "shell" | "pad";
 }
 
 export interface VisionSettingsUpdateRequest {
+  terminalId?: TerminalId;
   computer?: Partial<VisionModeConfig>;
   homework?: Partial<VisionModeConfig>;
   muteWorkVoiceInHomework?: boolean;
@@ -1071,6 +1181,7 @@ export interface DeskSnapshotResponse {
   home?: SmartHomeSnapshot;
   voice?: VoiceSnapshot;
   vision?: VisionSnapshot;
+  terminals?: TerminalsOverview;
   health: DeskHealthSummary;
   freshness: DeskFreshness;
 }
@@ -1119,6 +1230,10 @@ export type StreamServerMessage =
   | { kind: "panel_command"; command: DeskPanelCommandEvent }
   | { kind: "vision"; vision: VisionSnapshot }
   | { kind: "vision_command"; command: VisionCommandEvent }
+  | { kind: "terminals"; terminals: TerminalsOverview }
+  | { kind: "terminal_vision"; terminalId: RemoteTerminalId; vision: VisionSnapshot }
+  | { kind: "terminal_evicted"; eviction: TerminalEvictedEvent }
+  | { kind: "terminal_reminder"; event: TerminalReminderEvent }
   | { kind: "pad_lease"; lease: PadLeaseSnapshot }
   | { kind: "pad_speech"; speech: PadSpeechEvent }
   | { kind: "health"; health: DeskHealthSummary; freshness: DeskFreshness; checkedAt: string }

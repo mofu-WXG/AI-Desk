@@ -302,3 +302,19 @@
 | `PAD-07` | Wave 3 | 异厂交叉只读终审（Codex 6.2 Sol R1/R2/R3 ⇄ Antigravity）：闭环全部 P0/P1/P2（麦/摄像头异步代次守卫、租约原子回滚与会话归属隔离、单调 `clientSeq`、解码后过期校验、92s 回执总超时与单次请求超时、断线冻结与校准来源区分） | Codex 6.2 Sol ⇄ Antigravity | 已完成 ✅ |
 | `PAD-08` | Wave 4 | 升级本机两级 Root CA + 叶证书、签名打包 `AI Desk.app`、合入主干、重启本机服务与健康自检，交付双平板真机验收（`P01～P06`） | 主控 | 已完成 ✅（待双平板真机走 `P01～P06`） |
 
+---
+
+### 多终端独立隔离架构（`V1.4 · MULTI-TERMINAL` · 主机 + 最多 N=3 台手机/Pad 并行 · 2026-12-12）
+
+> 详细设计：[docs/ai-desk-v1.4/multi-terminal-isolation-design.md](docs/ai-desk-v1.4/multi-terminal-isolation-design.md) · 契约：[SPEC.md §13](SPEC.md#13-v14多终端独立并行与完全隔离架构契约)。目标：彻底废止单租约抢占主机摄像头机制，实现 Mac mini 主机与最多 `N = 3`（可配）台手机/Pad 浏览器终端完全独立并行（收音/摄像头/坐姿/校准/播报按 `terminalId` 严格隔离，满额 `409` 拒绝并提醒，断线挂起 `2 分钟` 自动回收，沿用 `/pad` 自适应手机与平板，记忆/备忘全端共享、闹钟主机兜底双端响铃）。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `MT-00` | Wave 0 | 落盘 V1.4 设计文档、锁定 `SPEC.md` §13、`TASKS.md` 与 `packages/shared` 多终端契约类型 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅ |
+| `MT-01` | Wave 1 | `apps/server` 核心重构：`TerminalSessionRegistry`（`N=3` 配额/满额 409/`120s` 回收）、SQLite `terminal_id` 迁移、`VisionEnginePool`、`VoiceEngine` 按来源隔离与闹钟双端联动、定向 WS | Codex 6.2 Sol（Cloud，独立 worktree） | 进行中 |
+| `MT-02` | Wave 1 | `apps/ui/src/lib` & 单测：多终端 API 客户端、稳定 `terminalId`、仅语音模式与 409 满额解析 | OpenCode · Qwen4-35B-A3B Strata LAN（Local `max=1`，与 `MT-01` 并行） | 进行中 |
+| `MT-03` | Wave 2 | `apps/desk-shell`（Swift 6）：移除 `usesPadSensor` 停本机逻辑、拆分本机与 `RemoteTerminalVisionPool`、FIFO ASR 队列与 Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 待启动 |
+| `MT-04` | Wave 2 | `apps/ui`：`/pad` 手机竖屏+平板自适应与纯语音/护姿独立模式、`/console` 多终端标签栏与强制断开、视口验收 | Antigravity · Gemini 4 Neon（Cloud UI，与 `MT-03` 并行） | 待启动 |
+| `MT-05` | Wave 3 | 集成合并 + 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）并闭环 P0/P1 | Antigravity ⇄ Codex 6.2 Sol | 待启动 |
+| `MT-06` | Wave 4 | 全仓门禁、持久化代码签名打包 `AI Desk.app`、PR 合入、生产部署与自检 | 主控 + Codex 6.2 Sol | 待启动 |
+
