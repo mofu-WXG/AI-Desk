@@ -362,7 +362,6 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     var onStateChanged: (() -> Void)?
     var onPanelCommand: ((DeskPanelCommand) -> Void)?
     var onVisionCommand: ((VisionCommandEvent) -> Void)?
-    var shouldRouteVisionCalibrationToPad: (() -> Bool)?
     var offlineVisionReply: ((VisionOfflineAction) -> String)?
     var offlineVisionHandler: ((VisionOfflineAction) -> (speech: String, afterSpeech: (() -> Void)?))?
     var onSpeechFinished: (() -> Void)?
@@ -1422,21 +1421,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             if let panelCmd = response.panelCommand?.deskPanelCommand {
                 onPanelCommand?(panelCmd)
             }
-            if let visionCommand = response.visionCommand {
+            let hostVisionCommand = response.visionCommand?.hostCommand
+            if let visionCommand = hostVisionCommand {
                 if visionCommand.action == .calibrate {
                     shouldOpenFollowUpAfterSpeech = false
                 }
                 onVisionCommand?(visionCommand)
-                if visionCommand.action == .calibrate,
-                   visionCommand.sensorSource == .pad || shouldRouteVisionCalibrationToPad?() == true {
-                    finishTurnWithoutPlayback(reason: response.reason)
-                    return
-                }
             }
             if VisionWorkVoicePolicy.shouldSuppress(
                 homeworkMute: homeworkMutesWorkVoice,
                 role: response.turn?.presentation?.role,
-                hasVisionCommand: response.visionCommand != nil
+                hasVisionCommand: hostVisionCommand != nil
             ) {
                 finishTurnWithoutPlayback(reason: response.reason)
                 return

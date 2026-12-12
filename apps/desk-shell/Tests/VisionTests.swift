@@ -39,7 +39,7 @@ private func visionFrame(
 }
 
 @MainActor
-func runPadBridgeLogicTests() throws {
+func runPadBridgeLogicTests() async throws {
     let start = checks
     func wav(rate: UInt32 = 16_000, channels: UInt16 = 1, frames: Int = 1_600, extraChunk: Bool = false) -> Data {
         let blockAlign = channels * 2
@@ -170,6 +170,8 @@ func runPadBridgeLogicTests() throws {
     engine.notePermission(.granted)
     expect(engine.capturePlan.running && engine.activePadLeaseId == nil && engine.calibrations.homework == localBaseline
            && engine.padCalibrations == savedPad, "switching back to local capture preserves both calibration stores")
+    try await runRemoteTerminalVisionTests()
+    await runPadASRQueueTests(wav: wav().base64EncodedString())
     print("PadBridgeLogic: \(checks - start) checks passed (total \(checks))")
 }
 
@@ -2252,4 +2254,332 @@ func runVisionLogicTests() {
     )
 
     print("VisionLogic: \(checks - start) checks passed (total \(checks))")
+}
+
+@MainActor
+private func runRemoteTerminalVisionTests() async throws {
+    let first = "t-000000000001"
+    let second = "t-000000000002"
+    let firstLease = "lease-first"
+    let secondLease = "lease-second"
+    let base = Date(timeIntervalSince1970: 1_700_000_000)
+    func date(_ seconds: Double) -> Date { base.addingTimeInterval(seconds) }
+
+    func state(_ terminalId: String, _ leaseId: String, mode: VisionMode = .homework,
+               status: PadLeaseStatus = .active, camera: Bool = true, removed: Bool = false,
+               vision: VisionSnapshot? = nil, command: VisionCommandEvent? = nil) -> PadTerminalState {
+        let session = PadTerminalSession(terminalId: terminalId, leaseId: leaseId, status: status, cameraActive: camera,
+                                         visionMode: mode, deviceLabel: "Test tablet",
+                                         recommendedIntervalMs: 500, orientationAngle: 0)
+        return PadTerminalState(terminalId: terminalId, leaseId: leaseId, session: removed ? nil : session,
+                                vision: vision, command: command)
+    }
+
+    func command(_ action: VisionCommandAction, id: String, mode: VisionMode? = nil,
+                 calibrationId: String? = nil, target: VisionActiveMode? = nil) -> VisionCommandEvent {
+        VisionCommandEvent(id: id, action: action, mode: mode, targetMode: target, calibrationId: calibrationId,
+                           pauseMinutes: action == .pause ? 10 : nil, sensorSource: .pad,
+                           issuedAt: VisionTime.string(from: date(1)))
+    }
+
+    func frame(_ terminalId: String, _ leaseId: String, _ frameId: String, captured: Double,
+               count: Int = 4, stamp: String? = nil) -> PadVisionFrame {
+        PadVisionFrame(terminalId: terminalId, frameId: frameId, leaseId: leaseId, width: 640, height: 480,
+                       orientationAngle: 0, capturedAt: stamp ?? VisionTime.string(from: date(captured)),
+                       jpeg: Data(count: count))
+    }
+
+    let pool = RemoteTerminalVisionPool()
+    var remoteSpeech: [TerminalSpeech] = []
+    pool.onSpeech = { remoteSpeech.append($0) }
+
+    var host = VisionEngine(settings: .current)
+    host.notePermission(.granted)
+    _ = host.setMode(.computer, at: date(0))
+    host.noteCaptureRunning(true)
+    let hostBefore = host
+    let gate = VisionControlGate()
+    var hostSpeech = 0
+    func hostCommand(_ command: VisionCommandEvent) {
+        if let command = command.hostCommand, gate.apply(command: command, to: &host, at: date(1)) {
+            if command.action == .testVoice { hostSpeech += 1 }
+        }
+    }
+
+    var firstVision = host.snapshot(at: date(0))
+    firstVision.terminalId = first
+    firstVision.mode = .homework
+    firstVision.todayStats = VisionDailyStatStore(homework: VisionDailySummary(
+        date: "2023-11-15", mode: .homework, presentSeconds: 19, goodPostureSeconds: 12,
+        postureAlertCount: 1, sedentaryAlertCount: 0, breakCount: 0, gestureTriggerCount: 0,
+        updatedAt: VisionTime.string(from: date(0))
+    ))
+    let wire = try JSONDecoder().decode(PadTerminalState.self, from: Data("""
+        {"kind":"terminal_state","terminalId":"\(second)","leaseId":"\(secondLease)","session":{
+          "terminalId":"\(second)","leaseId":"\(secondLease)","status":"active","cameraActive":true,
+          "visionMode":"computer","deviceLabel":"Test phone","recommendedIntervalMs":500
+        }}
+        """.utf8))
+    pool.apply(state(first, firstLease, vision: firstVision), at: date(0))
+    pool.apply(wire, at: date(0))
+    expect(host == hostBefore && host.activeSensorSource == .local && host.capturePlan.running,
+           "remote claims leave the running local host engine unchanged")
+    expect(firstVision.hostSnapshot == nil && pool.snapshot(for: first, at: date(0))?.activeSensorSource == .pad,
+           "remote snapshots are rejected on the host path and retain the remote source")
+    expect(pool.snapshot(for: first, at: date(0))?.todayStats.homework?.presentSeconds == 19
+           && pool.snapshot(for: second, at: date(0))?.todayStats.homework == nil,
+           "daily statistics restored for one terminal do not populate another")
+
+    let firstFrame = try JSONDecoder().decode(PadVisionFrame.self, from: Data("""
+        {"kind":"pad_vision_frame","terminalId":"\(first)","frameId":"first-1","leaseId":"\(firstLease)",
+         "width":640,"height":null,"orientationAngle":90,"capturedAt":"\(VisionTime.string(from: date(0)))",
+         "jpegBase64":"AQIDBA=="}
+        """.utf8))
+    expect(firstFrame.jpeg == Data([1, 2, 3, 4]) && firstFrame.height == nil && firstFrame.orientationAngle == 90,
+           "the native frame decoder accepts server JPEG, nullable dimensions and orientation metadata")
+    pool.enqueue(firstFrame, at: date(0), monotonicAt: 0)
+    let initial = pool.nextInference(at: date(0))!
+    pool.enqueue(frame(first, firstLease, "first-2", captured: 0.1), at: date(0.1), monotonicAt: 0.1)
+    pool.enqueue(frame(first, firstLease, "first-3", captured: 0.2), at: date(0.2), monotonicAt: 0.2)
+    pool.enqueue(frame(second, secondLease, "second-1", captured: 0.3), at: date(0.3), monotonicAt: 0.3)
+    expect(pool.nextInference(at: date(0.3)) == nil, "only one remote inference runs at a time")
+    pool.finishInference(initial, observation: nil, at: date(0.4))
+    let other = pool.nextInference(at: date(0.4))!
+    expect(other.frame.frameId == "second-1", "round robin serves the other terminal before returning to the first")
+    pool.finishInference(other, observation: nil, at: date(0.4))
+    let latest = pool.nextInference(at: date(0.4))!
+    expect(latest.frame.frameId == "first-3", "a terminal retains only its newest waiting frame")
+    pool.finishInference(latest, observation: nil, at: date(0.4))
+    expect(pool.nextInference(at: date(0.4)) == nil, "the overwritten frame is never inferred")
+
+    pool.enqueue(frame(first, "wrong-lease", "wrong", captured: 1), at: date(1), monotonicAt: 1)
+    pool.enqueue(frame("host", firstLease, "host", captured: 1), at: date(1), monotonicAt: 1)
+    pool.enqueue(frame(first, firstLease, "oversized", captured: 1, count: VisionSampling.maximumPadJpegBytes + 1),
+                 at: date(1), monotonicAt: 1)
+    pool.enqueue(frame(first, firstLease, "malformed-time", captured: 1, stamp: "invalid"),
+                 at: date(1), monotonicAt: 1)
+    pool.enqueue(frame(first, firstLease, "stale", captured: -5), at: date(1), monotonicAt: 1)
+    expect(pool.nextInference(at: date(1)) == nil, "untrusted leases, unknown terminals, oversize JPEGs, and stale dates are rejected")
+    pool.enqueue(frame(first, firstLease, "ages-out", captured: 1), at: date(1), monotonicAt: 1)
+    expect(pool.nextInference(at: date(7)) == nil, "a waiting frame is checked again for staleness before inference")
+
+    let calibration = command(.calibrate, id: "calibration-command", calibrationId: "cal-1", target: .homework)
+    pool.apply(state(first, firstLease, command: calibration), at: date(8))
+    expect(pool.snapshot(for: first, at: date(8))?.calibration?.calibrationId == "cal-1"
+           && pool.snapshot(for: second, at: date(8))?.calibration == nil,
+           "a calibration command starts only the addressed terminal's calibration")
+    pool.apply(state(first, firstLease, command: calibration), at: date(8))
+    expect(remoteSpeech.count == 1 && remoteSpeech.first?.speechKind == .calibration,
+           "duplicate commands do not restart calibration or replay its prompt")
+
+    var posture = postureSample()
+    posture.seat = VisionSeatAnchor(centerX: 0.5, centerY: 0.5, shoulderWidth: 0.2)
+    for second in 8...20 {
+        let time = Double(second)
+        pool.enqueue(frame(first, firstLease, "cal-\(second)", captured: time), at: date(time), monotonicAt: time)
+        if let job = pool.nextInference(at: date(time)) {
+            pool.finishInference(job, observation: visionFrame(at: date(time), posture: posture), at: date(time))
+        }
+    }
+    let origin = LoopbackOrigin.target(from: "http://127.0.0.1:4170/desk")!.origin
+    var reports: [String: [VisionStateReportRequest]] = [:]
+    let sendReport: RemoteTerminalVisionPool.ReportSender = { id, report in
+        reports[id, default: []].append(report)
+        var saved = pool.snapshot(for: id, at: date(20))
+        if let completed = report.completedCalibration {
+            saved?.padCalibrations?[completed.mode] = completed
+        }
+        return (.accepted, saved)
+    }
+    pool.flushReports(at: date(20), send: sendReport)
+    await settlePadTasks { reports.count == 2 }
+    let firstReport = reports[first]?.first
+    let secondReport = reports[second]?.first
+    expect(firstReport?.sensorSource == .pad && firstReport?.padLeaseId == firstLease
+           && firstReport?.completedCalibration?.source == .pad && firstReport?.calibrationId == "cal-1",
+           "remote reports include pad source, lease and completed calibration scoped to the caller")
+    expect(secondReport?.padLeaseId == secondLease && secondReport?.completedCalibration == nil
+           && secondReport?.deltaPresentSec == nil, "the other terminal's report contains none of the first terminal's calibration or timing")
+    expect(firstReport?.reportSeq == secondReport?.reportSeq && firstReport?.reportId != secondReport?.reportId,
+           "each remote engine owns its report sequence and report identity")
+    expect(pool.snapshot(for: first, at: date(20))?.padCalibrations?.homework != nil
+           && pool.snapshot(for: second, at: date(20))?.padCalibrations?.homework == nil,
+           "a saved calibration remains isolated after report acknowledgement")
+    let token = String(repeating: "a", count: 64)
+    let request = try VisionAPIRequestBuilder.stateRequest(origin: origin, token: token, payload: firstReport!, terminalId: first)
+    let httpPayload = try JSONDecoder().decode(VisionStateReportRequest.self, from: request.httpBody!)
+    expect(request.url?.path == "/api/v1/vision/state" && request.httpMethod == "POST"
+           && request.value(forHTTPHeaderField: "X-AI-Desk-Terminal-Id") == first
+           && request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)"
+           && httpPayload.padLeaseId == firstLease && httpPayload.sensorSource == .pad,
+           "the state POST scopes the bridge credential and the remote lease to the addressed terminal")
+
+    let testVoice = command(.testVoice, id: "voice-test")
+    hostCommand(testVoice)
+    pool.apply(state(first, firstLease, command: testVoice), at: date(21))
+    let speech = remoteSpeech.last!
+    let speechFields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(speech)) as? [String: String]
+    expect(speechFields?["kind"] == "terminal_speech" && speechFields?["speechKind"] == "posture"
+           && speechFields?["terminalId"] == first && speechFields?["leaseId"] == firstLease
+           && speechFields?["generation"] == nil && pool.canSend(speech) && hostSpeech == 0,
+           "remote speech is addressed by terminal and lease and never invokes host playback")
+
+    pool.apply(state(first, firstLease, command: command(.startBreak, id: "start-break")), at: date(21))
+    expect(pool.snapshot(for: first, at: date(21))?.study?.remainingSeconds == 20
+           && pool.snapshot(for: second, at: date(21))?.study == nil,
+           "starting an eye break changes only the addressed study timer")
+    pool.enqueue(frame(first, firstLease, "before-suspend", captured: 21), at: date(21), monotonicAt: 21)
+    let beforeSuspend = pool.snapshot(for: first, at: date(21))
+    pool.flushReports(at: date(21), send: sendReport)
+    await settlePadTasks { reports[first]?.count == 2 }
+    expect(reports[second]?.count == 1, "one terminal can send a changed report while the other remains throttled")
+    pool.apply(state(second, secondLease, mode: .computer, command: command(.pause, id: "pause")), at: date(21))
+    expect(pool.snapshot(for: second, at: date(21))?.runtimeState == .paused
+           && pool.snapshot(for: first, at: date(21))?.pauseUntil == nil && !host.isPaused,
+           "the pause command only affects the addressed engine")
+    pool.apply(state(second, secondLease, mode: .computer, command: command(.resume, id: "resume")), at: date(21))
+    expect(pool.snapshot(for: second, at: date(21))?.pauseUntil == nil,
+           "a resume command clears only that terminal's pause")
+    pool.apply(state(first, firstLease, status: .suspended), at: date(21))
+    pool.tick(at: date(22), monotonicAt: 22)
+    expect(!pool.canSend(speech) && pool.nextInference(at: date(22)) == nil,
+           "suspension drops unsent speech and the waiting frame")
+    expect(pool.snapshot(for: first, at: date(22))?.study?.focusedSeconds == beforeSuspend?.study?.focusedSeconds
+           && pool.snapshot(for: first, at: date(22))?.seatedSeconds == beforeSuspend?.seatedSeconds,
+           "suspension freezes the addressed terminal's study and seating counters")
+
+    pool.apply(state(first, firstLease, camera: false), at: date(22))
+    pool.enqueue(frame(first, firstLease, "voice-only", captured: 22), at: date(22), monotonicAt: 22)
+    expect(pool.nextInference(at: date(22)) == nil, "an active voice-only session cannot provide inference frames")
+    var settingsUpdate = command(.updateSettings, id: "settings")
+    settingsUpdate.settings = .current
+    settingsUpdate.settings?.padCameraRotate180 = true
+    pool.apply(state(second, secondLease, mode: .computer, command: settingsUpdate), at: date(22))
+    expect(pool.snapshot(for: second, at: date(22))?.settings.padCameraRotate180 == true
+           && pool.snapshot(for: second, at: date(22))?.activeSensorSource == .pad
+           && pool.snapshot(for: first, at: date(22))?.settings.padCameraRotate180 == false,
+           "a settings command can rotate only the addressed camera and keeps its source remote")
+    let modeChange = command(.setMode, id: "mode-change", mode: .off)
+    hostCommand(modeChange)
+    pool.apply(state(second, secondLease, mode: .computer, command: modeChange), at: date(22))
+    expect(pool.snapshot(for: second, at: date(22))?.mode == .off
+           && pool.snapshot(for: first, at: date(22))?.mode == .homework && host == hostBefore,
+           "remote mode commands leave the host and other terminals unchanged")
+
+    pool.apply(state(first, firstLease), at: date(23))
+    pool.enqueue(frame(first, firstLease, "in-flight-old", captured: 23), at: date(23), monotonicAt: 23)
+    let removedJob = pool.nextInference(at: date(23))!
+    pool.enqueue(frame(first, firstLease, "pending-old", captured: 23), at: date(23), monotonicAt: 23)
+    let removal = try JSONDecoder().decode(PadTerminalState.self, from: Data("""
+        {"kind":"terminal_state","terminalId":"\(first)","leaseId":"\(firstLease)","session":null}
+        """.utf8))
+    let malformedRemoval = try? JSONDecoder().decode(PadTerminalState.self, from: Data("""
+        {"kind":"terminal_state","terminalId":"\(first)","leaseId":"\(firstLease)"}
+        """.utf8))
+    expect(malformedRemoval == nil, "a terminal message must explicitly contain a session or null")
+    pool.apply(removal, at: date(23))
+    expect(pool.snapshot(for: first, at: date(23)) == nil && pool.snapshot(for: second, at: date(23)) != nil,
+           "session null removes exactly the addressed engine")
+    pool.apply(state(first, "replacement-lease"), at: date(23))
+    pool.apply(removal, at: date(23))
+    pool.finishInference(removedJob, observation: visionFrame(at: date(23)), at: date(23))
+    expect(pool.snapshot(for: first, at: date(23))?.presence == .unknown && pool.nextInference(at: date(23)) == nil,
+           "an old lease's removal, pending frame and in-flight result cannot affect its replacement")
+    let replacement = "replacement-lease"
+    let reportPool = RemoteTerminalVisionPool()
+    reportPool.apply(state(first, replacement), at: date(24))
+    var pendingReport: CheckedContinuation<Void, Never>?
+    var discardedReport = false
+    reportPool.flushReports(at: date(24)) { _, _ in
+        await withCheckedContinuation { pendingReport = $0 }
+        discardedReport = Task.isCancelled
+        return (.accepted, firstVision)
+    }
+    await settlePadTasks { pendingReport != nil }
+    reportPool.removeAll()
+    reportPool.apply(state(first, replacement), at: date(24))
+    pendingReport?.resume()
+    await settlePadTasks { discardedReport }
+    expect(reportPool.snapshot(for: first, at: date(24))?.todayStats.homework == nil,
+           "an old connection's in-flight report is cancelled and cannot populate a reattached engine")
+    pool.removeAll()
+    expect(pool.snapshot(for: first, at: date(24)) == nil && pool.snapshot(for: second, at: date(24)) == nil
+           && host == hostBefore && hostSpeech == 0,
+           "bridge disconnect clears all remote work while the local mode and capture remain running")
+}
+
+@MainActor
+private func settlePadTasks(until condition: () -> Bool) async {
+    for _ in 0..<100 where !condition() {
+        await Task.yield()
+    }
+    expect(condition(), "the bridge task completes after the test continuation is released")
+}
+
+@MainActor
+private func runPadASRQueueTests(wav: String) async {
+    var started = 0
+    var cancelled = 0
+    var current: CheckedContinuation<PadASRQueue.Outcome, Never>?
+    let queue = PadASRQueue { samples, budget in
+        expect(current == nil && !samples.isEmpty && budget > .zero && budget <= .seconds(8),
+               "ASR starts one recognizer with the remaining request deadline")
+        started += 1
+        let result = await withCheckedContinuation { current = $0 }
+        if Task.isCancelled { cancelled += 1 }
+        return result
+    }
+
+    var completed: [Int] = []
+    func submit(_ id: Int, wavBase64: String? = nil, terminalId: String? = nil, leaseId: String? = nil) -> PadASRQueue.Outcome? {
+        queue.submit(wavBase64: wavBase64 ?? wav, terminalId: terminalId, leaseId: leaseId) { outcome in
+            expect(outcome == .transcript("test"), "recognizer result reaches the matching request")
+            completed.append(id)
+        }
+    }
+
+    func finishRecognition() {
+        let continuation = current
+        current = nil
+        continuation?.resume(returning: .transcript("test"))
+    }
+
+    for id in 1...4 {
+        expect(submit(id) == nil, "ASR admits request \(id) into its four-request capacity")
+    }
+    expect(submit(5) == .failure("asr_busy"), "the fifth valid request gets asr_busy")
+    expect(submit(6, wavBase64: "invalid base64") == .failure("invalid_wav"),
+           "invalid WAV is rejected immediately even when all ASR slots are full")
+    for id in 1...4 {
+        await settlePadTasks { started == id && current != nil }
+        expect(completed == Array(1..<id), "no later ASR result overtakes the in-flight request")
+        finishRecognition()
+        await settlePadTasks { completed.count == id }
+    }
+    expect(completed == [1, 2, 3, 4], "all four requests complete in arrival order")
+
+    expect(submit(7) == nil && submit(8) == nil && submit(9) == nil, "a new ASR batch fits after FIFO completion")
+    await settlePadTasks { started == 5 && current != nil }
+    queue.cancelAll()
+    expect(submit(10) == nil, "a reconnect may queue ASR while the cancelled recognizer unwinds")
+    await Task.yield()
+    expect(started == 5, "the reconnect never starts a second recognizer alongside the cancelled one")
+    finishRecognition()
+    await settlePadTasks { started == 6 && current != nil }
+    expect(cancelled == 1 && completed == [1, 2, 3, 4], "disconnect cancels in-flight recognition and drops all waiting results")
+    finishRecognition()
+    await settlePadTasks { completed.last == 10 }
+
+    expect(submit(11, terminalId: "t-000000000001", leaseId: "old") == nil
+           && submit(12, terminalId: "t-000000000002", leaseId: "other") == nil
+           && submit(13, terminalId: "t-000000000001", leaseId: "old") == nil,
+           "ASR accepts requests from distinct terminals")
+    await settlePadTasks { started == 7 && current != nil }
+    queue.cancel(terminalId: "t-000000000001", leaseId: "old")
+    finishRecognition()
+    await settlePadTasks { started == 8 && current != nil }
+    finishRecognition()
+    await settlePadTasks { completed.last == 12 }
+    expect(completed == [1, 2, 3, 4, 10, 12] && cancelled == 2,
+           "revoking one lease drops only its own active and queued ASR requests")
 }

@@ -465,6 +465,18 @@ struct VisionSnapshot: Codable, Equatable, Sendable {
     var todayStats: VisionDailyStatStore
     var lastUpdatedAt: String?
     var reason: String?
+    var terminalId: String? = nil
+
+    var hostSnapshot: Self? {
+        guard terminalId == nil || terminalId == "host",
+              activeSensorSource != .pad, settings.activeSensorSource != .pad else { return nil }
+        var snapshot = self
+        snapshot.activeSensorSource = .local
+        snapshot.settings.activeSensorSource = .local
+        snapshot.padLease = nil
+        snapshot.padCalibrations = nil
+        return snapshot
+    }
 }
 
 struct VisionCommandEvent: Codable, Equatable, Sendable {
@@ -483,6 +495,15 @@ struct VisionCommandEvent: Codable, Equatable, Sendable {
     var customSigns: [VisionCustomSignPhrase]? = nil
     var signRecord: VisionCustomSignRecordRequest? = nil
     var issuedAt: String
+    var terminalId: String? = nil
+
+    var hostCommand: Self? {
+        guard terminalId == nil || terminalId == "host", sensorSource != .pad, padLeaseId == nil else { return nil }
+        var command = self
+        command.settings?.activeSensorSource = .local
+        command.padCalibrations = nil
+        return command
+    }
 }
 
 struct VisionAlertEventPayload: Codable, Equatable, Sendable {
@@ -727,6 +748,7 @@ struct VisionCapturePlan: Equatable, Sendable {
 }
 
 enum VisionSampling {
+    static let maximumPadJpegBytes = 163_840
     static let calibrationInterval: TimeInterval = 0.2
     static let presentInterval: TimeInterval = 0.5
     static let awayInterval: TimeInterval = 2.0
@@ -2002,7 +2024,7 @@ struct VisionEngine: Equatable, Sendable {
     private(set) var seatedSeconds = 0
     private(set) var awaySeconds = 0
     private(set) var goodPostureSeconds = 0
-    private(set) var todayStats = VisionDailyStatStore()
+    fileprivate(set) var todayStats = VisionDailyStatStore()
 
     private var occlusion = VisionOcclusionTracker()
     private var presenceDebouncer = VisionPresenceDebouncer()
@@ -2879,6 +2901,11 @@ struct VisionEngine: Equatable, Sendable {
             inflightReport = report
         }
         return report
+    }
+
+    fileprivate mutating func prepareReportRetry(_ report: VisionStateReportRequest) {
+        // A state-only report can use a fresh cursor if the server accepted it before the reply was lost.
+        if !report.hasUnsentContent, report.reportId == pendingReportId { pendingReportId = nil }
     }
 
     func stashedReport(for mode: VisionMode) -> VisionStateReportRequest? {
@@ -4379,15 +4406,18 @@ enum VisionAPIRequestBuilder {
     static func stateRequest(
         origin: LoopbackOrigin,
         token: String,
-        payload: VisionStateReportRequest
+        payload: VisionStateReportRequest,
+        terminalId: String? = nil
     ) throws -> URLRequest {
-        try post(
+        var request = try post(
             origin: origin,
             path: "/api/v1/vision/state",
             token: token,
             body: JSONEncoder().encode(payload),
             timeout: 5
         )
+        request.setValue(terminalId, forHTTPHeaderField: "X-AI-Desk-Terminal-Id")
+        return request
     }
 
     static func previewIngestRequest(
@@ -4523,5 +4553,387 @@ enum VisionAPIRequestBuilder {
         request.setValue("Bearer \(validToken)", forHTTPHeaderField: "Authorization")
         request.setValue(nil, forHTTPHeaderField: "Origin")
         return request
+    }
+}
+
+// MARK: - Remote terminal vision
+
+struct PadVisionFrame: Decodable, Sendable {
+    let terminalId: String
+    let frameId: String
+    let leaseId: String
+    let width: Int?
+    let height: Int?
+    let orientationAngle: Int
+    let capturedAt: String
+    let jpeg: Data
+
+    private enum CodingKeys: String, CodingKey {
+        case terminalId, frameId, leaseId, width, height, orientationAngle, capturedAt
+        case jpeg = "jpegBase64"
+    }
+}
+
+struct PadTerminalSession: Decodable, Sendable {
+    let terminalId: String
+    let leaseId: String
+    let status: PadLeaseStatus
+    let cameraActive: Bool
+    let visionMode: VisionMode
+    let deviceLabel: String
+    let recommendedIntervalMs: Int
+    let orientationAngle: Int?
+
+    var canUseCamera: Bool { status == .active && cameraActive }
+
+    var cameraLease: PadLeaseSnapshot {
+        PadLeaseSnapshot(status: canUseCamera ? .active : .suspended, leaseId: leaseId, deviceLabel: deviceLabel,
+                         claimedAt: nil, lastHeartbeatAt: nil, expiresAt: nil,
+                         recommendedIntervalMs: recommendedIntervalMs, orientationAngle: orientationAngle)
+    }
+}
+
+struct PadTerminalState: Decodable, Sendable {
+    let terminalId: String
+    let leaseId: String
+    let session: PadTerminalSession?
+    let vision: VisionSnapshot?
+    let command: VisionCommandEvent?
+
+    private enum CodingKeys: String, CodingKey {
+        case terminalId, leaseId, session, vision, command
+    }
+}
+
+extension PadTerminalState {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        terminalId = try fields.decode(String.self, forKey: .terminalId)
+        leaseId = try fields.decode(String.self, forKey: .leaseId)
+        session = try fields.decode(PadTerminalSession?.self, forKey: .session)
+        vision = try fields.decodeIfPresent(VisionSnapshot.self, forKey: .vision)
+        command = try fields.decodeIfPresent(VisionCommandEvent.self, forKey: .command)
+    }
+}
+
+struct TerminalSpeech: Encodable, Sendable {
+    let kind = "terminal_speech"
+    let terminalId: String
+    let leaseId: String
+    let speechKind: PadSpeechKind
+    let text: String
+    let generation: UUID
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, terminalId, leaseId, speechKind, text
+    }
+}
+
+@MainActor
+final class RemoteTerminalVisionPool {
+    struct Inference: Sendable {
+        let frame: PadVisionFrame
+        let detailed: Bool
+        let runHandPose: Bool
+        let runBodyPose: Bool
+        let rotate180: Bool
+        fileprivate let generation: UUID
+        fileprivate let captureEpoch: Int
+        fileprivate let capturedAt: Date
+        fileprivate let receivedAt: Date
+        fileprivate let monotonicAt: TimeInterval
+    }
+
+    private struct PendingFrame {
+        let frame: PadVisionFrame
+        let capturedAt: Date
+        let receivedAt: Date
+        let monotonicAt: TimeInterval
+
+        func isFresh(at now: Date) -> Bool {
+            (0..<VisionSampling.staleFloor).contains(now.timeIntervalSince(capturedAt))
+        }
+    }
+
+    private final class Slot {
+        var session: PadTerminalSession
+        var generation = UUID()
+        var engine: VisionEngine
+        var commands = VisionCommandDeduper()
+        var calibrationKey: String?
+        var pending: PendingFrame?
+        var lastBodyPoseAt = Date.distantPast
+        var lastReportAt = Date.distantPast
+        var reportNeeded = false
+        var reportTask: Task<Void, Never>?
+
+        init(_ session: PadTerminalSession) {
+            self.session = session
+            var settings = VisionSettings.current
+            settings.activeSensorSource = .pad
+            engine = VisionEngine(settings: settings)
+        }
+
+        func invalidateWork() {
+            generation = UUID()
+            reportTask?.cancel()
+            reportTask = nil
+            lastReportAt = .distantPast
+            lastBodyPoseAt = .distantPast
+            calibrationKey = nil
+        }
+    }
+
+    typealias ReportSender = @MainActor (String, VisionStateReportRequest) async -> (VisionStateDelivery, VisionSnapshot?)
+    var onSpeech: ((TerminalSpeech) -> Void)?
+    private var slots: [String: Slot] = [:]
+    private var terminalOrder: [String] = []
+    private var lastServed: String?
+    private var inferenceInFlight = false
+
+    func apply(_ state: PadTerminalState, at now: Date) {
+        let id = state.terminalId
+        guard id.wholeMatch(of: /t-[a-f0-9]{12}/) != nil, !state.leaseId.isEmpty else { return }
+        guard let session = state.session else {
+            if slots[id]?.session.leaseId == state.leaseId { remove(id) }
+            return
+        }
+        guard session.terminalId == id, session.leaseId == state.leaseId else { return }
+        if slots[id]?.session.leaseId != session.leaseId { remove(id) }
+        let slot: Slot
+        if let existing = slots[id] {
+            slot = existing
+        } else {
+            slot = Slot(session)
+            slots[id] = slot
+            terminalOrder.append(id)
+        }
+        let previous = slot.session
+        if previous.status != session.status || previous.cameraActive != session.cameraActive {
+            discardFrame(for: id)
+            slot.invalidateWork()
+        }
+        slot.session = session
+        let previousEpoch = slot.engine.captureEpoch
+        let previousMode = slot.engine.mode
+        let previousPause = slot.engine.pauseUntil
+        slot.engine.notePadLease(session.cameraLease, at: now)
+
+        let vision = state.vision.flatMap { $0.terminalId == nil || $0.terminalId == id ? $0 : nil }
+        let mode = vision?.mode ?? session.visionMode
+        if mode != slot.engine.mode { _ = slot.engine.setMode(mode, at: now) }
+        if let vision {
+            applySnapshot(vision, to: slot, at: now)
+        }
+        if let command = state.command, (command.terminalId == nil || command.terminalId == id),
+           (command.padLeaseId == nil || command.padLeaseId == session.leaseId),
+           command.sensorSource != .local, slot.commands.accept(command.id) {
+            applyCommand(command, to: slot, snapshotPause: vision?.pauseUntil, at: now)
+        }
+        if slot.engine.captureEpoch != previousEpoch {
+            discardFrame(for: id)
+        }
+        if slot.engine.mode != previousMode || slot.engine.pauseUntil != previousPause
+            || slot.engine.captureEpoch != previousEpoch {
+            slot.reportNeeded = true
+        }
+    }
+
+    private func applySnapshot(_ vision: VisionSnapshot, to slot: Slot, at now: Date) {
+        var settings = vision.settings
+        settings.activeSensorSource = .pad
+        if settings != slot.engine.settings { slot.engine.replaceSettings(settings, at: now) }
+        slot.engine.replaceCalibrations(vision.padCalibrations ?? vision.calibrations, source: .pad)
+        slot.engine.todayStats = vision.todayStats
+        if let signs = vision.customSigns { slot.engine.replaceCustomSigns(signs) }
+
+        if let raw = vision.pauseUntil, let deadline = VisionTime.date(from: raw), deadline > now {
+            if slot.engine.pauseUntil != raw { _ = slot.engine.pause(until: deadline, raw: raw, at: now) }
+        } else if slot.engine.isPaused {
+            _ = slot.engine.resume(at: now)
+        }
+        if let calibration = vision.calibration, calibration.active {
+            let key = calibration.calibrationId ?? calibration.startedAt
+            beginCalibration(calibration.mode, id: calibration.calibrationId, key: key, in: slot, at: now)
+        }
+    }
+
+    private func applyCommand(_ incoming: VisionCommandEvent, to slot: Slot, snapshotPause: String?, at now: Date) {
+        if var settings = incoming.settings {
+            settings.activeSensorSource = .pad
+            if settings != slot.engine.settings { slot.engine.replaceSettings(settings, at: now) }
+        }
+        if let calibrations = incoming.padCalibrations ?? incoming.calibrations {
+            slot.engine.replaceCalibrations(calibrations, source: .pad)
+        }
+        switch incoming.action {
+        case .calibrate:
+            beginCalibration(incoming.targetMode, id: incoming.calibrationId, key: incoming.calibrationId ?? incoming.id,
+                             in: slot, at: now)
+        case .testVoice:
+            emit(slot.engine.apply(incoming, at: now), kind: .posture, from: slot)
+        case .pause:
+            if snapshotPause == nil || !slot.engine.isPaused { _ = slot.engine.apply(incoming, at: now) }
+        case .resume:
+            if slot.engine.isPaused { _ = slot.engine.apply(incoming, at: now) }
+        case .setMode, .startBreak, .recordSign, .updateSettings:
+            if incoming.action == .recordSign && !slot.session.canUseCamera { return }
+            var command = incoming
+            command.settings = nil
+            command.calibrations = nil
+            command.padCalibrations = nil
+            _ = slot.engine.apply(command, at: now)
+            slot.reportNeeded = true
+        case .startPreview, .stopPreview:
+            break
+        }
+    }
+
+    private func beginCalibration(_ mode: VisionActiveMode?, id: String?, key: String, in slot: Slot, at now: Date) {
+        guard slot.session.canUseCamera, slot.calibrationKey != key else { return }
+        let text = slot.engine.beginCalibration(target: mode, calibrationId: id, waitForCamera: true, at: now)
+        if slot.engine.calibration != nil { slot.calibrationKey = key }
+        emit(text, kind: .calibration, from: slot)
+    }
+
+    func enqueue(_ frame: PadVisionFrame, at now: Date, monotonicAt: TimeInterval) {
+        guard let slot = slots[frame.terminalId], slot.session.canUseCamera, slot.session.leaseId == frame.leaseId,
+              slot.engine.samplingInterval != nil, (1...VisionSampling.maximumPadJpegBytes).contains(frame.jpeg.count),
+              let capturedAt = VisionTime.date(from: frame.capturedAt) else { return }
+        let pending = PendingFrame(frame: frame, capturedAt: capturedAt, receivedAt: now, monotonicAt: monotonicAt)
+        guard pending.isFresh(at: now), slot.pending.map({ capturedAt >= $0.capturedAt }) ?? true else { return }
+        slot.pending = pending
+    }
+
+    func nextInference(at now: Date) -> Inference? {
+        guard !inferenceInFlight else { return nil }
+        let start = lastServed.flatMap { terminalOrder.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+        for offset in terminalOrder.indices {
+            let terminalId = terminalOrder[(start + offset) % terminalOrder.count]
+            guard let slot = slots[terminalId], let pending = slot.pending else { continue }
+            slot.pending = nil
+            guard pending.isFresh(at: now), slot.session.canUseCamera,
+                  let interval = slot.engine.samplingInterval else { continue }
+            let hand = slot.engine.shouldRunHandPose
+            let body = !hand || now.timeIntervalSince(slot.lastBodyPoseAt) >= 0.5
+            if body { slot.lastBodyPoseAt = now }
+            lastServed = terminalId
+            inferenceInFlight = true
+            return Inference(frame: pending.frame, detailed: interval <= VisionSampling.presentInterval || slot.engine.usesReminderLevels,
+                             runHandPose: hand, runBodyPose: body, rotate180: slot.engine.settings.padCameraRotate180 ?? false,
+                             generation: slot.generation, captureEpoch: slot.engine.captureEpoch, capturedAt: pending.capturedAt,
+                             receivedAt: pending.receivedAt, monotonicAt: pending.monotonicAt)
+        }
+        return nil
+    }
+
+    func finishInference(_ job: Inference, observation: VisionFrameObservation?, at now: Date) {
+        inferenceInFlight = false
+        guard var observation, let slot = slots[job.frame.terminalId], slot.generation == job.generation,
+              slot.engine.captureEpoch == job.captureEpoch, slot.session.canUseCamera,
+              (0..<VisionSampling.staleFloor).contains(now.timeIntervalSince(job.capturedAt)) else { return }
+        observation.at = job.receivedAt
+        let runtime = slot.engine.runtimeState
+        let effect = slot.engine.ingest(observation, monotonicAt: job.monotonicAt)
+        handle(effect, from: slot, at: now, monotonicAt: job.monotonicAt)
+        if slot.engine.runtimeState != runtime { slot.reportNeeded = true }
+    }
+
+    func tick(at now: Date, monotonicAt: TimeInterval) {
+        for slot in slots.values where slot.session.canUseCamera && slot.engine.mode != .off {
+            let effect = slot.engine.tick(at: now)
+            handle(effect, from: slot, at: now, monotonicAt: monotonicAt)
+        }
+    }
+
+    func flushReports(at now: Date, send: @escaping ReportSender) {
+        for (id, slot) in slots {
+            guard slot.session.canUseCamera, slot.reportTask == nil, slot.reportNeeded || slot.engine.mode != .off else { continue }
+            let active = slot.engine.runtimeState == .active && slot.engine.presence == .present
+            let cadence: TimeInterval = slot.reportNeeded || active ? 1 : 5
+            guard now.timeIntervalSince(slot.lastReportAt) >= cadence else { continue }
+            let generation = slot.generation
+            let payload = slot.engine.peekReport()
+            slot.reportNeeded = false
+            slot.lastReportAt = now
+            slot.reportTask = Task { [weak self, weak slot] in
+                guard !Task.isCancelled else { return }
+                let (delivery, snapshot) = await send(id, payload)
+                guard !Task.isCancelled, let self, let slot, slot.generation == generation else { return }
+                slot.reportTask = nil
+                switch delivery {
+                case .accepted:
+                    if let snapshot, snapshot.terminalId == nil || snapshot.terminalId == id {
+                        slot.engine.todayStats = snapshot.todayStats
+                        if let prompt = slot.engine.confirmCalibrationPersistence(
+                            payload, saved: snapshot.padCalibrations ?? snapshot.calibrations
+                        ) {
+                            self.emit(prompt, kind: .calibration, from: slot)
+                        }
+                    }
+                    slot.engine.acknowledge(payload)
+                case .permanentRejection:
+                    if let prompt = slot.engine.confirmCalibrationPersistence(payload, saved: nil) {
+                        self.emit(prompt, kind: .calibration, from: slot)
+                    }
+                    slot.engine.dropRejectedOneShot(payload)
+                case .retryable:
+                    slot.engine.prepareReportRetry(payload)
+                    slot.reportNeeded = true
+                }
+            }
+        }
+    }
+
+    private func handle(_ effect: VisionEngineEffect, from slot: Slot, at now: Date, monotonicAt: TimeInterval) {
+        if effect.changed { slot.reportNeeded = true }
+        if let prompt = effect.voicePrompt { emit(prompt, kind: effect.speechKind, from: slot) }
+        if case .speak(let text) = effect.gestureSideEffect { emit(text, kind: .voicePrompt, from: slot) }
+        guard effect.gesture?.kind != .okSign, effect.gesture?.kind != .openPalm,
+              let intent = slot.engine.nextReminder(at: monotonicAt), onSpeech != nil else { return }
+        let kind: PadSpeechKind
+        switch intent.kind {
+        case .away: kind = .away
+        case .study: kind = .studyBreak
+        case .posture: kind = .posture
+        case .sedentary: kind = .sedentary
+        }
+        let token = slot.engine.reserveReminder(intent)
+        slot.engine.reminderStarted(intent, at: now)
+        emit(intent.message, kind: kind, from: slot)
+        slot.engine.reminderFinished(token, played: true, at: monotonicAt)
+        slot.reportNeeded = true
+    }
+
+    private func emit(_ text: String, kind: PadSpeechKind, from slot: Slot) {
+        guard !text.isEmpty, slot.session.status == .active else { return }
+        onSpeech?(TerminalSpeech(terminalId: slot.session.terminalId, leaseId: slot.session.leaseId,
+                                 speechKind: kind, text: text, generation: slot.generation))
+    }
+
+    func canSend(_ speech: TerminalSpeech) -> Bool {
+        guard let slot = slots[speech.terminalId] else { return false }
+        return slot.session.status == .active && slot.session.leaseId == speech.leaseId && slot.generation == speech.generation
+    }
+
+    func snapshot(for terminalId: String, at now: Date) -> VisionSnapshot? {
+        slots[terminalId]?.engine.snapshot(at: now)
+    }
+
+    func removeAll() {
+        for slot in slots.values { slot.invalidateWork() }
+        slots.removeAll()
+        terminalOrder.removeAll()
+        lastServed = nil
+        // The running Vision request may finish, but its generation no longer exists.
+    }
+
+    private func remove(_ terminalId: String) {
+        slots.removeValue(forKey: terminalId)?.invalidateWork()
+        terminalOrder.removeAll { $0 == terminalId }
+    }
+
+    private func discardFrame(for terminalId: String) {
+        slots[terminalId]?.pending = nil
     }
 }

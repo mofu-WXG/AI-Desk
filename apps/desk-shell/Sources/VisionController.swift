@@ -469,8 +469,8 @@ private final class VisionCaptureSession: NSObject, AVCaptureVideoDataOutputSamp
     }
 }
 
-private enum VisionFrameAnalyzer {
-    static let maximumPadJpegBytes = 163_840
+enum VisionFrameAnalyzer {
+    static let maximumPadJpegBytes = VisionSampling.maximumPadJpegBytes
 
     static func observation(
         from sampleBuffer: CMSampleBuffer,
@@ -722,13 +722,8 @@ final class VisionController {
     private let session: URLSession
     private let sessionDelegate = LoopbackNoRedirectDelegate()
     private let capture = VisionCaptureSession()
-    private let inferenceQueue = DispatchQueue(label: "com.mofu-wxg.ai-desk.vision.pad-inference")
     private var engine = VisionEngine(settings: .current)
     private let gate = VisionControlGate()
-    private var nativePadSource: VisionSensorSource?
-    private var padInferenceInFlight = false
-    private var lastPadBodyPoseAt = Date.distantPast
-    private var padCalibrationPrompt: VisionCalibrationProgress?
     private var previewUploadInFlight = false
     private var sleepHeld = false
     private var isShutDown = false
@@ -750,7 +745,6 @@ final class VisionController {
     var onStateChanged: (() -> Void)?
     var onVoicePrompt: ((String) -> Void)?
     var onReminder: ((String, @escaping (Bool) -> Void) -> Bool)?
-    var onPadSpeech: ((String, String, String) -> Void)?
     var onWorkVoiceMuteChanged: ((Bool) -> Void)?
     var onGestureEffect: ((VisionGestureSideEffect) -> Void)?
     var shouldHoldVoiceCalibration: (() -> Bool)?
@@ -759,7 +753,6 @@ final class VisionController {
     var runtimeState: VisionRuntimeState { engine.runtimeState }
     var isPaused: Bool { engine.isPaused }
     var gesturesEnabled: Bool { engine.settings.gesturesEnabled }
-    var usesPadSensor: Bool { engine.activeSensorSource == .pad }
     var statusMenuTitle: String {
         VisionStatusCopy.menuTitle(mode: engine.mode, runtimeState: engine.runtimeState)
     }
@@ -876,7 +869,7 @@ final class VisionController {
     func prepareForSleep() {
         guard !isShutDown else { return }
         sleepHeld = true
-        if usesPadSensor { engine.notePadSuspended(at: Date()) } else { engine.forgetClockGap(at: Date()) }
+        engine.forgetClockGap(at: Date())
         currentCaptureGeneration = capture.stopAndRemoveInputs()
     }
 
@@ -952,24 +945,15 @@ final class VisionController {
     @discardableResult
     func beginCalibration(target: VisionActiveMode?, source: String = "shell") -> String {
         guard let target = target ?? engine.activeMode else {
-            let message = "请先打开电脑模式或写作业模式。"
-            if usesPadSensor {
-                speak(message, kind: .calibration)
-                return ""
-            }
-            return message
+            return "请先打开电脑模式或写作业模式。"
         }
-        let sensor = engine.activeSensorSource
-        let padLeaseId = engine.activePadLeaseId
-        guard sensor == .local || padLeaseId != nil else { return "" }
         refreshPermission()
         let now = Date()
         let calibrationId = UUID().uuidString
         let epoch = gate.begin(.calibrate(target), at: now)
         enqueueMutation { [weak self] in
             guard let self else { return }
-            guard self.gate.epoch == epoch, self.engine.activeSensorSource == sensor,
-                  self.engine.activePadLeaseId == padLeaseId else {
+            guard self.gate.epoch == epoch else {
                 self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: false)
                 return
             }
@@ -981,17 +965,16 @@ final class VisionController {
             }
             let ok = delivery == .accepted && reply?.ok == true
             self.gate.complete(epoch: epoch, kind: .calibrate(target), succeeded: ok)
-            guard self.gate.epoch == epoch, self.engine.activeSensorSource == sensor,
-                  self.engine.activePadLeaseId == padLeaseId else { return }
+            guard self.gate.epoch == epoch else { return }
             if ok, let snapshot = reply?.snapshot {
                 if self.applySnapshot(snapshot, requestedAt: epoch, at: Date()) {
                     self.publish(forceReport: true)
                 }
             } else {
-                self.speak("暂时无法开始校准，请再试一次。", kind: .calibration)
+                self.onVoicePrompt?("暂时无法开始校准，请再试一次。")
             }
         }
-        return sensor == .pad ? "" : VisionSpeech.confirmation(for: .calibrate(target), engine: engine)
+        return VisionSpeech.confirmation(for: .calibrate(target), engine: engine)
     }
 
     @discardableResult
@@ -1038,20 +1021,16 @@ final class VisionController {
     }
 
     func apply(_ incoming: VisionCommandEvent) {
-        guard !isShutDown else { return }
-        var command = incoming
-        if let nativePadSource, command.settings != nil {
-            command.settings?.activeSensorSource = nativePadSource
-        }
+        guard !isShutDown, let command = incoming.hostCommand else { return }
         refreshPermission()
         let now = Date()
-        let holdUntil: Date? = (!usesPadSensor && command.action == .calibrate && shouldHoldVoiceCalibration?() == true)
+        let holdUntil: Date? = (command.action == .calibrate && shouldHoldVoiceCalibration?() == true)
             ? now.addingTimeInterval(6.0)
             : nil
         let changed = gate.apply(command: command, holdSamplingUntil: holdUntil, to: &engine, at: now)
         if changed {
             if command.action == .testVoice {
-                speak("坐姿语音提醒测试正常，如果姿势偏移，我会这样提醒你。", kind: .posture)
+                onVoicePrompt?("坐姿语音提醒测试正常，如果姿势偏移，我会这样提醒你。")
             }
             publish(forceReport: command.action != .testVoice)
         }
@@ -1079,66 +1058,9 @@ final class VisionController {
         }
     }
 
-    func applyPadLeaseState(_ lease: PadLeaseSnapshot?, activeSensorSource: VisionSensorSource) {
-        guard !isShutDown else { return }
-        nativePadSource = activeSensorSource
-        let sourceChanged = engine.activeSensorSource != activeSensorSource
-        let previousLease = engine.padLease
-        let now = Date()
-        if sourceChanged {
-            var settings = engine.settings
-            settings.activeSensorSource = activeSensorSource
-            engine.replaceSettings(settings, at: now)
-        }
-        engine.notePadLease(lease, at: now)
-        if sourceChanged || previousLease?.status != lease?.status || previousLease?.leaseId != lease?.leaseId
-            || previousLease?.deviceLabel != lease?.deviceLabel {
-            lastPadBodyPoseAt = .distantPast
-            publish(forceReport: true)
-        }
-    }
-
-    func padBridgeDisconnected() {
-        nativePadSource = nil
-        guard !isShutDown, usesPadSensor, engine.padLease != nil else { return }
-        engine.notePadLease(nil, at: Date())
-        publish(forceReport: true)
-    }
-
-    func ingestPadJpegFrame(_ frame: PadVisionFrame) {
-        let arrival = Date()
-        guard !isShutDown, !sleepHeld, !padInferenceInFlight, !engine.isPaused,
-              nativePadSource == .pad, engine.activePadLeaseId == frame.leaseId,
-              let interval = engine.samplingInterval, frame.jpeg.count <= VisionFrameAnalyzer.maximumPadJpegBytes else { return }
-        if let capturedAt = VisionTime.date(from: frame.capturedAt),
-           arrival.timeIntervalSince(capturedAt) >= VisionSampling.staleFloor { return }
-        let epoch = engine.captureEpoch
-        let runHandPose = engine.shouldRunHandPose
-        let runBodyPose = !runHandPose || arrival.timeIntervalSince(lastPadBodyPoseAt) >= 0.5
-        if runBodyPose { lastPadBodyPoseAt = arrival }
-        let detailed = interval <= VisionSampling.presentInterval || engine.usesReminderLevels
-        let rotate180 = engine.settings.padCameraRotate180 ?? false
-        padInferenceInFlight = true
-        inferenceQueue.async { [weak self, jpeg = frame.jpeg, leaseId = frame.leaseId] in
-            var result = VisionFrameAnalyzer.observation(fromJpegData: jpeg, detailed: detailed, runHandPose: runHandPose,
-                                                         runBodyPose: runBodyPose, rotate180: rotate180)
-            // Measure observed time at native ingress, before inference.
-            result?.at = arrival
-            Task { @MainActor [weak self, result] in
-                guard let self else { return }
-                self.padInferenceInFlight = false
-                guard !self.sleepHeld, self.engine.captureEpoch == epoch, self.engine.activePadLeaseId == leaseId,
-                      Date().timeIntervalSince(arrival) < VisionSampling.staleFloor, let result else { return }
-                self.ingest(result, source: .pad)
-            }
-        }
-    }
-
-    private func ingest(_ frame: VisionFrameObservation, source: VisionSensorSource = .local) {
-        let rotate180 = source == .pad ? (engine.settings.padCameraRotate180 ?? false) : engine.settings.cameraRotate180
+    private func ingest(_ frame: VisionFrameObservation) {
         guard !isShutDown,
-              engine.activeSensorSource == source,
-              frame.cameraRotate180 == nil || frame.cameraRotate180 == rotate180 else { return }
+              frame.cameraRotate180 == nil || frame.cameraRotate180 == engine.settings.cameraRotate180 else { return }
         let intervalBefore = engine.samplingInterval
         let runtimeBefore = engine.runtimeState
         let effect = engine.ingest(frame, monotonicAt: ProcessInfo.processInfo.systemUptime)
@@ -1150,7 +1072,7 @@ final class VisionController {
 
     private func handleEngineEffect(_ effect: VisionEngineEffect) {
         if let prompt = effect.voicePrompt {
-            speak(prompt, kind: effect.speechKind)
+            onVoicePrompt?(prompt)
         }
         if effect.gesture?.kind != .okSign && effect.gesture?.kind != .openPalm { deliverReminderIfReady() }
         guard let side = effect.gestureSideEffect else { return }
@@ -1170,40 +1092,14 @@ final class VisionController {
                 }
                 self.gate.complete(epoch: epoch, kind: .pause(minutes: posted), succeeded: ok)
             }
-        case .speak(let text) where usesPadSensor:
-            speak(text, kind: .voicePrompt)
         case .stopAlarmAndSpeech, .toggleVoiceMute, .speak:
             onGestureEffect?(side)
-        }
-    }
-
-    private func speak(_ text: String, kind: PadSpeechKind) {
-        if usesPadSensor {
-            if let leaseId = engine.activePadLeaseId { onPadSpeech?(leaseId, kind.rawValue, text) }
-        } else {
-            onVoicePrompt?(text)
         }
     }
 
     private func deliverReminderIfReady() {
         let now = ProcessInfo.processInfo.systemUptime
         guard !sleepHeld, let intent = engine.nextReminder(at: now) else { return }
-        if usesPadSensor {
-            guard let leaseId = engine.activePadLeaseId, let onPadSpeech else { return }
-            let kind: PadSpeechKind
-            switch intent.kind {
-            case .away: kind = .away
-            case .study: kind = .studyBreak
-            case .posture: kind = .posture
-            case .sedentary: kind = .sedentary
-            }
-            let token = engine.reserveReminder(intent)
-            engine.reminderStarted(intent, at: Date())
-            onPadSpeech(leaseId, kind.rawValue, intent.message)
-            engine.reminderFinished(token, played: true, at: now)
-            publish(forceReport: true)
-            return
-        }
         guard let onReminder else { return }
         let token = engine.reserveReminder(intent)
         let accepted = onReminder(intent.message) { [weak self] played in
@@ -1221,14 +1117,6 @@ final class VisionController {
 
     private func publish(forceReport: Bool) {
         syncCapture()
-        if let calibration = engine.calibration, usesPadSensor, engine.activePadLeaseId != nil {
-            if padCalibrationPrompt?.calibrationId != calibration.calibrationId || padCalibrationPrompt?.mode != calibration.mode {
-                padCalibrationPrompt = calibration
-                speak(VisionSpeech.confirmation(for: .calibrate(calibration.mode), engine: engine), kind: .calibration)
-            }
-        } else {
-            padCalibrationPrompt = nil
-        }
         let mute = engine.mutesWorkVoice
         if mute != lastMute {
             lastMute = mute
@@ -1242,10 +1130,6 @@ final class VisionController {
         guard !syncingCapture else { return }
         syncingCapture = true
         defer { syncingCapture = false }
-        if usesPadSensor {
-            currentCaptureGeneration = capture.stopAndRemoveInputs()
-            return
-        }
         refreshPermission()
         let recovering = VisionDeviceRecovery.shouldReconcile(
             mode: engine.mode,
@@ -1323,7 +1207,6 @@ final class VisionController {
         DispatchQueue.main.async { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, !self.isShutDown else { return }
-                guard !self.usesPadSensor else { return }
                 guard VisionCaptureRace.shouldAcceptFrame(token: generation, generation: self.currentCaptureGeneration) else { return }
                 body(self)
             }
@@ -1424,19 +1307,8 @@ final class VisionController {
     }
 
     private func applySnapshot(_ incoming: VisionSnapshot, requestedAt: UInt64, at now: Date) -> Bool {
-        var snapshot = incoming
-        if let nativePadSource {
-            let source = incoming.activeSensorSource ?? incoming.settings.activeSensorSource ?? .local
-            if source != nativePadSource || (source == .pad && incoming.padLease?.leaseId != engine.padLease?.leaseId) {
-                snapshot.calibration = nil
-            }
-            snapshot.activeSensorSource = nativePadSource
-            snapshot.settings.activeSensorSource = nativePadSource
-        }
-        // A polled lease cannot make buffered frames admissible after the native socket disconnects.
-        snapshot.padLease = nativePadSource == nil ? nil : engine.padLease
-        let source = snapshot.activeSensorSource ?? snapshot.settings.activeSensorSource
-        let holdUntil = source != .pad && snapshot.calibration?.active == true && shouldHoldVoiceCalibration?() == true
+        guard let snapshot = incoming.hostSnapshot else { return false }
+        let holdUntil = snapshot.calibration?.active == true && shouldHoldVoiceCalibration?() == true
             ? now.addingTimeInterval(6.0) : nil
         return gate.apply(snapshot: snapshot, requestedAt: requestedAt, holdSamplingUntil: holdUntil, to: &engine, at: now)
     }
@@ -1524,7 +1396,7 @@ final class VisionController {
     }
 
     private func sendReport() async {
-        guard gate.canReport(engineMode: engine.mode), !usesPadSensor || engine.activePadLeaseId != nil else { return }
+        guard gate.canReport(engineMode: engine.mode) else { return }
         let payload = engine.peekReport()
         await finishStatePost(payload, rejectStaleReason: true)
     }
@@ -1535,19 +1407,17 @@ final class VisionController {
     }
 
     private func finishStatePost(_ payload: VisionStateReportRequest, rejectStaleReason: Bool) async {
-        guard (payload.sensorSource ?? .local) == engine.activeSensorSource,
-              payload.padLeaseId == engine.activePadLeaseId else { return }
         var saved: VisionCalibrationStore?
         switch await deliver(rejectStaleReason: rejectStaleReason, onAction: {
-            saved = payload.sensorSource == .pad ? $0.snapshot?.padCalibrations : $0.snapshot?.calibrations
+            saved = $0.snapshot?.hostSnapshot?.calibrations
         }, { token in
             try VisionAPIRequestBuilder.stateRequest(origin: self.origin, token: token, payload: payload)
         }) {
         case .accepted:
-            if let prompt = engine.confirmCalibrationPersistence(payload, saved: saved) { speak(prompt, kind: .calibration) }
+            if let prompt = engine.confirmCalibrationPersistence(payload, saved: saved) { onVoicePrompt?(prompt) }
             engine.acknowledge(payload)
         case .permanentRejection:
-            if let prompt = engine.confirmCalibrationPersistence(payload, saved: nil) { speak(prompt, kind: .calibration) }
+            if let prompt = engine.confirmCalibrationPersistence(payload, saved: nil) { onVoicePrompt?(prompt) }
             engine.dropRejectedOneShot(payload)
         case .retryable:
             break

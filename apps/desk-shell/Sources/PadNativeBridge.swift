@@ -4,10 +4,7 @@ import Speech
 
 @MainActor
 final class PadSpeechTranscriber {
-    enum Outcome: Equatable, Sendable {
-        case transcript(String)
-        case failure(String)
-    }
+    typealias Outcome = PadASRQueue.Outcome
 
     private struct Attempt {
         let id: UUID
@@ -19,8 +16,8 @@ final class PadSpeechTranscriber {
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
     private var attempt: Attempt?
 
-    func transcribe(_ samples: [Float]) async -> Outcome {
-        guard attempt == nil else { return .failure("asr_busy") }
+    func transcribe(_ samples: [Float], budget: Duration) async -> Outcome {
+        precondition(attempt == nil)
         guard !Task.isCancelled else { return .failure("asr_cancelled") }
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
             return .failure("speech_permission_required")
@@ -46,7 +43,7 @@ final class PadSpeechTranscriber {
                     Task { @MainActor in self?.finish(id, outcome: outcome) }
                 }
                 let timeout = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                    do { try await Task.sleep(for: min(.seconds(6), budget)) } catch { return }
                     self?.finish(id, outcome: .failure("asr_timeout"))
                 }
                 attempt = Attempt(id: id, continuation: continuation, task: task, timeout: timeout)
@@ -82,35 +79,23 @@ final class PadSpeechTranscriber {
     }
 }
 
-struct PadVisionFrame: Decodable, Sendable {
-    let frameId: String
-    let leaseId: String
-    let width: Int?
-    let height: Int?
-    let orientationAngle: Int
-    let capturedAt: String
-    let jpeg: Data
-
-    private enum CodingKeys: String, CodingKey {
-        case frameId, leaseId, width, height, orientationAngle, capturedAt
-        case jpeg = "jpegBase64"
-    }
-}
-
 @MainActor
 final class PadNativeBridge {
     private struct Header: Decodable {
         enum Kind: String, Decodable {
             case asr = "pad_asr_request"
             case frame = "pad_vision_frame"
-            case lease = "pad_lease_state"
+            case terminal = "terminal_state"
+            case legacyLease = "pad_lease_state"
         }
         let kind: Kind
     }
 
     private struct ASRRequest: Decodable {
         let requestId: String
-        let wavBase64: String
+        let terminalId: String?
+        let leaseId: String?
+        let wavBase64: String?
     }
 
     private struct ASRResult: Encodable {
@@ -121,30 +106,18 @@ final class PadNativeBridge {
         let reason: String?
     }
 
-    private struct LeaseState: Decodable {
-        let lease: PadLeaseSnapshot?
-        let activeSensorSource: VisionSensorSource
-    }
-
-    private struct SpeechMessage: Encodable {
-        let kind = "pad_speech"
-        let leaseId: String
-        let speechKind: String
-        let text: String
-    }
-
     private let origin: LoopbackOrigin
     private let tokenURL: URL
     private let session: URLSession
-    private weak var vision: VisionController?
-    private let transcriber = PadSpeechTranscriber()
+    private let visionPool = RemoteTerminalVisionPool()
+    private let inferenceQueue = DispatchQueue(label: "com.mofu-wxg.ai-desk.vision.remote", qos: .utility)
+    private let asr = PadASRQueue(recognize: PadSpeechTranscriber().transcribe)
     private var receiveTask: Task<Void, Never>?
-    private var asrTask: Task<Void, Never>?
+    private var visionClockTask: Task<Void, Never>?
     private var socket: URLSessionWebSocketTask?
 
-    init(origin: LoopbackOrigin, vision: VisionController, tokenURL: URL = VoiceBridgeToken.defaultURL) {
+    init(origin: LoopbackOrigin, tokenURL: URL = VoiceBridgeToken.defaultURL) {
         self.origin = origin
-        self.vision = vision
         self.tokenURL = tokenURL
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
@@ -152,23 +125,35 @@ final class PadNativeBridge {
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: configuration, delegate: LoopbackNoRedirectDelegate(), delegateQueue: nil)
+        visionPool.onSpeech = { [weak self] speech in self?.sendSpeech(speech) }
     }
 
     func start() {
         guard receiveTask == nil else { return }
         receiveTask = Task { [weak self] in await self?.run() }
+        visionClockTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self else { return }
+                self.visionPool.tick(at: Date(), monotonicAt: ProcessInfo.processInfo.systemUptime)
+                self.flushVisionReports()
+            }
+        }
     }
 
     func shutdown() {
         receiveTask?.cancel()
+        visionClockTask?.cancel()
         closeConnection()
         session.invalidateAndCancel()
     }
 
-    func sendPadSpeech(leaseId: String, kind: String, text: String) {
+    private func sendSpeech(_ speech: TerminalSpeech) {
         guard let socket else { return }
-        let message = SpeechMessage(leaseId: leaseId, speechKind: kind, text: text)
-        Task { await Self.send(message, on: socket) }
+        Task { [weak self] in
+            guard let self, self.socket === socket, self.visionPool.canSend(speech) else { return }
+            await Self.send(speech, on: socket)
+        }
     }
 
     private func run() async {
@@ -201,9 +186,12 @@ final class PadNativeBridge {
         guard let socket else { return }
         self.socket = nil
         socket.cancel(with: .goingAway, reason: nil)
-        asrTask?.cancel()
-        asrTask = nil
-        vision?.padBridgeDisconnected()
+        padBridgeDisconnected()
+    }
+
+    private func padBridgeDisconnected() {
+        asr.cancelAll()
+        visionPool.removeAll()
     }
 
     private func receive(_ connection: URLSessionWebSocketTask) async -> Bool {
@@ -225,36 +213,66 @@ final class PadNativeBridge {
                 }
             case .frame:
                 if let frame = try? decoder.decode(PadVisionFrame.self, from: data) {
-                    vision?.ingestPadJpegFrame(frame)
+                    visionPool.enqueue(frame, at: Date(), monotonicAt: ProcessInfo.processInfo.systemUptime)
+                    pumpVisionFrames()
                 }
-            case .lease:
-                if let state = try? decoder.decode(LeaseState.self, from: data) {
-                    vision?.applyPadLeaseState(state.lease, activeSensorSource: state.activeSensorSource)
+            case .terminal:
+                if let state = try? decoder.decode(PadTerminalState.self, from: data) {
+                    if state.session == nil { asr.cancel(terminalId: state.terminalId, leaseId: state.leaseId) }
+                    visionPool.apply(state, at: Date())
+                    flushVisionReports()
                 }
-            case nil:
+            case .legacyLease, nil:
                 break
             }
         }
         return received
     }
 
+    private func pumpVisionFrames() {
+        guard let job = visionPool.nextInference(at: Date()) else { return }
+        inferenceQueue.async { [weak self] in
+            let observation = VisionFrameAnalyzer.observation(
+                fromJpegData: job.frame.jpeg, detailed: job.detailed, runHandPose: job.runHandPose,
+                runBodyPose: job.runBodyPose, rotate180: job.rotate180
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.visionPool.finishInference(job, observation: observation, at: Date())
+                self.pumpVisionFrames()
+                self.flushVisionReports()
+            }
+        }
+    }
+
+    private func flushVisionReports() {
+        visionPool.flushReports(at: Date()) { [weak self] terminalId, payload in
+            guard let self else { return (.retryable, nil) }
+            return await self.reportVision(terminalId: terminalId, payload: payload)
+        }
+    }
+
+    private func reportVision(terminalId: String, payload: VisionStateReportRequest) async -> (VisionStateDelivery, VisionSnapshot?) {
+        guard socket != nil, let token = VoiceBridgeToken.load(from: tokenURL),
+              let request = try? VisionAPIRequestBuilder.stateRequest(
+                origin: origin, token: token, payload: payload, terminalId: terminalId
+              ),
+              let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { return (.retryable, nil) }
+        let action = try? JSONDecoder().decode(VisionActionResponse.self, from: data)
+        let delivery = VisionStateDelivery.classify(statusCode: http.statusCode, reason: action?.reason)
+        if delivery == .accepted && action?.ok != true { return (.retryable, nil) }
+        return (delivery, action?.snapshot)
+    }
+
     private func handleASR(_ request: ASRRequest, on connection: URLSessionWebSocketTask) async {
-        guard asrTask == nil else {
-            await sendASR(.failure("asr_busy"), requestId: request.requestId, on: connection)
-            return
+        let rejection = asr.submit(wavBase64: request.wavBase64, terminalId: request.terminalId,
+                                   leaseId: request.leaseId) { [weak self] outcome in
+            guard let self, self.socket === connection else { return }
+            await self.sendASR(outcome, requestId: request.requestId, on: connection)
         }
-        guard let wav = Data(base64Encoded: request.wavBase64),
-              let samples = PadWavDecoder.decodePcm16Mono16k(wav) else {
-            await sendASR(.failure("invalid_wav"), requestId: request.requestId, on: connection)
-            return
-        }
-        let requestId = request.requestId
-        asrTask = Task { [weak self] in
-            guard let self else { return }
-            let outcome = await self.transcriber.transcribe(samples)
-            guard !Task.isCancelled, self.socket === connection else { return }
-            self.asrTask = nil
-            await self.sendASR(outcome, requestId: requestId, on: connection)
+        if let rejection {
+            await sendASR(rejection, requestId: request.requestId, on: connection)
         }
     }
 

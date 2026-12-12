@@ -52,3 +52,84 @@ enum PadWavDecoder {
         }
     }
 }
+
+@MainActor
+final class PadASRQueue {
+    enum Outcome: Equatable, Sendable {
+        case transcript(String)
+        case failure(String)
+    }
+
+    typealias Recognize = @MainActor ([Float], Duration) async -> Outcome
+    typealias Reply = @MainActor (Outcome) async -> Void
+
+    private struct Request {
+        let terminalId: String?
+        let leaseId: String?
+        let samples: [Float]
+        let deadline: ContinuousClock.Instant
+        let reply: Reply
+    }
+
+    private static let capacity = 4
+    private let recognize: Recognize
+    private var pending: [Request] = []
+    private var active: Request?
+    private var worker: Task<Void, Never>?
+
+    init(recognize: @escaping Recognize) {
+        self.recognize = recognize
+    }
+
+    /// Returns an immediate rejection. Accepted requests call reply in arrival order.
+    func submit(wavBase64: String?, terminalId: String?, leaseId: String?, reply: @escaping Reply) -> Outcome? {
+        guard let wavBase64, wavBase64.utf8.count <= ((PadWavDecoder.maximumBytes + 2) / 3) * 4,
+              let wav = Data(base64Encoded: wavBase64), let samples = PadWavDecoder.decodePcm16Mono16k(wav) else {
+            return .failure("invalid_wav")
+        }
+        guard pending.count + (active == nil ? 0 : 1) < Self.capacity else {
+            return .failure("asr_busy")
+        }
+        pending.append(Request(terminalId: terminalId, leaseId: leaseId, samples: samples,
+                               deadline: .now.advanced(by: .seconds(8)), reply: reply))
+        startNext()
+        return nil
+    }
+
+    func cancel(terminalId: String, leaseId: String) {
+        pending.removeAll { $0.terminalId == terminalId && $0.leaseId == leaseId }
+        if active?.terminalId == terminalId, active?.leaseId == leaseId {
+            cancelActive()
+        }
+    }
+
+    func cancelAll() {
+        pending.removeAll()
+        cancelActive()
+    }
+
+    private func cancelActive() {
+        active = nil
+        // Keep the worker until recognition has unwound, including across a reconnect.
+        worker?.cancel()
+    }
+
+    private func startNext() {
+        guard worker == nil, !pending.isEmpty else { return }
+        let request = pending.removeFirst()
+        active = request
+        worker = Task { [weak self] in
+            guard let self else { return }
+            if !Task.isCancelled {
+                let remaining = ContinuousClock.now.duration(to: request.deadline)
+                let outcome = remaining > .zero
+                    ? await self.recognize(request.samples, remaining)
+                    : .failure("asr_timeout")
+                if !Task.isCancelled { await request.reply(outcome) }
+            }
+            self.active = nil
+            self.worker = nil
+            self.startNext()
+        }
+    }
+}
