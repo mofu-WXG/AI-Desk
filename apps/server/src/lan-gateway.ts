@@ -36,6 +36,8 @@ const maxLoginBodyBytes = 4_096;
 const maxProxyBodyBytes = 4 * 1024 * 1024;
 const maxClientWsPayloadBytes = 4_096;
 const maxWsBufferedBytes = 1_048_576;
+const maxPendingWsUpgrades = 64;
+const upstreamWsHandshakeMs = 3_000;
 
 // Internal native Swift bridge & CLI credential endpoints are strictly loopback-only and never reachable via LAN.
 const loopbackOnlyPaths = [
@@ -349,6 +351,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     noServer: true,
     maxPayload: maxClientWsPayloadBytes,
   });
+  const pendingWsUpgrades = new Map<Duplex, WebSocket>();
   const activeWsPairs = new Set<{ sessionHash: string; expiresAt: number; client: WebSocket; upstream: WebSocket }>();
 
   function terminateSessionSockets(sessionHash: string) {
@@ -361,6 +364,11 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
   }
 
   function terminateAllSockets() {
+    for (const [socket, upstream] of pendingWsUpgrades) {
+      pendingWsUpgrades.delete(socket);
+      socket.destroy();
+      upstream.terminate();
+    }
     for (const pair of activeWsPairs) {
       activeWsPairs.delete(pair);
       pair.client.terminate();
@@ -732,7 +740,9 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     if (!isReadMethod) {
       try {
         const limit = canonicalPath === "/api/v1/pad/vision-frame" ? maxPadJpegBytes
-          : canonicalPath === "/api/v1/pad/voice-turn" ? maxPadWavBytes : maxProxyBodyBytes;
+          : canonicalPath === "/api/v1/pad/voice-turn" ? maxPadWavBytes
+          : canonicalPath === "/api/v1/pad/lease" || canonicalPath.startsWith("/api/v1/terminals/") ? 4_096
+          : maxProxyBodyBytes;
         bodyBuffer = await readBoundedBodyBuffer(req, limit);
       } catch (error) {
         const code = error instanceof Error && error.message === "body_too_large" ? 413 : 400;
@@ -855,71 +865,123 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       return;
     }
 
-    wss.handleUpgrade(req, socket, head, (clientWs) => {
-      const upstreamUrl = `ws://127.0.0.1:${options.upstreamPort}${parsed.forwardPath}${parsed.search}`;
-      let upstreamWs: WebSocket;
-      try {
-        upstreamWs = new WebSocket(upstreamUrl, {
-          headers: {
-            origin: `http://127.0.0.1:${options.upstreamPort}`,
-            ...(options.lanGatewaySecret ? { [lanGatewayInternalHeader]: options.lanGatewaySecret } : {}),
-            [lanGatewaySessionHashHeader]: session.sessionHash,
-          },
-          maxPayload: maxWsBufferedBytes,
-        });
-      } catch {
-        clientWs.terminate();
+    if (pendingWsUpgrades.size >= maxPendingWsUpgrades) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+
+    const upstreamUrl = `ws://127.0.0.1:${options.upstreamPort}${parsed.forwardPath}${parsed.search}`;
+    let upstreamWs: WebSocket;
+    try {
+      upstreamWs = new WebSocket(upstreamUrl, {
+        headers: {
+          origin: `http://127.0.0.1:${options.upstreamPort}`,
+          ...(lanGatewaySecret ? { [lanGatewayInternalHeader]: lanGatewaySecret } : {}),
+          [lanGatewaySessionHashHeader]: session.sessionHash,
+        },
+        handshakeTimeout: upstreamWsHandshakeMs,
+        maxPayload: maxWsBufferedBytes,
+      });
+    } catch {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+
+    pendingWsUpgrades.set(socket, upstreamWs);
+    const cancelPending = () => {
+      if (pendingWsUpgrades.delete(socket)) upstreamWs.terminate();
+    };
+    socket.once("close", cancelPending);
+    socket.once("error", cancelPending);
+    const upstreamError = () => {
+      if (pendingWsUpgrades.delete(socket)) rejectUpgrade(socket, 503, "Service Unavailable");
+    };
+    upstreamWs.once("error", upstreamError);
+    upstreamWs.once("unexpected-response", (_request, response) => {
+      response.resume();
+      if (pendingWsUpgrades.delete(socket)) {
+        const code = response.statusCode;
+        if (code === 400) rejectUpgrade(socket, 400, "Bad Request");
+        else if (code === 401) rejectUpgrade(socket, 401, "Unauthorized");
+        else if (code === 403) rejectUpgrade(socket, 403, "Forbidden");
+        else rejectUpgrade(socket, 503, "Service Unavailable");
+      }
+      upstreamWs.terminate();
+    });
+
+    upstreamWs.once("open", () => {
+      pendingWsUpgrades.delete(socket);
+      socket.off("close", cancelPending);
+      socket.off("error", cancelPending);
+      const recheck = lookupValidSession(req);
+      if (!recheck.ok || recheck.session?.sessionHash !== session.sessionHash || socket.destroyed) {
+        upstreamWs.terminate();
+        if (!socket.destroyed) {
+          if (recheck.ok) rejectUpgrade(socket, 401, "Unauthorized");
+          else rejectUpgrade(socket, 503, "Service Unavailable");
+        }
         return;
       }
-      const pair = { sessionHash: session.sessionHash, expiresAt: session.expiresAt, client: clientWs, upstream: upstreamWs };
-      activeWsPairs.add(pair);
+      let proxying = false;
+      wss.handleUpgrade(req, socket, head, (clientWs) => {
+        proxying = true;
+        upstreamWs.off("error", upstreamError);
+        const pair = { sessionHash: session.sessionHash, expiresAt: session.expiresAt, client: clientWs, upstream: upstreamWs };
+        activeWsPairs.add(pair);
 
-      const cleanup = () => {
-        activeWsPairs.delete(pair);
-        if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
-          clientWs.terminate();
-        }
-        if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
-          upstreamWs.terminate();
-        }
-      };
+        const cleanup = () => {
+          activeWsPairs.delete(pair);
+          if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+            clientWs.terminate();
+          }
+          if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
+            upstreamWs.terminate();
+          }
+        };
 
-      upstreamWs.on("message", (data, isBinary) => {
-        if (pair.expiresAt <= now()) {
-          cleanup();
-          return;
-        }
-        if (clientWs.readyState !== WebSocket.OPEN) return;
-        if (clientWs.bufferedAmount >= maxWsBufferedBytes) {
-          cleanup();
-          return;
-        }
-        try {
-          clientWs.send(data, { binary: isBinary });
-        } catch {
-          cleanup();
-        }
+        upstreamWs.on("message", (data, isBinary) => {
+          if (pair.expiresAt <= now()) {
+            cleanup();
+            return;
+          }
+          if (clientWs.readyState !== WebSocket.OPEN) return;
+          if (clientWs.bufferedAmount >= maxWsBufferedBytes) {
+            cleanup();
+            return;
+          }
+          try {
+            clientWs.send(data, { binary: isBinary });
+          } catch {
+            cleanup();
+          }
+        });
+        clientWs.on("message", (data, isBinary) => {
+          if (pair.expiresAt <= now()) {
+            cleanup();
+            return;
+          }
+          if (upstreamWs.readyState !== WebSocket.OPEN) return;
+          if (upstreamWs.bufferedAmount >= maxWsBufferedBytes) {
+            cleanup();
+            return;
+          }
+          try {
+            upstreamWs.send(data, { binary: isBinary });
+          } catch {
+            cleanup();
+          }
+        });
+        upstreamWs.on("close", (code) => {
+          activeWsPairs.delete(pair);
+          if (clientWs.readyState !== WebSocket.OPEN) return cleanup();
+          if (code === 1008 || code === 1000 || code === 1011) clientWs.close(code);
+          else cleanup();
+        });
+        upstreamWs.on("error", cleanup);
+        clientWs.on("close", cleanup);
+        clientWs.on("error", cleanup);
       });
-      clientWs.on("message", (data, isBinary) => {
-        if (pair.expiresAt <= now()) {
-          cleanup();
-          return;
-        }
-        if (upstreamWs.readyState !== WebSocket.OPEN) return;
-        if (upstreamWs.bufferedAmount >= maxWsBufferedBytes) {
-          cleanup();
-          return;
-        }
-        try {
-          upstreamWs.send(data, { binary: isBinary });
-        } catch {
-          cleanup();
-        }
-      });
-      upstreamWs.on("close", cleanup);
-      upstreamWs.on("error", cleanup);
-      clientWs.on("close", cleanup);
-      clientWs.on("error", cleanup);
+      if (!proxying) upstreamWs.terminate();
     });
   });
 

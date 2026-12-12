@@ -1,15 +1,15 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { cleanPublicModelToken, defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
 import {
-  cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, modelBrandEmoji, opaqueId,
+  HOST_TERMINAL_ID, isTerminalId, cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, modelBrandEmoji, opaqueId,
   runKey, safeSummary, schemaVersion, source, VISION_CUSTOM_SIGN_LIMITS,
 } from "@ai-desk/shared";
 import type {
-  ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
+  TerminalDeviceKind, TerminalId, TerminalReminderEvent, ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
   HomeActionOutcome, RunIdentity, RunState, StoredEvent, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
   VisionCustomSignPhrase, VisionDailySummary, VisionSensorSource, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
@@ -43,6 +43,7 @@ const feishuTime = new Intl.DateTimeFormat("sv-SE", {
 });
 const visionCalibrationSchema = `
   CREATE TABLE IF NOT EXISTS vision_calibrations (
+    terminal_id TEXT NOT NULL DEFAULT 'host',
     source TEXT NOT NULL DEFAULT 'local' CHECK (source IN ('local', 'pad')),
     mode TEXT NOT NULL CHECK (mode IN ('computer', 'homework')),
     shoulder_angle_deg REAL NOT NULL,
@@ -54,8 +55,24 @@ const visionCalibrationSchema = `
     device_name TEXT,
     seat_json TEXT,
     head_forward_json TEXT,
-    PRIMARY KEY (source, mode)
+    PRIMARY KEY (terminal_id, mode)
   );
+`;
+const visionDailyStatsSchema = `
+  CREATE TABLE IF NOT EXISTS vision_daily_stats (
+    terminal_id TEXT NOT NULL DEFAULT 'host',
+    date TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('computer', 'homework')),
+    present_seconds INTEGER NOT NULL,
+    good_posture_seconds INTEGER NOT NULL,
+    posture_alert_count INTEGER NOT NULL,
+    sedentary_alert_count INTEGER NOT NULL,
+    break_count INTEGER NOT NULL,
+    gesture_trigger_count INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (terminal_id, date, mode)
+  );
+
 `;
 const schema = `
   CREATE TABLE IF NOT EXISTS runs (
@@ -132,7 +149,8 @@ const schema = `
     ack_reason TEXT,
     source TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    origin_terminal_id TEXT
   );
   CREATE INDEX IF NOT EXISTS voice_reminders_fire_at ON voice_reminders (status, fire_at);
   CREATE INDEX IF NOT EXISTS voice_reminders_next_ring_at ON voice_reminders (status, next_ring_at);
@@ -145,18 +163,20 @@ const schema = `
 
   ${visionCalibrationSchema}
 
-  CREATE TABLE IF NOT EXISTS vision_daily_stats (
-    date TEXT NOT NULL,
-    mode TEXT NOT NULL CHECK (mode IN ('computer', 'homework')),
-    present_seconds INTEGER NOT NULL,
-    good_posture_seconds INTEGER NOT NULL,
-    posture_alert_count INTEGER NOT NULL,
-    sedentary_alert_count INTEGER NOT NULL,
-    break_count INTEGER NOT NULL,
-    gesture_trigger_count INTEGER NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (date, mode)
+  CREATE TABLE IF NOT EXISTS vision_terminal_settings (
+    terminal_id TEXT PRIMARY KEY,
+    device_label TEXT NOT NULL,
+    device_kind TEXT NOT NULL,
+    settings_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS vision_terminal_owners (
+    terminal_id TEXT PRIMARY KEY,
+    owner_digest TEXT NOT NULL
+  );
+
+  ${visionDailyStatsSchema}
 
   CREATE TABLE IF NOT EXISTS vision_report_receipts (
     report_id TEXT PRIMARY KEY,
@@ -165,6 +185,7 @@ const schema = `
 
   CREATE TABLE IF NOT EXISTS vision_custom_signs (
     id TEXT PRIMARY KEY,
+    terminal_id TEXT NOT NULL DEFAULT 'host',
     name TEXT NOT NULL,
     phrase TEXT NOT NULL,
     action TEXT NOT NULL,
@@ -252,12 +273,13 @@ const reminderActiveStatuses = "('scheduled', 'ringing')";
 const voiceReminderColumns = `id, kind, label, fire_at AS fireAt, status,
   repeat_interval_sec AS repeatIntervalSec, max_repeats AS maxRepeats, ring_count AS ringCount,
   next_ring_at AS nextRingAt, last_ring_at AS lastRingAt, acknowledged_at AS acknowledgedAt,
-  ack_reason AS ackReason, source, created_at AS createdAt, updated_at AS updatedAt`;
+  ack_reason AS ackReason, source, created_at AS createdAt, updated_at AS updatedAt,
+  COALESCE(origin_terminal_id, 'host') AS originTerminalId`;
 
 function reminderSummary(record: VoiceReminderRecord | undefined): VoiceReminderSummary | null {
   if (!record) return null;
-  const { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt } = record;
-  return { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt };
+  const { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, originTerminalId } = record;
+  return { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, originTerminalId };
 }
 
 function safeReminderReason(reason: string, fallback: string): string {
@@ -515,6 +537,7 @@ function decodeCursor(value: string): WatchCursor {
 }
 
 export interface VisionObservationCommit {
+  terminalId?: TerminalId;
   reportId?: string;
   updatedAt: string;
   receiptOnly?: boolean;
@@ -557,6 +580,7 @@ export class VisionCommitRejected extends Error {
 
 export class DeskStore {
   readonly events = new EventEmitter<{ event: [StoredEvent] }>().setMaxListeners(0);
+  readonly reminderEvents = new EventEmitter<{ change: [TerminalReminderEvent] }>();
   readonly outbox = new EventEmitter<{ pending: [] }>();
   readonly #db: Database.Database;
   readonly #now: () => number;
@@ -974,11 +998,15 @@ export class DeskStore {
     this.#suppressTerminalNotify = suppress;
   }
 
-  readVisionSettings(): unknown {
+  readVisionSettings(terminalId: TerminalId = HOST_TERMINAL_ID): unknown {
     return this.#access(() => {
-      const row = this.#db.prepare<[], { settingsJson: string }>(`
-        SELECT settings_json AS settingsJson FROM vision_settings WHERE id = 1
-      `).get();
+      const row = terminalId === HOST_TERMINAL_ID
+        ? this.#db.prepare<[], { settingsJson: string }>(
+            "SELECT settings_json AS settingsJson FROM vision_settings WHERE id = 1",
+          ).get()
+        : this.#db.prepare<[TerminalId], { settingsJson: string }>(
+            "SELECT settings_json AS settingsJson FROM vision_terminal_settings WHERE terminal_id = ?",
+          ).get(terminalId);
       if (!row) return null;
       try {
         return JSON.parse(row.settingsJson) as unknown;
@@ -989,25 +1017,51 @@ export class DeskStore {
   }
 
   writeVisionSettings(settings: VisionSettings, options: {
+    terminalId?: TerminalId;
+    device?: { deviceLabel: string; deviceKind: TerminalDeviceKind; ownerKey: string };
     clearCalibrations?: boolean;
     clearCalibrationsForSource?: VisionSensorSource | "all";
-  } = {}): void {
+  } = {}): boolean {
     const valid = visionSettingsFromUnknown(settings);
     if (!valid) throw new TypeError("invalid_vision_settings");
     const json = JSON.stringify(valid);
     if (json.length > 4_096 || /data:|\/Users\/|file:/i.test(json)) throw new TypeError("invalid_vision_settings");
-    this.#write(() => {
-      this.#db.prepare(`
-        INSERT INTO vision_settings (id, settings_json, updated_at) VALUES (1, ?, ?)
-        ON CONFLICT (id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at
-      `).run(json, new Date(this.#now()).toISOString());
+    const { terminalId = HOST_TERMINAL_ID, device } = options;
+    const updatedAt = new Date(this.#now()).toISOString();
+    return this.#write(() => {
+      if (terminalId === HOST_TERMINAL_ID) {
+        this.#db.prepare(`
+          INSERT INTO vision_settings (id, settings_json, updated_at) VALUES (1, ?, ?)
+          ON CONFLICT (id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at
+        `).run(json, updatedAt);
+      } else if (device) {
+        // A released slot or a restart must not let another LAN session claim the stored vision data.
+        const ownerDigest = createHash("sha256").update(device.ownerKey).digest("hex");
+        const bound = this.#db.prepare<[TerminalId], { ownerDigest: string }>(
+          "SELECT owner_digest AS ownerDigest FROM vision_terminal_owners WHERE terminal_id = ?",
+        ).get(terminalId);
+        if (bound && bound.ownerDigest !== ownerDigest) return false;
+        if (!bound) this.#db.prepare("INSERT INTO vision_terminal_owners VALUES (?, ?)").run(terminalId, ownerDigest);
+        this.#db.prepare(`
+          INSERT INTO vision_terminal_settings (terminal_id, device_label, device_kind, settings_json, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (terminal_id) DO UPDATE SET device_label = excluded.device_label, device_kind = excluded.device_kind,
+            settings_json = excluded.settings_json, updated_at = excluded.updated_at
+        `).run(terminalId, device.deviceLabel, device.deviceKind, json, updatedAt);
+      } else {
+        const update = this.#db.prepare("UPDATE vision_terminal_settings SET settings_json = ?, updated_at = ? WHERE terminal_id = ?")
+          .run(json, updatedAt, terminalId);
+        if (!update.changes) throw new TypeError("terminal_settings_not_found");
+      }
       const clearSource = options.clearCalibrationsForSource ?? (options.clearCalibrations ? "all" : undefined);
-      if (clearSource === "all") this.#db.prepare("DELETE FROM vision_calibrations").run();
-      else if (clearSource) this.#db.prepare("DELETE FROM vision_calibrations WHERE source = ?").run(clearSource);
+      if (clearSource === "all") this.#db.prepare("DELETE FROM vision_calibrations WHERE terminal_id = ?").run(terminalId);
+      else if (clearSource) this.#db.prepare("DELETE FROM vision_calibrations WHERE terminal_id = ? AND source = ?")
+        .run(terminalId, clearSource);
+      return true;
     });
   }
 
-  readVisionCalibrations(): VisionCalibrationBaseline[] {
+  readVisionCalibrations(terminalId: TerminalId | "pad-legacy" = HOST_TERMINAL_ID): VisionCalibrationBaseline[] {
     type CalibrationRow = Omit<VisionCalibrationBaseline, "seat" | "headForward"> & {
       seatJson: string | null;
       headForwardJson: string | null;
@@ -1020,18 +1074,19 @@ export class DeskStore {
         return undefined;
       }
     }
-    return this.#access(() => this.#db.prepare<[], CalibrationRow>(`
-      SELECT source, mode, shoulder_angle_deg AS shoulderAngleDeg, head_tilt_deg AS headTiltDeg,
+    return this.#access(() => this.#db.prepare<[string], CalibrationRow>(`
+      SELECT terminal_id AS terminalId, source, mode, shoulder_angle_deg AS shoulderAngleDeg, head_tilt_deg AS headTiltDeg,
         head_to_shoulder_ratio AS headToShoulderRatio, scale_metric AS scaleMetric,
         forward_lean_offset AS forwardLeanOffset, calibrated_at AS calibratedAt, device_name AS deviceName,
         seat_json AS seatJson, head_forward_json AS headForwardJson
-      FROM vision_calibrations
-    `).all().map((row) => {
+      FROM vision_calibrations WHERE terminal_id = ?
+    `).all(terminalId).map((row) => {
       const { seatJson, headForwardJson, ...baseline } = row;
       const seat = visionSeatZone(readJson(seatJson));
       const headForward = seat ? visionHeadForward(readJson(headForwardJson)) : undefined;
       return {
         ...baseline,
+        terminalId: isTerminalId(terminalId) ? terminalId : undefined,
         deviceName: baseline.deviceName === null || baseline.deviceName === undefined
           ? null
           : canonicalVisionDeviceName(String(baseline.deviceName)),
@@ -1041,21 +1096,21 @@ export class DeskStore {
     }));
   }
 
-  writeVisionCalibration(baseline: VisionCalibrationBaseline): void {
+  writeVisionCalibration(baseline: VisionCalibrationBaseline, terminalId: TerminalId | "pad-legacy" = baseline.terminalId ?? (baseline.source === "pad" ? "pad-legacy" : HOST_TERMINAL_ID)): void {
     const stored = this.#visionCalibration(baseline);
     this.#write(() => {
-      this.#upsertVisionCalibration(stored);
+      this.#upsertVisionCalibration(stored, terminalId);
     });
   }
 
-  readVisionDailyStats(date: string): VisionDailySummary[] {
+  readVisionDailyStats(date: string, terminalId: TerminalId = HOST_TERMINAL_ID): VisionDailySummary[] {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return [];
-    return this.#access(() => this.#db.prepare<[string], VisionDailySummary>(`
+    return this.#access(() => this.#db.prepare<[string, TerminalId], VisionDailySummary>(`
       SELECT date, mode, present_seconds AS presentSeconds, good_posture_seconds AS goodPostureSeconds,
         posture_alert_count AS postureAlertCount, sedentary_alert_count AS sedentaryAlertCount,
         break_count AS breakCount, gesture_trigger_count AS gestureTriggerCount, updated_at AS updatedAt
-      FROM vision_daily_stats WHERE date = ?
-    `).all(date));
+      FROM vision_daily_stats WHERE date = ? AND terminal_id = ?
+    `).all(date, terminalId));
   }
 
   applyVisionDailyStats(
@@ -1064,6 +1119,7 @@ export class DeskStore {
     delta: Partial<Pick<VisionDailySummary, "presentSeconds" | "goodPostureSeconds" | "postureAlertCount" | "sedentaryAlertCount" | "breakCount" | "gestureTriggerCount">>,
     updatedAt: string,
     cutoffDate: string,
+    terminalId: TerminalId = HOST_TERMINAL_ID,
   ): VisionDailySummary {
     const presentSeconds = delta.presentSeconds ?? 0;
     const goodPostureSeconds = delta.goodPostureSeconds ?? 0;
@@ -1080,7 +1136,7 @@ export class DeskStore {
       throw new TypeError("invalid_vision_stats");
     }
     return this.#write(() => this.#applyVisionDailyUnlocked(
-      date, mode, updatedAt, cutoffDate, presentSeconds, goodPostureSeconds, postureAlertCount,
+      terminalId, date, mode, updatedAt, cutoffDate, presentSeconds, goodPostureSeconds, postureAlertCount,
       sedentaryAlertCount, breakCount, gestureTriggerCount,
     ));
   }
@@ -1089,30 +1145,30 @@ export class DeskStore {
     this.#visionCommitFault = true;
   }
 
-  listVisionCustomSigns(): VisionCustomSignPhrase[] {
-    return this.#access(() => this.#readCustomSigns());
+  listVisionCustomSigns(terminalId: TerminalId = HOST_TERMINAL_ID): VisionCustomSignPhrase[] {
+    return this.#access(() => this.#readCustomSigns(terminalId));
   }
 
-  insertVisionCustomSign(input: unknown): VisionCustomSignPhrase {
+  insertVisionCustomSign(input: unknown, terminalId: TerminalId = HOST_TERMINAL_ID): VisionCustomSignPhrase {
     const at = new Date(this.#now()).toISOString();
     const sign = this.#customSignRow(input, at);
     if (!sign) throw new TypeError("invalid_vision_sign");
     const saved = this.#write(() => {
-      this.#insertCustomSignUnlocked(sign);
+      this.#insertCustomSignUnlocked(sign, terminalId);
       const summary = safeVisionSummary(`已保存自定义手势：${sign.name}`) ?? "已保存自定义手势";
-      return { sign, event: this.#insertVisionEvent(summary, at) };
+      return { sign, event: terminalId === HOST_TERMINAL_ID ? this.#insertVisionEvent(summary, at) : undefined };
     });
     if (saved.event) this.events.emit("event", saved.event);
     return saved.sign;
   }
 
-  updateVisionCustomSign(id: string, input: unknown): VisionCustomSignPhrase | undefined {
+  updateVisionCustomSign(id: string, input: unknown, terminalId: TerminalId = HOST_TERMINAL_ID): VisionCustomSignPhrase | undefined {
     if (!/^[A-Za-z0-9._:-]{1,80}$/.test(id)) throw new TypeError("invalid_vision_sign");
     const patch = sanitizeVisionCustomSignUpdate(input);
     if (!patch) throw new TypeError("invalid_vision_sign");
     const at = new Date(this.#now()).toISOString();
     const saved = this.#write(() => {
-      const current = this.#readCustomSigns().find((sign) => sign.id === id);
+      const current = this.#readCustomSigns(terminalId).find((sign) => sign.id === id);
       if (!current) return;
       const next: VisionCustomSignPhrase = {
         ...current,
@@ -1122,27 +1178,28 @@ export class DeskStore {
         ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
         updatedAt: at,
       };
-      this.#insertCustomSignUnlocked(next);
-      return { sign: next, event: this.#insertVisionEvent("已更新自定义手势", at) };
+      this.#insertCustomSignUnlocked(next, terminalId);
+      return { sign: next, event: terminalId === HOST_TERMINAL_ID ? this.#insertVisionEvent("已更新自定义手势", at) : undefined };
     });
     if (saved?.event) this.events.emit("event", saved.event);
     return saved?.sign;
   }
 
-  deleteVisionCustomSign(id: string): boolean {
+  deleteVisionCustomSign(id: string, terminalId: TerminalId = HOST_TERMINAL_ID): boolean {
     if (!/^[A-Za-z0-9._:-]{1,80}$/.test(id)) return false;
     const at = new Date(this.#now()).toISOString();
     const saved = this.#write(() => {
-      const changed = this.#db.prepare("DELETE FROM vision_custom_signs WHERE id = ?").run(id).changes > 0;
+      const changed = this.#db.prepare("DELETE FROM vision_custom_signs WHERE id = ? AND terminal_id = ?").run(id, terminalId).changes > 0;
       if (!changed) return;
-      return { event: this.#insertVisionEvent("已删除自定义手势", at) };
+      return { event: terminalId === HOST_TERMINAL_ID ? this.#insertVisionEvent("已删除自定义手势", at) : undefined };
     });
     if (saved?.event) this.events.emit("event", saved.event);
     return Boolean(saved);
   }
 
   commitVisionObservation(input: VisionObservationCommit): VisionObservationResult {
-    const updatedAt = input.updatedAt;
+    const { updatedAt, terminalId = HOST_TERMINAL_ID } = input;
+    const receiptKey = (id: string) => terminalId === HOST_TERMINAL_ID ? id : JSON.stringify([terminalId, id]);
     const calibration = input.calibration ? this.#visionCalibration(input.calibration) : undefined;
     const stats = input.stats ? this.#visionStats(input.stats) : undefined;
     const gesture = input.gestureEvent ? sanitizeVisionGestureEvent(input.gestureEvent) : undefined;
@@ -1159,7 +1216,7 @@ export class DeskStore {
         const inserted = this.#db.prepare(`
           INSERT INTO vision_report_receipts (report_id, accepted_at) VALUES (?, ?)
           ON CONFLICT (report_id) DO NOTHING
-        `).run(reportId, updatedAt).changes;
+        `).run(receiptKey(reportId), updatedAt).changes;
         if (!inserted) return { duplicate: true, events: [] as StoredEvent[] };
       }
       if (input.receiptOnly) return { duplicate: false, gestureAccepted: false, events: [] as StoredEvent[] };
@@ -1169,9 +1226,9 @@ export class DeskStore {
         gestureAccepted = this.#db.prepare(`
           INSERT INTO vision_report_receipts (report_id, accepted_at) VALUES (?, ?)
           ON CONFLICT (report_id) DO NOTHING
-        `).run(gestureKey, updatedAt).changes > 0;
+        `).run(receiptKey(gestureKey), updatedAt).changes > 0;
       }
-      if (calibration) this.#upsertVisionCalibration(calibration);
+      if (calibration) this.#upsertVisionCalibration(calibration, terminalId);
       const hasStatsDelta = Boolean(stats) && (
         stats!.presentSeconds > 0
         || stats!.goodPostureSeconds > 0
@@ -1182,13 +1239,13 @@ export class DeskStore {
         || gestureAccepted
       );
       const row = hasStatsDelta && stats ? this.#applyVisionDailyUnlocked(
-        stats.date, stats.mode, updatedAt, stats.cutoffDate,
+        terminalId, stats.date, stats.mode, updatedAt, stats.cutoffDate,
         stats.presentSeconds, stats.goodPostureSeconds, stats.postureAlertCount,
         stats.sedentaryAlertCount, stats.breakCount, stats.gestureTriggerCount + (gestureAccepted ? 1 : 0),
       ) : undefined;
-      if (customSign) this.#insertCustomSignUnlocked(customSign);
+      if (customSign) this.#insertCustomSignUnlocked(customSign, terminalId);
       const events: StoredEvent[] = [];
-      for (const summary of audits) {
+      for (const summary of terminalId === HOST_TERMINAL_ID ? audits : []) {
         const event = this.#insertVisionEvent(summary, updatedAt);
         if (event) events.push(event);
       }
@@ -1197,7 +1254,7 @@ export class DeskStore {
         const event = this.#insertVisionEvent(summary, updatedAt);
         if (event) events.push(event);
       }
-      if (customSign) {
+      if (terminalId === HOST_TERMINAL_ID && customSign) {
         const summary = safeVisionSummary(`已保存自定义手势：${customSign.name}`) ?? "已保存自定义手势";
         const event = this.#insertVisionEvent(summary, updatedAt);
         if (event) events.push(event);
@@ -1212,9 +1269,9 @@ export class DeskStore {
     return saved;
   }
 
-  pruneVisionDailyStats(cutoffDate: string): number {
+  pruneVisionDailyStats(cutoffDate: string, terminalId: TerminalId = HOST_TERMINAL_ID): number {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(cutoffDate)) return 0;
-    return this.#write(() => this.#pruneVisionDaily(cutoffDate));
+    return this.#write(() => this.#pruneVisionDaily(cutoffDate, terminalId));
   }
 
   recordVisionEvent(summary: string): StoredEvent | undefined {
@@ -1635,11 +1692,14 @@ export class DeskStore {
     input: unknown,
     sourceOverride?: VoiceReminderRecord["source"],
     sensitiveValues: readonly string[] = [],
+    trustedOrigin?: TerminalId,
   ): CreateVoiceReminderResult {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       return { ok: false, reason: "invalid_reminder" };
     }
     const body = input as Record<string, unknown>;
+    const originTerminalId = trustedOrigin ?? body.originTerminalId ?? HOST_TERMINAL_ID;
+    if (!isTerminalId(originTerminalId)) return { ok: false, reason: "invalid_reminder" };
     const nowMs = this.#now();
     const kind = body.kind === undefined ? "reminder" : body.kind;
     const reminderSource = body.source === undefined ? "console" : body.source;
@@ -1667,29 +1727,33 @@ export class DeskStore {
       const record: VoiceReminderRecord = {
         id: randomUUID(), kind, label, fireAt, status: "scheduled", repeatIntervalSec, maxRepeats, ringCount: 0,
         nextRingAt: null, lastRingAt: null, acknowledgedAt: null, ackReason: null,
-        source: sourceOverride ?? reminderSource, createdAt: nowIso, updatedAt: nowIso,
+        source: sourceOverride ?? reminderSource, originTerminalId, createdAt: nowIso, updatedAt: nowIso,
       };
       this.#db.prepare(`
         INSERT INTO voice_reminders (id, kind, label, fire_at, status, repeat_interval_sec, max_repeats, ring_count,
-          next_ring_at, last_ring_at, acknowledged_at, ack_reason, source, created_at, updated_at)
+          next_ring_at, last_ring_at, acknowledged_at, ack_reason, source, created_at, updated_at, origin_terminal_id)
         VALUES (@id, @kind, @label, @fireAt, @status, @repeatIntervalSec, @maxRepeats, @ringCount,
-          @nextRingAt, @lastRingAt, @acknowledgedAt, @ackReason, @source, @createdAt, @updatedAt)
+          @nextRingAt, @lastRingAt, @acknowledgedAt, @ackReason, @source, @createdAt, @updatedAt, @originTerminalId)
       `).run(record);
       return { ok: true, record };
     });
   }
 
-  listVoiceReminders({ activeOnly = false, historyLimit = 20 }: { activeOnly?: boolean; historyLimit?: number } = {}): VoiceReminderRecord[] {
+  listVoiceReminders({ activeOnly = false, historyLimit = 20, terminalId }: {
+    activeOnly?: boolean; historyLimit?: number; terminalId?: TerminalId;
+  } = {}): VoiceReminderRecord[] {
     return this.#access(() => this.#db.transaction(() => {
-      const active = this.#db.prepare<[], VoiceReminderRecord>(`
+      const active = this.#db.prepare<[TerminalId | null, TerminalId | null], VoiceReminderRecord>(`
         SELECT ${voiceReminderColumns} FROM voice_reminders WHERE status IN ${reminderActiveStatuses}
+          AND (? IS NULL OR COALESCE(origin_terminal_id, 'host') = ?)
         ORDER BY CASE status WHEN 'ringing' THEN 0 ELSE 1 END, fire_at ASC, rowid ASC
-      `).all();
+      `).all(terminalId ?? null, terminalId ?? null);
       if (activeOnly || historyLimit === 0) return active;
-      const history = this.#db.prepare<[number], VoiceReminderRecord>(`
+      const history = this.#db.prepare<[TerminalId | null, TerminalId | null, number], VoiceReminderRecord>(`
         SELECT ${voiceReminderColumns} FROM voice_reminders WHERE status NOT IN ${reminderActiveStatuses}
+          AND (? IS NULL OR COALESCE(origin_terminal_id, 'host') = ?)
         ORDER BY updated_at DESC, rowid DESC LIMIT ?
-      `).all(Number.isSafeInteger(historyLimit) && historyLimit >= 0 ? historyLimit : 20);
+      `).all(terminalId ?? null, terminalId ?? null, Number.isSafeInteger(historyLimit) && historyLimit >= 0 ? historyLimit : 20);
       return [...active, ...history];
     }).deferred());
   }
@@ -1700,7 +1764,7 @@ export class DeskStore {
 
   tickVoiceReminders(nowMs: number, { missedGraceMs = 10 * 60 * 1_000 } = {}) {
     const nowIso = new Date(nowMs).toISOString();
-    return this.#write(() => {
+    const result = this.#write(() => {
       const due = this.#db.prepare<[{ now: string }], VoiceReminderRecord>(`
         SELECT ${voiceReminderColumns} FROM voice_reminders
         WHERE (status = 'scheduled' AND fire_at <= @now) OR (status = 'ringing' AND next_ring_at <= @now)
@@ -1736,64 +1800,87 @@ export class DeskStore {
       }
       return { changed: true, newlyRinging, repeated, expired };
     });
+    this.#emitReminderEvents("ring", [...result.newlyRinging, ...result.repeated]);
+    this.#emitReminderEvents("ack", result.expired.filter(({ lastRingAt }) => lastRingAt !== null));
+    return result;
   }
 
   acknowledgeVoiceReminder(id: string, reason: string, nowMs = this.#now()): VoiceReminderRecord | undefined {
     const params = { id, at: new Date(nowMs).toISOString(), reason: safeReminderReason(reason, "console_ack") };
-    return this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRecord>(`
+    const changed = this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRecord>(`
       UPDATE voice_reminders
       SET status = 'acknowledged', acknowledged_at = @at, ack_reason = @reason, next_ring_at = NULL, updated_at = @at
       WHERE id = @id AND status = 'ringing' RETURNING ${voiceReminderColumns}
-    `).get(params) ?? this.#voiceReminderById(id));
+    `).get(params));
+    if (changed) this.#emitReminderEvents("ack", [changed]);
+    return changed ?? this.getVoiceReminderById(id);
   }
 
-  acknowledgeAllRingingReminders(reason: string, nowMs = this.#now()): VoiceReminderRecord[] {
-    const params = { at: new Date(nowMs).toISOString(), reason: safeReminderReason(reason, "console_ack") };
-    return this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRecord>(`
+  acknowledgeAllRingingReminders(reason: string, nowMs = this.#now(), terminalId?: TerminalId): VoiceReminderRecord[] {
+    const params = { at: new Date(nowMs).toISOString(), reason: safeReminderReason(reason, "console_ack"), terminalId: terminalId ?? null };
+    const changed = this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRecord>(`
       UPDATE voice_reminders
       SET status = 'acknowledged', acknowledged_at = @at, ack_reason = @reason, next_ring_at = NULL, updated_at = @at
-      WHERE status = 'ringing' RETURNING ${voiceReminderColumns}
+      WHERE status = 'ringing' AND (@terminalId IS NULL OR COALESCE(origin_terminal_id, 'host') = @terminalId)
+      RETURNING ${voiceReminderColumns}
     `).all(params));
+    this.#emitReminderEvents("ack", changed);
+    return changed;
   }
 
   cancelActiveVoiceReminders(
     filter: { id: string } | { query: string } | { all: true; kind?: VoiceReminderRecord["kind"] },
+    terminalId?: TerminalId,
   ): number {
-    return this.#write(() => {
-      const active = this.listVoiceReminders({ activeOnly: true });
+    const cancelled = this.#write(() => {
+      const active = this.listVoiceReminders({ activeOnly: true, terminalId });
       const at = new Date(this.#now()).toISOString();
-      const cancel = this.#db.prepare(`
+      const cancel = this.#db.prepare<[string, string], VoiceReminderRecord>(`
         UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = 'voice_cancel', updated_at = ?
-        WHERE id = ?
+        WHERE id = ? RETURNING ${voiceReminderColumns}
       `);
       const query = "query" in filter ? filter.query.toLowerCase() : undefined;
-      let count = 0;
+      const records: VoiceReminderRecord[] = [];
       for (const record of active) {
         if ("id" in filter && record.id !== filter.id) continue;
         if (query !== undefined && (!query || !record.label.toLowerCase().includes(query))) continue;
         if ("all" in filter && filter.kind !== undefined && record.kind !== filter.kind) continue;
-        count += cancel.run(at, record.id).changes;
+        const changed = cancel.get(at, record.id);
+        if (changed) records.push(changed);
       }
-      return count;
+      return records;
     });
+    this.#emitReminderEvents("ack", cancelled.filter(({ lastRingAt }) => lastRingAt !== null));
+    return cancelled.length;
   }
 
   deleteOrCancelVoiceReminder(
     id: string, reason = "cancelled", nowMs = this.#now(),
   ): VoiceReminderRecord | { deleted: true; id: string } | undefined {
     const at = new Date(nowMs).toISOString();
-    return this.#write(() => {
+    const result = this.#write(() => {
       const cancelled = this.#db.prepare<[string, string, string], VoiceReminderRecord>(`
         UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = ?, updated_at = ?
         WHERE id = ? AND status IN ${reminderActiveStatuses} RETURNING ${voiceReminderColumns}
       `).get(safeReminderReason(reason, "cancelled"), at, id);
       if (cancelled) return cancelled;
-      if (this.#db.prepare("DELETE FROM voice_reminders WHERE id = ?").run(id).changes) return { deleted: true, id };
+      if (this.#db.prepare("DELETE FROM voice_reminders WHERE id = ?").run(id).changes) return { deleted: true as const, id };
     });
+    if (result && "status" in result && result.lastRingAt !== null) this.#emitReminderEvents("ack", [result]);
+    return result;
   }
 
-  getVoiceReminderSnapshotSummary() {
-    const active = this.listVoiceReminders({ activeOnly: true });
+  #emitReminderEvents(kind: TerminalReminderEvent["kind"], records: VoiceReminderRecord[]): void {
+    for (const record of records) {
+      const reminder = reminderSummary(record);
+      if (reminder) this.reminderEvents.emit("change", {
+        kind, reminder, originTerminalId: record.originTerminalId ?? HOST_TERMINAL_ID, issuedAt: record.updatedAt,
+      });
+    }
+  }
+
+  getVoiceReminderSnapshotSummary(terminalId?: TerminalId) {
+    const active = this.listVoiceReminders({ activeOnly: true, terminalId });
     return {
       activeRemindersCount: active.length,
       nextReminder: reminderSummary(active.find((record) => record.status === "scheduled")),
@@ -1832,6 +1919,7 @@ export class DeskStore {
       for (const [table, columns] of [
         ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at", "uncertain_at"]],
         ["vision_calibrations", ["seat_json", "head_forward_json"]],
+        ["voice_reminders", ["origin_terminal_id"]],
         ["lan_sessions", ["credential_version"]],
       ] as const) {
         const existing = new Set(
@@ -1842,22 +1930,39 @@ export class DeskStore {
         }
       }
       const calibrationColumns = this.#db.prepare<[], { name: string }>("PRAGMA table_info(vision_calibrations)").all();
-      if (!calibrationColumns.some(({ name }) => name === "source")) {
+      if (!calibrationColumns.some(({ name }) => name === "terminal_id")) {
+        const oldSource = calibrationColumns.some(({ name }) => name === "source") ? "source" : "'local'";
         const columns = `mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio, scale_metric,
           forward_lean_offset, calibrated_at, device_name, seat_json, head_forward_json`;
         this.#db.exec(`
           ALTER TABLE vision_calibrations RENAME TO vision_calibrations_legacy;
           ${visionCalibrationSchema}
-          INSERT INTO vision_calibrations (source, ${columns})
-            SELECT 'local', ${columns} FROM vision_calibrations_legacy;
+          INSERT INTO vision_calibrations (terminal_id, source, ${columns})
+            SELECT CASE WHEN ${oldSource} = 'pad' THEN 'pad-legacy' ELSE 'host' END, ${oldSource}, ${columns} FROM vision_calibrations_legacy;
           DROP TABLE vision_calibrations_legacy;
         `);
+      }
+      const statsColumns = this.#db.prepare<[], { name: string }>("PRAGMA table_info(vision_daily_stats)").all();
+      if (!statsColumns.some(({ name }) => name === "terminal_id")) {
+        const columns = `date, mode, present_seconds, good_posture_seconds, posture_alert_count,
+          sedentary_alert_count, break_count, gesture_trigger_count, updated_at`;
+        this.#db.exec(`
+          ALTER TABLE vision_daily_stats RENAME TO vision_daily_stats_legacy;
+          ${visionDailyStatsSchema}
+          INSERT INTO vision_daily_stats (terminal_id, ${columns})
+            SELECT 'host', ${columns} FROM vision_daily_stats_legacy;
+          DROP TABLE vision_daily_stats_legacy;
+        `);
+      }
+      const signColumns = this.#db.prepare<[], { name: string }>("PRAGMA table_info(vision_custom_signs)").all();
+      if (!signColumns.some(({ name }) => name === "terminal_id")) {
+        this.#db.exec("ALTER TABLE vision_custom_signs ADD COLUMN terminal_id TEXT NOT NULL DEFAULT 'host'");
       }
     }).immediate();
   }
 
-  #pruneVisionDaily(cutoffDate: string): number {
-    return this.#db.prepare("DELETE FROM vision_daily_stats WHERE date < ?").run(cutoffDate).changes;
+  #pruneVisionDaily(cutoffDate: string, terminalId: TerminalId): number {
+    return this.#db.prepare("DELETE FROM vision_daily_stats WHERE date < ? AND terminal_id = ?").run(cutoffDate, terminalId).changes;
   }
 
   #customSignRow(input: unknown, at: string): VisionCustomSignPhrase | undefined {
@@ -1876,15 +1981,15 @@ export class DeskStore {
     };
   }
 
-  #readCustomSigns(): VisionCustomSignPhrase[] {
-    const rows = this.#db.prepare<[], {
+  #readCustomSigns(terminalId: TerminalId = HOST_TERMINAL_ID): VisionCustomSignPhrase[] {
+    const rows = this.#db.prepare<[TerminalId], {
       id: string; name: string; phrase: string; action: string; templateVector: string;
       enabled: number; createdAt: string; updatedAt: string;
     }>(`
       SELECT id, name, phrase, action, template_vector AS templateVector, enabled,
         created_at AS createdAt, updated_at AS updatedAt
-      FROM vision_custom_signs ORDER BY created_at ASC, rowid ASC
-    `).all();
+      FROM vision_custom_signs WHERE terminal_id = ? ORDER BY created_at ASC, rowid ASC
+    `).all(terminalId);
     const signs: VisionCustomSignPhrase[] = [];
     for (const row of rows) {
       let parsed: unknown;
@@ -1913,21 +2018,21 @@ export class DeskStore {
     return signs;
   }
 
-  #insertCustomSignUnlocked(sign: VisionCustomSignPhrase): void {
+  #insertCustomSignUnlocked(sign: VisionCustomSignPhrase, terminalId: TerminalId = HOST_TERMINAL_ID): void {
     const vector = JSON.stringify(sign.templateVector);
     if (!visionTemplateVector(sign.templateVector) || vector.length > 2_000 || /data:|\/Users\/|file:|https?:|sk-|password|webhook|token/i.test(vector)) {
       throw new TypeError("invalid_vision_sign");
     }
     const existing = this.#db.prepare<[string], { id: string }>("SELECT id FROM vision_custom_signs WHERE id = ?").get(sign.id);
     if (!existing) {
-      const count = this.#db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM vision_custom_signs").get()?.count ?? 0;
+      const count = this.#db.prepare<[TerminalId], { count: number }>("SELECT COUNT(*) AS count FROM vision_custom_signs WHERE terminal_id = ?").get(terminalId)?.count ?? 0;
       if (count >= VISION_CUSTOM_SIGN_LIMITS.maxSigns) throw new VisionCommitRejected("vision_sign_limit");
     }
     this.#db.prepare(`
       INSERT INTO vision_custom_signs (
-        id, name, phrase, action, template_vector, enabled, created_at, updated_at
+        terminal_id, id, name, phrase, action, template_vector, enabled, created_at, updated_at
       ) VALUES (
-        @id, @name, @phrase, @action, @templateVector, @enabled, @createdAt, @updatedAt
+        @terminalId, @id, @name, @phrase, @action, @templateVector, @enabled, @createdAt, @updatedAt
       )
       ON CONFLICT (id) DO UPDATE SET
         name = excluded.name,
@@ -1936,7 +2041,8 @@ export class DeskStore {
         template_vector = excluded.template_vector,
         enabled = excluded.enabled,
         updated_at = excluded.updated_at
-    `).run({ ...sign, templateVector: vector, enabled: sign.enabled ? 1 : 0 });
+      WHERE vision_custom_signs.terminal_id = excluded.terminal_id
+    `).run({ ...sign, terminalId, templateVector: vector, enabled: sign.enabled ? 1 : 0 });
   }
 
   #insertVisionEvent(summary: string, at: string, eventKey = opaqueId("event", randomUUID())): StoredEvent | undefined {
@@ -1972,13 +2078,13 @@ export class DeskStore {
     return { ...baseline, deviceName, ...(seat ? { seat } : {}), ...(headForward ? { headForward } : {}) };
   }
 
-  #upsertVisionCalibration(baseline: VisionCalibrationBaseline): void {
+  #upsertVisionCalibration(baseline: VisionCalibrationBaseline, terminalId: TerminalId | "pad-legacy"): void {
     this.#db.prepare(`
-      INSERT INTO vision_calibrations (source, mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
+      INSERT INTO vision_calibrations (terminal_id, source, mode, shoulder_angle_deg, head_tilt_deg, head_to_shoulder_ratio,
         scale_metric, forward_lean_offset, calibrated_at, device_name, seat_json, head_forward_json)
-      VALUES (@source, @mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
+      VALUES (@terminalId, @source, @mode, @shoulderAngleDeg, @headTiltDeg, @headToShoulderRatio, @scaleMetric,
         @forwardLeanOffset, @calibratedAt, @deviceName, @seatJson, @headForwardJson)
-      ON CONFLICT (source, mode) DO UPDATE SET
+      ON CONFLICT (terminal_id, mode) DO UPDATE SET
         shoulder_angle_deg = excluded.shoulder_angle_deg,
         head_tilt_deg = excluded.head_tilt_deg,
         head_to_shoulder_ratio = excluded.head_to_shoulder_ratio,
@@ -1990,6 +2096,7 @@ export class DeskStore {
         head_forward_json = excluded.head_forward_json
     `).run({
       ...baseline,
+      terminalId,
       source: baseline.source ?? "local",
       seatJson: baseline.seat ? JSON.stringify(baseline.seat) : null,
       headForwardJson: baseline.headForward ? JSON.stringify(baseline.headForward) : null,
@@ -2018,6 +2125,7 @@ export class DeskStore {
   }
 
   #applyVisionDailyUnlocked(
+    terminalId: TerminalId,
     date: string,
     mode: VisionActiveMode,
     updatedAt: string,
@@ -2030,11 +2138,11 @@ export class DeskStore {
     gestureTriggerCount: number,
   ): VisionDailySummary {
     this.#db.prepare(`
-      INSERT INTO vision_daily_stats (date, mode, present_seconds, good_posture_seconds, posture_alert_count,
+      INSERT INTO vision_daily_stats (terminal_id, date, mode, present_seconds, good_posture_seconds, posture_alert_count,
         sedentary_alert_count, break_count, gesture_trigger_count, updated_at)
-      VALUES (@date, @mode, @presentSeconds, @goodPostureSeconds, @postureAlertCount,
+      VALUES (@terminalId, @date, @mode, @presentSeconds, @goodPostureSeconds, @postureAlertCount,
         @sedentaryAlertCount, @breakCount, @gestureTriggerCount, @updatedAt)
-      ON CONFLICT (date, mode) DO UPDATE SET
+      ON CONFLICT (terminal_id, date, mode) DO UPDATE SET
         present_seconds = MIN(86400, present_seconds + excluded.present_seconds),
         good_posture_seconds = MIN(86400, good_posture_seconds + excluded.good_posture_seconds),
         posture_alert_count = posture_alert_count + excluded.posture_alert_count,
@@ -2043,20 +2151,20 @@ export class DeskStore {
         gesture_trigger_count = gesture_trigger_count + excluded.gesture_trigger_count,
         updated_at = excluded.updated_at
     `).run({
-      date, mode, updatedAt, presentSeconds, goodPostureSeconds, postureAlertCount,
+      terminalId, date, mode, updatedAt, presentSeconds, goodPostureSeconds, postureAlertCount,
       sedentaryAlertCount, breakCount, gestureTriggerCount,
     });
     this.#db.prepare(`
       UPDATE vision_daily_stats SET good_posture_seconds = MIN(good_posture_seconds, present_seconds)
-      WHERE date = ? AND mode = ? AND good_posture_seconds > present_seconds
-    `).run(date, mode);
-    this.#pruneVisionDaily(cutoffDate);
-    const row = this.#db.prepare<[string, VisionActiveMode], VisionDailySummary>(`
+      WHERE terminal_id = ? AND date = ? AND mode = ? AND good_posture_seconds > present_seconds
+    `).run(terminalId, date, mode);
+    this.#pruneVisionDaily(cutoffDate, terminalId);
+    const row = this.#db.prepare<[TerminalId, string, VisionActiveMode], VisionDailySummary>(`
       SELECT date, mode, present_seconds AS presentSeconds, good_posture_seconds AS goodPostureSeconds,
         posture_alert_count AS postureAlertCount, sedentary_alert_count AS sedentaryAlertCount,
         break_count AS breakCount, gesture_trigger_count AS gestureTriggerCount, updated_at AS updatedAt
-      FROM vision_daily_stats WHERE date = ? AND mode = ?
-    `).get(date, mode);
+      FROM vision_daily_stats WHERE terminal_id = ? AND date = ? AND mode = ?
+    `).get(terminalId, date, mode);
     if (!row) throw new TypeError("invalid_vision_stats");
     return row;
   }

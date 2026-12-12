@@ -5,7 +5,7 @@ import {
 } from "@ai-desk/ha-client";
 import {
   cleanDisplayText, cleanModelToken, DEFAULT_VISION_SETTINGS, failureReasons, homeHvacActions, homeInventoryDomains, homeInventoryMeasurements,
-  homeInventoryStates, homeInventoryUnits, resolveModelBrand, safeSummary, source, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOUNDS,
+  homeInventoryStates, homeInventoryUnits, isTerminalId, resolveModelBrand, safeSummary, source, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOUNDS,
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
@@ -1071,7 +1071,9 @@ function safeVoiceReminderSummary(
     || (status === "ringing" && (ringCount === 0 || typeof nextRingAt !== "string" || !isTimestamp(nextRingAt)))) {
     return null;
   }
-  return { id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt };
+  const origin = summary.originTerminalId;
+  return { id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt,
+    ...(isTerminalId(origin) ? { originTerminalId: origin } : {}) };
 }
 
 export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {

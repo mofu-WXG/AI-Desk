@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { parseHomeActionRequest } from "@ai-desk/ha-client";
-import { canConfirmHomeActionsTogether, cleanDisplayText, cleanModelToken, defaultDeskPreferences, VISION_REMINDER_INTERVALS, VISION_REMINDER_LABELS } from "@ai-desk/shared";
+import { canConfirmHomeActionsTogether, cleanDisplayText, cleanModelToken, defaultDeskPreferences, HOST_TERMINAL_ID, VISION_REMINDER_INTERVALS, VISION_REMINDER_LABELS } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail,
   DeskPreferences,
@@ -36,6 +36,8 @@ import type {
   VoiceTurnRecord,
   VoiceTurnPresentation,
   VoiceTurnRequest,
+  RemoteTerminalId,
+  TerminalId,
   VoiceTurnResponse,
   VisionActionResponse,
   VisionActiveMode,
@@ -478,6 +480,8 @@ export interface VoiceEngineContext {
 }
 
 export interface VoiceEngineOptions {
+  terminalId?: TerminalId;
+  isSessionCurrent?: () => boolean;
   context: VoiceEngineContext;
   credentialProvider?: VoiceLlmCredentialProvider;
   readQWeatherCredentials?: ReadQWeatherCredentials;
@@ -937,6 +941,8 @@ function parseToolArgs(raw: unknown): Record<string, unknown> {
 export class VoiceEngine {
   readonly #events = new EventEmitter<{ update: [VoiceSnapshot, boolean] }>();
   readonly #context: VoiceEngineContext;
+  readonly #terminalId: TerminalId;
+  readonly #isSessionCurrent: () => boolean;
   readonly #credentialProvider?: VoiceLlmCredentialProvider;
   readonly #readQWeatherCredentials?: ReadQWeatherCredentials;
   readonly #fetch: typeof fetch;
@@ -966,6 +972,8 @@ export class VoiceEngine {
 
   constructor(options: VoiceEngineOptions) {
     this.#context = options.context;
+    this.#terminalId = options.terminalId ?? HOST_TERMINAL_ID;
+    this.#isSessionCurrent = options.isSessionCurrent ?? (() => true);
     this.#homeAllowlist = new VoiceHomeAllowlist(options.context.homeAllowlist);
     this.#credentialProvider = options.credentialProvider;
     this.#readQWeatherCredentials = options.readQWeatherCredentials;
@@ -1155,10 +1163,8 @@ export class VoiceEngine {
   }
 
   async handleTurn(request: VoiceTurnRequest, native = false): Promise<VoiceTurnResponse> {
-    if (this.#turnInFlight) {
-      const busyText = "正在处理上一条语音指令，请稍候。";
-      return { ok: false, replyText: busyText, speechText: busyText, reason: "voice_busy" };
-    }
+    if (this.#turnInFlight) return busyVoiceTurn();
+    if (!this.#isSessionCurrent()) return expiredVoiceTurn();
     const userText = cleanDisplayText(request.text, 300);
     if (!userText) {
       const invalidText = "没有听清有效内容，请再说一次。";
@@ -1219,6 +1225,7 @@ export class VoiceEngine {
         }
       }
 
+      if (!this.#isSessionCurrent()) return expiredVoiceTurn();
       if (mode === "local_fallback") {
         if (allowlist) {
           replyText = allowlist.summary;
@@ -1668,6 +1675,10 @@ export class VoiceEngine {
     onPanelCommand: (command: DeskPanelCommandEvent) => void,
     secrets: readonly string[] = this.#extraSecrets,
   ): Promise<Record<string, unknown>> {
+    if (!this.#isSessionCurrent()) return { ok: false, reason: "lease_inactive" };
+    if (this.#terminalId !== HOST_TERMINAL_ID && toolName === "switch_desk_panel") {
+      return { ok: false, reason: "host_only", summary: "副屏切换仅限主机。" };
+    }
     if (!allowedToolNames.has(toolName)) {
       toolCalls.push({ name: "unknown_tool", ok: false, summary: "已拒绝非白名单工具调用" });
       return { ok: false, error: "tool_not_allowed" };
@@ -2142,10 +2153,12 @@ export class VoiceEngine {
   ): { ok: boolean; summary: string; changed?: boolean; [key: string]: unknown } {
     const reminders = this.#context.reminders;
     if (!reminders) return { ok: false, reason: "reminders_unavailable", summary: "提醒存储未启用" };
+    const origin = this.#terminalId;
+    const remote = origin === HOST_TERMINAL_ID ? undefined : origin;
     switch (tool) {
       case "set_reminder": {
         const label = args.label === undefined ? (args.kind === "alarm" ? "闹钟" : "时间提醒") : args.label;
-        const result = reminders.createVoiceReminder({ ...args, label }, "voice", secrets);
+        const result = reminders.createVoiceReminder({ ...args, label }, "voice", secrets, origin);
         if (!result.ok) {
           const messages = {
             invalid_reminder: "提醒的标题、时间或重复参数无效",
@@ -2161,7 +2174,7 @@ export class VoiceEngine {
       }
       case "list_reminders": {
         const nowMs = this.#now();
-        const active = reminders.listVoiceReminders({ activeOnly: true });
+        const active = reminders.listVoiceReminders({ activeOnly: true, terminalId: remote });
         const entries = active.map(({ id, kind, label, status, fireAt }) => ({
           id, kind, label, status, fireAt, beijingTime: formatBeijingTime(fireAt),
           remainingSeconds: Math.max(0, Math.ceil((Date.parse(fireAt) - nowMs) / 1_000)),
@@ -2181,11 +2194,11 @@ export class VoiceEngine {
           || (kind !== undefined && (all !== true || (kind !== "alarm" && kind !== "reminder")))) return invalid;
         let count: number;
         if (all === true) {
-          count = reminders.cancelActiveVoiceReminders({ all: true, kind });
+          count = reminders.cancelActiveVoiceReminders({ all: true, kind }, remote);
         } else if (typeof id === "string" && id.trim() && id.length <= 64) {
-          count = reminders.cancelActiveVoiceReminders({ id: id.trim() });
+          count = reminders.cancelActiveVoiceReminders({ id: id.trim() }, remote);
         } else if (typeof query === "string" && query.trim() && query.length <= 160) {
-          count = reminders.cancelActiveVoiceReminders({ query: query.trim() });
+          count = reminders.cancelActiveVoiceReminders({ query: query.trim() }, remote);
         } else {
           return invalid;
         }
@@ -2193,7 +2206,7 @@ export class VoiceEngine {
         return { ok: true, changed: count > 0, count, summary };
       }
       case "ack_reminder": {
-        const count = reminders.acknowledgeAllRingingReminders("voice_ack").length;
+        const count = reminders.acknowledgeAllRingingReminders("voice_ack", this.#now(), remote).length;
         const summary = count > 0 ? `已停止 ${count} 条响铃提醒` : "当前没有正在响铃的提醒";
         return { ok: true, changed: count > 0, count, summary };
       }
@@ -2598,7 +2611,7 @@ export class VoiceEngine {
 
   #readReminderSummary() {
     try {
-      return this.#context.reminders?.getVoiceReminderSnapshotSummary();
+      return this.#context.reminders?.getVoiceReminderSnapshotSummary(this.#terminalId === HOST_TERMINAL_ID ? undefined : this.#terminalId);
     } catch {
       return undefined;
     }
@@ -2662,5 +2675,53 @@ export class VoiceEngine {
     const snapshot = this.getSnapshot();
     this.#events.emit("update", snapshot, force);
     return snapshot;
+  }
+}
+
+function busyVoiceTurn(): VoiceTurnResponse {
+  const text = "正在处理上一条语音指令，请稍候。";
+  return { ok: false, replyText: text, speechText: text, reason: "voice_busy" };
+}
+
+export function expiredVoiceTurn(): VoiceTurnResponse {
+  const text = "终端连接已失效，请重新连接。";
+  return { ok: false, replyText: text, speechText: text, reason: "lease_inactive" };
+}
+
+export class TerminalVoiceSessions {
+  readonly #sessions = new Map<RemoteTerminalId, {
+    engine: VoiceEngine;
+    ownerKey: string;
+    leaseId: string;
+  }>();
+  readonly #busyByTerminal = new Map<RemoteTerminalId, symbol>();
+
+  constructor(private readonly createEngine: (terminalId: RemoteTerminalId, leaseId: string, ownerKey: string) => VoiceEngine) {}
+
+  get(terminalId: RemoteTerminalId, leaseId: string, ownerKey: string): VoiceEngine | undefined {
+    const session = this.#sessions.get(terminalId);
+    return session?.leaseId === leaseId && session.ownerKey === ownerKey ? session.engine : undefined;
+  }
+
+  delete(terminalId: RemoteTerminalId): void {
+    this.#sessions.delete(terminalId);
+    this.#busyByTerminal.delete(terminalId);
+  }
+
+  async runTurn(terminalId: RemoteTerminalId, leaseId: string, ownerKey: string,
+    run: (engine: VoiceEngine) => Promise<VoiceTurnResponse>): Promise<VoiceTurnResponse> {
+    if (this.#busyByTerminal.has(terminalId)) return busyVoiceTurn();
+    const lock = Symbol();
+    this.#busyByTerminal.set(terminalId, lock);
+    try {
+      let engine = this.get(terminalId, leaseId, ownerKey);
+      if (!engine) {
+        engine = this.createEngine(terminalId, leaseId, ownerKey);
+        this.#sessions.set(terminalId, { engine, ownerKey, leaseId });
+      }
+      return await run(engine);
+    } finally {
+      if (this.#busyByTerminal.get(terminalId) === lock) this.#busyByTerminal.delete(terminalId);
+    }
   }
 }

@@ -9,12 +9,13 @@ import {
   emptyHomeSnapshot, homeOutcomeMessages, isForbiddenHomeDevice, isHomeActionName, isHomeEntityId,
   newHomeActionResponse, parseHomeActionRequest, rejectHomeAction,
 } from "@ai-desk/ha-client";
-import { schemaVersion } from "@ai-desk/shared";
+import { HOST_TERMINAL_ID, isRemoteTerminalId, isTerminalId, schemaVersion } from "@ai-desk/shared";
 import type {
   DeskHealthSummary, DeskPanelCommandEvent, DeskSnapshotResponse, EventsPageResponse, HealthResponse,
   HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
   SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
   VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
+  RemoteTerminalId, TerminalId, TerminalSessionSnapshot, TerminalsOverview,
   VisionActionResponse, VisionSnapshot, VoiceTtsVoiceId, VoiceTurnResponse,
 } from "@ai-desk/shared";
 import websocket from "@fastify/websocket";
@@ -44,20 +45,21 @@ import type { MemoDirectories } from "./memos.js";
 import { isLoopbackIp } from "./network-access.js";
 import { FeishuNotifier } from "./notifier.js";
 import {
-  maxPadJpegBytes, maxPadWavBytes, padOrientation, PadLeaseManager, PadNativeBridgeHub, parsePadLeaseAction,
-  validatePcm16Mono16kWav,
+  legacyTerminalId, maxPadJpegBytes, maxPadWavBytes, padLeaseSnapshot, padOrientation, PadNativeBridgeHub,
+  parseTerminalSessionAction, TerminalSessionRegistry, terminalIdHeader, terminalLeaseHeader, validatePcm16Mono16kWav,
 } from "./pad-terminal.js";
 import {
   emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
   safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
-import { streamEvents } from "./stream.js";
+import { streamEvents, streamTerminal } from "./stream.js";
 import { DeskStore } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
 import { avatarRequestLimit, parseVoiceAvatar } from "./voice-avatar.js";
 import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bridge.js";
-import { maxVisionPreviewFrameBytes, VisionEngine } from "./vision-engine.js";
-import { VoiceEngine } from "./voice-engine.js";
+import { maxVisionPreviewFrameBytes, VisionEngine, VisionEnginePool } from "./vision-engine.js";
+import { expiredVoiceTurn, TerminalVoiceSessions, VoiceEngine } from "./voice-engine.js";
+import type { VoiceEngineOptions } from "./voice-engine.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
@@ -124,6 +126,7 @@ export interface ServerOptions {
   reminderTickMs?: number;
   ttsCacheDir?: string;
   visionReportStaleAfterMs?: number;
+  maxRemoteTerminals?: number;
   memoDirectories?: MemoDirectories;
   lanAuthStore?: LanAuthCredentialStore;
   lanAuthWritesDisabled?: boolean;
@@ -325,8 +328,6 @@ export function createServer(
   const restrictedHomeIds = new Set<string>();
   let homeActionWindowStart = -Infinity;
   let homeActionCount = 0;
-  let voiceTurnWindowStart = -Infinity;
-  let voiceTurnCount = 0;
   let voiceTtsWindowStart = -Infinity;
   let voiceTtsCount = 0;
   let reminderTimer: ReturnType<typeof setInterval> | undefined;
@@ -383,43 +384,109 @@ export function createServer(
     return { result };
   }
 
-  let syncVoiceAfterGestureAck = () => {};
-  const visionEngine = new VisionEngine(store, {
-    now,
-    dispatchHomeworkReport: (text, dedupKey) => notifier.dispatchHomeworkReport(text, dedupKey),
-    ...(options.visionReportStaleAfterMs !== undefined ? { reportStaleAfterMs: options.visionReportStaleAfterMs } : {}),
-    ackAllReminders: (reason) => {
-      if (store.acknowledgeAllRingingReminders(reason, now()).length > 0) syncVoiceAfterGestureAck();
-    },
-    emitPanelCommand: (mode) => {
-      const command = safePanelCommand({
-        id: randomUUID(),
-        mode,
-        issuedAt: new Date(now()).toISOString(),
-      });
-      if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
-    },
-  });
-  const padBus = new EventEmitter<{
-    message: [Extract<StreamServerMessage, { kind: "pad_lease" | "pad_speech" }>];
+  type TerminalMessage = Extract<StreamServerMessage, {
+    kind: "terminal_vision" | "terminal_evicted" | "terminal_reminder" | "pad_speech";
+  }>;
+  const terminalBus = new EventEmitter<{
+    overview: [Extract<StreamServerMessage, { kind: "terminals" }>];
+    message: [RemoteTerminalId, string, TerminalMessage];
+    close: [RemoteTerminalId, string];
   }>().setMaxListeners(0);
+  const nativeStateKeys = new Map<RemoteTerminalId, string>();
+  let terminalExpiryTimer: NodeJS.Timeout | undefined;
+  const terminalStatuses = new Map<RemoteTerminalId, TerminalSessionSnapshot["status"]>();
   const padBridge = new PadNativeBridgeHub({
     now,
-    isActiveLease: (leaseId) => padLeases.isActive(leaseId) && visionEngine.activeSensorSource === "pad",
-    onSpeech: (speech) => padBus.emit("message", { kind: "pad_speech", speech }),
+    isActiveLease: (terminalId, leaseId) => terminals.matches(terminalId, leaseId),
+    isCurrentLease: (terminalId, leaseId) => terminals.matches(terminalId, leaseId, undefined, false),
+    onSpeech: (speech) => {
+      if (speech.terminalId) terminalBus.emit("message", speech.terminalId, speech.leaseId, { kind: "pad_speech", speech });
+    },
   });
-  let padExpiryTimer: NodeJS.Timeout | undefined;
-  const padLeases = new PadLeaseManager(now, (lease, action) => {
-    const source = action === "claim" ? "pad" : action === "release" ? "local" : visionEngine.activeSensorSource;
-    visionEngine.setPadLease(lease, source);
-    clearTimeout(padExpiryTimer);
-    if (lease.status === "active" && lease.expiresAt) {
-      padExpiryTimer = setTimeout(() => padLeases.expireIfNeeded(), Math.max(0, Date.parse(lease.expiresAt) - now()));
-      padExpiryTimer.unref();
+  const visionPool = new VisionEnginePool(store, {
+    now,
+    dispatchHomeworkReport: (text, dedupKey) => notifier.dispatchHomeworkReport(text, dedupKey),
+    reportStaleAfterMs: options.visionReportStaleAfterMs,
+    ackAllReminders: (reason, terminalId) => store.acknowledgeAllRingingReminders(reason, now(), terminalId),
+    emitPanelCommand: (mode) => {
+      const command = safePanelCommand({ id: randomUUID(), mode, issuedAt: new Date(now()).toISOString() });
+      if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
+    },
+  }, (terminalId, snapshot) => {
+    const changed = terminals.updateVision(terminalId, snapshot);
+    const session = terminals.session(terminalId);
+    if (!session) return;
+    const nativeKey = JSON.stringify([session.leaseId, session.status, session.cameraActive, snapshot.mode,
+      snapshot.settings, snapshot.calibrations, snapshot.customSigns]);
+    if (nativeStateKeys.get(terminalId) !== nativeKey) {
+      nativeStateKeys.set(terminalId, nativeKey);
+      padBridge.sendTerminalState(session, snapshot);
     }
-    padBus.emit("message", { kind: "pad_lease", lease });
+    terminalBus.emit("message", terminalId, session.leaseId, { kind: "terminal_vision", terminalId, vision: snapshot });
+    if (changed) publishTerminals();
+  }, (terminalId, command) => {
+    const session = terminals.session(terminalId);
+    const engine = visionPool.get(terminalId);
+    if (session && engine) padBridge.sendTerminalState(session, engine.snapshot(), command);
   });
-  visionEngine.setPadLease(padLeases.snapshot());
+  const visionEngine = visionPool.host;
+  const terminals = new TerminalSessionRegistry({
+    now,
+    maxRemoteTerminals: options.maxRemoteTerminals,
+    prepareClaim: (session, ownerKey) => visionPool.prepareSession(session, ownerKey),
+    onUpdate: (session) => {
+      const { terminalId, leaseId, status } = session;
+      const resumed = status === "active" && terminalStatuses.get(terminalId) === "suspended";
+      terminalStatuses.set(terminalId, status);
+      visionPool.get(terminalId)?.setTerminalSession(session);
+      scheduleTerminalExpiry();
+      publishTerminals();
+      if (resumed) {
+        const ring = currentTerminalRing(terminalId);
+        if (ring) terminalBus.emit("message", terminalId, leaseId, ring);
+      }
+    },
+    onRemove: (session, eviction) => {
+      const { terminalId, leaseId } = session;
+      nativeStateKeys.delete(terminalId);
+      terminalStatuses.delete(terminalId);
+      padBridge.removeTerminal(session);
+      remoteVoice.delete(terminalId);
+      if (eviction?.reason !== "session_replaced") visionPool.delete(terminalId);
+      if (eviction) terminalBus.emit("message", terminalId, leaseId, { kind: "terminal_evicted", eviction });
+      terminalBus.emit("close", terminalId, leaseId);
+      scheduleTerminalExpiry();
+      publishTerminals();
+    },
+  });
+
+  function scheduleTerminalExpiry(): void {
+    clearTimeout(terminalExpiryTimer);
+    const next = Math.min(...terminals.snapshots().map((session) => Date.parse(session.evictAt ?? session.expiresAt)));
+    if (Number.isFinite(next)) {
+      terminalExpiryTimer = setTimeout(() => {
+        try {
+          terminals.tick();
+        } catch {
+          // The periodic vision tick also retries session expiry.
+        } finally {
+          scheduleTerminalExpiry();
+        }
+      }, Math.max(1, next - now()));
+      terminalExpiryTimer.unref();
+    }
+  }
+
+  function currentTerminalRing(terminalId: RemoteTerminalId): TerminalMessage | undefined {
+    const reminder = store.getVoiceReminderSnapshotSummary(terminalId).ringingReminder;
+    if (reminder) return { kind: "terminal_reminder",
+      event: { kind: "ring", reminder, originTerminalId: terminalId, issuedAt: new Date(now()).toISOString() } };
+  }
+
+  function publishTerminals(): void {
+    terminalBus.emit("overview", { kind: "terminals", terminals: terminals.overview() });
+  }
+
   store.setTerminalNotificationSuppressor(() => visionEngine.shouldSuppressWorkFeishuNotification());
   let vision: VisionSnapshot = visionEngine.snapshot();
   let visionRevision = 0;
@@ -428,10 +495,6 @@ export function createServer(
     vision_command: [Extract<StreamServerMessage, { kind: "vision_command" }>];
   }>().setMaxListeners(0);
   visionEngine.onUpdate((snapshot) => {
-    if (snapshot.activeSensorSource !== vision.activeSensorSource
-      || JSON.stringify(snapshot.padLease) !== JSON.stringify(vision.padLease)) {
-      if (snapshot.padLease) padBridge.sendLeaseState(snapshot.padLease, visionEngine.activeSensorSource);
-    }
     vision = snapshot;
     visionRevision += 1;
     visionBus.emit("vision", visionRevision, { kind: "vision", vision });
@@ -447,7 +510,7 @@ export function createServer(
   });
 
   const qWeatherCredentials = options.readQWeatherCredentials ?? (options.voiceEnabled ? readQWeatherCredentials : undefined);
-  const voiceEngine = new VoiceEngine({
+  const voiceOptions: VoiceEngineOptions = {
     credentialProvider: options.voiceLlmCredentialProvider
       ?? (options.voiceEnabled ? createMacKeychainVoiceLlmCredentialProvider() : undefined),
     fetch: options.voiceFetch,
@@ -514,18 +577,31 @@ export function createServer(
         void ttsService?.ensureWakeCache(saved).catch(() => {});
         return saved;
       },
-      vision: {
-        setMode: (body) => visionEngine.setMode(body),
-        calibrate: (body) => visionEngine.calibrate(body),
-        pause: (body) => visionEngine.pause(body),
-        resume: () => visionEngine.resume(),
-        startBreak: (body) => visionEngine.startBreak(body),
-        updateSettings: (body) => visionEngine.updateSettings(body),
-        snapshot: () => visionEngine.snapshot(),
-      },
+      vision: visionEngine,
     },
+  };
+  const voiceEngine = new VoiceEngine(voiceOptions);
+  const remoteVoice = new TerminalVoiceSessions((terminalId, leaseId, ownerKey) => new VoiceEngine({
+    ...voiceOptions,
+    terminalId,
+    isSessionCurrent: () => terminals.matches(terminalId, leaseId, ownerKey) && currentLanOwner(ownerKey),
+    context: {
+      ...voiceOptions.context,
+      vision: visionPool.get(terminalId),
+      homeAllowlist: undefined,
+      updateDeskPreferences: undefined,
+      setTtsVoice: undefined,
+    },
+  }));
+  store.reminderEvents.on("change", (event) => {
+    voiceEngine.syncMetadata(true);
+    const { originTerminalId } = event;
+    if (!isRemoteTerminalId(originTerminalId)) return;
+    const session = terminals.session(originTerminalId);
+    if (session && terminals.matches(originTerminalId, session.leaseId, undefined, event.kind === "ring")) {
+      terminalBus.emit("message", originTerminalId, session.leaseId, { kind: "terminal_reminder", event });
+    }
   });
-  syncVoiceAfterGestureAck = () => voiceEngine.syncMetadata(true);
   const app = Fastify({
     bodyLimit: 4_096,
     logger: false,
@@ -564,7 +640,7 @@ export function createServer(
 
   function currentVision(): VisionSnapshot {
     try {
-      padLeases.expireIfNeeded();
+      terminals.tick();
       visionEngine.tick();
     } catch {
       // A storage failure stays on the vision path and must not blank the desk.
@@ -600,14 +676,22 @@ export function createServer(
     return reply.code(result.ok ? 200 : visionHttpStatus(result.reason)).send(result);
   }
 
-  function runVisionAction(reply: FastifyReply, action: () => VisionActionResponse): FastifyReply {
+  function runVisionAction(request: FastifyRequest, reply: FastifyReply,
+    action: (engine: VisionEngine, body: unknown) => VisionActionResponse,
+    access: "write" | "bridge" = "write"): FastifyReply {
+    const engine = selectVision(request, reply, access);
+    if (!engine) return reply;
+    const body = recordBody(request);
+    const input = body && Object.hasOwn(body, "terminalId")
+      ? Object.fromEntries(Object.entries(body).filter(([key]) => key !== "terminalId"))
+      : request.body;
     try {
-      return sendVisionAction(reply, action());
+      return sendVisionAction(reply, action(engine, input));
     } catch {
       const failed: VisionActionResponse = {
         ok: false,
         reason: "storage_unavailable",
-        snapshot: visionEngine.snapshot(),
+        snapshot: engine.snapshot(),
         message: "视觉感知存储暂时不可用",
       };
       return reply.code(503).send(failed);
@@ -637,6 +721,10 @@ export function createServer(
     if (!digest || !timingSafeEqual(voiceBridgeDigest, digest)) return 401;
   }
 
+  function hasGatewayHeaders(request: FastifyRequest): boolean {
+    return request.headers[lanGatewayInternalHeader] !== undefined || request.headers[lanGatewaySessionHashHeader] !== undefined;
+  }
+
   function padOwnerKey(request: FastifyRequest): string {
     if (isViaLanGateway(request)) {
       const sessionHash = request.headers[lanGatewaySessionHashHeader];
@@ -645,11 +733,65 @@ export function createServer(
       }
       return "lan:unknown";
     }
-    return "loopback";
+    return hasGatewayHeaders(request) ? "lan:unknown" : "loopback";
+  }
+
+  function currentLanOwner(ownerKey: string): boolean {
+    if (ownerKey === "loopback") return true;
+    try {
+      return Boolean(lanSessionStore.get(ownerKey.slice(4), now()));
+    } catch {
+      return false;
+    }
+  }
+
+  function recordBody(request: FastifyRequest): Record<string, unknown> | undefined {
+    const body = request.body;
+    return body && typeof body === "object" && !Array.isArray(body) && !Buffer.isBuffer(body)
+      ? body as Record<string, unknown> : undefined;
+  }
+
+  function requestTerminalId(request: FastifyRequest, fallback: TerminalId = HOST_TERMINAL_ID): TerminalId | undefined {
+    const query = request.query as { terminalId?: unknown } | undefined;
+    const ids = [request.headers[terminalIdHeader], query?.terminalId, recordBody(request)?.terminalId]
+      .filter((value) => value !== undefined);
+    if (ids.length === 0) return fallback;
+    const [id] = ids;
+    if (isTerminalId(id) && ids.every((value) => value === id)) return id;
+  }
+
+  function ownedSession(request: FastifyRequest, terminalId: RemoteTerminalId, options: {
+    active?: boolean; requireLease?: boolean;
+  } = {}): TerminalSessionSnapshot | undefined {
+    const session = terminals.session(terminalId);
+    const leaseHeader = request.headers[terminalLeaseHeader];
+    const owner = padOwnerKey(request);
+    if (!session || (options.requireLease && leaseHeader === undefined) || !currentLanOwner(owner)) return;
+    if (terminals.matches(terminalId, leaseHeader ?? session.leaseId, owner, options.active ?? true)) return session;
+  }
+
+  function selectVision(request: FastifyRequest, reply: FastifyReply, access: "read" | "write" | "bridge"): VisionEngine | undefined {
+    const id = requestTerminalId(request);
+    if (id === undefined) {
+      reply.code(400).send({ ok: false, reason: "invalid_terminal_id" });
+      return;
+    }
+    if (id === HOST_TERMINAL_ID) return visionEngine;
+    terminals.tick();
+    if (access !== "bridge") {
+      const localConsole = !hasGatewayHeaders(request) && writeAccess(request, true) === undefined;
+      if (!localConsole && (padAccess(request) || !ownedSession(request, id, { active: false }))) {
+        reply.code(403).send({ ok: false, reason: "terminal_owner_mismatch" });
+        return;
+      }
+    }
+    const engine = visionPool.get(id);
+    if (!engine) reply.code(404).send({ ok: false, reason: "terminal_not_found" });
+    return engine;
   }
 
   function padAccess(request: FastifyRequest): 403 | 401 | undefined {
-    if (!isLoopbackIp(request.raw.socket.remoteAddress)) return 403;
+    if (!isLoopbackIp(request.raw.socket.remoteAddress) || (hasGatewayHeaders(request) && !isViaLanGateway(request))) return 403;
     // Same-origin browser GET requests commonly omit Origin.
     const read = request.method === "GET" || request.method === "HEAD";
     const fetchSite = request.headers["sec-fetch-site"];
@@ -708,43 +850,58 @@ export function createServer(
     authorize: typeof voiceWriteAccess,
     windowMs = voiceSettingsWriteWindowMs,
     limit = voiceSettingsWriteWindowLimit,
+    partition?: (request: FastifyRequest) => string,
   ) {
-    let windowStart = -Infinity;
-    let count = 0;
+    const windows = new Map<string, { start: number; count: number }>();
     return async (request: FastifyRequest, reply: FastifyReply) => {
       const denied = authorize(request);
       if (denied) {
         return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
       }
+      const key = partition?.(request) ?? "";
       const checkedAt = now();
-      if (checkedAt - windowStart >= windowMs || checkedAt < windowStart) {
-        windowStart = checkedAt;
-        count = 0;
+      let rate = windows.get(key);
+      if (!rate || checkedAt - rate.start >= windowMs || checkedAt < rate.start) {
+        for (const [entry, window] of windows) {
+          if (checkedAt - window.start >= windowMs || checkedAt < window.start) windows.delete(entry);
+        }
+        if (windows.size >= 128) return reply.code(429).send({ ok: false, reason: "rate_limited" });
+        rate = { start: checkedAt, count: 0 };
+        windows.set(key, rate);
       }
-      if (count >= limit) {
-        const retrySeconds = Math.ceil((windowStart + windowMs - checkedAt) / 1_000);
+      if (rate.count >= limit) {
+        const retrySeconds = Math.ceil((rate.start + windowMs - checkedAt) / 1_000);
         return reply.header("Retry-After", String(retrySeconds)).code(429).send({ ok: false, reason: "rate_limited" });
       }
-      count++;
+      rate.count++;
     };
   }
+
+  function terminalRateKey(request: FastifyRequest): string {
+    const owner = padOwnerKey(request);
+    const id = requestTerminalId(request, legacyTerminalId(owner));
+    return isRemoteTerminalId(id) && terminals.isCurrentOwner(id, owner) ? `${owner}:${id}` : owner;
+  }
+
   const guardVoiceReminderWrite = rateLimitedWrite(voiceWriteAccess);
   const guardVoicePresentationWrite = rateLimitedWrite(writeAccess);
   const guardConsoleSettingsWrite = rateLimitedWrite(writeAccess);
   const guardVisionWrite = rateLimitedWrite(visionControlAccess);
   const guardNotificationReview = rateLimitedWrite(writeAccess);
   const guardMemoWrite = rateLimitedWrite(writeAccess);
-  const guardPadLease = rateLimitedWrite(padAccess);
-  const guardPadFrame = rateLimitedWrite(padAccess, 1_000, 10);
-  const guardPadVoice = rateLimitedWrite(padAccess, voiceTurnWindowMs, voiceTurnWindowLimit);
+  const guardPadLease = rateLimitedWrite(padAccess, voiceSettingsWriteWindowMs,
+    voiceSettingsWriteWindowLimit, terminalRateKey);
+  const guardTerminalDisconnect = rateLimitedWrite(padAccess);
+  const guardPadFrame = rateLimitedWrite(padAccess, 1_000, 10, terminalRateKey);
+  const guardPadVoice = rateLimitedWrite(padAccess, voiceTurnWindowMs, voiceTurnWindowLimit, terminalRateKey);
   const guardMemoIngest = rateLimitedWrite((request) => {
     if (request.headers.origin !== undefined) return 403;
     if (!hasVoiceBridgeToken(request)) return 401;
   });
 
-  function sendVoiceTurn(reply: FastifyReply, result: VoiceTurnResponse, transcript?: string): FastifyReply {
-    if (!result.ok) return reply.code(result.reason === "voice_busy" ? 409 : 400).send(result);
-    if (result.turn) {
+  function sendVoiceTurn(reply: FastifyReply, result: VoiceTurnResponse, transcript?: string, host = true): FastifyReply {
+    if (!result.ok) return reply.code(result.reason === "voice_busy" || result.reason === "lease_inactive" ? 409 : 400).send(result);
+    if (host && result.turn) {
       try {
         store.recordVoiceTurnEvent(result.turn);
       } catch {
@@ -752,7 +909,7 @@ export function createServer(
       }
     }
     const { panelCommand, ...response } = result;
-    const command = panelCommand && safePanelCommand(panelCommand);
+    const command = host && panelCommand && safePanelCommand(panelCommand);
     if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
     return reply.code(200).send({ ...response, ...(command ? { panelCommand: command } : {}), ...(transcript ? { transcript } : {}) });
   }
@@ -873,8 +1030,8 @@ export function createServer(
     reminderTimer.unref();
     visionTimer = setInterval(() => {
       try {
-        padLeases.expireIfNeeded();
-        visionEngine.tick();
+        terminals.tick();
+        visionPool.tick();
       } catch {
         // Vision timer failures must not stop reminder delivery.
       }
@@ -905,7 +1062,7 @@ export function createServer(
     clearInterval(reminderTimer);
     clearInterval(visionTimer);
     clearInterval(memoTimer);
-    clearTimeout(padExpiryTimer);
+    clearTimeout(terminalExpiryTimer);
     memos.close();
     try {
       const stopped = await Promise.allSettled([
@@ -1000,7 +1157,7 @@ export function createServer(
         const { health, freshness } = getHealth(checkedAt, outbox);
         return {
           schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, modelUsage,
-          home, voice, vision: visionSnapshot, health, freshness,
+          home, voice, vision: visionSnapshot, terminals: terminals.overview(), health, freshness,
           ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
         };
       } catch {
@@ -1019,6 +1176,7 @@ export function createServer(
           home,
           voice,
           vision: visionSnapshot,
+          terminals: terminals.overview(),
           health,
           freshness,
         };
@@ -1136,7 +1294,15 @@ export function createServer(
         .send(avatar.data);
     });
 
-    routes.get("/api/v1/vision", (): VisionSnapshot => currentVision());
+    routes.get("/api/v1/vision", (request, reply) => {
+      const engine = selectVision(request, reply, "read");
+      if (!engine) return reply;
+      if (engine === visionEngine) return currentVision();
+      engine.tick();
+      const snapshot = engine.snapshot();
+      // The console can inspect a terminal without receiving its lease credential.
+      return { ...snapshot, padLease: snapshot.padLease && { ...snapshot.padLease, leaseId: null } };
+    });
 
     routes.post<{ Body: unknown }>("/api/v1/vision/state", {
       onRequest: async (request, reply) => {
@@ -1145,56 +1311,35 @@ export function createServer(
           return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
         }
       },
-    }, (request, reply) => runVisionAction(reply, () => {
-      padLeases.expireIfNeeded();
-      return visionEngine.ingestState(request.body);
-    }));
+    }, (request, reply) => runVisionAction(request, reply, (engine, body) => engine.ingestState(body), "bridge"));
 
-    routes.post<{ Body: unknown }>("/api/v1/vision/mode", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.setMode(request.body))
-    ));
+    routes.post("/api/v1/vision/mode", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.setMode(body)));
 
-    routes.post<{ Body: unknown }>("/api/v1/vision/calibrate", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.calibrate(request.body))
-    ));
+    routes.post("/api/v1/vision/calibrate", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.calibrate(body)));
 
-    routes.post<{ Body: unknown }>("/api/v1/vision/pause", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.pause(request.body))
-    ));
+    routes.post("/api/v1/vision/pause", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.pause(body)));
 
-    routes.post("/api/v1/vision/resume", { onRequest: guardVisionWrite }, (_request, reply) => (
-      runVisionAction(reply, () => visionEngine.resume())
-    ));
+    routes.post("/api/v1/vision/resume", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine) => engine.resume()));
 
-    routes.post<{ Body: unknown }>("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => {
-        const result = visionEngine.updateSettings(request.body);
-        if (result.ok && visionEngine.activeSensorSource === "local") {
-          const leaseId = padLeases.snapshot().leaseId;
-          if (leaseId) {
-            padLeases.release(leaseId);
-            return { ...result, snapshot: visionEngine.snapshot() };
-          }
-        }
-        return result;
-      })
-    ));
+    routes.post("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.updateSettings(body)));
 
-    routes.post<{ Body: unknown }>("/api/v1/vision/break", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.startBreak(request.body))
-    ));
+    routes.post("/api/v1/vision/break", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.startBreak(body)));
 
-    routes.post<{ Body: unknown }>("/api/v1/vision/preview/start", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.startPreview(request.body))
-    ));
+    routes.post("/api/v1/vision/preview/start", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.startPreview(body)));
 
-    routes.post("/api/v1/vision/preview/stop", { onRequest: guardVisionWrite }, (_request, reply) => (
-      runVisionAction(reply, () => visionEngine.stopPreview())
-    ));
+    routes.post("/api/v1/vision/preview/stop", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine) => engine.terminalId === HOST_TERMINAL_ID ? engine.stopPreview()
+        : { ok: false, reason: "vision_sensor_inactive", message: "机位预览仅限主机", snapshot: engine.snapshot() }));
 
-    routes.post("/api/v1/vision/test-voice", { onRequest: guardVisionWrite }, (_request, reply) => (
-      runVisionAction(reply, () => visionEngine.testVoice())
-    ));
+    routes.post("/api/v1/vision/test-voice", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine) => engine.testVoice()));
 
     routes.post<{ Body: Buffer }>("/api/v1/vision/preview-ingest", {
       bodyLimit: maxVisionPreviewFrameBytes,
@@ -1205,10 +1350,11 @@ export function createServer(
         }
       },
     }, (request, reply) => {
-      const result = visionEngine.ingestPreviewFrame(request.body);
-      if (!result.ok) {
-        return reply.code(result.status).send({ ok: false, reason: result.reason });
+      if (requestTerminalId(request) !== HOST_TERMINAL_ID) {
+        return reply.code(409).send({ ok: false, reason: "vision_sensor_inactive", message: "机位预览仅限主机" });
       }
+      const result = visionEngine.ingestPreviewFrame(request.body);
+      if (!result.ok) return reply.code(result.status).send({ ok: false, reason: result.reason });
       return reply.code(204).send();
     });
 
@@ -1217,6 +1363,9 @@ export function createServer(
       reply.header("Cache-Control", "no-store");
       if (denied) {
         return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+      }
+      if (requestTerminalId(request) !== HOST_TERMINAL_ID) {
+        return reply.code(409).send({ ok: false, reason: "vision_sensor_inactive", message: "机位预览仅限主机" });
       }
       const { active, data } = visionEngine.readPreviewFrame();
       if (!active) return reply.code(404).send({ ok: false, reason: "preview_inactive" });
@@ -1228,23 +1377,19 @@ export function createServer(
         .send(data);
     });
 
-    routes.get("/api/v1/vision/signs", () => visionEngine.listCustomSigns());
+    routes.get("/api/v1/vision/signs", (request, reply) => selectVision(request, reply, "read")?.listCustomSigns() ?? reply);
 
-    routes.post<{ Body: unknown }>("/api/v1/vision/signs", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.createCustomSign(request.body))
-    ));
+    routes.post("/api/v1/vision/signs", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.createCustomSign(body)));
 
-    routes.post<{ Body: unknown }>("/api/v1/vision/signs/record", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.startSignRecording(request.body))
-    ));
+    routes.post("/api/v1/vision/signs/record", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.startSignRecording(body)));
 
-    routes.patch<{ Params: { id: string }; Body: unknown }>("/api/v1/vision/signs/:id", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.updateCustomSign(request.params.id, request.body))
-    ));
+    routes.patch<{ Params: { id: string } }>("/api/v1/vision/signs/:id", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine, body) => engine.updateCustomSign(request.params.id, body)));
 
-    routes.delete<{ Params: { id: string } }>("/api/v1/vision/signs/:id", { onRequest: guardVisionWrite }, (request, reply) => (
-      runVisionAction(reply, () => visionEngine.deleteCustomSign(request.params.id))
-    ));
+    routes.delete<{ Params: { id: string } }>("/api/v1/vision/signs/:id", { onRequest: guardVisionWrite }, (request, reply) =>
+      runVisionAction(request, reply, (engine) => engine.deleteCustomSign(request.params.id)));
 
     routes.get("/api/v1/health", (): HealthResponse => {
       const { health, checkedAt } = statusMessage();
@@ -1254,43 +1399,75 @@ export function createServer(
     routes.get("/api/v1/pad/native-bridge", {
       websocket: true,
       onRequest: async (request, reply) => {
-        if (!isLoopbackIp(request.raw.socket.remoteAddress)) {
+        if (isViaLanGateway(request) || !isLoopbackIp(request.raw.socket.remoteAddress)) {
           return reply.code(403).send({ error: "loopback_required" });
         }
         const denied = bridgeTokenAccess(request);
         if (denied) return reply.code(denied).send({ error: "bridge_token_required" });
       },
     }, (socket) => {
-      padLeases.expireIfNeeded();
+      terminals.tick();
       padBridge.attach(socket);
-      padBridge.sendLeaseState(padLeases.snapshot(), visionEngine.activeSensorSource);
+      for (const session of terminals.snapshots()) {
+        const vision = visionPool.get(session.terminalId)?.snapshot();
+        if (vision) padBridge.sendTerminalState(session, vision);
+      }
     });
 
-    routes.post<{ Body: unknown }>("/api/v1/pad/lease", { onRequest: guardPadLease, bodyLimit: 4_096 }, (request, reply) => {
-      const body = parsePadLeaseAction(request.body);
-      if (!body) return reply.code(400).send({ ok: false, reason: "invalid_pad_lease" });
-      padLeases.expireIfNeeded();
-      const ownerKey = padOwnerKey(request);
-      const result = body.action === "claim" ? padLeases.claim(body, ownerKey)
-        : body.action === "suspend" ? padLeases.suspend(body.leaseId, ownerKey, body.clientSeq)
-        : body.action === "release" ? padLeases.release(body.leaseId, ownerKey, body.clientSeq)
-        : padLeases.heartbeat(
-            body.leaseId,
-            body.orientationAngle === undefined ? {} : { orientationAngle: body.orientationAngle },
-            ownerKey,
-            body.clientSeq,
-          );
-      return reply.code(result.ok ? 200 : 409).send({ ...result, vision: visionEngine.snapshot() });
+    routes.get("/api/v1/terminals", { onRequest: async (request, reply) => guardPadRequest(request, reply) },
+      (): TerminalsOverview => {
+        terminals.tick();
+        return terminals.overview();
+      });
+
+    function handleTerminalSession(request: FastifyRequest, reply: FastifyReply, legacy: boolean) {
+      const owner = padOwnerKey(request);
+      const body = parseTerminalSessionAction(request.body, legacy ? legacyTerminalId(owner) : undefined);
+      if (!body || requestTerminalId(request, body.terminalId) !== body.terminalId
+        || (body.action === "claim" && voiceSecrets.some((secret) => secret && body.deviceLabel?.includes(secret)))) {
+        return reply.code(400).send({ ok: false, reason: legacy ? "invalid_pad_lease" : "invalid_terminal_session" });
+      }
+      const result = terminals.apply(body, owner);
+      const vision = result.session && visionPool.get(body.terminalId)?.snapshot();
+      return reply.code(result.ok ? 200 : 409).send({
+        ...result,
+        ...(legacy ? { lease: padLeaseSnapshot(result.session) } : {}),
+        ...(vision ? { vision } : {}),
+      });
+    }
+
+    const terminalSessionRoute = {
+      onRequest: async (request: FastifyRequest, reply: FastifyReply) => guardPadRequest(request, reply),
+      preHandler: guardPadLease,
+      bodyLimit: 4_096,
+    };
+    routes.post("/api/v1/terminals/session", terminalSessionRoute, (request, reply) =>
+      handleTerminalSession(request, reply, false));
+
+    routes.post("/api/v1/pad/lease", terminalSessionRoute, (request, reply) =>
+      handleTerminalSession(request, reply, true));
+
+    routes.post<{ Params: { terminalId: string } }>("/api/v1/terminals/:terminalId/disconnect", {
+      onRequest: guardTerminalDisconnect, bodyLimit: 4_096,
+    }, (request, reply) => {
+      const { terminalId } = request.params;
+      if (!isRemoteTerminalId(terminalId)) return reply.code(400).send({ ok: false, reason: "invalid_terminal_id" });
+      terminals.tick();
+      const ok = terminals.disconnect(terminalId);
+      return reply.code(ok ? 200 : 404).send({
+        ok, terminalId, terminals: terminals.overview(), ...(!ok ? { reason: "terminal_not_found" } : {}),
+      });
     });
 
     routes.post<{ Body: Buffer }>("/api/v1/pad/vision-frame", {
       onRequest: guardPadFrame, bodyLimit: maxPadJpegBytes,
     }, (request, reply) => {
-      const leaseId = request.headers["x-ai-desk-pad-lease"];
       const ownerKey = padOwnerKey(request);
-      if (typeof leaseId !== "string" || !padLeases.isActive(leaseId, ownerKey) || visionEngine.activeSensorSource !== "pad") {
-        return reply.code(409).send({ ok: false, reason: "lease_inactive" });
-      }
+      const terminalId = requestTerminalId(request, legacyTerminalId(ownerKey));
+      if (!isRemoteTerminalId(terminalId)) return reply.code(400).send({ ok: false, reason: "invalid_terminal_id" });
+      const previous = ownedSession(request, terminalId, { requireLease: true });
+      if (!previous?.cameraActive) return reply.code(409).send({ ok: false, reason: "lease_inactive" });
+      const { leaseId } = previous;
       if (request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "image/jpeg") {
         return reply.code(415).send({ ok: false, reason: "invalid_pad_frame" });
       }
@@ -1298,7 +1475,6 @@ export function createServer(
       if (!Buffer.isBuffer(jpeg) || jpeg.length < 3 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[2] !== 0xff) {
         return reply.code(400).send({ ok: false, reason: "invalid_pad_frame" });
       }
-      const previous = padLeases.snapshot();
       const width = parseInteger(request.headers["x-ai-desk-pad-width"], previous.frameWidth ?? 0, 1, 8_192);
       const height = parseInteger(request.headers["x-ai-desk-pad-height"], previous.frameHeight ?? 0, 1, 8_192);
       const orientationHeader = request.headers["x-ai-desk-pad-orientation"];
@@ -1308,20 +1484,20 @@ export function createServer(
         return reply.code(400).send({ ok: false, reason: "invalid_pad_frame_metadata" });
       }
       const sent = padBridge.sendVisionFrame({
-        frameId: randomUUID(), leaseId, width: width || null, height: height || null, orientationAngle: orientation,
+        terminalId, frameId: randomUUID(), leaseId, width: width || null, height: height || null, orientationAngle: orientation,
         capturedAt: new Date(now()).toISOString(), jpegBuffer: jpeg,
       });
       if (!sent) return reply.code(503).send({ ok: false, reason: "native_bridge_unavailable" });
 
-      const runtime = vision.runtimeState;
+      const runtime = previous.visionRuntimeState;
       const recommendedIntervalMs = runtime === "off" || runtime === "paused" ? 2_000
         : runtime === "active" || runtime === "calibrating" || runtime === "starting" ? 200 : 500;
-      padLeases.heartbeat(leaseId, {
+      terminals.recordFrame(terminalId, leaseId, ownerKey, {
         ...(width ? { frameWidth: width } : {}),
         ...(height ? { frameHeight: height } : {}),
         orientationAngle: orientation,
         recommendedIntervalMs,
-      }, ownerKey);
+      });
       return { ok: true, recommendedIntervalMs };
     });
 
@@ -1334,34 +1510,51 @@ export function createServer(
       if (!validatePcm16Mono16kWav(request.body)) {
         return rejectedVoiceTurn(reply, 400, "invalid_pad_wav", "录音格式或时长无效。");
       }
-      if (voiceEngine.isBusy()) {
-        return rejectedVoiceTurn(reply, 409, "voice_busy", "正在处理上一条语音指令，请稍候。");
-      }
-      const asr = await padBridge.transcribeWav(request.body);
-      if (!asr.ok) {
-        const status = asr.reason === "pad_asr_busy" ? 409 : asr.reason === "pad_asr_failed" ? 422 : 503;
-        return rejectedVoiceTurn(reply, status, asr.reason, "暂时无法识别平板录音，请再试一次。");
-      }
-      if (request.raw.aborted || reply.raw.destroyed) return reply;
-      if (isViaLanGateway(request)) {
-        const sessionHash = request.headers[lanGatewaySessionHashHeader];
-        if (typeof sessionHash !== "string" || !lanSessionStore.get(sessionHash, now())) {
-          return rejectedVoiceTurn(reply, 401, "session_required", "请重新登录平板终端。");
+      const ownerKey = padOwnerKey(request);
+      const legacyId = legacyTerminalId(ownerKey);
+      const terminalId = requestTerminalId(request, legacyId);
+      if (!isRemoteTerminalId(terminalId)) return rejectedVoiceTurn(reply, 400, "invalid_terminal_id", "终端标识无效。");
+      const session = ownedSession(request, terminalId);
+      if (!session) return sendVoiceTurn(reply, expiredVoiceTurn());
+      const { leaseId } = session;
+      let failureStatus: number | undefined;
+      const result = await remoteVoice.runTurn(terminalId, leaseId, ownerKey, async (engine) => {
+        if (request.raw.aborted || reply.raw.destroyed) return expiredVoiceTurn();
+        const asr = await padBridge.transcribeWav(request.body, undefined, { terminalId, leaseId });
+        if (!asr.ok) {
+          failureStatus = asr.reason === "pad_asr_busy" ? 409 : asr.reason === "pad_asr_failed" ? 422 : 503;
+          const text = "暂时无法识别平板录音，请再试一次。";
+          return { ok: false, reason: asr.reason, replyText: text, speechText: text };
         }
+        if (request.raw.aborted || reply.raw.destroyed || !currentLanOwner(ownerKey)
+          || !terminals.matches(terminalId, leaseId, ownerKey)) return expiredVoiceTurn();
+        if (isMemoCommand(asr.transcript)) {
+          const text = "请通过语音菜单的「口述备忘」录入。";
+          return { ok: false, reason: "memo_mode_required", replyText: text, speechText: text };
+        }
+        return engine.handleTurn({ text: asr.transcript, source: "pad", homeReceipts: true, terminalId }, true);
+      });
+      if (request.raw.aborted || reply.raw.destroyed) return reply;
+      if (!currentLanOwner(ownerKey)) {
+        return rejectedVoiceTurn(reply, 401, "session_required", "请重新登录平板终端。");
       }
-      if (isMemoCommand(asr.transcript)) {
-        return rejectedVoiceTurn(reply, 400, "memo_mode_required", "请通过语音菜单的「口述备忘」录入。");
-      }
-      const result = await voiceEngine.handleTurn({ text: asr.transcript, source: "pad", homeReceipts: true }, true);
-      // VoiceEngine has redacted the bridge and admin secrets from the display transcript.
-      return sendVoiceTurn(reply, result, result.turn?.userText);
+      if (!terminals.matches(terminalId, leaseId, ownerKey)) return sendVoiceTurn(reply, expiredVoiceTurn());
+      if (failureStatus) return reply.code(failureStatus).send(result);
+      return sendVoiceTurn(reply, result, result.turn?.userText, false);
     });
 
     routes.get<{ Params: { id: string } }>("/api/v1/pad/home-receipts/:id", {
       onRequest: async (request, reply) => guardPadRequest(request, reply),
-    }, (request, reply) => reply.header("Cache-Control", "no-store").send(voiceEngine.getHomeReceipt(request.params.id)));
+    }, (request, reply) => {
+      const ownerKey = padOwnerKey(request);
+      const terminalId = requestTerminalId(request, legacyTerminalId(ownerKey));
+      if (!isRemoteTerminalId(terminalId)) return reply.code(400).send({ error: "invalid_terminal_id" });
+      const session = ownedSession(request, terminalId);
+      const engine = session && remoteVoice.get(terminalId, session.leaseId, ownerKey);
+      return reply.header("Cache-Control", "no-store").send(engine?.getHomeReceipt(request.params.id) ?? { status: "expired" });
+    });
 
-    routes.get<{ Querystring: { after?: string } }>("/api/v1/stream", {
+    routes.get<{ Querystring: { after?: string; terminalId?: string; leaseId?: string } }>("/api/v1/stream", {
       websocket: true,
       preValidation: async (request, reply) => {
         if (request.headers.origin !== undefined && request.headers.origin !== localOrigin(request)) {
@@ -1370,8 +1563,48 @@ export function createServer(
         if (Number.isNaN(parseInteger(request.query.after, 0, 0))) {
           return reply.code(400).send({ error: "invalid_event_query" });
         }
+        const { terminalId, leaseId } = request.query;
+        if (terminalId === undefined || terminalId === HOST_TERMINAL_ID) {
+          if (leaseId !== undefined) return reply.code(400).send({ error: "invalid_stream_terminal" });
+          return;
+        }
+        if (!isRemoteTerminalId(terminalId) || typeof leaseId !== "string") {
+          return reply.code(400).send({ error: "invalid_stream_terminal" });
+        }
+        const ownerKey = padOwnerKey(request);
+        terminals.tick();
+        if (!terminals.matches(terminalId, leaseId, ownerKey, false) || !currentLanOwner(ownerKey)) {
+          return reply.code(403).send({ error: "lease_invalid" });
+        }
       },
     }, (socket, request) => {
+      const { terminalId, leaseId } = request.query;
+      if (isRemoteTerminalId(terminalId) && typeof leaseId === "string") {
+        const ownerKey = padOwnerKey(request);
+        const current = () => terminals.matches(terminalId, leaseId, ownerKey, false) && currentLanOwner(ownerKey);
+        if (!current()) return socket.close(1008, "lease_invalid");
+        return streamTerminal(socket, (send, close) => {
+          const forward = (id: RemoteTerminalId, targetLease: string, message: TerminalMessage) => {
+            if (id !== terminalId || targetLease !== leaseId) return;
+            if (message.kind === "terminal_evicted" || current()) send(message);
+          };
+          const closeSession = (id: RemoteTerminalId, targetLease: string) => {
+            if (id === terminalId && targetLease === leaseId) close();
+          };
+          terminalBus.on("message", forward);
+          terminalBus.on("close", closeSession);
+          return () => {
+            terminalBus.off("message", forward);
+            terminalBus.off("close", closeSession);
+          };
+        }, () => {
+          const vision = visionPool.get(terminalId)?.snapshot();
+          const messages: TerminalMessage[] = vision ? [{ kind: "terminal_vision", terminalId, vision }] : [];
+          const ring = terminals.matches(terminalId, leaseId, ownerKey) && currentTerminalRing(terminalId);
+          if (ring) messages.push(ring);
+          return messages;
+        });
+      }
       void streamEvents(socket, store, parseInteger(request.query.after, 0, 0), {
         heartbeatMs: timing.heartbeatMs,
         now,
@@ -1399,20 +1632,10 @@ export function createServer(
           visionBus.on("vision_command", listener);
           return () => visionBus.off("vision_command", listener);
         },
-        padLease: () => {
-          padLeases.expireIfNeeded();
-          return { kind: "pad_lease", lease: padLeases.snapshot() };
-        },
-        onPadMessage: (listener) => {
-          const streamOwnerKey = padOwnerKey(request);
-          const filtered = (message: Extract<StreamServerMessage, { kind: "pad_lease" | "pad_speech" }>) => {
-            if (message.kind === "pad_speech") {
-              if (!padLeases.isActive(message.speech.leaseId, streamOwnerKey)) return;
-            }
-            listener(message);
-          };
-          padBus.on("message", filtered);
-          return () => padBus.off("message", filtered);
+        terminals: () => ({ kind: "terminals", terminals: terminals.overview() }),
+        onTerminalsUpdate: (listener) => {
+          terminalBus.on("overview", listener);
+          return () => terminalBus.off("overview", listener);
         },
       });
     });
@@ -1515,8 +1738,23 @@ export function createServer(
         .send(audio);
     });
 
-    routes.get(voiceRemindersPath, (): VoiceReminderListResponse => {
-      const reminders = store.listVoiceReminders();
+    function reminderTerminal(request: FastifyRequest, reply: FastifyReply, origin?: unknown): TerminalId | undefined {
+      const terminalId = requestTerminalId(request, isTerminalId(origin) ? origin : HOST_TERMINAL_ID);
+      if (!terminalId || (origin != null && origin !== terminalId)) {
+        reply.code(400).send({ ok: false, reason: "invalid_terminal_id" });
+        return;
+      }
+      if (isRemoteTerminalId(terminalId) && (padAccess(request) || !ownedSession(request, terminalId))) {
+        reply.code(403).send({ ok: false, reason: "terminal_owner_mismatch" });
+        return;
+      }
+      return terminalId;
+    }
+
+    routes.get(voiceRemindersPath, (request, reply): VoiceReminderListResponse | FastifyReply => {
+      const id = reminderTerminal(request, reply);
+      if (!id) return reply;
+      const reminders = store.listVoiceReminders({ terminalId: id === HOST_TERMINAL_ID ? undefined : id });
       return {
         reminders,
         ringing: reminders.filter((record) => record.status === "ringing"),
@@ -1525,7 +1763,9 @@ export function createServer(
     });
 
     routes.post<{ Body: unknown }>(voiceRemindersPath, { onRequest: guardVoiceReminderWrite }, (request, reply) => {
-      const result = store.createVoiceReminder(request.body, "console", voiceSecrets);
+      const id = reminderTerminal(request, reply, recordBody(request)?.originTerminalId);
+      if (!id) return reply;
+      const result = store.createVoiceReminder(request.body, "console", voiceSecrets, id);
       if (!result.ok) return reply.code(400).send(result);
       voiceEngine.syncMetadata(true);
       return result;
@@ -1534,29 +1774,35 @@ export function createServer(
     routes.post<{ Params: { id: string }; Body: { reason?: unknown } | undefined }>(`${voiceRemindersPath}/:id/ack`, {
       onRequest: guardVoiceReminderWrite,
     }, (request, reply) => {
+      const origin = reminderTerminal(request, reply);
+      if (!origin) return reply;
       const { id } = request.params;
+      const existing = store.getVoiceReminderById(id);
+      if (!existing || (origin !== HOST_TERMINAL_ID && origin !== existing.originTerminalId)) {
+        return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
+      }
       const reason = typeof request.body?.reason === "string" ? request.body.reason : "console_ack";
-      const wasRinging = store.getVoiceReminderById(id)?.status === "ringing";
-      const record = store.acknowledgeVoiceReminder(id, reason);
-      if (!record) return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
-      if (wasRinging && record.status === "acknowledged") voiceEngine.syncMetadata(true);
-      return { ok: true, record };
+      return { ok: true, record: store.acknowledgeVoiceReminder(id, reason) };
     });
 
     routes.post<{ Body: { reason?: unknown } | undefined }>(`${voiceRemindersPath}/ack-all`, {
       onRequest: guardVoiceReminderWrite,
-    }, (request) => {
+    }, (request, reply) => {
+      const origin = reminderTerminal(request, reply);
+      if (!origin) return reply;
       const reason = typeof request.body?.reason === "string" ? request.body.reason : "console_ack";
-      const count = store.acknowledgeAllRingingReminders(reason).length;
-      if (count > 0) voiceEngine.syncMetadata(true);
+      const count = store.acknowledgeAllRingingReminders(reason, now(), origin === HOST_TERMINAL_ID ? undefined : origin).length;
       return { ok: true, count };
     });
 
     routes.delete<{ Params: { id: string } }>(`${voiceRemindersPath}/:id`, {
       onRequest: guardVoiceReminderWrite,
     }, (request, reply) => {
+      const origin = reminderTerminal(request, reply);
+      if (!origin) return reply;
       const { id } = request.params;
-      if (!store.deleteOrCancelVoiceReminder(id, "console_cancel")) {
+      if ((origin !== HOST_TERMINAL_ID && store.getVoiceReminderById(id)?.originTerminalId !== origin)
+        || !store.deleteOrCancelVoiceReminder(id, "console_cancel")) {
         return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
       }
       voiceEngine.syncMetadata(true);
@@ -1697,6 +1943,7 @@ export function createServer(
       return reply.header("Cache-Control", "no-store").send(voiceEngine.getHomeReceipt(request.params.id));
     });
 
+    const voiceTurnRates = new Map<TerminalId, { start: number; count: number }>();
     routes.post<{ Body: unknown }>(voiceTurnPath, {
       onRequest: async (request, reply) => {
         const denied = voiceWriteAccess(request);
@@ -1707,36 +1954,46 @@ export function createServer(
         );
       },
     }, async (request, reply) => {
-      const checkedAt = now();
-      if (checkedAt - voiceTurnWindowStart >= voiceTurnWindowMs || checkedAt < voiceTurnWindowStart) {
-        voiceTurnWindowStart = checkedAt;
-        voiceTurnCount = 0;
-      }
-      if (voiceTurnCount >= voiceTurnWindowLimit) {
-        reply.header("Retry-After", String(Math.ceil((voiceTurnWindowStart + voiceTurnWindowMs - checkedAt) / 1_000)));
-        return rejectedVoiceTurn(reply, 429, "rate_limited", "语音请求过于频繁，请稍后再试。");
-      }
-      if (voiceEngine.isBusy()) {
-        return rejectedVoiceTurn(reply, 409, "voice_busy", "正在处理上一条语音指令，请稍候。");
-      }
-
-      const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
-        ? request.body as Record<string, unknown>
-        : undefined;
+      const terminalId = requestTerminalId(request);
+      if (!terminalId) return rejectedVoiceTurn(reply, 400, "invalid_terminal_id", "终端标识无效。");
+      const body = recordBody(request);
       const text = typeof body?.text === "string" ? body.text : undefined;
       const triggerSource = typeof body?.source === "string" && voiceTriggerSources.has(body.source as VoiceTriggerSource)
-        ? body.source as VoiceTriggerSource
-        : undefined;
+        ? body.source as VoiceTriggerSource : undefined;
+      const host = terminalId === HOST_TERMINAL_ID;
       if (!text || !text.trim() || text.length > 1_000 || !triggerSource) {
         return rejectedVoiceTurn(reply, 400, "invalid_voice_turn", "语音请求格式无效。");
       }
 
-      const privateNativeTurn = privateVoiceReport !== undefined && hasVoiceBridgeToken(request);
+      const ownerKey = padOwnerKey(request);
+      const session = isRemoteTerminalId(terminalId) ? ownedSession(request, terminalId) : undefined;
+      if (!host && !session) return sendVoiceTurn(reply, expiredVoiceTurn());
+
+      const checkedAt = now();
+      for (const [id, rate] of voiceTurnRates) {
+        if (checkedAt - rate.start >= voiceTurnWindowMs || checkedAt < rate.start) voiceTurnRates.delete(id);
+      }
+      const rate = voiceTurnRates.get(terminalId) ?? { start: checkedAt, count: 0 };
+      if (rate.count >= voiceTurnWindowLimit) {
+        reply.header("Retry-After", String(Math.ceil((rate.start + voiceTurnWindowMs - checkedAt) / 1_000)));
+        return rejectedVoiceTurn(reply, 429, "rate_limited", "语音请求过于频繁，请稍后再试。");
+      }
+      if (host && voiceEngine.isBusy()) return rejectedVoiceTurn(reply, 409, "voice_busy", "正在处理上一条语音指令，请稍候。");
+
+      const privateNativeTurn = host && privateVoiceReport !== undefined && hasVoiceBridgeToken(request);
       if (privateNativeTurn || isMemoCommand(text)) {
         return rejectedVoiceTurn(reply, 400, "memo_mode_required", "请通过语音菜单的「口述备忘」录入。");
       }
 
-      voiceTurnCount++;
+      rate.count++;
+      voiceTurnRates.set(terminalId, rate);
+      if (session) {
+        const { terminalId, leaseId } = session;
+        const result = await remoteVoice.runTurn(terminalId, leaseId, ownerKey, (engine) =>
+          engine.handleTurn({ text, terminalId, source: "pad", homeReceipts: true }, true));
+        const valid = terminals.matches(terminalId, leaseId, ownerKey) && currentLanOwner(ownerKey);
+        return sendVoiceTurn(reply, valid ? result : expiredVoiceTurn(), undefined, false);
+      }
       const native = triggerSource !== "console" && bridgeTokenAccess(request) === undefined;
       const result = await voiceEngine.handleTurn({ text, source: triggerSource, homeReceipts: body?.homeReceipts === true }, native);
       return sendVoiceTurn(reply, result);
