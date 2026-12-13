@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Activity, AlertTriangle, CheckCheck, CheckCircle2, Clock3, Cpu, RefreshCw } from "lucide-react";
 
 import type { DeskRunCard } from "@ai-desk/shared";
@@ -7,13 +7,17 @@ import { acknowledgeRun } from "../../../lib/api";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
 import {
   filterConsoleRuns,
+  filterRunsByDate,
   filterTimelineEvents,
+  paginateItems,
+  type RunDateFilterMode,
   type RunFilterMode,
   type TimelineCategoryFilter,
 } from "../../../lib/console-navigation";
 import {
   eventTypeLabel,
   formatCompactTokens,
+  formatDateTimeWithSeconds,
   formatQuotaWindowLabel,
   formatQuotaWindowResetText,
   formatRunKey,
@@ -37,6 +41,15 @@ const RUN_FILTER_LABELS: Array<{ id: RunFilterMode; label: string }> = [
   { id: "failed", label: "失败" },
   { id: "completed", label: "完成" },
 ];
+
+const RUN_DATE_FILTER_LABELS: Array<{ id: Exclude<RunDateFilterMode, "custom">; label: string }> = [
+  { id: "all", label: "全部日期" },
+  { id: "today", label: "今天" },
+  { id: "yesterday", label: "昨天" },
+  { id: "last7days", label: "近7天" },
+];
+
+const RUN_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 
 const TIMELINE_CATEGORY_LABELS: Array<{ id: TimelineCategoryFilter; label: string }> = [
   { id: "all", label: "全部" },
@@ -66,20 +79,35 @@ export function DevRunsPage({
   const { state, refreshSnapshot } = stream;
   const [runFilter, setRunFilter] = useState<RunFilterMode>("all");
   const [runQuery, setRunQuery] = useState("");
+  const [dateMode, setDateMode] = useState<RunDateFilterMode>("all");
+  const [customDate, setCustomDate] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [pendingAckRunKeys, setPendingAckRunKeys] = useState<Set<string>>(new Set());
   const [ackFeedback, setAckFeedback] = useState<string | null>(null);
+
+  // 过滤条件变化时回到第一页，避免停留在超出范围的页码。
+  useEffect(() => {
+    setPage(1);
+  }, [runFilter, runQuery, dateMode, customDate, pageSize]);
 
   const runs = state.snapshot?.runs ?? [];
   const filteredRuns = useMemo(() => {
     const byMode = filterConsoleRuns(runs, runFilter);
+    const byDate = filterRunsByDate(byMode, dateMode, customDate);
     const query = runQuery.trim().toLowerCase();
-    if (!query) return byMode;
-    return byMode.filter((run) =>
+    if (!query) return byDate;
+    return byDate.filter((run) =>
       [run.runId, run.projectId, run.source, run.summary, run.projectName, run.taskTitle]
         .filter((value): value is string => typeof value === "string")
         .some((value) => value.toLowerCase().includes(query)),
     );
-  }, [runs, runFilter, runQuery]);
+  }, [runs, runFilter, dateMode, customDate, runQuery]);
+
+  const pagination = useMemo(
+    () => paginateItems(filteredRuns, page, pageSize),
+    [filteredRuns, page, pageSize],
+  );
 
   async function handleAck(run: DeskRunCard): Promise<void> {
     const runKey = formatRunKey(run);
@@ -131,7 +159,7 @@ export function DevRunsPage({
           aria-label="过滤任务运行"
         />
         <span className="text-xs text-[#5b6864]">
-          共 {filteredRuns.length} 条 · 快照合计 {runs.length} 条
+          筛选命中 {filteredRuns.length} 条 · 快照合计 {runs.length} 条
         </span>
         <button
           type="button"
@@ -143,6 +171,57 @@ export function DevRunsPage({
         </button>
       </section>
 
+      <section className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按日期过滤运行">
+          {RUN_DATE_FILTER_LABELS.map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setDateMode(id);
+                setCustomDate("");
+              }}
+              className={`rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                dateMode === id
+                  ? "border-[#4a6154] bg-[#4a6154] text-white"
+                  : "border-[#d6dbd3] bg-[#fffefa] text-[#4a6154] hover:bg-[#f2f4ef]"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <input
+          type="date"
+          aria-label="按日期查询任务"
+          value={dateMode === "custom" ? customDate : ""}
+          onChange={(event) => {
+            if (event.target.value) {
+              setDateMode("custom");
+              setCustomDate(event.target.value);
+            } else {
+              setDateMode("all");
+              setCustomDate("");
+            }
+          }}
+          className={`h-8 rounded-lg border bg-[#fffefa] px-2 text-xs outline-none focus:border-[#4a6154] ${
+            dateMode === "custom" ? "border-[#4a6154]" : "border-[#d6dbd3]"
+          }`}
+        />
+        {dateMode !== "all" && (
+          <button
+            type="button"
+            onClick={() => {
+              setDateMode("all");
+              setCustomDate("");
+            }}
+            className="rounded-lg border border-[#d6dbd3] bg-[#fffefa] px-2 py-1 text-xs font-medium text-[#5b6864] hover:bg-[#f2f4ef] cursor-pointer"
+          >
+            重置日期
+          </button>
+        )}
+      </section>
+
       {ackFeedback && (
         <p className="text-xs rounded-lg border border-[#d6dbd3] bg-[#f5f5ef] px-3 py-2 text-[#324a3a]">
           {ackFeedback}
@@ -152,10 +231,12 @@ export function DevRunsPage({
       <div className="space-y-2">
         {filteredRuns.length === 0 ? (
           <div className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-6 text-center text-sm text-[#5b6864]">
-            {runQuery.trim() || runFilter !== "all" ? "没有匹配的运行记录" : "暂无任务运行记录"}
+            {runQuery.trim() || runFilter !== "all" || dateMode !== "all"
+              ? "没有匹配的运行记录"
+              : "暂无任务运行记录"}
           </div>
         ) : (
-          filteredRuns.map((run) => {
+          pagination.items.map((run) => {
             const runKey = formatRunKey(run);
             const isUnackedFailed = run.state === "failed" && !run.acknowledged;
             return (
@@ -186,7 +267,7 @@ export function DevRunsPage({
                   )}
                   <span className="text-xs font-mono-tabular text-[#5b6864]">
                     #{run.runId.slice(0, 12)} · attempt #{run.attempt} ·{" "}
-                    {formatTimeWithSeconds(run.sourceTime)}
+                    {formatDateTimeWithSeconds(run.sourceTime)}
                   </span>
                   {run.acknowledged && (
                     <span className="text-[11px] text-[#5b6864] border border-[#d6dbd3] rounded px-1.5 py-0.5">
@@ -215,6 +296,55 @@ export function DevRunsPage({
           })
         )}
       </div>
+
+      {filteredRuns.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e6e9e1] pt-2.5">
+          <span className="text-xs text-[#5b6864]">
+            显示第 {pagination.startIndex}–{pagination.endIndex} 条，共 {pagination.total} 条 · 第{" "}
+            {pagination.page} / {pagination.totalPages} 页
+          </span>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={pageSize}
+              onChange={(event) => setPageSize(Number(event.target.value))}
+              aria-label="每页条数"
+              className="h-7 rounded-lg border border-[#d6dbd3] bg-[#fffefa] px-1.5 text-xs text-[#4a6154] outline-none focus:border-[#4a6154] cursor-pointer"
+            >
+              {RUN_PAGE_SIZE_OPTIONS.map((size) => (
+                <option key={size} value={size}>
+                  {size} 条/页
+                </option>
+              ))}
+            </select>
+            {(
+              [
+                { label: "首页", target: 1, disabled: pagination.page <= 1 },
+                { label: "上一页", target: pagination.page - 1, disabled: pagination.page <= 1 },
+                {
+                  label: "下一页",
+                  target: pagination.page + 1,
+                  disabled: pagination.page >= pagination.totalPages,
+                },
+                {
+                  label: "末页",
+                  target: pagination.totalPages,
+                  disabled: pagination.page >= pagination.totalPages,
+                },
+              ] as const
+            ).map(({ label, target, disabled }) => (
+              <button
+                key={label}
+                type="button"
+                disabled={disabled}
+                onClick={() => setPage(target)}
+                className="rounded-lg border border-[#d6dbd3] bg-[#fffefa] px-2 py-1 text-xs font-medium text-[#4a6154] hover:bg-[#f2f4ef] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -593,7 +723,7 @@ export function DevTimelinePage({ stream }: { stream: DeskStream }) {
                   )}
                 </div>
                 <span className="font-mono-tabular text-xs text-[#5b6864]">
-                  {formatTimeWithSeconds(event.observedAt)}
+                  {formatDateTimeWithSeconds(event.observedAt)}
                 </span>
               </div>
               {event.summary && (
