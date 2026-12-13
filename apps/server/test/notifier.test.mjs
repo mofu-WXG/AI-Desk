@@ -1337,7 +1337,7 @@ test("opening a terminal-only outbox preserves historic rows and enables started
   const cols = "rowid, event_key, channel, source, project_id, run_id, attempt, terminal_state, state, attempts, " +
     "next_try_at, provider_ack_at, error_class, payload_json, reviewed_at, uncertain_at";
   const sql = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'outbox'").get().sql
-    .replace("'started', ", "").replace(", episode_id TEXT, thread_key TEXT, session_json TEXT", "");
+    .replace("'started', ", "").replace(/,\s*episode_id TEXT,\s*thread_key TEXT,\s*session_json TEXT,\s*continues_run_id TEXT/, "");
   db.exec(`
     ALTER TABLE outbox RENAME TO outbox_after_feature;
     ${sql};
@@ -1362,4 +1362,47 @@ test("opening a terminal-only outbox preserves historic rows and enables started
   match(text, /任务已开始/);
   equal(text.includes("预计完成时间"), false);
   equal(db.pragma("foreign_key_check").length, 0);
+});
+
+test("a continuation run completing after an earlier failed run in the same episode sends one completion card", (t) => {
+  const { store, db } = workerFixture(t, { now: () => fixedTime });
+  const at = dateAt(fixedTime);
+  const episodeId = "a".repeat(64);
+  const threadKey = "b".repeat(64);
+  const sessionTask = { episodeId, threadKey, startedAt: dateAt(fixedTime - 60_000) };
+
+  let cursor = store.readCheckpoint().cursor;
+  const failedA = task("usage-limit-run-a", "failed", cursor.sequence + 1, dateAt(fixedTime - 30_000), {
+    overrides: { notifyKind: "failed", threadKey, sessionTask },
+  });
+  store.commitBatch(batch(cursor, [failedA]));
+  const rowA = store.claimNextOutbox(at);
+  ok(rowA);
+  equal(rowA.terminalState, "failed");
+  store.completeOutboxDelivery(rowA, { state: "accepted", at });
+
+  // Continuation run B completes in the same episode -> exactly one completion card is queued.
+  cursor = store.readCheckpoint().cursor;
+  const completedB = task("usage-limit-run-b", "completed", cursor.sequence + 1, dateAt(fixedTime - 10_000), {
+    overrides: {
+      notifyKind: "completed",
+      threadKey,
+      sessionTask: { ...sessionTask, completedAt: dateAt(fixedTime - 10_000), continuesRunId: failedA.runId },
+    },
+  });
+  store.commitBatch(batch(cursor, [completedB]));
+  const rowB = store.claimNextOutbox(at);
+  ok(rowB);
+  equal(rowB.eventKey, completedB.eventKey);
+  equal(rowB.terminalState, "completed");
+  store.completeOutboxDelivery(rowB, { state: "accepted", at });
+
+  // A third completion in the same episode is still blocked.
+  cursor = store.readCheckpoint().cursor;
+  const completedC = task("usage-limit-run-c", "completed", cursor.sequence + 1, dateAt(fixedTime - 5_000), {
+    overrides: { notifyKind: "completed", threadKey, sessionTask: { ...sessionTask, completedAt: dateAt(fixedTime - 5_000) } },
+  });
+  store.commitBatch(batch(cursor, [completedC]));
+  equal(outboxRows(db).length, 2);
+  equal(store.claimNextOutbox(at), undefined);
 });

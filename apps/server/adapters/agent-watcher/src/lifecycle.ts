@@ -355,10 +355,15 @@ function notificationContext(
   const units = episode.runs.filter(({ payload }) => !isSourceTime(payload.requestedAt) || payload.requestedAt <= time).map(({ payload }) => ({
     ...modelIdentity(payload), durationMs: durationBetween(payload.startedAt, payload.completedAt),
   }));
+  const continuedNativeId = episode.runs
+    .map(({ payload }) => payload.usageLimitContinuationOfRunId)
+    .filter(isSourceId)
+    .at(-1);
   return {
     notifyKind: kind, threadKey, subtaskCounts,
     sessionTask: {
       ...sessionTask, completedAt: time, totalDurationMs: durationBetween(startedAt, time) ?? undefined,
+      ...(continuedNativeId ? { continuesRunId: opaqueId("run", continuedNativeId) } : {}),
       subtasks: children, ...modelShares([...units, ...children]),
     },
   };

@@ -48,7 +48,10 @@ const supersedingTerminalDelivery = `EXISTS (
       prior.rowid <> outbox.rowid
       AND (prior.state NOT IN ('pending', 'failed_retryable') OR prior.rowid < outbox.rowid)
       AND NOT (outbox.terminal_state = 'completed' AND prior.terminal_state = 'failed'
-        AND prior.state = 'uncertain' AND prior.run_id = outbox.run_id AND prior.attempt < outbox.attempt)
+        AND (
+          (prior.run_id = outbox.run_id AND prior.state = 'uncertain' AND prior.attempt < outbox.attempt)
+          OR (outbox.continues_run_id IS NOT NULL AND prior.run_id = outbox.continues_run_id)
+        ))
     ))
 )`;
 const outboxTableSchema = `
@@ -59,6 +62,7 @@ const outboxTableSchema = `
     state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'failed_retryable', 'failed_permanent', 'uncertain')),
     attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, provider_ack_at TEXT, error_class TEXT,
     payload_json TEXT NOT NULL, reviewed_at TEXT, uncertain_at TEXT, episode_id TEXT, thread_key TEXT, session_json TEXT,
+    continues_run_id TEXT,
     PRIMARY KEY (event_key, channel),
     UNIQUE (source, project_id, run_id, attempt, terminal_state, channel)
   );
@@ -760,9 +764,9 @@ export class DeskStore {
       `);
       const enqueue = this.#db.prepare(`
         INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state,
-          state, next_try_at, payload_json, episode_id, thread_key, session_json)
+          state, next_try_at, payload_json, episode_id, thread_key, session_json, continues_run_id)
         SELECT @eventKey, 'feishu', @source, @projectId, @runId, @attempt, @kind,
-          'pending', @nextTryAt, @payloadJson, @episodeId, @threadKey, @sessionJson
+          'pending', @nextTryAt, @payloadJson, @episodeId, @threadKey, @sessionJson, @continuesRunId
         WHERE NOT EXISTS (
           SELECT 1 FROM outbox
           WHERE source = @source AND project_id = @projectId AND channel = 'feishu'
@@ -770,8 +774,11 @@ export class DeskStore {
               (@kind = 'started' AND (run_id = @runId OR episode_id = @episodeId))
               OR (@kind <> 'started' AND terminal_state IN ('completed', 'failed')
                 AND (run_id = @runId OR episode_id = @episodeId)
-                AND NOT (@kind = 'completed' AND terminal_state = 'failed' AND state = 'uncertain'
-                  AND run_id = @runId AND attempt < @attempt))
+                AND NOT (@kind = 'completed' AND terminal_state = 'failed'
+                  AND (
+                    (run_id = @runId AND state = 'uncertain' AND attempt < @attempt)
+                    OR (@continuesRunId IS NOT NULL AND run_id = @continuesRunId)
+                  )))
             )
         )
           AND NOT EXISTS (
@@ -891,10 +898,13 @@ export class DeskStore {
             ...(startNotify ? { sessionTask } : {}),
           });
           const nextTryAt = startNotify && !plan ? new Date(now + this.#startPlanWaitMs).toISOString() : updatedAt;
+          const continuesRunId = !startNotify && report?.continuesRunId && isDigest(report.continuesRunId)
+            ? report.continuesRunId : null;
           if (enqueue.run({
             ...run, kind, eventKey: event.eventKey, nextTryAt, payloadJson, episodeId,
             threadKey: threadKey && isDigest(threadKey) ? threadKey : null,
             sessionJson: !startNotify && sessionTask ? JSON.stringify(sessionTask) : null,
+            continuesRunId,
           }).changes) queued = true;
         }
         events.push(event);
@@ -2040,7 +2050,7 @@ export class DeskStore {
       const displayColumns = ["project_name", "task_title", "model_provider", "model_id"];
       for (const [table, columns] of [
         ["runs", displayColumns], ["events", displayColumns],
-        ["outbox", ["reviewed_at", "uncertain_at", "episode_id", "thread_key", "session_json"]],
+        ["outbox", ["reviewed_at", "uncertain_at", "episode_id", "thread_key", "session_json", "continues_run_id"]],
         ["vision_calibrations", ["seat_json", "head_forward_json"]],
         ["voice_reminders", ["origin_terminal_id"]],
         ["lan_sessions", ["credential_version"]],
@@ -2055,7 +2065,7 @@ export class DeskStore {
       const outbox = this.#db.prepare<[], { sql: string }>("SELECT sql FROM sqlite_schema WHERE name = 'outbox'").get();
       if (!outbox?.sql.includes("'started'")) {
         const columns = `rowid, event_key, channel, source, project_id, run_id, attempt, terminal_state, state,
-          attempts, next_try_at, provider_ack_at, error_class, payload_json, reviewed_at, uncertain_at, episode_id, thread_key, session_json`;
+          attempts, next_try_at, provider_ack_at, error_class, payload_json, reviewed_at, uncertain_at, episode_id, thread_key, session_json, continues_run_id`;
         this.#db.exec(`
           ALTER TABLE outbox RENAME TO outbox_legacy;
           ${outboxTableSchema}

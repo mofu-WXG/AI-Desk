@@ -82,6 +82,7 @@ export interface SessionTaskReport {
   startedAt: string;
   completedAt?: string;
   totalDurationMs?: number;
+  continuesRunId?: string;
   plan?: TaskPlanSummary;
   subtasks?: TaskSubtaskSummary[];
   modelShares?: TaskModelShare[];

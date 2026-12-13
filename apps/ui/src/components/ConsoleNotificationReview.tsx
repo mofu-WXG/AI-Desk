@@ -1,5 +1,5 @@
 import type { UncertainNotificationList } from "@ai-desk/shared";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { fetchUncertainNotifications, reviewUncertainNotification } from "../lib/api";
 import { formatDateTimeWithSeconds, formatLocalDateKey } from "../lib/format";
 
@@ -26,11 +26,13 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
   const [feedback, setFeedback] = useState("");
   const [dateFilter, setDateFilter] = useState("");
   const [page, setPage] = useState(1);
+  const requestSeqRef = useRef(0);
   const pendingCount = dateFilter ? (count ?? list?.total) : (list?.total ?? count);
   const currentPage = list?.page ?? page;
   const totalPages = list?.totalPages ?? (list ? Math.max(1, Math.ceil(list.total / PAGE_SIZE)) : 1);
 
   async function load(nextPage = page, nextDate = dateFilter) {
+    const seq = ++requestSeqRef.current;
     setBusy(true);
     setFeedback("");
     try {
@@ -50,12 +52,16 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
           effectivePage = lastPage;
         }
       }
+      if (seq !== requestSeqRef.current) return;
       setList(result);
       setPage(result.page ?? effectivePage);
     } catch (error) {
+      if (seq !== requestSeqRef.current) return;
       setFeedback(error instanceof Error ? error.message : "读取待核对记录失败");
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -80,10 +86,12 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
   }
 
   async function review(eventKey: string) {
+    const seq = ++requestSeqRef.current;
     setBusy(true);
     setFeedback("");
     try {
       await reviewUncertainNotification(eventKey, adminToken);
+      if (seq !== requestSeqRef.current) return;
       setList((previous) => previous && {
         notifications: previous.notifications.filter((row) => row.eventKey !== eventKey),
         total: Math.max(0, previous.total - 1),
@@ -98,6 +106,7 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
         }),
         onReviewed(),
       ]);
+      if (seq !== requestSeqRef.current) return;
       if (listResult.status === "fulfilled") {
         setList(listResult.value);
         setPage(listResult.value.page ?? clampedPage);
@@ -106,10 +115,13 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
         && snapshotResult.status === "fulfilled" && snapshotResult.value;
       setFeedback(refreshed ? "已归档核对记录" : "已归档核对记录，部分界面未刷新");
     } catch (error) {
+      if (seq !== requestSeqRef.current) return;
       setFeedback(error instanceof Error ? error.message : "保存核对记录失败");
       return;
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
