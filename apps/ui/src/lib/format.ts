@@ -60,18 +60,57 @@ export function formatTimeWithSeconds(value: number | string | null | undefined)
   });
 }
 
+/**
+ * Server-side date filtering (e.g. "今天" / `<input type="date">` queries) is
+ * evaluated in Asia/Shanghai. All browser-side date keys and timestamps must
+ * use the same zone so LAN browsers in other timezones stay aligned with the
+ * server's day boundaries. hourCycle "h23" guards against a "24" hour edge.
+ */
+const SHANGHAI_DATE_TIME_PARTS = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+function shanghaiParts(date: Date): {
+  year: string;
+  month: string;
+  day: string;
+  hour: string;
+  minute: string;
+  second: string;
+} {
+  const parts = SHANGHAI_DATE_TIME_PARTS.formatToParts(date);
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value ?? "00";
+  return {
+    year: get("year"),
+    month: get("month"),
+    day: get("day"),
+    hour: get("hour"),
+    minute: get("minute"),
+    second: get("second"),
+  };
+}
+
+/** Formats a timestamp as "YYYY-MM-DD HH:mm:ss" in Asia/Shanghai (server day boundaries). */
 export function formatDateTimeWithSeconds(value: number | string | null | undefined): string {
   if (value === null || value === undefined) return "—";
   const ms = typeof value === "number" ? value : Date.parse(value);
   if (!Number.isFinite(ms)) return "—";
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return (
-    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
-    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-  );
+  const p = shanghaiParts(new Date(ms));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
 
+/**
+ * Returns the Asia/Shanghai calendar day key "YYYY-MM-DD" (matches the
+ * server's date filter keys, not the browser's local timezone).
+ */
 export function formatLocalDateKey(
   value: number | string | Date | null | undefined,
 ): string | null {
@@ -81,8 +120,8 @@ export function formatLocalDateKey(
       ? value
       : new Date(typeof value === "number" ? value : Date.parse(value));
   if (Number.isNaN(d.getTime())) return null;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const p = shanghaiParts(d);
+  return `${p.year}-${p.month}-${p.day}`;
 }
 
 export function notifierReasonLabel(reason: string | null | undefined): string {

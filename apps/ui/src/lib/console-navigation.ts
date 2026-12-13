@@ -394,16 +394,12 @@ export function filterRunsByDate(
       return runs.filter((run) => formatLocalDateKey(run.sourceTime) === todayKey);
     }
     case "yesterday": {
-      const d = new Date(nowMs);
-      d.setDate(d.getDate() - 1);
-      const yesterdayKey = formatLocalDateKey(d);
+      const yesterdayKey = formatLocalDateKey(nowMs - 86_400_000);
       return runs.filter((run) => formatLocalDateKey(run.sourceTime) === yesterdayKey);
     }
     case "last7days": {
-      // 零填充的 "YYYY-MM-DD" 本地日期键可直接按字典序比较，跨时区/DST 安全。
-      const start = new Date(nowMs);
-      start.setDate(start.getDate() - 6);
-      const startKey = formatLocalDateKey(start);
+      // Asia/Shanghai 无夏令时，直接按 86_400_000ms 步进即可跨任意浏览器时区保持精确。
+      const startKey = formatLocalDateKey(nowMs - 6 * 86_400_000);
       const todayKey = formatLocalDateKey(nowMs);
       if (!startKey || !todayKey) return [...runs];
       return runs.filter((run) => {

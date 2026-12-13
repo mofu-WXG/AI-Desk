@@ -482,20 +482,24 @@ test("HostVisionPreviewCoordinator cancels queued start if unmounted while await
   assert.equal(coordinator.isActive(), false);
 });
 
-test("formatDateTimeWithSeconds formats local date-time and falls back for invalid input", () => {
-  const d = new Date(2026, 11, 13, 13, 5, 9); // local 2026-12-13 13:05:09
-  assert.equal(formatDateTimeWithSeconds(d.getTime()), "2026-12-13 13:05:09");
-  assert.equal(formatDateTimeWithSeconds(d.toISOString()), "2026-12-13 13:05:09");
+test("formatDateTimeWithSeconds formats Asia/Shanghai date-time regardless of host TZ", () => {
+  // 2026-12-12T16:30:00.000Z 已跨入北京时间 2026-12-13 00:30:00（UTC+8）。
+  assert.equal(formatDateTimeWithSeconds("2026-12-12T16:30:00.000Z"), "2026-12-13 00:30:00");
+  assert.equal(formatDateTimeWithSeconds(Date.parse("2026-12-12T16:30:00.000Z")), "2026-12-13 00:30:00");
+  // 上海日界前一毫秒仍属于 2026-12-12（15:59:59.999Z = 北京 23:59:59）。
+  assert.equal(formatDateTimeWithSeconds("2026-12-12T15:59:59.999Z"), "2026-12-12 23:59:59");
   assert.equal(formatDateTimeWithSeconds(null), "—");
   assert.equal(formatDateTimeWithSeconds(undefined), "—");
   assert.equal(formatDateTimeWithSeconds("not-a-date"), "—");
 });
 
-test("formatLocalDateKey returns zero-padded local YYYY-MM-DD or null", () => {
-  const d = new Date(2026, 0, 5, 8, 30, 0); // local 2026-01-05
-  assert.equal(formatLocalDateKey(d), "2026-01-05");
-  assert.equal(formatLocalDateKey(d.getTime()), "2026-01-05");
-  assert.equal(formatLocalDateKey(d.toISOString()), "2026-01-05");
+test("formatLocalDateKey returns zero-padded Asia/Shanghai YYYY-MM-DD or null", () => {
+  // 固定 UTC 时刻断言，与宿主时区无关：16:30Z 对应北京次日。
+  assert.equal(formatLocalDateKey("2026-12-12T16:30:00.000Z"), "2026-12-13");
+  assert.equal(formatLocalDateKey(Date.parse("2026-12-12T16:30:00.000Z")), "2026-12-13");
+  assert.equal(formatLocalDateKey(new Date("2026-12-12T16:30:00.000Z")), "2026-12-13");
+  // 上海日界（16:00:00Z = 北京 00:00）前一毫秒仍属前一天。
+  assert.equal(formatLocalDateKey("2026-12-12T15:59:59.999Z"), "2026-12-12");
   assert.equal(formatLocalDateKey(null), null);
   assert.equal(formatLocalDateKey(undefined), null);
   assert.equal(formatLocalDateKey("garbage"), null);
@@ -554,6 +558,26 @@ test("filterRunsByDate covers all/today/yesterday/last7days/custom without mutat
   assert.equal(filterRunsByDate(runs, "custom", "", nowMs).length, runs.length);
   assert.equal(filterRunsByDate(runs, "custom", "12/13", nowMs).length, runs.length);
   assert.deepEqual(runs, before);
+
+  // Asia/Shanghai 日界与宿主时区无关：16:00:00Z = 北京 00:00 跨日。
+  // nowMs = 2026-12-12T16:30:00Z（北京 2026-12-13 00:30）。
+  const shanghaiRuns = [
+    makeRun({ runId: "sh-before-midnight", sourceTime: "2026-12-12T15:59:59.000Z" }),
+    makeRun({ runId: "sh-after-midnight", sourceTime: "2026-12-12T16:00:00.000Z" }),
+  ];
+  const shanghaiNowMs = Date.parse("2026-12-12T16:30:00.000Z");
+  assert.deepEqual(
+    ids(filterRunsByDate(shanghaiRuns, "custom", "2026-12-13", shanghaiNowMs)),
+    ["sh-after-midnight"],
+  );
+  assert.deepEqual(
+    ids(filterRunsByDate(shanghaiRuns, "custom", "2026-12-12", shanghaiNowMs)),
+    ["sh-before-midnight"],
+  );
+  assert.deepEqual(
+    ids(filterRunsByDate(shanghaiRuns, "today", undefined, shanghaiNowMs)),
+    ["sh-after-midnight"],
+  );
 });
 
 test("paginateItems handles empty lists, multi-page slicing and page clamping", () => {

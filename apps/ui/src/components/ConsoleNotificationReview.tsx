@@ -34,13 +34,24 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
     setBusy(true);
     setFeedback("");
     try {
-      const result = await fetchUncertainNotifications(adminToken, {
-        date: nextDate || undefined,
-        page: nextPage,
-        pageSize: PAGE_SIZE,
-      });
+      const request = (targetPage: number) =>
+        fetchUncertainNotifications(adminToken, {
+          date: nextDate || undefined,
+          page: targetPage,
+          pageSize: PAGE_SIZE,
+        });
+      let result = await request(nextPage);
+      let effectivePage = nextPage;
+      // total > 0 但当前页为空（如归档后末页失效）：自动回退到最后一个有效页一次，避免空白页陷阱。
+      if (result.total > 0 && result.notifications.length === 0) {
+        const lastPage = result.totalPages ?? Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+        if (nextPage > lastPage) {
+          result = await request(lastPage);
+          effectivePage = lastPage;
+        }
+      }
       setList(result);
-      setPage(result.page ?? nextPage);
+      setPage(result.page ?? effectivePage);
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "读取待核对记录失败");
     } finally {
@@ -54,6 +65,18 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
     if (adminToken) {
       void load(1, value);
     }
+  }
+
+  function handleDateInput(value: string) {
+    setDateFilter(value);
+    setPage(1);
+    if (!adminToken) return;
+    // <input type="date"> 在不完整输入期间会发出 ""；仅在清空或完整合法日期
+    // （年份 >= 2000，避免误触 0002 之类的输入）时才发起查询，杜绝输入中途反复重载。
+    const isCleared = value === "";
+    const isCompleteDate = /^\d{4}-\d{2}-\d{2}$/.test(value) && Number(value.slice(0, 4)) >= 2000;
+    if (!isCleared && !isCompleteDate) return;
+    void load(1, value);
   }
 
   async function review(eventKey: string) {
@@ -102,11 +125,13 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
         <input
           type="date"
           aria-label="按日期筛选待核对通知"
+          title="按北京时间（Asia/Shanghai，UTC+8）划分的日期筛选"
           value={dateFilter}
-          disabled={!adminToken || busy}
-          onChange={(event) => applyDateFilter(event.target.value)}
+          disabled={!adminToken}
+          onChange={(event) => handleDateInput(event.target.value)}
           className="rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-2 py-1 text-xs font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#26382f]/30 disabled:opacity-45"
         />
+        <span className="text-xs text-[#5b6864]">北京时间</span>
         <button
           type="button"
           className={buttonClass}
@@ -153,30 +178,33 @@ export function ConsoleNotificationReview({ adminToken, count, onReviewed }: Pro
               </li>
             ))}
           </ul>
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#5b6864]">
-            <span className="font-mono-tabular">
-              第 {currentPage} / {totalPages} 页 · 共 {list.total} 条
-            </span>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                className={buttonClass}
-                disabled={busy || currentPage <= 1}
-                onClick={() => void load(currentPage - 1)}
-              >
-                上一页
-              </button>
-              <button
-                type="button"
-                className={buttonClass}
-                disabled={busy || currentPage >= totalPages}
-                onClick={() => void load(currentPage + 1)}
-              >
-                下一页
-              </button>
-            </div>
-          </div>
         </>
+      )}
+      {/* 分页条独立于列表内容渲染：total > 0 即展示页码与翻页按钮，杜绝空白页陷阱。 */}
+      {list && list.total > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#5b6864]">
+          <span className="font-mono-tabular">
+            第 {currentPage} / {totalPages} 页 · 共 {list.total} 条
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              className={buttonClass}
+              disabled={busy || currentPage <= 1}
+              onClick={() => void load(currentPage - 1)}
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              className={buttonClass}
+              disabled={busy || currentPage >= totalPages}
+              onClick={() => void load(currentPage + 1)}
+            >
+              下一页
+            </button>
+          </div>
+        </div>
       )}
       {feedback && <p role="status" className="text-xs text-[#5b6864]">{feedback}</p>}
     </section>
