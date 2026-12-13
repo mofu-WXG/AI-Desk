@@ -60,6 +60,54 @@ export function formatTimeWithSeconds(value: number | string | null | undefined)
   });
 }
 
+export function formatDateTimeWithSeconds(value: number | string | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  const ms = typeof value === "number" ? value : Date.parse(value);
+  if (!Number.isFinite(ms)) return "—";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  );
+}
+
+export function formatLocalDateKey(
+  value: number | string | Date | null | undefined,
+): string | null {
+  if (value === null || value === undefined) return null;
+  const d =
+    value instanceof Date
+      ? value
+      : new Date(typeof value === "number" ? value : Date.parse(value));
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export function notifierReasonLabel(reason: string | null | undefined): string {
+  switch (reason) {
+    case "tls_handshake_failed":
+      return "连接飞书 TLS 握手失败（请检查代理规则，如 Clash 将 open.feishu.cn 设为直连）";
+    case "network_unreachable":
+      return "无法连接飞书服务器（请检查本机网络或 DNS）";
+    case "auth_failed":
+      return "飞书凭据或签名校验失败，通道已暂停";
+    case "delivery_uncertain":
+      return "存在受理结果未知的通知，请对照飞书群消息核对";
+    case "delivery_retry_pending":
+      return "飞书通知投递失败，正在自动退避重试";
+    case "delivery_failed":
+      return "飞书通知投递失败";
+    case "delivery_not_configured":
+      return "未配置飞书 Webhook 凭据";
+    case "keychain_unavailable":
+      return "暂时无法读取 macOS 钥匙串中的飞书凭据";
+    default:
+      return reason ? reason : "Webhook + HMAC-SHA256 签名校验";
+  }
+}
+
 export function formatDuration(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
   const hours = Math.floor(safe / 3600);

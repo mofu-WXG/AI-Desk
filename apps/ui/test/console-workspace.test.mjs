@@ -14,12 +14,14 @@ import {
   DEFAULT_CONSOLE_PAGE,
   computeConsoleBadges,
   filterConsoleRuns,
+  filterRunsByDate,
   filterTimelineEvents,
   findGroupIdForPage,
   formatConsoleHash,
   getConsoleRouteMeta,
   hasExplicitConsoleHash,
   isConsoleNavGroupId,
+  paginateItems,
   parseConsoleHash,
   readConsoleLayoutMode,
   readSidebarCollapsed,
@@ -27,6 +29,11 @@ import {
   writeConsoleLayoutMode,
   writeSidebarCollapsed,
 } from "../dist-test/src/lib/console-navigation.js";
+import {
+  formatDateTimeWithSeconds,
+  formatLocalDateKey,
+  notifierReasonLabel,
+} from "../dist-test/src/lib/format.js";
 
 const PAGE_IDS = [
   "dashboard",
@@ -473,4 +480,113 @@ test("HostVisionPreviewCoordinator cancels queued start if unmounted while await
   assert.equal(res2.cancelled, true);
   assert.deepEqual(starts, ["tok-a"]);
   assert.equal(coordinator.isActive(), false);
+});
+
+test("formatDateTimeWithSeconds formats local date-time and falls back for invalid input", () => {
+  const d = new Date(2026, 11, 13, 13, 5, 9); // local 2026-12-13 13:05:09
+  assert.equal(formatDateTimeWithSeconds(d.getTime()), "2026-12-13 13:05:09");
+  assert.equal(formatDateTimeWithSeconds(d.toISOString()), "2026-12-13 13:05:09");
+  assert.equal(formatDateTimeWithSeconds(null), "—");
+  assert.equal(formatDateTimeWithSeconds(undefined), "—");
+  assert.equal(formatDateTimeWithSeconds("not-a-date"), "—");
+});
+
+test("formatLocalDateKey returns zero-padded local YYYY-MM-DD or null", () => {
+  const d = new Date(2026, 0, 5, 8, 30, 0); // local 2026-01-05
+  assert.equal(formatLocalDateKey(d), "2026-01-05");
+  assert.equal(formatLocalDateKey(d.getTime()), "2026-01-05");
+  assert.equal(formatLocalDateKey(d.toISOString()), "2026-01-05");
+  assert.equal(formatLocalDateKey(null), null);
+  assert.equal(formatLocalDateKey(undefined), null);
+  assert.equal(formatLocalDateKey("garbage"), null);
+});
+
+test("notifierReasonLabel maps backend reasons to Chinese guidance with a safe fallback", () => {
+  assert.equal(
+    notifierReasonLabel("tls_handshake_failed"),
+    "连接飞书 TLS 握手失败（请检查代理规则，如 Clash 将 open.feishu.cn 设为直连）",
+  );
+  assert.equal(
+    notifierReasonLabel("delivery_uncertain"),
+    "存在受理结果未知的通知，请对照飞书群消息核对",
+  );
+  assert.equal(notifierReasonLabel("some_future_reason"), "some_future_reason");
+  assert.equal(notifierReasonLabel(null), "Webhook + HMAC-SHA256 签名校验");
+  assert.equal(notifierReasonLabel(undefined), "Webhook + HMAC-SHA256 签名校验");
+});
+
+test("filterRunsByDate covers all/today/yesterday/last7days/custom without mutating input", () => {
+  const now = new Date();
+  const nowMs = now.getTime();
+  const atDaysAgo = (days) => {
+    const d = new Date(now);
+    d.setDate(d.getDate() - days);
+    return d.toISOString();
+  };
+  const runs = [
+    makeRun({ runId: "today", sourceTime: atDaysAgo(0) }),
+    makeRun({ runId: "yesterday", sourceTime: atDaysAgo(1) }),
+    makeRun({ runId: "day-6", sourceTime: atDaysAgo(6) }),
+    makeRun({ runId: "day-7", sourceTime: atDaysAgo(7) }),
+    makeRun({ runId: "day-10", sourceTime: atDaysAgo(10) }),
+  ];
+  const before = [...runs];
+  const ids = (list) => list.map((r) => r.runId);
+
+  assert.deepEqual(ids(filterRunsByDate(runs, "all", undefined, nowMs)), [
+    "today",
+    "yesterday",
+    "day-6",
+    "day-7",
+    "day-10",
+  ]);
+  assert.deepEqual(ids(filterRunsByDate(runs, "today", undefined, nowMs)), ["today"]);
+  assert.deepEqual(ids(filterRunsByDate(runs, "yesterday", undefined, nowMs)), ["yesterday"]);
+  // last7days = [today - 6 days, today] inclusive of local calendar days.
+  assert.deepEqual(ids(filterRunsByDate(runs, "last7days", undefined, nowMs)), [
+    "today",
+    "yesterday",
+    "day-6",
+  ]);
+  const yesterdayKey = formatLocalDateKey(atDaysAgo(1));
+  assert.deepEqual(ids(filterRunsByDate(runs, "custom", yesterdayKey, nowMs)), ["yesterday"]);
+  // Empty or malformed custom date degrades to showing everything.
+  assert.equal(filterRunsByDate(runs, "custom", "", nowMs).length, runs.length);
+  assert.equal(filterRunsByDate(runs, "custom", "12/13", nowMs).length, runs.length);
+  assert.deepEqual(runs, before);
+});
+
+test("paginateItems handles empty lists, multi-page slicing and page clamping", () => {
+  const empty = paginateItems([], 1, 20);
+  assert.deepEqual(empty, {
+    items: [],
+    total: 0,
+    page: 1,
+    pageSize: 20,
+    totalPages: 1,
+    startIndex: 0,
+    endIndex: 0,
+  });
+
+  const items = Array.from({ length: 25 }, (_, i) => i + 1);
+  const first = paginateItems(items, 1, 10);
+  assert.deepEqual(first.items, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.equal(first.total, 25);
+  assert.equal(first.page, 1);
+  assert.equal(first.pageSize, 10);
+  assert.equal(first.totalPages, 3);
+  assert.equal(first.startIndex, 1);
+  assert.equal(first.endIndex, 10);
+
+  const last = paginateItems(items, 3, 10);
+  assert.deepEqual(last.items, [21, 22, 23, 24, 25]);
+  assert.equal(last.page, 3);
+  assert.equal(last.startIndex, 21);
+  assert.equal(last.endIndex, 25);
+
+  // Out-of-range pages clamp to [1, totalPages]; invalid page size falls back to 20.
+  assert.equal(paginateItems(items, 99, 10).page, 3);
+  assert.equal(paginateItems(items, -5, 10).page, 1);
+  assert.equal(paginateItems(items, 1, 0).pageSize, 20);
+  assert.equal(paginateItems(items, 1, NaN).pageSize, 20);
 });
