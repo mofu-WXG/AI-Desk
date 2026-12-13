@@ -20,11 +20,13 @@ import { LanCredentialsPanel } from "../LanCredentialsPanel";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
 import {
   eventTypeLabel,
+  formatDateTimeWithSeconds,
   formatGiB,
   formatPercent,
   formatTimeWithSeconds,
   freshnessStatusLabel,
   healthStatusLabel,
+  notifierReasonLabel,
   resolveSourceAppPresentation,
 } from "../../../lib/format";
 import { useDeskStream } from "../../../lib/useDeskStream";
@@ -69,6 +71,7 @@ export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
   // state.events 已经按 seq 降序排列，最新事件位于数组头部
   const recentEvents = state.events.slice(0, 8);
   const uncertainCount = state.snapshot?.health?.notifier?.uncertainCount;
+  const notifier = state.snapshot?.health?.notifier;
 
   return (
     <div className="grid gap-4 lg:grid-cols-[1.2fr_1fr]">
@@ -81,6 +84,27 @@ export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
           <p className="text-xs leading-relaxed text-[#5b6864]">
             通过单一已授权飞书推送通道发送带“测试”标记的诊断摘要，受 10 秒限流保护，不计入任务验收。
           </p>
+          {notifier && (
+            <div className={`${subCard} px-3 py-2.5 space-y-1.5`}>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#5b6864]">
+                  当前通道状态 {statusPill(notifier.status)}
+                </span>
+                <span className="text-[11px] font-mono-tabular text-[#5b6864]">
+                  上次成功送达：{formatDateTimeWithSeconds(notifier.lastOkAt)}
+                </span>
+                <span className="text-[11px] font-mono-tabular text-[#5b6864]">
+                  待发 {notifier.pendingCount ?? 0} · 待核对 {notifier.uncertainCount ?? 0}
+                </span>
+              </div>
+              {notifier.reason && (
+                <p className="flex items-center gap-1.5 text-[11px] text-[#8a3f19]">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  {notifierReasonLabel(notifier.reason)}
+                </p>
+              )}
+            </div>
+          )}
           <label className="flex items-start gap-2 text-xs text-[#3b4741] cursor-pointer">
             <input
               type="checkbox"
@@ -146,7 +170,7 @@ export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-[#202928]">{eventTypeLabel(event.type)}</span>
                   <span className="font-mono-tabular text-[#5b6864]">
-                    #{event.seq} · {formatTimeWithSeconds(event.observedAt)}
+                    #{event.seq} · {formatDateTimeWithSeconds(event.observedAt)}
                   </span>
                 </div>
                 <p className="mt-0.5 truncate text-[11px] text-[#5b6864]">{event.summary}</p>
@@ -274,6 +298,9 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
                 {statusPill(health.notifier.status)}
               </div>
               <p className="text-xs font-mono-tabular text-[#5b6864]">
+                上次正常：{formatDateTimeWithSeconds(health.notifier.lastOkAt)}
+              </p>
+              <p className="text-xs font-mono-tabular text-[#5b6864]">
                 待发：{health.notifier.pendingCount} · 待核对：{health.notifier.uncertainCount}
               </p>
               {health.notifier.uncertainCount > 0 ? (
@@ -283,7 +310,7 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
                 </p>
               ) : (
                 <p className="text-xs text-[#5b6864]">
-                  {health.notifier.reason ?? "Webhook + HMAC-SHA256 签名校验"}
+                  {notifierReasonLabel(health.notifier.reason)}
                 </p>
               )}
             </div>

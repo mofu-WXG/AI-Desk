@@ -324,13 +324,31 @@ function isUncertainNotification(value: unknown): value is UncertainNotification
   if (!value || typeof value !== "object") return false;
   const { eventKey, summary, terminalState, uncertainAt, errorClass } = value as Partial<UncertainNotification>;
   return typeof eventKey === "string" && /^[0-9a-f]{64}$/.test(eventKey) && typeof summary === "string"
-    && (terminalState === "completed" || terminalState === "failed")
+    && (terminalState === "started" || terminalState === "completed" || terminalState === "failed")
     && (uncertainAt === null || (typeof uncertainAt === "string" && Number.isFinite(Date.parse(uncertainAt))))
     && (errorClass === null || errorClass === "delivery_uncertain" || errorClass === "process_interrupted");
 }
 
-export async function fetchUncertainNotifications(adminToken: string): Promise<UncertainNotificationList> {
-  const res = await apiFetch("/api/v1/notify/uncertain", {
+export interface UncertainNotificationQuery {
+  date?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export async function fetchUncertainNotifications(
+  adminToken: string,
+  query: UncertainNotificationQuery = {},
+): Promise<UncertainNotificationList> {
+  const params = new URLSearchParams();
+  if (typeof query.date === "string" && query.date !== "") params.set("date", query.date);
+  if (query.page !== undefined && Number.isSafeInteger(query.page) && query.page > 0) {
+    params.set("page", String(query.page));
+  }
+  if (query.pageSize !== undefined && Number.isSafeInteger(query.pageSize) && query.pageSize > 0) {
+    params.set("pageSize", String(query.pageSize));
+  }
+  const querySuffix = params.toString();
+  const res = await apiFetch(querySuffix ? `/api/v1/notify/uncertain?${querySuffix}` : "/api/v1/notify/uncertain", {
     cache: "no-store",
     headers: { Authorization: `Bearer ${adminToken}` },
   });
@@ -340,7 +358,14 @@ export async function fetchUncertainNotifications(adminToken: string): Promise<U
     || !Number.isSafeInteger(body.total) || body.total < body.notifications.length) {
     throw notificationReviewError(res.status);
   }
-  return { notifications: body.notifications, total: body.total };
+  return {
+    notifications: body.notifications,
+    total: body.total,
+    ...(Number.isSafeInteger(body.page) ? { page: body.page } : {}),
+    ...(Number.isSafeInteger(body.pageSize) ? { pageSize: body.pageSize } : {}),
+    ...(Number.isSafeInteger(body.totalPages) ? { totalPages: body.totalPages } : {}),
+    ...(body.date === null || typeof body.date === "string" ? { date: body.date } : {}),
+  };
 }
 
 export async function reviewUncertainNotification(eventKey: string, adminToken: string): Promise<void> {
