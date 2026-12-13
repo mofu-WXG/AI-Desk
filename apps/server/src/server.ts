@@ -53,7 +53,7 @@ import {
   safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
 import { streamEvents, streamTerminal } from "./stream.js";
-import { DeskStore } from "./store.js";
+import { DeskStore, isNotificationDate } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
 import { avatarRequestLimit, parseVoiceAvatar } from "./voice-avatar.js";
 import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bridge.js";
@@ -2036,12 +2036,18 @@ export function createServer(
       return reply.code(homeActionStatus(result)).send(result);
     });
 
-    routes.get("/api/v1/notify/uncertain", (request, reply) => {
+    routes.get<{ Querystring: { date?: unknown; page?: unknown; pageSize?: unknown } }>("/api/v1/notify/uncertain", (request, reply) => {
       const denied = writeAccess(request, true);
       reply.header("Cache-Control", "no-store");
       if (denied) return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
+      const { date, page: rawPage, pageSize: rawPageSize } = request.query;
+      const page = rawPage === undefined ? undefined : parseInteger(rawPage, 1, 1);
+      const pageSize = rawPageSize === undefined ? undefined : parseInteger(rawPageSize, 20, 1);
+      if ((date !== undefined && !isNotificationDate(date)) || Number.isNaN(page) || Number.isNaN(pageSize)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_query" });
+      }
       try {
-        return { ok: true, ...store.listUncertainNotifications() };
+        return { ok: true, ...store.listUncertainNotifications({ date, page, pageSize }) };
       } catch {
         return reply.code(503).send({ ok: false, reason: "storage_unavailable" });
       }

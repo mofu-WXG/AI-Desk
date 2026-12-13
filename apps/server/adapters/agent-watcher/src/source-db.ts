@@ -13,7 +13,7 @@ export interface SourceEventRow extends EventHeader {
   event_type: string;
   aggregate_kind: string;
   stream_id: string;
-  run_payload: string | null;
+  payload_json: string | null;
 }
 
 export interface RunRow {
@@ -38,6 +38,21 @@ export interface AttemptRow {
   thread_deleted_at: string | null;
 }
 
+interface SessionRunRow {
+  run_id: string;
+  payload_json: string;
+  delegated_wake: 0 | 1;
+}
+
+export interface SubagentRow {
+  run_id: string;
+  status: string;
+  started_at: string | null;
+  completed_at: string | null;
+  payload_json: string | null;
+  provider_id: string | null;
+}
+
 interface SourceStatements {
   first: Database.Statement<[], { sequence: number }>;
   head: Database.Statement<[], EventHeader>;
@@ -53,7 +68,13 @@ interface SourceStatements {
       run_status: string; active_attempt: number }
   >;
   isChildThread?: Database.Statement<[string], { present: number }>;
-  subtaskStatuses?: Database.Statement<[string], { status: string; count: number }>;
+  activeSubagentsCount?: Database.Statement<[string], { count: number }>;
+  subtasks?: Database.Statement<[string], SubagentRow>;
+  runPayload: Database.Statement<[string, string], { payload_json: string }>;
+  threadRuns: Database.Statement<[string], SessionRunRow>;
+  hasMessages: boolean;
+  activePlan?: Database.Statement<[string, string], { payload_json: string }>;
+  recentCompletedPlans?: Database.Statement<[], { payload_json: string }>;
   hasUsageLimitContinuation: Database.Statement<[string, string], { present: number }>;
 }
 
@@ -123,11 +144,26 @@ export function anchorFor(row: EventHeader): EventAnchor {
 }
 
 function prepareSource(db: Database.Database): SourceStatements {
-  const subagentColumns = db.prepare("PRAGMA table_info(orchestration_v2_projection_subagents)").all() as { name: string }[];
-  const supported = ["child_thread_id", "thread_id", "run_id", "status"]
-    .every((name) => subagentColumns.some((column) => column.name === name));
-  const threadColumns = db.prepare("PRAGMA table_info(orchestration_v2_projection_threads)").all() as { name: string }[];
-  const deletedAt = threadColumns.some(({ name }) => name === "deleted_at") ? "t.deleted_at" : "NULL";
+  const columns = (table: string) => new Set(db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all()
+    .map(({ name }) => name));
+  const subagents = columns("orchestration_v2_projection_subagents");
+  const messages = columns("orchestration_v2_projection_messages");
+  const plans = columns("orchestration_v2_projection_plans");
+  const runs = columns("orchestration_v2_projection_runs");
+  const threads = columns("orchestration_v2_projection_threads");
+  const deletedAt = threads.has("deleted_at") ? "t.deleted_at" : "NULL";
+  const subagentColumn = (column: string) => subagents.has(column) ? column : "NULL";
+  const providerColumn = subagents.has("provider_instance_id") ? "provider_instance_id" : subagentColumn("provider");
+  const runOrder = runs.has("ordinal") ? "r.ordinal" : "r.rowid";
+  const activeStatuses = "'queued', 'preparing', 'starting', 'pending', 'running'";
+  const hasMessages = ["message_id", "payload_json"].every((name) => messages.has(name));
+  const delegatedWake = hasMessages ? `EXISTS (
+    SELECT 1 FROM orchestration_v2_projection_messages m
+    WHERE m.message_id = json_extract(CASE WHEN json_valid(r.payload_json) THEN r.payload_json END, '$.userMessageId')
+      ${messages.has("thread_id") ? "AND m.thread_id = r.thread_id" : ""}
+      AND (json_extract(CASE WHEN json_valid(m.payload_json) THEN m.payload_json END, '$.delegatedCompletion') IS NOT NULL
+        OR json_extract(CASE WHEN json_valid(m.payload_json) THEN m.payload_json END, '$.createdBy') = 'agent')
+  )` : "0";
   return {
     first: db.prepare(`
       SELECT e.sequence FROM orchestration_events e ORDER BY e.sequence LIMIT 1`),
@@ -145,7 +181,7 @@ function prepareSource(db: Database.Database): SourceStatements {
       SELECT e.sequence, e.event_id, e.occurred_at FROM orchestration_events e WHERE e.sequence = ?`),
     page: db.prepare(`
       SELECT e.sequence, e.event_id, e.occurred_at, e.event_type, e.aggregate_kind, e.stream_id,
-        CASE WHEN e.event_type IN ('run.created', 'run.updated') THEN e.payload_json END AS run_payload
+        CASE WHEN e.event_type IN ('run.created', 'run.updated', 'plan.updated') THEN e.payload_json END AS payload_json
       FROM orchestration_events e
       WHERE e.sequence > ? ORDER BY e.sequence LIMIT ?`),
     runs: db.prepare(`
@@ -170,13 +206,36 @@ function prepareSource(db: Database.Database): SourceStatements {
       JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
       JOIN projection_projects p ON p.project_id = t.project_id
       WHERE r.run_id = ? AND a.attempt_id = ? AND r.thread_id = ?`),
-    ...(supported ? {
+    runPayload: db.prepare(`
+      SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?`),
+    ...(["child_thread_id", "thread_id"].every((name) => subagents.has(name)) ? {
       isChildThread: db.prepare(`
         SELECT 1 AS present FROM orchestration_v2_projection_subagents
         WHERE child_thread_id = ? AND child_thread_id <> thread_id LIMIT 1`),
-      subtaskStatuses: db.prepare(`
-        SELECT status, COUNT(*) AS count FROM orchestration_v2_projection_subagents
-        WHERE run_id = ? GROUP BY status`),
+    } : {}),
+    ...(["thread_id", "status"].every((name) => subagents.has(name)) ? {
+      activeSubagentsCount: db.prepare(`
+        SELECT COUNT(*) AS count FROM orchestration_v2_projection_subagents
+        WHERE thread_id = ? AND status IN (${activeStatuses})`),
+    } : {}),
+    ...(["run_id", "thread_id", "status"].every((name) => subagents.has(name)) ? {
+      subtasks: db.prepare(`
+        SELECT run_id, status, ${subagentColumn("started_at")} AS started_at,
+          ${subagentColumn("completed_at")} AS completed_at, ${subagentColumn("payload_json")} AS payload_json,
+          ${providerColumn} AS provider_id
+        FROM orchestration_v2_projection_subagents WHERE thread_id = ? ORDER BY started_at, rowid`),
+    } : {}),
+    hasMessages,
+    threadRuns: db.prepare(`
+      SELECT r.run_id, r.payload_json, ${delegatedWake} AS delegated_wake
+      FROM orchestration_v2_projection_runs r WHERE r.thread_id = ? ORDER BY ${runOrder}`),
+    ...(["run_id", "thread_id", "status", "payload_json"].every((name) => plans.has(name)) ? {
+      activePlan: db.prepare(`
+        SELECT payload_json FROM orchestration_v2_projection_plans
+        WHERE thread_id = ? AND run_id = ? AND status = 'active' ORDER BY rowid DESC LIMIT 1`),
+      recentCompletedPlans: db.prepare(`
+        SELECT payload_json FROM orchestration_v2_projection_plans
+        WHERE status = 'completed' ORDER BY rowid DESC LIMIT 30`),
     } : {}),
     hasUsageLimitContinuation: db.prepare(`
       SELECT 1 AS present FROM orchestration_v2_projection_runs

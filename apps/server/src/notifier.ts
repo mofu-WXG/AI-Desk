@@ -1,6 +1,7 @@
 import type { NotifierHealthDetail, NotifyTestResponse } from "@ai-desk/shared";
+import { buildFeishuDiagnosticCard } from "./feishu-card.js";
 import { deliverFeishu } from "./feishu.js";
-import type { FeishuDeliveryResult, FeishuFetch } from "./feishu.js";
+import type { FeishuDeliveryResult, FeishuFetch, FeishuMessage, FeishuPreRequestFailure } from "./feishu.js";
 import { FeishuCredentialError, validFeishuCredentials } from "./keychain.js";
 import type { FeishuCredentialProvider, FeishuCredentials } from "./keychain.js";
 import { isSafeHomeworkReport } from "./safe-data.js";
@@ -27,6 +28,10 @@ const diagnosticErrors = {
   retryable: "飞书暂不可用，请稍后再试",
   uncertain: "无法确认飞书受理结果，请先检查群消息",
 };
+const preRequestDiagnosticErrors: Record<FeishuPreRequestFailure, string> = {
+  tls_handshake_failed: "连接飞书 TLS 握手失败，请检查网络或代理规则（如 Clash 将 open.feishu.cn 设为直连）",
+  network_unreachable: "无法连接飞书，请检查网络连接和 DNS 设置",
+};
 
 type TestResult = Omit<NotifyTestResponse, "diagnosticId">;
 
@@ -39,7 +44,7 @@ export class FeishuNotifier {
   #credentials: FeishuCredentials | null = null;
   #credentialError: FeishuCredentialError["reason"] | undefined;
   #refreshAt = -Infinity;
-  #lastFailure: "delivery_retry_pending" | "delivery_failed" | undefined;
+  #lastFailure: "delivery_retry_pending" | "delivery_failed" | "delivery_uncertain" | FeishuPreRequestFailure | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #wakeRequested = false;
   #work: Promise<void> | undefined;
@@ -89,8 +94,12 @@ export class FeishuNotifier {
     }
     if (this.#credentialError) return { ...detail, status: "degraded", reason: this.#credentialError };
     if (!this.#credentials) return { ...detail, status: "unknown", reason: "delivery_not_configured" };
+    const failure = this.#lastFailure ?? this.#outbox.preRequestFailure;
+    if (failure === "tls_handshake_failed" || failure === "network_unreachable") {
+      return { ...detail, status: "degraded", reason: failure };
+    }
     if (uncertainCount) return { ...detail, status: "degraded", reason: "delivery_uncertain" };
-    if (this.#lastFailure) return { ...detail, status: "degraded", reason: this.#lastFailure };
+    if (failure && failure !== "delivery_uncertain") return { ...detail, status: "degraded", reason: failure };
     return { ...detail, status: "healthy" };
   }
 
@@ -211,7 +220,7 @@ export class FeishuNotifier {
     }
   }
 
-  #deliver(credentials: FeishuCredentials, message: string) {
+  #deliver(credentials: FeishuCredentials, message: FeishuMessage) {
     const { fetch, allowLoopback, timeoutMs } = this.options;
     return deliverFeishu(credentials, message, { fetch, allowLoopback, timeoutMs, now: this.#now });
   }
@@ -227,19 +236,20 @@ export class FeishuNotifier {
         this.#authPaused = true;
         return { state: "failed_permanent", at, errorClass: "auth_failed" };
       case "uncertain":
+        this.#lastFailure = "delivery_uncertain";
         return { state: "uncertain", at, errorClass: "delivery_uncertain" };
       case "failed_permanent":
         this.#lastFailure = "delivery_failed";
         return { state: "failed_permanent", at, errorClass: "invalid_request" };
       case "retryable": {
         if (row.attempts >= this.#maxAttempts) {
-          this.#lastFailure = "delivery_failed";
-          return { state: "failed_permanent", at, errorClass: "retry_exhausted" };
+          this.#lastFailure = result.reason ?? "delivery_failed";
+          return { state: "failed_permanent", at, errorClass: result.reason ?? "retry_exhausted" };
         }
-        this.#lastFailure = "delivery_retry_pending";
+        this.#lastFailure = result.reason ?? "delivery_retry_pending";
         const backoff = Math.min(maxBackoffMs, initialBackoffMs * 2 ** (row.attempts - 1));
         const nextTryAt = new Date(now + Math.max(backoff, result.retryAfterMs)).toISOString();
-        return { state: "failed_retryable", at, nextTryAt, errorClass: "retryable" };
+        return { state: "failed_retryable", at, nextTryAt, errorClass: result.reason ?? "retryable" };
       }
     }
   }
@@ -258,8 +268,7 @@ export class FeishuNotifier {
       if (!this.#credentials) {
         return { ok: true, status: "dry_run", message: "未配置飞书凭据，已执行模拟校验" };
       }
-      const text = `AI Desk · 【测试】通道连通性校验（不计入研发任务） · 诊断号 ${diagnosticId.slice(0, 8)}`;
-      const result = await this.#deliver(this.#credentials, text);
+      const result = await this.#deliver(this.#credentials, buildFeishuDiagnosticCard(diagnosticId, this.#now()));
       if (result.kind === "accepted") {
         this.store.recordNotifierDiagnostic("accepted", result.acknowledgedAt);
         this.#authPaused = false;
@@ -269,6 +278,11 @@ export class FeishuNotifier {
       if (result.kind === "auth_failed") {
         this.#authPaused = true;
         this.store.recordNotifierDiagnostic("auth_failed", new Date(this.#now()).toISOString());
+      }
+      if (result.kind === "retryable" && result.reason) {
+        this.#lastFailure = result.reason;
+        this.store.recordNotifierDiagnostic(result.reason, new Date(this.#now()).toISOString());
+        return { ok: false, status: "rejected", message: preRequestDiagnosticErrors[result.reason] };
       }
       return { ok: false, status: "rejected", message: diagnosticErrors[result.kind] };
     } catch {
