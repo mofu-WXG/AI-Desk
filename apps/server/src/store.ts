@@ -5,16 +5,18 @@ import { basename, dirname, resolve } from "node:path";
 import { cleanPublicModelToken, defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
 import {
-  HOST_TERMINAL_ID, isTerminalId, cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, modelBrandEmoji, opaqueId,
+  HOST_TERMINAL_ID, isTerminalId, cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, opaqueId,
   runKey, safeSummary, schemaVersion, source, VISION_CUSTOM_SIGN_LIMITS,
 } from "@ai-desk/shared";
 import type {
   TerminalDeviceKind, TerminalId, TerminalReminderEvent, ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  HomeActionOutcome, RunIdentity, RunState, StoredEvent, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
+  FailureClass, HomeActionOutcome, RunIdentity, RunState, StoredEvent, TaskNotifyKind, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
   VisionCustomSignPhrase, VisionDailySummary, VisionSensorSource, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
 import Database from "better-sqlite3";
+import { buildFeishuTaskCard, safeCardText, safeFeishuPlan } from "./feishu-card.js";
+import type { FeishuMessage, FeishuPreRequestFailure } from "./feishu.js";
 import { FeishuQueryInbox } from "./feishu-query/inbox.js";
 import type { LanSessionRecord, LanSessionStore } from "./lan-auth.js";
 import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionHeadForward, visionSeatZone, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
@@ -37,10 +39,34 @@ const resyncSummaries: Record<ResyncReason, string> = {
   anchor_changed: "来源已重新同步（游标锚点变更）",
 };
 const unfinished = "('pending', 'sending', 'failed_retryable', 'uncertain')";
-const feishuTime = new Intl.DateTimeFormat("sv-SE", {
-  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-});
+const supersedingTerminalDelivery = `EXISTS (
+  SELECT 1 FROM outbox AS prior
+  WHERE prior.source = outbox.source AND prior.project_id = outbox.project_id AND prior.channel = outbox.channel
+    AND prior.terminal_state IN ('completed', 'failed')
+    AND (prior.run_id = outbox.run_id OR prior.episode_id = outbox.episode_id)
+    AND (outbox.terminal_state = 'started' OR (
+      prior.rowid <> outbox.rowid
+      AND (prior.state NOT IN ('pending', 'failed_retryable') OR prior.rowid < outbox.rowid)
+      AND NOT (outbox.terminal_state = 'completed' AND prior.terminal_state = 'failed'
+        AND (
+          (prior.run_id = outbox.run_id AND prior.state = 'uncertain' AND prior.attempt < outbox.attempt)
+          OR (outbox.continues_run_id IS NOT NULL AND prior.run_id = outbox.continues_run_id)
+        ))
+    ))
+)`;
+const outboxTableSchema = `
+  CREATE TABLE IF NOT EXISTS outbox (
+    event_key TEXT NOT NULL REFERENCES events (event_key) ON DELETE CASCADE, channel TEXT NOT NULL,
+    source TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    terminal_state TEXT NOT NULL CHECK (terminal_state IN ('started', 'completed', 'failed')),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'failed_retryable', 'failed_permanent', 'uncertain')),
+    attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, provider_ack_at TEXT, error_class TEXT,
+    payload_json TEXT NOT NULL, reviewed_at TEXT, uncertain_at TEXT, episode_id TEXT, thread_key TEXT, session_json TEXT,
+    continues_run_id TEXT,
+    PRIMARY KEY (event_key, channel),
+    UNIQUE (source, project_id, run_id, attempt, terminal_state, channel)
+  );
+`;
 const visionCalibrationSchema = `
   CREATE TABLE IF NOT EXISTS vision_calibrations (
     terminal_id TEXT NOT NULL DEFAULT 'host',
@@ -99,16 +125,7 @@ const schema = `
     updated_at TEXT NOT NULL, pruned_through INTEGER NOT NULL DEFAULT 0
   );
 
-  CREATE TABLE IF NOT EXISTS outbox (
-    event_key TEXT NOT NULL REFERENCES events (event_key) ON DELETE CASCADE, channel TEXT NOT NULL,
-    source TEXT NOT NULL, project_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
-    terminal_state TEXT NOT NULL CHECK (terminal_state IN ('completed', 'failed')),
-    state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'failed_retryable', 'failed_permanent', 'uncertain')),
-    attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, provider_ack_at TEXT, error_class TEXT,
-    payload_json TEXT NOT NULL, reviewed_at TEXT, uncertain_at TEXT,
-    PRIMARY KEY (event_key, channel),
-    UNIQUE (source, project_id, run_id, attempt, terminal_state, channel)
-  );
+  ${outboxTableSchema}
   CREATE INDEX IF NOT EXISTS outbox_state ON outbox (state, next_try_at);
 
   CREATE TABLE IF NOT EXISTS voice_memories (
@@ -228,23 +245,28 @@ type OffsetRow = { cursorJson: string; lastObservedAt: string; prunedThrough: nu
 export interface ClaimedOutbox extends RunIdentity {
   eventKey: string;
   channel: "feishu";
-  terminalState: "completed" | "failed";
+  terminalState: TaskNotifyKind;
+  episodeId: string | null;
+  sessionJson: string | null;
   attempts: number;
   payloadJson: string;
 }
 
 export type OutboxCompletion =
   | { state: "accepted"; at: string }
-  | { state: "failed_retryable"; at: string; nextTryAt: string; errorClass: "retryable" }
-  | { state: "failed_permanent"; at: string; errorClass: "auth_failed" | "retry_exhausted" | "invalid_request" }
+  | { state: "failed_retryable"; at: string; nextTryAt: string; errorClass: "retryable" | FeishuPreRequestFailure }
+  | { state: "failed_permanent"; at: string; errorClass: "auth_failed" | "retry_exhausted" | "invalid_request" | FeishuPreRequestFailure }
   | { state: "uncertain"; at: string; errorClass: "delivery_uncertain" | "process_interrupted" };
 
 const outboxColumns = `event_key AS eventKey, channel, source, project_id AS projectId, run_id AS runId,
-  attempt, terminal_state AS terminalState, attempts, payload_json AS payloadJson`;
+  attempt, terminal_state AS terminalState, attempts, payload_json AS payloadJson, episode_id AS episodeId,
+  session_json AS sessionJson`;
 const deliverySummaries = {
   accepted: "飞书已受理通知",
   retryable: "飞书通知等待重试",
   retry_exhausted: "飞书通知重试次数已用尽",
+  tls_handshake_failed: "连接飞书 TLS 握手失败",
+  network_unreachable: "飞书网络连接失败",
   invalid_request: "飞书通知请求无效",
   auth_failed: "飞书通道配置校验失败，已暂停",
   delivery_uncertain: "飞书通知受理结果未知",
@@ -311,6 +333,7 @@ export interface NotifierStoreStatus {
   providerAckAt: string | null;
   testAcceptedAt: string | null;
   authPaused: boolean;
+  preRequestFailure?: FeishuPreRequestFailure;
 }
 
 interface StoreOptions {
@@ -318,6 +341,15 @@ interface StoreOptions {
   projectAliases?: ReadonlyMap<string, string>;
   now?: () => number;
   isLockHeld?: () => boolean;
+  startPlanWaitMs?: number;
+}
+
+const millisecondsPerDay = 86_400_000;
+
+export function isNotificationDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = Date.parse(value);
+  return Number.isFinite(date) && new Date(date).toISOString().slice(0, 10) === value;
 }
 
 const isCaseInsensitivePlatform = process.platform === "darwin" || process.platform === "win32";
@@ -508,6 +540,14 @@ function isTerminal(state: RunState): boolean {
   return state === "completed" || state === "failed" || state === "interrupted";
 }
 
+function failureClassFromSummary(
+  run: RunIdentity & { state: RunState; projectName?: string; taskTitle?: string }, summary: unknown, alias?: string,
+): FailureClass | undefined {
+  if (run.state !== "failed") return;
+  return (Object.keys(failureReasons) as FailureClass[])
+    .find((reason) => summary === safeSummary(run, "failed", alias, { class: reason }, run));
+}
+
 function storedEvent({ delayed, projectName, taskTitle, modelProvider, modelId, ...event }: EventRow): StoredEvent {
   return {
     ...event,
@@ -584,6 +624,7 @@ export class DeskStore {
   readonly outbox = new EventEmitter<{ pending: [] }>();
   readonly #db: Database.Database;
   readonly #now: () => number;
+  readonly #startPlanWaitMs: number;
   readonly #aliases = new Map<string, string>();
   #health: ComponentStatusDetail = { status: "unknown", lastOkAt: null };
   #writeFailed = false;
@@ -598,6 +639,7 @@ export class DeskStore {
       throw new Error("store_lock_lost");
     }
     this.#now = options.now ?? Date.now;
+    this.#startPlanWaitMs = options.startPlanWaitMs ?? 10_000;
     for (const [projectId, alias] of options.projectAliases ?? []) {
       this.#aliases.set(isDigest(projectId) ? projectId : opaqueId("project", projectId), alias);
     }
@@ -722,17 +764,21 @@ export class DeskStore {
       `);
       const enqueue = this.#db.prepare(`
         INSERT INTO outbox (event_key, channel, source, project_id, run_id, attempt, terminal_state,
-          state, next_try_at, payload_json)
-        SELECT @eventKey, 'feishu', @source, @projectId, @runId, @attempt, @state,
-          'pending', @updatedAt, @payloadJson
+          state, next_try_at, payload_json, episode_id, thread_key, session_json, continues_run_id)
+        SELECT @eventKey, 'feishu', @source, @projectId, @runId, @attempt, @kind,
+          'pending', @nextTryAt, @payloadJson, @episodeId, @threadKey, @sessionJson, @continuesRunId
         WHERE NOT EXISTS (
           SELECT 1 FROM outbox
-          WHERE source = @source AND project_id = @projectId AND run_id = @runId AND channel = 'feishu'
-            AND NOT (
-              @state = 'completed'
-              AND terminal_state = 'failed'
-              AND state = 'uncertain'
-              AND attempt < @attempt
+          WHERE source = @source AND project_id = @projectId AND channel = 'feishu'
+            AND (
+              (@kind = 'started' AND (run_id = @runId OR episode_id = @episodeId))
+              OR (@kind <> 'started' AND terminal_state IN ('completed', 'failed')
+                AND (run_id = @runId OR episode_id = @episodeId)
+                AND NOT (@kind = 'completed' AND terminal_state = 'failed'
+                  AND (
+                    (run_id = @runId AND state = 'uncertain' AND attempt < @attempt)
+                    OR (@continuesRunId IS NOT NULL AND run_id = @continuesRunId)
+                  )))
             )
         )
           AND NOT EXISTS (
@@ -744,10 +790,15 @@ export class DeskStore {
       `);
       const discardSupersededDelivery = this.#db.prepare(`
         DELETE FROM outbox
-        WHERE source = @source AND project_id = @projectId AND run_id = @runId AND channel = 'feishu'
+        WHERE source = @source AND project_id = @projectId AND channel = 'feishu'
           AND state IN ('pending', 'failed_retryable')
-          AND (attempt < @attempt OR (attempt = @attempt
-            AND @state IN ('completed', 'failed') AND terminal_state <> @state))
+          AND (
+            (run_id = @runId AND (attempt < @attempt OR (attempt = @attempt
+              AND terminal_state IN ('completed', 'failed') AND @state IN ('completed', 'failed') AND terminal_state <> @state)))
+            OR (terminal_state = 'started' AND @terminalNotify = 1
+              AND (run_id = @runId OR episode_id = @episodeId))
+            OR ((run_id = @runId OR episode_id = @episodeId) AND ${supersedingTerminalDelivery})
+          )
       `);
       const existingRun = this.#db.prepare<
         [string, string, string, number], Pick<DeskRunCard, "state" | "sourceTime">
@@ -757,7 +808,8 @@ export class DeskStore {
       `);
       const priorOffset = this.#offset();
       const priorCursor = priorOffset ? decodeCursor(priorOffset.cursorJson) : undefined;
-      const updatedAt = new Date(this.#now()).toISOString();
+      const now = this.#now();
+      const updatedAt = new Date(now).toISOString();
 
       for (const task of batch.events) {
         const run = safeObservation(task, this.#aliases.get(task.projectId));
@@ -777,15 +829,17 @@ export class DeskStore {
           (task.type === "task.completed" && run.state === "completed") ||
           (task.type === "task.failed" && run.state === "failed")
         );
+        const startNotify = task.shouldNotify && task.notifyKind === "started"
+          && task.type === "task.started" && run.state === "running";
         let suppressNotify = false;
-        if (terminalNotify && this.#suppressTerminalNotify) {
+        if ((startNotify || terminalNotify) && this.#suppressTerminalNotify) {
           try {
             suppressNotify = this.#suppressTerminalNotify() === true;
           } catch {
             suppressNotify = false;
           }
         }
-        const notifiable = terminalNotify && !suppressNotify;
+        const notifiable = (startNotify || terminalNotify) && !suppressNotify;
         const delayed = Boolean(notifiable && delayedBefore && run.sourceTime < delayedBefore);
         const event = insertEvent({
           ...run, eventKey: task.eventKey, runKey: runKey(run), type: task.type, schemaVersion, delayed,
@@ -803,27 +857,59 @@ export class DeskStore {
         // Keep the audit events. An unclaimed or explicitly retryable delivery can
         // be superseded by any newer attempt or terminal reversal, but a request in
         // flight or possibly received cannot.
-        discardSupersededDelivery.run(run);
+        const report = task.sessionTask;
+        const episodeId = report && isDigest(report.episodeId) ? report.episodeId : null;
+        const threadKey = task.threadKey ?? report?.threadKey;
+        discardSupersededDelivery.run({ ...run, episodeId, terminalNotify: Number(terminalNotify) });
         if (notifiable && !this.#hasHigherObservedAttempt(run.projectId, run.runId, run.attempt, batch.cursor, priorCursor)) {
+          const kind = startNotify ? "started" : run.state as "completed" | "failed";
+          const plan = safeFeishuPlan(report?.plan);
           const counts = task.subtaskCounts;
-          const subtaskCounts = counts && [counts.completed, counts.failed, counts.other]
+          const subtaskCounts = counts && counts.completed + counts.failed + counts.other > 0
+            && [counts.completed, counts.failed, counts.other]
             .every((count) => Number.isSafeInteger(count) && count >= 0)
             ? { completed: counts.completed, failed: counts.failed, other: counts.other }
             : undefined;
+          const display = {
+            projectName: safeCardText(run.projectName, 48), taskTitle: safeCardText(run.taskTitle, 72),
+          };
+          const alias = safeCardText(this.#aliases.get(run.projectId), 32);
+          const failure = failureClassFromSummary(run, run.summary, this.#aliases.get(run.projectId));
+          const sessionTask = report || startNotify ? {
+            startedAt: report?.startedAt, completedAt: report?.completedAt, totalDurationMs: report?.totalDurationMs,
+            plan, modelShareBasis: report?.modelShareBasis,
+            subtasks: report?.subtasks?.map(({ title, status, modelId, modelProvider, durationMs }) => ({
+              title: safeCardText(title, 96) ?? "子任务详情已脱敏", status, durationMs,
+              modelId: cleanPublicModelToken(modelId, true), modelProvider: cleanPublicModelToken(modelProvider),
+            })),
+            modelShares: report?.modelShares?.map(({ modelLabel, modelId, modelProvider, taskCount, durationMs, percent }) => ({
+              modelLabel: safeCardText(modelLabel, 64), taskCount, durationMs, percent,
+              modelId: cleanPublicModelToken(modelId, true), modelProvider: cleanPublicModelToken(modelProvider),
+            })),
+          } : undefined;
           const payloadJson = JSON.stringify({
             runId: run.runId,
-            summary: run.summary,
+            summary: safeSummary(run, run.state, alias, failure && { class: failure }, display),
+            ...display,
             ...(subtaskCounts ? { subtaskCounts } : {}),
-            ...(run.projectName ? { projectName: run.projectName } : {}),
-            ...(run.taskTitle ? { taskTitle: run.taskTitle } : {}),
             ...(run.modelProvider ? { modelProvider: run.modelProvider } : {}),
             ...(run.modelId ? { modelId: run.modelId } : {}),
             ...(delayed ? { delayed } : {}),
+            ...(startNotify ? { sessionTask } : {}),
           });
-          if (enqueue.run({ ...run, eventKey: event.eventKey, updatedAt, payloadJson }).changes) queued = true;
+          const nextTryAt = startNotify && !plan ? new Date(now + this.#startPlanWaitMs).toISOString() : updatedAt;
+          const continuesRunId = !startNotify && report?.continuesRunId && isDigest(report.continuesRunId)
+            ? report.continuesRunId : null;
+          if (enqueue.run({
+            ...run, kind, eventKey: event.eventKey, nextTryAt, payloadJson, episodeId,
+            threadKey: threadKey && isDigest(threadKey) ? threadKey : null,
+            sessionJson: !startNotify && sessionTask ? JSON.stringify(sessionTask) : null,
+            continuesRunId,
+          }).changes) queued = true;
         }
         events.push(event);
       }
+      if (this.#applyStartPlans(batch.planUpdates, updatedAt)) queued = true;
       this.#saveOffset(batch.cursor, batch.observedAt);
       return { events, queued };
     });
@@ -845,15 +931,21 @@ export class DeskStore {
   }
 
   claimNextOutbox(nowIso: string): ClaimedOutbox | undefined {
-    return this.#write(() => this.#db.prepare<[string], ClaimedOutbox>(`
-      UPDATE outbox SET state = 'sending', attempts = attempts + 1, next_try_at = NULL, error_class = NULL
-      WHERE rowid = (
-        SELECT rowid FROM outbox WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
-          AND (next_try_at IS NULL OR next_try_at <= ?)
-        ORDER BY rowid LIMIT 1
-      )
-      RETURNING ${outboxColumns}
-    `).get(nowIso));
+    return this.#write(() => {
+      this.#db.prepare(`
+        DELETE FROM outbox WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
+          AND ${supersedingTerminalDelivery}
+      `).run();
+      return this.#db.prepare<[string], ClaimedOutbox>(`
+        UPDATE outbox SET state = 'sending', attempts = attempts + 1, next_try_at = NULL, error_class = NULL
+        WHERE rowid = (
+          SELECT rowid FROM outbox WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
+            AND (next_try_at IS NULL OR next_try_at <= ?)
+          ORDER BY rowid LIMIT 1
+        )
+        RETURNING ${outboxColumns}
+      `).get(nowIso);
+    });
   }
 
   nextOutboxAt(): string | null {
@@ -868,28 +960,54 @@ export class DeskStore {
     if (event) this.events.emit("event", event);
   }
 
-  listUncertainNotifications(): UncertainNotificationList {
-    return this.#access(() => {
-      const rows = this.#db.prepare<[string, string], UncertainNotification & { total: number }>(`
+  listUncertainNotifications(options: { date?: string; page?: number; pageSize?: number } = {}): UncertainNotificationList {
+    const date = options.date ?? null;
+    const requestedPage = Number.isSafeInteger(options.page) ? options.page! : 1;
+    const defaultPageSize = options.page === undefined && options.pageSize === undefined ? 50 : 20;
+    const pageSize = Number.isSafeInteger(options.pageSize)
+      ? Math.max(1, Math.min(50, options.pageSize!)) : defaultPageSize;
+    if (date !== null && !isNotificationDate(date)) throw new RangeError("invalid_notification_date");
+    const midnight = date === null ? null : Date.parse(`${date}T00:00:00+08:00`);
+    const boundaries = {
+      start: midnight === null ? null : new Date(midnight).toISOString(),
+      end: midnight === null ? null : new Date(midnight + millisecondsPerDay).toISOString(),
+    };
+
+    return this.#access(this.#db.transaction(() => {
+      const from = `FROM outbox JOIN events ON events.event_key = outbox.event_key
+        WHERE outbox.channel = 'feishu' AND outbox.state = 'uncertain' AND outbox.reviewed_at IS NULL
+          AND (@start IS NULL OR (COALESCE(outbox.uncertain_at, events.observed_at) >= @start
+            AND COALESCE(outbox.uncertain_at, events.observed_at) < @end))`;
+      const total = this.#db.prepare<{ start: string | null; end: string | null }, { total: number }>(`
+        SELECT COUNT(*) AS total ${from}
+      `).get(boundaries)!.total;
+      const totalPages = Math.ceil(total / pageSize);
+      const page = totalPages ? Math.min(totalPages, Math.max(1, requestedPage)) : 1;
+      const notifications = total === 0 ? [] : this.#db.prepare<{
+        start: string | null; end: string | null; pageSize: number; offset: number;
+        uncertainSummary: string; interruptedSummary: string;
+      }, UncertainNotification>(`
         WITH recent AS (
-          SELECT outbox.*, events.summary, events.seq, events.run_key, COUNT(*) OVER () AS total
-          FROM outbox JOIN events ON events.event_key = outbox.event_key
-          WHERE outbox.channel = 'feishu' AND outbox.state = 'uncertain' AND outbox.reviewed_at IS NULL
-          ORDER BY events.seq DESC LIMIT 50
+          SELECT outbox.*, events.summary, events.seq, events.run_key
+          ${from} ORDER BY events.seq DESC LIMIT @pageSize OFFSET @offset
         )
-        SELECT total, event_key AS eventKey, summary, terminal_state AS terminalState,
+        SELECT event_key AS eventKey, summary, terminal_state AS terminalState,
           CASE WHEN error_class IN ('delivery_uncertain', 'process_interrupted') THEN error_class END AS errorClass,
           COALESCE(uncertain_at, (
             SELECT observed_at FROM events AS delivery
-            WHERE delivery.run_key = recent.run_key AND delivery.seq > recent.seq
-              AND delivery.state = recent.terminal_state AND delivery.type = 'notify.delivery'
-              AND delivery.summary = CASE recent.error_class WHEN 'delivery_uncertain' THEN ? WHEN 'process_interrupted' THEN ? END
+            WHERE delivery.run_key = recent.run_key AND delivery.seq > recent.seq AND delivery.type = 'notify.delivery'
+              AND delivery.state = CASE recent.terminal_state WHEN 'started' THEN 'running' ELSE recent.terminal_state END
+              AND delivery.summary = CASE recent.error_class
+                WHEN 'delivery_uncertain' THEN @uncertainSummary WHEN 'process_interrupted' THEN @interruptedSummary END
             ORDER BY delivery.seq LIMIT 1
           )) AS uncertainAt
         FROM recent ORDER BY seq DESC
-      `).all(deliverySummaries.delivery_uncertain, deliverySummaries.process_interrupted);
-      return { total: rows[0]?.total ?? 0, notifications: rows.map(({ total: _total, ...notification }) => notification) };
-    });
+      `).all({
+        ...boundaries, pageSize, offset: (page - 1) * pageSize,
+        uncertainSummary: deliverySummaries.delivery_uncertain, interruptedSummary: deliverySummaries.process_interrupted,
+      });
+      return { notifications, total, page, pageSize, totalPages, date };
+    }));
   }
 
   reviewUncertainNotification(eventKey: string): string | undefined {
@@ -900,57 +1018,53 @@ export class DeskStore {
     `).get(new Date(this.#now()).toISOString(), eventKey)?.reviewedAt);
   }
 
-  outboxMessage(row: ClaimedOutbox, attemptedAt = this.#now()): string | undefined {
-    let payload: unknown;
+  outboxMessage(row: ClaimedOutbox, attemptedAt = this.#now()): FeishuMessage | undefined {
+    let parsed: unknown;
     try {
-      payload = JSON.parse(row.payloadJson);
+      parsed = JSON.parse(row.payloadJson);
     } catch {
       return;
     }
-    if (payload && typeof payload === "object" && "kind" in payload && payload.kind === "vision_homework_report"
-      && "text" in payload && typeof payload.text === "string" && isSafeHomeworkReport(payload.text)) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const payload = parsed as Record<string, unknown>;
+    if (payload.kind === "vision_homework_report" && typeof payload.text === "string" && isSafeHomeworkReport(payload.text)) {
       return payload.text;
     }
-    if (!payload || typeof payload !== "object" || !("runId" in payload) || payload.runId !== row.runId
-      || !isDigest(row.projectId) || !isDigest(row.runId) || !("summary" in payload)) return;
+    if (payload.runId !== row.runId || !isDigest(row.projectId) || !isDigest(row.runId)) return;
+    if (row.sessionJson) {
+      try {
+        payload.sessionTask = JSON.parse(row.sessionJson);
+      } catch {
+        // The original event still has enough information for a terminal card.
+      }
+    }
 
     const alias = this.#aliases.get(row.projectId);
-    const state = row.terminalState;
-    const display = {
-      projectName: "projectName" in payload ? cleanDisplayText(payload.projectName, 48) : undefined,
-      taskTitle: "taskTitle" in payload ? cleanDisplayText(payload.taskTitle, 72) : undefined,
-    };
-    const failure = state === "failed"
-      ? Object.keys(failureReasons).find((reason) => payload.summary === safeSummary(row, state, alias, { class: reason }, display))
-      : undefined;
-    const summary = safeSummary(row, state, alias, failure && { class: failure }, display);
-    const delayed = "delayed" in payload && payload.delayed === true ? "【延迟通知】" : "";
-    const modelId = "modelId" in payload ? cleanPublicModelToken(payload.modelId, true) : undefined;
-    const modelProvider = "modelProvider" in payload ? cleanPublicModelToken(payload.modelProvider) : undefined;
-    const emoji = modelBrandEmoji(modelId, modelProvider);
-    const lines = [`AI Desk · 【${state === "completed" ? "完成" : "失败"}】${delayed}${emoji} ${summary}`];
-    const counts = "subtaskCounts" in payload ? payload.subtaskCounts : undefined;
-    if (counts && typeof counts === "object" && "completed" in counts && "failed" in counts && "other" in counts) {
-      const { completed, failed, other } = counts;
-      if (typeof completed === "number" && typeof failed === "number" && typeof other === "number"
-        && [completed, failed, other, completed + failed + other].every((count) => Number.isSafeInteger(count) && count >= 0)) {
-        lines.push(`子任务 ${completed + failed + other} 个 · 完成 ${completed} · 失败 ${failed}${other ? ` · 其他状态 ${other}` : ""}`);
-      }
-    }
-    if (delayed) {
-      const eventTime = this.#db.prepare<[string], { sourceTime: string | null }>(
-        "SELECT source_time AS sourceTime FROM events WHERE event_key = ?",
-      ).get(row.eventKey)?.sourceTime;
-      if (typeof eventTime === "string" && isTimestamp(eventTime)) {
-        lines.push(`任务结束 ${feishuTime.format(new Date(eventTime))}（北京时间）`);
-      }
-    }
-    lines.push(`推送于 ${feishuTime.format(new Date(attemptedAt))}（北京时间）`);
-    return lines.join("\n");
+    const kind = row.terminalState;
+    const failure = kind === "failed" && typeof payload.failure === "string" && Object.hasOwn(failureReasons, payload.failure)
+      ? payload.failure as FailureClass : failureClassFromSummary({
+        ...row, state: kind === "started" ? "running" : kind,
+        projectName: cleanDisplayText(payload.projectName, 48), taskTitle: cleanDisplayText(payload.taskTitle, 72),
+      }, payload.summary, alias);
+    const project = (alias && /^[\p{L}\p{N}][\p{L}\p{N} _-]{0,31}$/u.test(alias) ? safeCardText(alias, 32) : undefined)
+      ?? safeCardText(payload.projectName, 48) ?? `项目 ${row.projectId.slice(0, 12)}`;
+    const title = safeCardText(payload.taskTitle, 72) ?? `任务 #${row.runId.slice(0, 12)}`;
+    const timing = this.#db.prepare<ClaimedOutbox, { eventTime: string | null; latestStartedAt: string | null }>(`
+      SELECT event.source_time AS eventTime, (
+        SELECT started.source_time FROM events AS started
+        WHERE started.run_key = event.run_key AND started.type = 'task.started'
+          AND started.seq <= event.seq ORDER BY started.seq DESC LIMIT 1
+      ) AS latestStartedAt
+      FROM events AS event WHERE event.event_key = @eventKey
+    `).get(row);
+    return buildFeishuTaskCard({
+      kind, project, title, payload, attemptedAt, failure,
+      eventTime: timing?.eventTime ?? undefined, latestStartedAt: timing?.latestStartedAt ?? undefined,
+    });
   }
 
-  recordNotifierDiagnostic(result: "accepted" | "auth_failed", at: string): void {
-    const event = this.#write(() => this.#deliveryEvent(at, result === "accepted" ? testAccepted : deliverySummaries.auth_failed));
+  recordNotifierDiagnostic(result: "accepted" | "auth_failed" | FeishuPreRequestFailure, at: string): void {
+    const event = this.#write(() => this.#deliveryEvent(at, result === "accepted" ? testAccepted : deliverySummaries[result]));
     if (event) this.events.emit("event", event);
   }
 
@@ -1913,11 +2027,30 @@ export class DeskStore {
     `).run({ source, cursorJson: JSON.stringify(cursor), snapshotAt: snapshotAt ?? null, observedAt });
   }
 
+  #applyStartPlans(updates: Changes["planUpdates"], now: string): boolean {
+    if (!updates?.length) return false;
+    const update = this.#db.prepare(`
+      UPDATE outbox SET payload_json = json_set(payload_json, '$.sessionTask.plan', json(@plan)),
+        next_try_at = @now
+      WHERE channel = 'feishu' AND terminal_state = 'started' AND state = 'pending'
+        AND thread_key = @threadKey AND json_valid(payload_json)
+        AND EXISTS (SELECT 1 FROM events WHERE event_key = outbox.event_key AND source_time <= @observedAt)
+    `);
+    let changed = false;
+    for (const { threadKey, observedAt, plan: value } of updates) {
+      const plan = safeFeishuPlan(value);
+      if (plan && isDigest(threadKey) && isTimestamp(observedAt)
+        && update.run({ threadKey, observedAt, plan: JSON.stringify(plan), now }).changes) changed = true;
+    }
+    return changed;
+  }
+
   #migrateColumns(): void {
     this.#db.transaction(() => {
       const displayColumns = ["project_name", "task_title", "model_provider", "model_id"];
       for (const [table, columns] of [
-        ["runs", displayColumns], ["events", displayColumns], ["outbox", ["reviewed_at", "uncertain_at"]],
+        ["runs", displayColumns], ["events", displayColumns],
+        ["outbox", ["reviewed_at", "uncertain_at", "episode_id", "thread_key", "session_json", "continues_run_id"]],
         ["vision_calibrations", ["seat_json", "head_forward_json"]],
         ["voice_reminders", ["origin_terminal_id"]],
         ["lan_sessions", ["credential_version"]],
@@ -1929,6 +2062,23 @@ export class DeskStore {
           if (!existing.has(column)) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
         }
       }
+      const outbox = this.#db.prepare<[], { sql: string }>("SELECT sql FROM sqlite_schema WHERE name = 'outbox'").get();
+      if (!outbox?.sql.includes("'started'")) {
+        const columns = `rowid, event_key, channel, source, project_id, run_id, attempt, terminal_state, state,
+          attempts, next_try_at, provider_ack_at, error_class, payload_json, reviewed_at, uncertain_at, episode_id, thread_key, session_json, continues_run_id`;
+        this.#db.exec(`
+          ALTER TABLE outbox RENAME TO outbox_legacy;
+          ${outboxTableSchema}
+          INSERT INTO outbox (${columns}) SELECT ${columns} FROM outbox_legacy;
+          DROP TABLE outbox_legacy;
+          CREATE INDEX outbox_state ON outbox (state, next_try_at);
+        `);
+      }
+      this.#db.exec(`
+        CREATE INDEX IF NOT EXISTS outbox_episode ON outbox (source, project_id, episode_id) WHERE episode_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS outbox_start_thread ON outbox (thread_key)
+          WHERE terminal_state = 'started' AND state = 'pending';
+      `);
       const calibrationColumns = this.#db.prepare<[], { name: string }>("PRAGMA table_info(vision_calibrations)").all();
       if (!calibrationColumns.some(({ name }) => name === "terminal_id")) {
         const oldSource = calibrationColumns.some(({ name }) => name === "source") ? "source" : "'local'";
@@ -2260,6 +2410,10 @@ export class DeskStore {
 
   #isSupersededDelivery(row: ClaimedOutbox, storedCursor?: WatchCursor): boolean {
     if (this.#hasHigherObservedAttempt(row.projectId, row.runId, row.attempt, storedCursor)) return true;
+    const duplicate = this.#db.prepare<ClaimedOutbox>(`
+      SELECT 1 FROM outbox WHERE event_key = @eventKey AND channel = @channel AND ${supersedingTerminalDelivery}
+    `).get(row);
+    if (duplicate || row.terminalState === "started") return Boolean(duplicate);
     const reversedSameAttempt = this.#db.prepare<[string, string, string, number, string], { ok: number }>(`
       SELECT 1 AS ok FROM runs
       WHERE source = ? AND project_id = ? AND run_id = ? AND attempt = ?
@@ -2302,7 +2456,8 @@ export class DeskStore {
     return this.#eventInsert()({
       schemaVersion, eventKey: opaqueId("event", randomUUID()), type: "notify.delivery", source,
       runKey: row ? runKey(row) : null, projectId: row?.projectId ?? null, runId: row?.runId ?? null,
-      attempt: row?.attempt ?? null, state: row?.terminalState ?? null, sourceTime: null, observedAt: at, summary,
+      attempt: row?.attempt ?? null, state: row?.terminalState === "started" ? "running" : row?.terminalState ?? null,
+      sourceTime: null, observedAt: at, summary,
     });
   }
 
@@ -2333,9 +2488,15 @@ export class DeskStore {
       SELECT observed_at AS at FROM events WHERE type = 'notify.delivery' AND summary = ?
       ORDER BY seq DESC LIMIT 1
     `).get(testAccepted);
+    const delivery = this.#db.prepare<[], { summary: string }>(`
+      SELECT summary FROM events WHERE type = 'notify.delivery' ORDER BY seq DESC LIMIT 1
+    `).get();
+    const preRequestFailure = delivery?.summary === deliverySummaries.tls_handshake_failed ? "tls_handshake_failed"
+      : delivery?.summary === deliverySummaries.network_unreachable ? "network_unreachable" : undefined;
     return {
       ...counts, testAcceptedAt: test?.at ?? null,
       authPaused: this.#latestAuthChange()?.summary === deliverySummaries.auth_failed,
+      ...(preRequestFailure ? { preRequestFailure } : {}),
     };
   }
 

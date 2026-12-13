@@ -18,6 +18,7 @@ import type { DeskClientState } from "../../lib/client-state";
 import type { ConsoleBadges, ConsolePageId } from "../../lib/console-types";
 import {
   formatCompactTokens,
+  formatDateTimeWithSeconds,
   formatDuration,
   formatGiB,
   formatPercent,
@@ -327,7 +328,7 @@ export function ConsoleDashboardView({
                           />
                         )}
                         <span className="text-[11px] font-mono-tabular text-[#66756d]">
-                          #{run.attempt} · {formatTimeWithSeconds(run.sourceTime)}
+                          #{run.attempt} · {formatDateTimeWithSeconds(run.sourceTime)}
                         </span>
                       </div>
                       <p className="text-xs font-medium text-[#202928] mt-1 truncate">{run.summary}</p>

@@ -60,6 +60,93 @@ export function formatTimeWithSeconds(value: number | string | null | undefined)
   });
 }
 
+/**
+ * Server-side date filtering (e.g. "今天" / `<input type="date">` queries) is
+ * evaluated in Asia/Shanghai. All browser-side date keys and timestamps must
+ * use the same zone so LAN browsers in other timezones stay aligned with the
+ * server's day boundaries. hourCycle "h23" guards against a "24" hour edge.
+ */
+const SHANGHAI_DATE_TIME_PARTS = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+function shanghaiParts(date: Date): {
+  year: string;
+  month: string;
+  day: string;
+  hour: string;
+  minute: string;
+  second: string;
+} {
+  const parts = SHANGHAI_DATE_TIME_PARTS.formatToParts(date);
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value ?? "00";
+  return {
+    year: get("year"),
+    month: get("month"),
+    day: get("day"),
+    hour: get("hour"),
+    minute: get("minute"),
+    second: get("second"),
+  };
+}
+
+/** Formats a timestamp as "YYYY-MM-DD HH:mm:ss" in Asia/Shanghai (server day boundaries). */
+export function formatDateTimeWithSeconds(value: number | string | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  const ms = typeof value === "number" ? value : Date.parse(value);
+  if (!Number.isFinite(ms)) return "—";
+  const p = shanghaiParts(new Date(ms));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
+}
+
+/**
+ * Returns the Asia/Shanghai calendar day key "YYYY-MM-DD" (matches the
+ * server's date filter keys, not the browser's local timezone).
+ */
+export function formatLocalDateKey(
+  value: number | string | Date | null | undefined,
+): string | null {
+  if (value === null || value === undefined) return null;
+  const d =
+    value instanceof Date
+      ? value
+      : new Date(typeof value === "number" ? value : Date.parse(value));
+  if (Number.isNaN(d.getTime())) return null;
+  const p = shanghaiParts(d);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+export function notifierReasonLabel(reason: string | null | undefined): string {
+  switch (reason) {
+    case "tls_handshake_failed":
+      return "连接飞书 TLS 握手失败（请检查代理规则，如 Clash 将 open.feishu.cn 设为直连）";
+    case "network_unreachable":
+      return "无法连接飞书服务器（请检查本机网络或 DNS）";
+    case "auth_failed":
+      return "飞书凭据或签名校验失败，通道已暂停";
+    case "delivery_uncertain":
+      return "存在受理结果未知的通知，请对照飞书群消息核对";
+    case "delivery_retry_pending":
+      return "飞书通知投递失败，正在自动退避重试";
+    case "delivery_failed":
+      return "飞书通知投递失败";
+    case "delivery_not_configured":
+      return "未配置飞书 Webhook 凭据";
+    case "keychain_unavailable":
+      return "暂时无法读取 macOS 钥匙串中的飞书凭据";
+    default:
+      return reason ? reason : "Webhook + HMAC-SHA256 签名校验";
+  }
+}
+
 export function formatDuration(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
   const hours = Math.floor(safe / 3600);

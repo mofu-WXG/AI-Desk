@@ -33,6 +33,7 @@ import { useSelectedTerminalVision } from "../../lib/useSelectedTerminalVision";
 import {
   eventTypeLabel,
   formatCompactTokens,
+  formatDateTimeWithSeconds,
   formatGiB,
   formatPercent,
   formatQuotaWindowLabel,
@@ -44,6 +45,7 @@ import {
   healthStatusLabel,
   isQuotaWindowExpired,
   modelUsageCoverageLabel,
+  notifierReasonLabel,
   resolveSourceAppPresentation,
   runStateLabel,
 } from "../../lib/format";
@@ -342,10 +344,15 @@ export function ClassicConsoleView({
             <p className="text-xs font-mono-tabular text-[#5b6864]">
               待发：{health?.notifier.pendingCount ?? 0} · 待核对：{health?.notifier.uncertainCount ?? 0}
             </p>
+            <p className="text-xs font-mono-tabular text-[#5b6864]">
+              上次正常：{formatDateTimeWithSeconds(health?.notifier.lastOkAt)}
+            </p>
             <p className="text-xs text-[#5b6864]">
-              {health?.notifier.reason === "delivery_not_configured"
-                ? "W4 接入真机飞书凭据"
-                : health?.notifier.reason ?? "Webhook + 签名校验"}
+              {health?.notifier.reason
+                ? health?.notifier.reason === "delivery_not_configured"
+                  ? "W4 接入真机飞书凭据"
+                  : notifierReasonLabel(health.notifier.reason)
+                : "Webhook + 签名校验"}
             </p>
           </div>
         </section>
@@ -656,7 +663,7 @@ export function ClassicConsoleView({
                           />
                         )}
                         <span className="text-xs font-mono-tabular text-[#5b6864]">
-                          attempt #{run.attempt} · {formatTimeWithSeconds(run.sourceTime)}
+                          attempt #{run.attempt} · {formatDateTimeWithSeconds(run.sourceTime)}
                         </span>
                         {run.acknowledged && (
                           <span className="text-[11px] text-[#5b6864] border border-[#d6dbd3] rounded px-1.5 py-0.5">

@@ -1,5 +1,6 @@
 import type { DeskRunCard, DeskSnapshotResponse, StoredEvent } from "@ai-desk/shared";
 
+import { formatLocalDateKey } from "./format.js";
 import type {
   ConsoleBadges,
   ConsoleLayoutMode,
@@ -377,6 +378,78 @@ export function filterConsoleRuns(
     default:
       return [...runs];
   }
+}
+
+export type RunDateFilterMode = "all" | "today" | "yesterday" | "last7days" | "custom";
+
+export function filterRunsByDate(
+  runs: readonly DeskRunCard[],
+  mode: RunDateFilterMode,
+  customDate?: string,
+  nowMs: number = Date.now(),
+): DeskRunCard[] {
+  switch (mode) {
+    case "today": {
+      const todayKey = formatLocalDateKey(nowMs);
+      return runs.filter((run) => formatLocalDateKey(run.sourceTime) === todayKey);
+    }
+    case "yesterday": {
+      const yesterdayKey = formatLocalDateKey(nowMs - 86_400_000);
+      return runs.filter((run) => formatLocalDateKey(run.sourceTime) === yesterdayKey);
+    }
+    case "last7days": {
+      // Asia/Shanghai 无夏令时，直接按 86_400_000ms 步进即可跨任意浏览器时区保持精确。
+      const startKey = formatLocalDateKey(nowMs - 6 * 86_400_000);
+      const todayKey = formatLocalDateKey(nowMs);
+      if (!startKey || !todayKey) return [...runs];
+      return runs.filter((run) => {
+        const key = formatLocalDateKey(run.sourceTime);
+        return key !== null && key >= startKey && key <= todayKey;
+      });
+    }
+    case "custom": {
+      if (!customDate || !/^\d{4}-\d{2}-\d{2}$/.test(customDate)) return [...runs];
+      return runs.filter((run) => formatLocalDateKey(run.sourceTime) === customDate);
+    }
+    case "all":
+    default:
+      return [...runs];
+  }
+}
+
+export interface PaginationResult<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+}
+
+export function paginateItems<T>(
+  items: readonly T[],
+  requestedPage: number,
+  pageSize: number,
+): PaginationResult<T> {
+  const safePageSize =
+    Number.isFinite(pageSize) && pageSize >= 1 ? Math.trunc(pageSize) : 20;
+  const total = items.length;
+  const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+  const page = Number.isFinite(requestedPage)
+    ? Math.min(totalPages, Math.max(1, Math.trunc(requestedPage)))
+    : 1;
+  const start = (page - 1) * safePageSize;
+  const slice = items.slice(start, start + safePageSize);
+  return {
+    items: slice,
+    total,
+    page,
+    pageSize: safePageSize,
+    totalPages,
+    startIndex: total === 0 ? 0 : start + 1,
+    endIndex: start + slice.length,
+  };
 }
 
 export type TimelineCategoryFilter = "all" | "task" | "home" | "voice" | "vision" | "system";

@@ -41,6 +41,56 @@ export interface RunObservation extends RunIdentity {
   modelId?: string;
 }
 
+export interface TaskPlanStepSummary {
+  text: string;
+  status: "pending" | "running" | "completed" | "failed" | "skipped";
+  durationMs?: number;
+}
+
+export interface TaskPlanSummary {
+  totalSteps: number;
+  completedSteps: number;
+  inProgressSteps: number;
+  pendingSteps: number;
+  steps: TaskPlanStepSummary[];
+  estimatedRemainingMs: number | null;
+  estimatedCompletionAt: string | null;
+  estimateBasis: "completed_steps" | "historical_median" | "default_step_pace" | null;
+}
+
+export interface TaskSubtaskSummary {
+  title: string;
+  status: "completed" | "failed" | "interrupted" | "running" | "other";
+  modelProvider?: string;
+  modelId?: string;
+  durationMs: number | null;
+}
+
+export interface TaskModelShare {
+  modelKey: string;
+  modelLabel: string;
+  modelProvider?: string;
+  modelId?: string;
+  taskCount: number;
+  durationMs: number;
+  percent: number;
+}
+
+export interface SessionTaskReport {
+  episodeId: string;
+  threadKey: string;
+  startedAt: string;
+  completedAt?: string;
+  totalDurationMs?: number;
+  continuesRunId?: string;
+  plan?: TaskPlanSummary;
+  subtasks?: TaskSubtaskSummary[];
+  modelShares?: TaskModelShare[];
+  modelShareBasis?: "duration" | "count";
+}
+
+export type TaskNotifyKind = "started" | "completed" | "failed";
+
 // The consumer allocates the local seq in its transaction. sourceSequence belongs to T3 Code.
 export interface TaskEvent extends RunObservation {
   schemaVersion: typeof schemaVersion;
@@ -48,8 +98,14 @@ export interface TaskEvent extends RunObservation {
   eventKey: string;
   sourceSequence: number;
   shouldNotify: boolean;
+  /** Explicit notification phase for session-level Feishu notifications. */
+  notifyKind?: TaskNotifyKind;
+  /** Opaque digest of the source thread for grouping session-level task notifications. */
+  threadKey?: string;
   /** Consumed by the local outbox. Child identities remain in the source database. */
   subtaskCounts?: { completed: number; failed: number; other: number };
+  /** Sanitized session-level big-task context for Feishu card formatting. */
+  sessionTask?: SessionTaskReport;
 }
 
 export type NormalizedTaskEvent = TaskEvent & { seq: number };
@@ -1214,7 +1270,7 @@ export interface NotifyTestResponse {
 export interface UncertainNotification {
   eventKey: string;
   summary: string;
-  terminalState: "completed" | "failed";
+  terminalState: TaskNotifyKind;
   uncertainAt: string | null;
   errorClass: "delivery_uncertain" | "process_interrupted" | null;
 }
@@ -1222,6 +1278,10 @@ export interface UncertainNotification {
 export interface UncertainNotificationList {
   notifications: UncertainNotification[];
   total: number;
+  page?: number;
+  pageSize?: number;
+  totalPages?: number;
+  date?: string | null;
 }
 
 export type StreamServerMessage =
@@ -1271,7 +1331,7 @@ export function safeFailureLabel(value: unknown): string | undefined {
   return reason.label;
 }
 
-export function opaqueId(namespace: "project" | "run" | "event", nativeId: string): string {
+export function opaqueId(namespace: "project" | "run" | "event" | "thread" | "episode", nativeId: string): string {
   // Source identifiers can contain platform-supplied command IDs and other free text.
   return createHash("sha256").update(namespace).update("\0").update(nativeId).digest("hex");
 }

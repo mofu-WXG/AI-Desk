@@ -1,4 +1,4 @@
-import type { RunObservation, TaskEvent, TerminalState } from "@ai-desk/shared";
+import type { RunObservation, TaskEvent, TaskPlanSummary, TerminalState } from "@ai-desk/shared";
 
 export type SourceCheck = "main" | "wal" | "shm" | "schema" | "events" | "projection";
 export type CheckStatus = "healthy" | "unhealthy" | "unknown";
@@ -41,6 +41,7 @@ export interface EventAnchor {
 export interface AttemptCheckpoint {
   readonly state: "pending" | "running" | "superseded" | TerminalState;
   readonly terminalTimes: Readonly<Partial<Record<TerminalState, string>>>;
+  readonly awaitingDelegation?: true;
 }
 
 // Commit this local checkpoint together with the events from the same batch.
@@ -91,8 +92,15 @@ export interface IncompleteSnapshot {
 
 export type Snapshot = CompleteSnapshot | IncompleteSnapshot;
 
+export interface ThreadPlanUpdate {
+  readonly threadKey: string;
+  readonly observedAt: string;
+  readonly plan: TaskPlanSummary;
+}
+
 export type WatchUpdate =
-  | { kind: "changes"; events: readonly TaskEvent[]; cursor: WatchCursor; observedAt: string }
+  | { kind: "changes"; events: readonly TaskEvent[]; cursor: WatchCursor; observedAt: string;
+      planUpdates?: readonly ThreadPlanUpdate[] }
   | { kind: "health"; health: "unknown"; reason: SourceIssue }
   | { kind: "health"; health: "healthy"; observedAt: string }
   | { kind: "resyncRequired"; reason: ResyncReason; snapshot: Snapshot };

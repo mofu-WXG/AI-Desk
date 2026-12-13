@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { isWatchCursor, T3CodeWatcher } from "../dist/index.js";
 import {
-  T0, T1, T2, secretPath, secretPrompt, secretToken, projectId,
+  T0, T1, T2, secretPath, secretPrompt, secretToken, projectId, threadId,
   fixtureProjectTitle, fixtureThreadTitle,
   makeSource, makeDatabase, addEvent, addRun, setProjection, setPrunedThrough,
 } from "./fixture.mjs";
@@ -133,7 +133,7 @@ test("only the active main-task terminal is notifiable and it carries aggregate 
     INSERT INTO orchestration_v2_projection_subagents VALUES
       ('main-run', 'test-thread-id', 'child-1', 'completed'),
       ('main-run', 'test-thread-id', 'child-2', 'failed'),
-      ('main-run', 'test-thread-id', 'child-3', 'running'),
+      ('main-run', 'test-thread-id', 'child-3', 'interrupted'),
       ('different-run', 'test-thread-id', 'unrelated-child', 'completed');
   `);
   const watcher = createWatcher(fixture);
@@ -673,4 +673,279 @@ test("CLI supports probe, snapshot and watch with a saved JSON cursor", async (t
   const closed = once(child, "close");
   child.kill("SIGINT");
   assert.deepEqual(await closed, [0, null]);
+});
+
+test("root episode carries the plan and aggregates delegated wake-ups, child outcomes and model time", async (t) => {
+  const fixture = makeSource(t);
+  const { db } = fixture;
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, thread_id TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_plans (plan_id TEXT, thread_id TEXT, run_id TEXT, status TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_subagents (
+      run_id TEXT, thread_id TEXT, child_thread_id TEXT, status TEXT, started_at TEXT, completed_at TEXT,
+      provider_instance_id TEXT, payload_json TEXT
+    );
+  `);
+  const addMessage = (id, payload) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)")
+    .run(id, threadId, JSON.stringify(payload));
+  addMessage("root-message", { createdBy: "user", text: secretPrompt });
+  addMessage("agent-message", { createdBy: "agent", delegatedCompletion: { parentRunId: "root-run" }, text: secretPrompt });
+  addMessage("wake-message", { createdBy: "user", delegatedCompletion: { runId: "root-run" }, text: secretPrompt });
+  const addPlan = (id, runId, status, steps) =>
+    db.prepare("INSERT INTO orchestration_v2_projection_plans VALUES (?, ?, ?, ?, ?)")
+      .run(id, threadId, runId, status, JSON.stringify({ steps }));
+  addPlan("past", "past-run", "completed", [
+    { status: "completed", text: "第一步", durationMs: 40_000 },
+    { status: "completed", text: "第二步", durationMs: 80_000 },
+  ]);
+  const initialSteps = [
+    { status: "pending", text: "填写验收记录" },
+    { status: "pending", text: `读取 file://${secretPath}` },
+  ];
+  addPlan("working-plan", "root-run", "active", initialSteps);
+  const addChild = (id, status, started, completed, title, model) =>
+    db.prepare("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("root-run", threadId, id, status, started, completed, "opencode", JSON.stringify({ title, model, prompt: secretPrompt }));
+  addChild("child-id", "running", T0, null, `Token: ${secretToken}`, "strata/qwen4-35b-a3b-ud-iq4_xs");
+
+  const watcher = createWatcher(fixture);
+  const subscription = subscribe(t, watcher, baseline(watcher).cursor);
+  const rootModel = { userMessageId: "root-message", modelSelection: { instanceId: "codex", model: "gpt-6.2-sol" } };
+  addRun(db, "root-run", "running", { time: T0, model: rootModel });
+  const [start] = (await next(subscription, "changes")).events;
+  assert.equal(start.notifyKind, "started");
+  assert.equal(start.shouldNotify, true);
+  assert.equal(start.sessionTask.startedAt, T0);
+  assert.equal(start.sessionTask.plan.estimateBasis, "historical_median");
+  assert.equal(start.sessionTask.plan.estimatedRemainingMs, 120_000);
+  assert.equal(start.sessionTask.plan.steps[1].text, "步骤详情已脱敏");
+
+  addEvent(db, {
+    type: "plan.updated",
+    payload: { threadId, runId: "root-run", status: "active", steps: [
+      { ...initialSteps[0], status: "completed", durationMs: 30_000 }, initialSteps[1],
+    ] },
+  });
+  const planPage = await next(subscription, "changes");
+  const [update] = planPage.planUpdates;
+  assert.equal(update.threadKey, start.threadKey);
+  assert.equal(update.plan.completedSteps, 1);
+  assert.equal(update.plan.estimateBasis, "completed_steps");
+  assert.equal(update.plan.estimatedRemainingMs, 30_000);
+  assert.equal(Date.parse(update.plan.estimatedCompletionAt), Date.parse(planPage.observedAt) + 30_000);
+
+  addRun(db, "root-run", "completed", { time: T1, model: { ...rootModel, delegatedCompletion: { disposition: "open" } } });
+  assert.equal((await next(subscription, "changes")).events[0].shouldNotify, false);
+  const intermediateModel = {
+    userMessageId: "agent-message", requestedAt: T1, modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+  };
+  addRun(db, "intermediate-run", "running", { time: T1, startedAt: T1, model: intermediateModel });
+  assert.equal((await next(subscription, "changes")).events[0].shouldNotify, false);
+  addRun(db, "intermediate-run", "failed", { time: T2, startedAt: T1, model: intermediateModel });
+  assert.equal((await next(subscription, "changes")).events[0].shouldNotify, false);
+
+  const ended = "2026-12-01T03:12:09.000Z";
+  db.prepare("UPDATE orchestration_v2_projection_subagents SET status = 'completed', completed_at = ?").run(T2);
+  addChild("another-child", "interrupted", T1, null, "整理文档", "claude-opus-5-5");
+  const finalModel = {
+    userMessageId: "wake-message", requestedAt: T2, modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+  };
+  addRun(db, "wake-run", "running", { time: T2, startedAt: T2, model: finalModel });
+  assert.equal((await next(subscription, "changes")).events[0].shouldNotify, false);
+  addRun(db, "wake-run", "completed", { time: ended, startedAt: T2, model: finalModel });
+  const [finish] = (await next(subscription, "changes")).events;
+  assert.equal(finish.notifyKind, "completed");
+  assert.equal(finish.sessionTask.episodeId, start.sessionTask.episodeId);
+  assert.deepEqual(finish.subtaskCounts, { completed: 1, failed: 0, other: 1 });
+  assert.equal(finish.sessionTask.totalDurationMs, Date.parse(ended) - Date.parse(T0));
+  assert.equal(finish.sessionTask.subtasks[0].title, "子任务详情已脱敏");
+  assert.equal(finish.sessionTask.subtasks[1].durationMs, null);
+  assert.equal(finish.sessionTask.modelShareBasis, "duration");
+  assert.equal(finish.sessionTask.modelShares.reduce((sum, { percent }) => sum + percent, 0), 100);
+  assert.deepEqual(finish.sessionTask.modelShares.map(({ modelLabel, taskCount }) => [modelLabel, taskCount]), [
+    ["Gemini 4 Neon", 2], ["Qwen4-35B-A3B", 1], ["Codex 6.2 Sol", 1], ["Claude Opus 5.5", 1],
+  ]);
+
+  addRun(db, "another-wake", "completed", { time: ended, startedAt: ended, model: { ...finalModel, requestedAt: ended } });
+  assert.equal((await next(subscription, "changes")).events[0].shouldNotify, false);
+  assertRedacted({ start, planPage, finish }, ["child-id", "another-child", "root-run", "root-message"]);
+});
+
+test("a suppressed terminal remains eligible when delegation closes on the same attempt", async (t) => {
+  const fixture = makeSource(t);
+  const watcher = createWatcher(fixture);
+  const initial = baseline(watcher);
+  addRun(fixture.db, "open-run", "failed", {
+    startedAt: null, model: { delegatedCompletion: { disposition: "open" } },
+  });
+  const intermediate = await next(subscribe(t, watcher, initial.cursor), "changes");
+  assert.equal(intermediate.events[0].shouldNotify, false);
+  const saved = JSON.parse(JSON.stringify(intermediate.cursor));
+  assert.equal(isWatchCursor(saved), true);
+  addRun(fixture.db, "open-run", "failed", {
+    startedAt: null, model: { delegatedCompletion: { disposition: "disposed" } },
+  });
+  const [finished] = (await next(subscribe(t, watcher, saved), "changes")).events;
+  assert.equal(finished.notifyKind, "failed");
+  assert.equal(finished.sessionTask.modelShareBasis, "count");
+  assert.equal(finished.sessionTask.modelShares[0].percent, 100);
+});
+
+function episodeSource(t) {
+  const fixture = makeSource(t);
+  const { db } = fixture;
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, thread_id TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_subagents (
+      subagent_id TEXT, run_id TEXT, thread_id TEXT, status TEXT, started_at TEXT, completed_at TEXT, payload_json TEXT
+    );
+  `);
+  const addMessage = (id, payload) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)")
+    .run(id, threadId, JSON.stringify(payload));
+  const addChild = (id, parent, time) => db.prepare(
+    "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, 'running', ?, NULL, ?)",
+  ).run(id, parent, threadId, time, JSON.stringify({ title: "检查结果", model: "gemini-4-neon" }));
+  const endChild = (id, parent, status, time) => {
+    db.prepare("UPDATE orchestration_v2_projection_subagents SET status = ?, completed_at = ? WHERE subagent_id = ?")
+      .run(status, time, id);
+    addEvent(db, { type: "subagent.updated", time, payload: { id, threadId, runId: parent, status, completedAt: time } });
+  };
+  return { ...fixture, addMessage, addChild, endChild };
+}
+
+for (const lateParent of [true, false]) {
+  test(lateParent ? "a parent finalized after its wake cannot notify again"
+    : "catch-up holds the parent at its completion time and emits one terminal for repeated wake updates", async (t) => {
+    const fixture = episodeSource(t);
+    const { db, addMessage, addChild, endChild } = fixture;
+    const watcher = createWatcher(fixture);
+    const cursor = baseline(watcher).cursor;
+    const root = { userMessageId: "parent-message" };
+    const wake = { userMessageId: "wake-message", requestedAt: T2 };
+    const end = "2026-12-01T03:12:09.000Z";
+    addMessage("parent-message", { createdBy: "user" });
+    addMessage("wake-message", { createdBy: "agent", delegatedCompletion: { parentRunId: "parent" } });
+    addRun(db, "parent", "running", { model: root });
+    addChild("test-child", "parent", T0);
+    if (!lateParent) addRun(db, "parent", "completed", { time: T1, model: root });
+    endChild("test-child", "parent", "completed", T2);
+    addRun(db, "wake", "running", { time: T2, startedAt: T2, model: wake });
+    const wakeSequence = addRun(db, "wake", "completed", { time: end, startedAt: T2, model: wake });
+    const parentEnd = lateParent ? end : T1;
+    addRun(db, "parent", "completed", { time: parentEnd, model: root });
+    addRun(db, "wake", "completed", { time: end, startedAt: T2, model: wake });
+    const page = await next(subscribe(t, watcher, cursor), "changes");
+    const notifications = page.events.filter(({ shouldNotify }) => shouldNotify);
+    assert.deepEqual(notifications.map(({ notifyKind }) => notifyKind), ["started", "completed"]);
+    assert.equal(notifications[1].sourceSequence, wakeSequence);
+    assert.equal(notifications[1].sessionTask.episodeId, notifications[0].sessionTask.episodeId);
+    assert.equal(notifications[1].sessionTask.subtasks.length, 1);
+    assert.ok(Object.values(page.cursor.attempts).every(({ awaitingDelegation }) => !awaitingDelegation));
+  });
+}
+
+test("a terminal child releases the waiting parent without a wake and an orphan cannot block a new episode", async (t) => {
+  const fixture = episodeSource(t);
+  const { db, addChild, endChild } = fixture;
+  const watcher = createWatcher(fixture);
+  const updates = subscribe(t, watcher, baseline(watcher).cursor);
+  addChild("old-child", "old-root", T0);
+  addRun(db, "old-root", "completed", { time: T1 });
+  const old = await next(updates, "changes");
+  assert.equal(old.events[0].shouldNotify, false);
+
+  const root = { userMessageId: "new-message", requestedAt: T1, modelSelection: { model: "gpt-6.2-sol" } };
+  addRun(db, "new-root", "running", { time: T1, startedAt: T1, model: root });
+  const [started] = (await next(updates, "changes")).events;
+  assert.equal(started.notifyKind, "started");
+  addChild("interrupted-child", "new-root", T1);
+  addChild("disposed-child", "new-root", T1);
+  addRun(db, "new-root", "failed", { time: T2, startedAt: T1, model: root });
+  const waiting = await next(updates, "changes");
+  assert.equal(waiting.events[0].shouldNotify, false);
+  const saved = JSON.parse(JSON.stringify(waiting.cursor));
+  assert.ok(isWatchCursor(saved));
+
+  const end = "2026-12-01T03:12:09.000Z";
+  endChild("interrupted-child", "new-root", "interrupted", end);
+  const resumed = subscribe(t, watcher, saved);
+  assert.deepEqual((await next(resumed, "changes")).events, []);
+  endChild("disposed-child", "new-root", "disposed", end);
+  const released = await next(resumed, "changes");
+  const [finish] = released.events;
+  assert.equal(released.events.length, 1);
+  assert.equal(finish.runId, started.runId);
+  assert.equal(finish.shouldNotify, true);
+  assert.equal(finish.notifyKind, "failed");
+  assert.equal(finish.sessionTask.episodeId, started.sessionTask.episodeId);
+  assert.deepEqual(finish.sessionTask.subtasks.map(({ status }) => status), ["interrupted", "other"]);
+  assert.equal(finish.sessionTask.modelShares.reduce((count, share) => count + share.taskCount, 0), 3);
+  assert.equal(Object.values(released.cursor.attempts).filter(({ awaitingDelegation }) => awaitingDelegation).length, 1);
+
+  addRun(db, "new-root", "failed", { time: T2, startedAt: T1, model: root });
+  assert.equal((await next(resumed, "changes")).events[0].shouldNotify, false);
+  addRun(db, "next-root", "completed", { time: end, startedAt: T2, model: { requestedAt: T2 } });
+  const [nextRoot] = (await next(resumed, "changes")).events;
+  assert.equal(nextRoot.shouldNotify, true);
+  assert.deepEqual(nextRoot.sessionTask.subtasks, []);
+});
+
+test("catch-up uses the parent completion timestamp and releases at the child's event without a wake", async (t) => {
+  const fixture = episodeSource(t);
+  const { db, addChild, endChild } = fixture;
+  const watcher = createWatcher(fixture);
+  const cursor = baseline(watcher).cursor;
+  addChild("replay-child", "replay-parent", T0);
+  const parent = addRun(db, "replay-parent", "completed", { time: T1 });
+  db.prepare("UPDATE orchestration_events SET occurred_at = ? WHERE sequence = ?").run(T2, parent);
+  endChild("replay-child", "replay-parent", "disposed", T2);
+  const { events } = await next(subscribe(t, watcher, cursor), "changes");
+  assert.deepEqual(events.map(({ sourceSequence, shouldNotify }) => [sourceSequence, shouldNotify]), [
+    [parent, false], [parent + 1, true],
+  ]);
+  assert.equal(events[1].sessionTask.completedAt, T2);
+});
+
+test("an agent-created scheduled root starts a distinct episode and preserves slashes in display titles", async (t) => {
+  const fixture = episodeSource(t);
+  const { db, addMessage, addChild } = fixture;
+  const watcher = createWatcher(fixture);
+  const cursor = baseline(watcher).cursor;
+  db.prepare("UPDATE projection_projects SET title = ?").run("AI/Desk");
+  db.prepare("UPDATE orchestration_v2_projection_threads SET title = ?").run("Scheduled / checks");
+  addChild("stranded-child", "old-root", T0);
+  addRun(db, "old-root", "completed", { model: { delegatedCompletion: { disposition: "open" } } });
+  addMessage("scheduled-message", { createdBy: "agent", scheduledTaskId: "schedule-id" });
+  const model = { userMessageId: "scheduled-message", requestedAt: T1 };
+  addRun(db, "scheduled-root", "running", { time: T1, startedAt: T1, model });
+  addRun(db, "scheduled-root", "completed", { time: T2, startedAt: T1, model });
+  const { events } = await next(subscribe(t, watcher, cursor), "changes");
+  const notifications = events.filter(({ shouldNotify }) => shouldNotify);
+  assert.deepEqual(notifications.map(({ notifyKind }) => notifyKind), ["started", "completed"]);
+  assert.equal(notifications[0].sessionTask.episodeId, notifications[1].sessionTask.episodeId);
+  for (const observation of [...notifications, ...baseline(watcher).runs]) {
+    assert.equal(observation.projectName, "AI/Desk");
+    assert.equal(observation.taskTitle, "Scheduled / checks");
+  }
+  db.prepare("UPDATE orchestration_v2_projection_threads SET title = ?").run(`Check ${secretPath}`);
+  assertRedacted(baseline(watcher));
+});
+
+test("an active plan with no measured steps estimates two minutes for each unfinished step", async (t) => {
+  const fixture = makeSource(t);
+  fixture.db.exec(`
+    CREATE TABLE orchestration_v2_projection_plans (thread_id TEXT, run_id TEXT, status TEXT, payload_json TEXT);
+  `);
+  const watcher = createWatcher(fixture);
+  const cursor = baseline(watcher).cursor;
+  fixture.db.prepare("INSERT INTO orchestration_v2_projection_plans VALUES (?, ?, ?, ?)")
+    .run(threadId, "default-pace", "active", JSON.stringify({ steps: [
+      { text: "准备", status: "skipped" }, { text: "实施", status: "running" }, { text: "验证", status: "pending" },
+    ] }));
+  addRun(fixture.db, "default-pace", "running", { model: { userMessageId: "default-pace-message" } });
+  const page = await next(subscribe(t, watcher, cursor), "changes");
+  const plan = page.events[0].sessionTask.plan;
+  assert.equal(plan.estimateBasis, "default_step_pace");
+  assert.equal(plan.estimatedRemainingMs, 240_000);
+  assert.equal(Date.parse(plan.estimatedCompletionAt), Date.parse(page.observedAt) + 240_000);
 });

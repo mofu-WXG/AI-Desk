@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { opaqueId } from "@ai-desk/shared";
 import { T3CodeWatcher } from "@ai-desk/agent-watcher";
 import WebSocket from "ws";
 import { addRun, secretPath, secretPrompt, secretToken } from "../adapters/agent-watcher/test/fixture.mjs";
@@ -23,6 +24,16 @@ const provider = { async read() { return credentials; } };
 const fixedTime = 1_700_000_000_000;
 const success = () => Response.json({ code: 0, msg: providerPayload });
 const acceptedSign = "GrkABlZp1cGVoqjHsv9NJZupGdcU3ukSoriRtm9o62Q=";
+
+function cardText(message) {
+  equal(message.msg_type, "interactive");
+  deepEqual(Object.keys(message.card).sort(), ["config", "elements", "header"]);
+  return [
+    message.card.header.title.content,
+    ...message.card.elements.flatMap((element) => element.tag === "note"
+      ? element.elements.map(({ content }) => content) : element.content ?? []),
+  ].join("\n");
+}
 
 function assertSanitized(value) {
   const serialized = typeof value === "string" ? value : JSON.stringify(value);
@@ -43,7 +54,7 @@ test("a main run keeps one notification, aggregated child counts and Beijing sen
   const secondAttempt = task("root-summary", "failed", cursor.sequence + 1, dateAt(fixedTime - 500));
   store.commitBatch(batch(cursor, [{ ...secondAttempt, attempt: 2 }]));
   equal(outboxRows(db).length, 1);
-  const message = store.outboxMessage(row, fixedTime);
+  const message = cardText(store.outboxMessage(row, fixedTime));
   match(message, /子任务 4 个 · 完成 2 · 失败 1 · 其他状态 1/);
   match(message, /推送于 2023-11-15 06:13:20（北京时间）$/);
   assertSanitized(message);
@@ -615,13 +626,13 @@ test("an administrator can archive an uncertain notification once, without retry
 
   deepEqual((await mark(headers)).json(), { ok: true, reviewedAt: at });
   deepEqual((await mark(headers)).json(), { ok: true, reviewedAt: at });
-  deepEqual((await app.inject({ url, headers: { authorization } })).json(), { ok: true, notifications: [], total: 0 });
+  deepEqual((await app.inject({ url, headers: { authorization } })).json(), { ok: true, notifications: [], total: 0, page: 1, pageSize: 50, totalPages: 0, date: null });
   equal((await app.inject("/api/v1/desk")).json().health.notifier.uncertainCount, 0);
 
   const reopened = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
   t.after(() => reopened.close());
   reopened.pruneRetention(fixedTime + 31 * 86_400_000);
-  deepEqual(reopened.listUncertainNotifications(), { notifications: [], total: 0 });
+  deepEqual(reopened.listUncertainNotifications(), { notifications: [], total: 0, page: 1, pageSize: 50, totalPages: 0, date: null });
   const next = reopened.readCheckpoint().cursor;
   reopened.commitBatch(batch(next, [
     task("reviewed-notice", "failed", next.sequence + 1, dateAt(fixedTime + 60_000), { attempt: 2 }),
@@ -652,7 +663,7 @@ function outboxRows(db) {
 
 function workerFixture(t, { now = Date.now, ...options } = {}) {
   const f = setup(t);
-  const store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
+  const store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now, startPlanWaitMs: options.startPlanWaitMs });
   f.onClose(() => store.close());
   const db = f.reader();
   const snapshot = new T3CodeWatcher({ databasePath: f.sourcePath }).snapshot();
@@ -732,14 +743,14 @@ test("Feishu classifies explicit rejection, rate limiting and unconfirmed respon
     status: 429, headers: { "Retry-After": "3" },
   })), { kind: "retryable", retryAfterMs: 3_000 });
   deepEqual(await sendResponse(new Response(providerPayload, {
-    status: 503, headers: { "Retry-After": "999999" },
+    status: 429, headers: { "Retry-After": "999999" },
   })), { kind: "retryable", retryAfterMs: 300_000 });
   deepEqual(await sendResponse(Response.json({ code: 11232 }, {
     headers: { "Retry-After": new Date(fixedTime + 5_000).toUTCString() },
   })), { kind: "retryable", retryAfterMs: 5_000 });
   deepEqual(await sendResponse(new Response(providerPayload)), { kind: "uncertain" });
   deepEqual(await sendResponse(Response.json({ code: 12345 })), { kind: "uncertain" });
-  for (const status of [500, 502, 504]) {
+  for (const status of [500, 502, 503, 504]) {
     deepEqual(await sendResponse(new Response(providerPayload, { status })), { kind: "uncertain" });
   }
   deepEqual(await sendResponse(new Response("bad request", { status: 400 })), { kind: "failed_permanent" });
@@ -749,7 +760,7 @@ test("Feishu classifies explicit rejection, rate limiting and unconfirmed respon
       throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect"), { code: "ECONNREFUSED" }) });
     },
   });
-  deepEqual(preConnect, { kind: "retryable", retryAfterMs: 0 });
+  deepEqual(preConnect, { kind: "retryable", retryAfterMs: 0, reason: "network_unreachable" });
 });
 
 test("outbox commits T3 and publishes a sanitized delivery audit to the websocket", async (t) => {
@@ -759,7 +770,10 @@ test("outbox commits T3 and publishes a sanitized delivery audit to the websocke
   const app = await f.start({
     now: () => acknowledgedAt ?? Date.now(), feishuCredentialProvider: provider, feishuAllowLoopback: true,
     feishuFetch: async (_target, { body }) => {
-      requestText = JSON.parse(body).content.text;
+      const message = JSON.parse(body);
+      equal(message.sign, signFeishu(message.timestamp, fixtureSecret));
+      equal(message.card.header.template, "red");
+      requestText = cardText(message);
       acknowledgedAt = Date.now();
       return success();
     },
@@ -790,9 +804,10 @@ test("outbox commits T3 and publishes a sanitized delivery audit to the websocke
   equal(row.attempts, 1);
   equal(row.provider_ack_at, dateAt(acknowledgedAt));
   assertSanitized(requestText);
-  const [summary, pushed] = requestText.split("\n");
-  equal(summary, "AI Desk · 【失败】🟠 AI-DESK · 副屏状态与飞书推送联调 · 任务失败（超时）");
-  match(pushed, /^推送于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）$/);
+  match(requestText, /^❌ 执行失败（超时）/);
+  match(requestText, /AI-DESK · 副屏状态与飞书推送联调/);
+  match(requestText, /主控模型 Claude Opus 5\.5/);
+  match(requestText, /推送于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）$/);
   const expected = {
     channel: "feishu", pendingCount: 0, uncertainCount: 0, status: "healthy", lastOkAt: dateAt(acknowledgedAt),
   };
@@ -809,7 +824,7 @@ test("retry respects Retry-After, preserves the delayed label and stops at the a
   const { notifier, db, enqueue } = workerFixture(t, {
     maxAttempts: 2,
     fetch: async (_target, { body }) => {
-      const text = JSON.parse(body).content.text;
+      const text = cardText(JSON.parse(body));
       assertSanitized(text);
       calls.push({ time: Date.now(), text });
       return new Response(providerPayload, { status: 429, headers: { "Retry-After": "2" } });
@@ -830,10 +845,12 @@ test("retry respects Retry-After, preserves the delayed label and stops at the a
   equal(exhausted.error_class, "retry_exhausted");
   equal(calls.length, 2);
   ok(calls[1].time >= Date.parse(retry.next_try_at));
-  const [summary, completed, pushed] = calls[1].text.split("\n");
-  equal(summary, `AI Desk · 【完成】【延迟通知】🤖 项目 ${project.slice(0, 12)} · #${runId("delayed-run").slice(0, 12)} · 任务已完成`);
-  match(completed, /^任务结束 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）$/);
-  match(pushed, /^推送于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）$/);
+  const message = calls[1].text;
+  match(message, /^【延迟通知】✅ 已完成/);
+  ok(message.includes(project.slice(0, 12)));
+  ok(message.includes(runId("delayed-run").slice(0, 12)));
+  match(message, /任务结束 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）/);
+  match(message, /推送于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（北京时间）$/);
 });
 
 test("auth failure pauses new jobs across restart and a successful protected test resumes delivery", async (t) => {
@@ -846,7 +863,7 @@ test("auth failure pauses new jobs across restart and a successful protected tes
     adminToken: "fixture-local-session",
     feishuCredentialProvider: provider, feishuAllowLoopback: true,
     feishuFetch: async (_target, { body }) => {
-      const text = JSON.parse(body).content.text;
+      const text = cardText(JSON.parse(body));
       assertSanitized(text);
       messages.push(text);
       return authorized ? success() : Response.json({ code: 19021, msg: providerPayload });
@@ -877,7 +894,7 @@ test("auth failure pauses new jobs across restart and a successful protected tes
   equal(rejected.statusCode, 502);
   equal(rejected.json().status, "rejected");
   equal(messages.length, 2);
-  match(messages[1], /^AI Desk · 【测试】/);
+  match(messages[1], /^🔧 通道测试/);
   equal(outboxRows(db)[1].state, "pending");
   equal(outboxRows(db)[1].attempts, 0);
   equal((await safeGet(app, "/api/v1/health")).components.notifier.reason, "auth_failed");
@@ -889,7 +906,7 @@ test("auth failure pauses new jobs across restart and a successful protected tes
   equal(sent.statusCode, 200);
   equal(sent.json().status, "queued");
   ok(messages[2].includes(sent.json().diagnosticId.slice(0, 8)));
-  match(messages[2], /^AI Desk · 【测试】通道连通性校验/);
+  match(messages[2], /AI Desk · 通道连通性校验/);
   await until(() => outboxRows(db), ([, row]) => row.state === "accepted");
   equal(messages.length, 4);
   equal((await safeGet(app, "/api/v1/health")).components.notifier.status, "healthy");
@@ -1030,4 +1047,362 @@ test("Keychain CLI rejects control characters before writing and redacts all out
   equal(result.stdout === "", true);
   equal(result.stderr.includes(value) || result.stderr.includes(path), false);
   equal(result.stderr.trim(), "飞书凭据操作失败");
+});
+
+test("TLS and DNS failures retry safely, preserve specific health and leave uncertainty for ambiguous failures", async (t) => {
+  const rejectFetch = (code) => async () => {
+    const cause = new Error("TLS or network detail");
+    cause.code = code;
+    throw new TypeError("fetch failed", { cause: new Error("request", { cause: new Error("connection", { cause }) }) });
+  };
+  for (const code of [
+    "ERR_SSL_PACKET_LENGTH_TOO_LONG", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+  ]) {
+    deepEqual(await deliverFeishu(credentials, "test", { fetch: rejectFetch(code), allowLoopback: true }), {
+      kind: "retryable", retryAfterMs: 0, reason: "tls_handshake_failed",
+    });
+  }
+  deepEqual(await deliverFeishu(credentials, "test", {
+    fetch: rejectFetch("UND_ERR_CONNECT_TIMEOUT"), allowLoopback: true,
+  }), { kind: "retryable", retryAfterMs: 0, reason: "network_unreachable" });
+  for (const code of ["ERR_SSL_BAD_RECORD_MAC", "EPROTO", "ECONNRESET", "ETIMEDOUT", "UND_ERR_HEADERS_TIMEOUT"]) {
+    deepEqual(await deliverFeishu(credentials, "test", { fetch: rejectFetch(code), allowLoopback: true }), { kind: "uncertain" });
+  }
+  let clock = fixedTime;
+  let calls = 0;
+  const { notifier, createWorker, store, db, enqueue } = workerFixture(t, {
+    now: () => clock, maxAttempts: 2, fetch: async () => {
+      calls++;
+      return rejectFetch("ERR_SSL_PACKET_LENGTH_TOO_LONG")();
+    },
+  });
+  enqueue("tls-failure", "failed");
+  await notifier.start();
+  const [pending] = await until(() => outboxRows(db), ([row]) => row.state === "failed_retryable");
+  equal(pending.error_class, "tls_handshake_failed");
+  equal(notifier.health().reason, "tls_handshake_failed");
+  clock += 1_000;
+  store.outbox.emit("pending");
+  const [exhausted] = await until(() => outboxRows(db), ([row]) => row.state === "failed_permanent");
+  equal(exhausted.attempts, 2);
+  equal(exhausted.error_class, "tls_handshake_failed");
+  equal(notifier.health().uncertainCount, 0);
+  equal((await notifier.test("deadbeef-example")).message,
+    "连接飞书 TLS 握手失败，请检查网络或代理规则（如 Clash 将 open.feishu.cn 设为直连）");
+  equal(calls, 3);
+  await notifier.stop();
+
+  const restarted = createWorker({ maxAttempts: 1, fetch: rejectFetch("ENOTFOUND") });
+  await restarted.start();
+  equal(restarted.health().reason, "tls_handshake_failed");
+  enqueue("dns-failure", "completed");
+  const [, dns] = await until(() => outboxRows(db), ([, row]) => row?.state === "failed_permanent");
+  equal(dns.error_class, "network_unreachable");
+  equal(restarted.health().reason, "network_unreachable");
+  equal(store.listUncertainNotifications().total, 0);
+});
+
+test("started waits for a plan, wakes on a matching plan and shares one episode with the terminal card", (t) => {
+  const { store, db } = workerFixture(t, { now: () => fixedTime, startPlanWaitMs: 10_000 });
+  const at = dateAt(fixedTime);
+  const threadKey = opaqueId("thread", "main");
+  const episodeId = opaqueId("episode", "main:root");
+  const sessionTask = { episodeId, threadKey, startedAt: at };
+  const startFields = { shouldNotify: true, notifyKind: "started", sessionTask, threadKey };
+  const plan = {
+    totalSteps: 2, completedSteps: 1, pendingSteps: 1, inProgressSteps: 0,
+    steps: [{ status: "completed", text: "准备环境" }, { status: "pending", text: `检查 file://${secretPath}` }],
+    estimatedRemainingMs: 80_000, estimatedCompletionAt: dateAt(fixedTime + 80_000), estimateBasis: "completed_steps",
+  };
+  const commit = (name, state, overrides) => {
+    const cursor = store.readCheckpoint().cursor;
+    store.commitBatch(batch(cursor, [task(name, state, cursor.sequence + 1, at, { overrides })]));
+  };
+  let wakes = 0;
+  store.outbox.on("pending", () => { wakes++; });
+  commit("root", "running", startFields);
+  equal(outboxRows(db)[0].next_try_at, dateAt(fixedTime + 10_000));
+  equal(store.claimNextOutbox(at), undefined);
+  commit("duplicate-root", "running", startFields);
+  equal(outboxRows(db).length, 1);
+
+  const sendPlan = (key, observedAt) => store.commitBatch({
+    kind: "changes", events: [], cursor: store.readCheckpoint().cursor, observedAt: at,
+    planUpdates: [{ threadKey: key, observedAt, plan }],
+  });
+  sendPlan(opaqueId("thread", "elsewhere"), at);
+  sendPlan(threadKey, dateAt(fixedTime - 1));
+  equal(wakes, 1);
+  sendPlan(threadKey, at);
+  equal(wakes, 2);
+  const started = store.claimNextOutbox(at);
+  equal(started.terminalState, "started");
+  const startMessage = store.outboxMessage(started, fixedTime);
+  equal(startMessage.card.header.template, "blue");
+  match(cardText(startMessage), /已完成 1 \/ 共 2 步/);
+  match(cardText(startMessage), /预计完成时间 2023-11-15 06:14:40（北京时间） · 剩余 约 2 分钟/);
+  match(cardText(startMessage), /按当前计划已完成步骤的平均耗时估算/);
+  assertSanitized(startMessage);
+  store.completeOutboxDelivery(started, { state: "accepted", at });
+
+  const children = Array.from({ length: 21 }, (_, index) => ({
+    title: index === 0 ? `执行 API key: ${secretToken}` : `验证子任务 ${index}`,
+    status: index === 0 ? "interrupted" : "completed", modelId: "strata/qwen4-35b-a3b-ud-iq4_xs",
+    durationMs: index === 0 ? null : 72_000,
+  }));
+  commit("terminal-wake", "completed", {
+    notifyKind: "completed", threadKey,
+    subtaskCounts: { completed: 20, failed: 0, other: 1 },
+    sessionTask: { ...sessionTask, completedAt: dateAt(fixedTime + 72_000), totalDurationMs: 72_000, subtasks: children,
+      modelShareBasis: "duration", modelShares: [
+        { modelLabel: "Codex 6.2 Sol", taskCount: 1, durationMs: 60_000, percent: 10 },
+        { modelLabel: "Qwen4-35B-A3B", taskCount: 21, durationMs: 540_000, percent: 90 },
+      ] },
+  });
+  const completed = store.claimNextOutbox(at);
+  const finish = store.outboxMessage(completed, fixedTime);
+  equal(finish.card.header.template, "green");
+  const summary = cardText(finish);
+  assertSanitized(finish);
+  match(summary, /总耗时 1m 12s/);
+  match(summary, /⏸ 子任务详情已脱敏 · Qwen4-35B-A3B · 未知/);
+  match(summary, /✅ 验证子任务 19 · Qwen4-35B-A3B · 1m 12s/);
+  match(summary, /另有 1 个子任务/);
+  match(summary, /按执行耗时占比/);
+  ok(summary.indexOf("90%") < summary.indexOf("10%"));
+  ok(Buffer.byteLength(JSON.stringify(finish)) < 30_000);
+});
+
+test("terminal drops an unsent start across episode runs and a late retry cannot requeue it", (t) => {
+  for (const state of ["pending", "sending", "failed_retryable"]) {
+    const { store, db } = workerFixture(t, { now: () => fixedTime, startPlanWaitMs: 0 });
+    const at = dateAt(fixedTime);
+    const threadKey = opaqueId("thread", "same-episode-thread");
+    const sessionTask = { startedAt: at, threadKey, episodeId: opaqueId("episode", "same-episode") };
+    const commit = (name, runState, notifyKind) => {
+      const cursor = store.readCheckpoint().cursor;
+      store.commitBatch(batch(cursor, [task(name, runState, cursor.sequence + 1, at, {
+        overrides: { shouldNotify: true, notifyKind, threadKey, sessionTask },
+      })]));
+    };
+    commit("parent", "running", "started");
+    const start = state !== "pending" ? store.claimNextOutbox(at) : undefined;
+    const retry = { state: "failed_retryable", at, nextTryAt: dateAt(fixedTime + 1_000), errorClass: "tls_handshake_failed" };
+    if (state === "failed_retryable") store.completeOutboxDelivery(start, retry);
+    commit("final", "completed", "completed");
+    if (state === "sending") store.completeOutboxDelivery(start, retry);
+    deepEqual(outboxRows(db).map(({ run_id }) => run_id), [runId("final")]);
+    commit("late-root", "running", "started");
+    equal(outboxRows(db).length, 1);
+  }
+});
+
+test("only one terminal delivery is enqueued and sent across episode runs", async (t) => {
+  for (const samePage of [false, true]) {
+    await t.test(samePage ? "parent and repeated wake terminal updates in a catch-up page" : "late parent after accepted wake", async (subtest) => {
+      const sent = [];
+      const { store, db, notifier } = workerFixture(subtest, { now: () => fixedTime, fetch: async (_target, { body }) => {
+        sent.push(JSON.parse(body));
+        return success();
+      } });
+      const at = dateAt(fixedTime);
+      const episodeId = opaqueId("episode", "parent-and-wake");
+      const threadKey = opaqueId("thread", "thread-with-wake");
+      const sessionTask = { episodeId, threadKey, startedAt: at };
+      const cursor = store.readCheckpoint().cursor;
+      const terminal = (name, index, state = "completed") => task(name, state, cursor.sequence + index, at, {
+        overrides: { sessionTask, notifyKind: state },
+      });
+      const wake = terminal("wake", samePage ? 2 : 1);
+      const parent = terminal("parent", samePage ? 1 : 2, "failed");
+      const repeat = terminal("wake", 3);
+      store.commitBatch(batch(cursor, samePage ? [parent, wake, repeat] : [wake]));
+      equal(outboxRows(db).length, 1);
+      await notifier.start();
+      await until(() => outboxRows(db)[0]?.state === "accepted");
+      if (!samePage) store.commitBatch(batch(store.readCheckpoint().cursor, [parent, repeat]));
+      deepEqual(outboxRows(db).map(({ run_id, state }) => [run_id, state]), [[runId(samePage ? "parent" : "wake"), "accepted"]]);
+      equal(store.claimNextOutbox(at), undefined);
+      equal(sent.length, 1);
+    });
+  }
+});
+
+test("episode deduplication preserves an uncertain delivery and drops a legacy retry", (t) => {
+  const { store, db, enqueue } = workerFixture(t, { now: () => fixedTime });
+  const at = dateAt(fixedTime);
+  const episodeId = opaqueId("episode", "legacy");
+  enqueue("legacy-wake", "failed");
+  store.completeOutboxDelivery(store.claimNextOutbox(at), { state: "uncertain", at, errorClass: "delivery_uncertain" });
+  enqueue("legacy-parent", "completed");
+  const inflight = store.claimNextOutbox(at);
+  db.prepare("UPDATE outbox SET episode_id = ?").run(episodeId);
+  store.completeOutboxDelivery(inflight, { state: "failed_retryable", at, nextTryAt: at, errorClass: "tls_handshake_failed" });
+  const cursor = store.readCheckpoint().cursor;
+  const other = task("different-wake", "completed", cursor.sequence + 1, at, {
+    attempt: 2, overrides: { sessionTask: { episodeId, threadKey: opaqueId("thread", "legacy"), startedAt: at } },
+  });
+  store.commitBatch(batch(cursor, [other]));
+  deepEqual(outboxRows(db).map(({ state }) => state), ["uncertain"]);
+});
+
+test("card markdown preserves model and project punctuation and neutralizes formatting in titles", (t) => {
+  const { store } = workerFixture(t, { now: () => fixedTime });
+  const cursor = store.readCheckpoint().cursor;
+  const at = dateAt(fixedTime);
+  store.commitBatch(batch(cursor, [task("card-text", "completed", cursor.sequence + 1, at, {
+    overrides: { projectName: "Q&A - gpt_6", taskTitle: "[Review]*~", modelId: "gpt_6" },
+  })]));
+  const content = cardText(store.outboxMessage(store.claimNextOutbox(at), fixedTime));
+  match(content, /Q&A - gpt_6 · ［Review］＊～/u);
+  match(content, /主控模型 gpt_6/);
+});
+
+test("uncertain pages use Beijing day boundaries and clamp to the last available page", async (t) => {
+  const f = setup(t);
+  const now = () => Date.parse("2023-11-16T00:00:00+08:00");
+  const store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
+  store.writeSnapshot(new T3CodeWatcher({ databasePath: f.sourcePath }).snapshot());
+  for (const [nativeId, time, observedAt] of [
+    ["before", "2023-11-14T23:59:59.999+08:00"],
+    ["first", "2023-11-15T00:00:00+08:00"],
+    ["last", "2023-11-15T23:59:59.999+08:00"],
+    ["after", "2023-11-16T00:00:00+08:00"],
+    ["legacy", null, "2023-11-15T10:00:00+08:00"],
+  ]) {
+    const cursor = store.readCheckpoint().cursor;
+    const event = task(nativeId, "completed", cursor.sequence + 1, dateAt(now()), {
+      observedAt: observedAt ? dateAt(Date.parse(observedAt)) : dateAt(now()),
+    });
+    store.commitBatch(batch(cursor, [event]));
+    store.completeOutboxDelivery(store.claimNextOutbox(dateAt(now())), {
+      state: "uncertain", errorClass: "delivery_uncertain", at: dateAt(time ? Date.parse(time) : now()),
+    });
+    if (!time) f.reader().prepare("UPDATE outbox SET uncertain_at = NULL WHERE event_key = ?").run(event.eventKey);
+  }
+  const first = store.listUncertainNotifications({ date: "2023-11-15", page: 1, pageSize: 2 });
+  equal(first.total, 3);
+  equal(first.totalPages, 2);
+  equal(first.notifications.length, 2);
+  equal(store.listUncertainNotifications({ date: "2023-11-15", page: 2, pageSize: 2 }).notifications.length, 1);
+  deepEqual(store.listUncertainNotifications({ date: "2023-11-15", page: 3, pageSize: 2 }),
+    store.listUncertainNotifications({ date: "2023-11-15", page: 2, pageSize: 2 }));
+  store.close();
+
+  const token = "fixture-uncertain-pages";
+  const app = await f.start({ now, adminToken: token });
+  const get = (query) => app.inject({ url: "/api/v1/notify/uncertain" + query, headers: { authorization: "Bearer " + token } });
+  for (const query of ["?date=2023-02-30", "?date=2023-1-01", "?page=0", "?page=-1", "?page=1&page=2", "?pageSize=abc"]) {
+    equal((await get(query)).statusCode, 400);
+  }
+  equal((await get("?date=2023-11-15&page=2&pageSize=2")).json().total, 3);
+  equal((await get("?pageSize=500")).json().pageSize, 50);
+  equal((await get("?page=2")).json().pageSize, 20);
+  equal((await get("")).json().pageSize, 50);
+});
+
+test("uncertain page 99 of 15 notifications returns the five rows on page 2", (t) => {
+  const { store, enqueue } = workerFixture(t, { now: () => fixedTime });
+  const at = dateAt(fixedTime);
+  const keys = [];
+  for (let index = 0; index < 15; index++) {
+    keys.push(enqueue(`uncertain-${index}`, "completed").eventKey);
+    store.completeOutboxDelivery(store.claimNextOutbox(at), { state: "uncertain", at, errorClass: "delivery_uncertain" });
+  }
+  const { page, total, totalPages, notifications } = store.listUncertainNotifications({ page: 99, pageSize: 10 });
+  deepEqual([page, total, totalPages], [2, 15, 2]);
+  deepEqual(notifications.map(({ eventKey }) => eventKey), keys.slice(0, 5).reverse());
+});
+
+test("opening a terminal-only outbox preserves historic rows and enables started cards", (t) => {
+  const f = setup(t);
+  const now = () => fixedTime;
+  const at = dateAt(fixedTime);
+  const options = { sourceDatabasePath: f.sourcePath, now, startPlanWaitMs: 0 };
+  const store = new DeskStore(f.storePath, options);
+  store.writeSnapshot(new T3CodeWatcher({ databasePath: f.sourcePath }).snapshot());
+  for (const kind of ["completed", "failed"]) {
+    const cursor = store.readCheckpoint().cursor;
+    const event = task("historic-" + kind, kind, cursor.sequence + 1, at);
+    store.commitBatch(batch(cursor, [event]));
+    const row = store.claimNextOutbox(at);
+    store.completeOutboxDelivery(row, kind === "completed" ? { state: "accepted", at }
+      : { state: "uncertain", at, errorClass: "process_interrupted" });
+    if (kind === "failed") store.reviewUncertainNotification(event.eventKey);
+  }
+  store.close();
+
+  const db = f.reader();
+  const cols = "rowid, event_key, channel, source, project_id, run_id, attempt, terminal_state, state, attempts, " +
+    "next_try_at, provider_ack_at, error_class, payload_json, reviewed_at, uncertain_at";
+  const sql = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'outbox'").get().sql
+    .replace("'started', ", "").replace(/,\s*episode_id TEXT,\s*thread_key TEXT,\s*session_json TEXT,\s*continues_run_id TEXT/, "");
+  db.exec(`
+    ALTER TABLE outbox RENAME TO outbox_after_feature;
+    ${sql};
+    INSERT INTO outbox (${cols}) SELECT ${cols} FROM outbox_after_feature;
+    DROP TABLE outbox_after_feature;
+  `);
+  const rowsBefore = db.prepare(`SELECT ${cols} FROM outbox ORDER BY rowid`).all();
+  const migrated = new DeskStore(f.storePath, options);
+  t.after(() => migrated.close());
+  deepEqual(db.prepare(`SELECT ${cols} FROM outbox ORDER BY rowid`).all(), rowsBefore);
+  deepEqual(db.prepare("SELECT episode_id, thread_key FROM outbox").all(), [
+    { episode_id: null, thread_key: null }, { episode_id: null, thread_key: null },
+  ]);
+  const cursor = migrated.readCheckpoint().cursor;
+  const event = task("new-start", "running", cursor.sequence + 1, at, {
+    overrides: { shouldNotify: true, notifyKind: "started" },
+  });
+  migrated.commitBatch(batch(cursor, [event]));
+  const started = migrated.claimNextOutbox(at);
+  equal(started.terminalState, "started");
+  const text = cardText(migrated.outboxMessage(started, fixedTime));
+  match(text, /任务已开始/);
+  equal(text.includes("预计完成时间"), false);
+  equal(db.pragma("foreign_key_check").length, 0);
+});
+
+test("a continuation run completing after an earlier failed run in the same episode sends one completion card", (t) => {
+  const { store, db } = workerFixture(t, { now: () => fixedTime });
+  const at = dateAt(fixedTime);
+  const episodeId = "a".repeat(64);
+  const threadKey = "b".repeat(64);
+  const sessionTask = { episodeId, threadKey, startedAt: dateAt(fixedTime - 60_000) };
+
+  let cursor = store.readCheckpoint().cursor;
+  const failedA = task("usage-limit-run-a", "failed", cursor.sequence + 1, dateAt(fixedTime - 30_000), {
+    overrides: { notifyKind: "failed", threadKey, sessionTask },
+  });
+  store.commitBatch(batch(cursor, [failedA]));
+  const rowA = store.claimNextOutbox(at);
+  ok(rowA);
+  equal(rowA.terminalState, "failed");
+  store.completeOutboxDelivery(rowA, { state: "accepted", at });
+
+  // Continuation run B completes in the same episode -> exactly one completion card is queued.
+  cursor = store.readCheckpoint().cursor;
+  const completedB = task("usage-limit-run-b", "completed", cursor.sequence + 1, dateAt(fixedTime - 10_000), {
+    overrides: {
+      notifyKind: "completed",
+      threadKey,
+      sessionTask: { ...sessionTask, completedAt: dateAt(fixedTime - 10_000), continuesRunId: failedA.runId },
+    },
+  });
+  store.commitBatch(batch(cursor, [completedB]));
+  const rowB = store.claimNextOutbox(at);
+  ok(rowB);
+  equal(rowB.eventKey, completedB.eventKey);
+  equal(rowB.terminalState, "completed");
+  store.completeOutboxDelivery(rowB, { state: "accepted", at });
+
+  // A third completion in the same episode is still blocked.
+  cursor = store.readCheckpoint().cursor;
+  const completedC = task("usage-limit-run-c", "completed", cursor.sequence + 1, dateAt(fixedTime - 5_000), {
+    overrides: { notifyKind: "completed", threadKey, sessionTask: { ...sessionTask, completedAt: dateAt(fixedTime - 5_000) } },
+  });
+  store.commitBatch(batch(cursor, [completedC]));
+  equal(outboxRows(db).length, 2);
+  equal(store.claimNextOutbox(at), undefined);
 });
