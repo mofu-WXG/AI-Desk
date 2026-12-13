@@ -27,7 +27,7 @@ const acceptedSign = "GrkABlZp1cGVoqjHsv9NJZupGdcU3ukSoriRtm9o62Q=";
 
 function cardText(message) {
   equal(message.msg_type, "interactive");
-  equal(message.card.schema, "1.0");
+  deepEqual(Object.keys(message.card).sort(), ["config", "elements", "header"]);
   return [
     message.card.header.title.content,
     ...message.card.elements.flatMap((element) => element.tag === "note"
@@ -1056,14 +1056,17 @@ test("TLS and DNS failures retry safely, preserve specific health and leave unce
     throw new TypeError("fetch failed", { cause: new Error("request", { cause: new Error("connection", { cause }) }) });
   };
   for (const code of [
-    "ERR_SSL_PACKET_LENGTH_TOO_LONG", "ERR_TLS_CERT_ALTNAME_INVALID", "EPROTO", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "ERR_SSL_PACKET_LENGTH_TOO_LONG", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
     "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
   ]) {
     deepEqual(await deliverFeishu(credentials, "test", { fetch: rejectFetch(code), allowLoopback: true }), {
       kind: "retryable", retryAfterMs: 0, reason: "tls_handshake_failed",
     });
   }
-  for (const code of ["ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"]) {
+  deepEqual(await deliverFeishu(credentials, "test", {
+    fetch: rejectFetch("UND_ERR_CONNECT_TIMEOUT"), allowLoopback: true,
+  }), { kind: "retryable", retryAfterMs: 0, reason: "network_unreachable" });
+  for (const code of ["ERR_SSL_BAD_RECORD_MAC", "EPROTO", "ECONNRESET", "ETIMEDOUT", "UND_ERR_HEADERS_TIMEOUT"]) {
     deepEqual(await deliverFeishu(credentials, "test", { fetch: rejectFetch(code), allowLoopback: true }), { kind: "uncertain" });
   }
   let clock = fixedTime;
@@ -1195,7 +1198,68 @@ test("terminal drops an unsent start across episode runs and a late retry cannot
   }
 });
 
-test("uncertain pages use Beijing day boundaries and retain totals on empty pages", async (t) => {
+test("only one terminal delivery is enqueued and sent across episode runs", async (t) => {
+  for (const samePage of [false, true]) {
+    await t.test(samePage ? "parent and repeated wake terminal updates in a catch-up page" : "late parent after accepted wake", async (subtest) => {
+      const sent = [];
+      const { store, db, notifier } = workerFixture(subtest, { now: () => fixedTime, fetch: async (_target, { body }) => {
+        sent.push(JSON.parse(body));
+        return success();
+      } });
+      const at = dateAt(fixedTime);
+      const episodeId = opaqueId("episode", "parent-and-wake");
+      const threadKey = opaqueId("thread", "thread-with-wake");
+      const sessionTask = { episodeId, threadKey, startedAt: at };
+      const cursor = store.readCheckpoint().cursor;
+      const terminal = (name, index, state = "completed") => task(name, state, cursor.sequence + index, at, {
+        overrides: { sessionTask, notifyKind: state },
+      });
+      const wake = terminal("wake", samePage ? 2 : 1);
+      const parent = terminal("parent", samePage ? 1 : 2, "failed");
+      const repeat = terminal("wake", 3);
+      store.commitBatch(batch(cursor, samePage ? [parent, wake, repeat] : [wake]));
+      equal(outboxRows(db).length, 1);
+      await notifier.start();
+      await until(() => outboxRows(db)[0]?.state === "accepted");
+      if (!samePage) store.commitBatch(batch(store.readCheckpoint().cursor, [parent, repeat]));
+      deepEqual(outboxRows(db).map(({ run_id, state }) => [run_id, state]), [[runId(samePage ? "parent" : "wake"), "accepted"]]);
+      equal(store.claimNextOutbox(at), undefined);
+      equal(sent.length, 1);
+    });
+  }
+});
+
+test("episode deduplication preserves an uncertain delivery and drops a legacy retry", (t) => {
+  const { store, db, enqueue } = workerFixture(t, { now: () => fixedTime });
+  const at = dateAt(fixedTime);
+  const episodeId = opaqueId("episode", "legacy");
+  enqueue("legacy-wake", "failed");
+  store.completeOutboxDelivery(store.claimNextOutbox(at), { state: "uncertain", at, errorClass: "delivery_uncertain" });
+  enqueue("legacy-parent", "completed");
+  const inflight = store.claimNextOutbox(at);
+  db.prepare("UPDATE outbox SET episode_id = ?").run(episodeId);
+  store.completeOutboxDelivery(inflight, { state: "failed_retryable", at, nextTryAt: at, errorClass: "tls_handshake_failed" });
+  const cursor = store.readCheckpoint().cursor;
+  const other = task("different-wake", "completed", cursor.sequence + 1, at, {
+    attempt: 2, overrides: { sessionTask: { episodeId, threadKey: opaqueId("thread", "legacy"), startedAt: at } },
+  });
+  store.commitBatch(batch(cursor, [other]));
+  deepEqual(outboxRows(db).map(({ state }) => state), ["uncertain"]);
+});
+
+test("card markdown preserves model and project punctuation and neutralizes formatting in titles", (t) => {
+  const { store } = workerFixture(t, { now: () => fixedTime });
+  const cursor = store.readCheckpoint().cursor;
+  const at = dateAt(fixedTime);
+  store.commitBatch(batch(cursor, [task("card-text", "completed", cursor.sequence + 1, at, {
+    overrides: { projectName: "Q&A - gpt_6", taskTitle: "[Review]*~", modelId: "gpt_6" },
+  })]));
+  const content = cardText(store.outboxMessage(store.claimNextOutbox(at), fixedTime));
+  match(content, /Q&A - gpt_6 · ［Review］＊～/u);
+  match(content, /主控模型 gpt_6/);
+});
+
+test("uncertain pages use Beijing day boundaries and clamp to the last available page", async (t) => {
   const f = setup(t);
   const now = () => Date.parse("2023-11-16T00:00:00+08:00");
   const store = new DeskStore(f.storePath, { sourceDatabasePath: f.sourcePath, now });
@@ -1222,9 +1286,8 @@ test("uncertain pages use Beijing day boundaries and retain totals on empty page
   equal(first.totalPages, 2);
   equal(first.notifications.length, 2);
   equal(store.listUncertainNotifications({ date: "2023-11-15", page: 2, pageSize: 2 }).notifications.length, 1);
-  deepEqual(store.listUncertainNotifications({ date: "2023-11-15", page: 3, pageSize: 2 }), {
-    notifications: [], total: 3, page: 3, pageSize: 2, totalPages: 2, date: "2023-11-15",
-  });
+  deepEqual(store.listUncertainNotifications({ date: "2023-11-15", page: 3, pageSize: 2 }),
+    store.listUncertainNotifications({ date: "2023-11-15", page: 2, pageSize: 2 }));
   store.close();
 
   const token = "fixture-uncertain-pages";
@@ -1237,6 +1300,19 @@ test("uncertain pages use Beijing day boundaries and retain totals on empty page
   equal((await get("?pageSize=500")).json().pageSize, 50);
   equal((await get("?page=2")).json().pageSize, 20);
   equal((await get("")).json().pageSize, 50);
+});
+
+test("uncertain page 99 of 15 notifications returns the five rows on page 2", (t) => {
+  const { store, enqueue } = workerFixture(t, { now: () => fixedTime });
+  const at = dateAt(fixedTime);
+  const keys = [];
+  for (let index = 0; index < 15; index++) {
+    keys.push(enqueue(`uncertain-${index}`, "completed").eventKey);
+    store.completeOutboxDelivery(store.claimNextOutbox(at), { state: "uncertain", at, errorClass: "delivery_uncertain" });
+  }
+  const { page, total, totalPages, notifications } = store.listUncertainNotifications({ page: 99, pageSize: 10 });
+  deepEqual([page, total, totalPages], [2, 15, 2]);
+  deepEqual(notifications.map(({ eventKey }) => eventKey), keys.slice(0, 5).reverse());
 });
 
 test("opening a terminal-only outbox preserves historic rows and enables started cards", (t) => {

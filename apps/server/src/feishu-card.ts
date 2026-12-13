@@ -16,7 +16,7 @@ const status = {
 };
 const unavailable = "未知";
 const confidential = /[/\\`<>{}]|(?:github_pat_|xox[baprs]-|sk_(?:live|test)_|AIza|AKIA[A-Z0-9]{16})|\b(?:password|secret|token|prompt|source code)\s*[:=：]|(?:原始提示词|提示词|源码|密钥|令牌|密码)\s*[:=：]|(?:^|\s)(?:const|let|def|function|class|import)\s+[\w$]+\s*(?:[=(]|from\s)|\b[A-Za-z0-9_-]{32,}\b/i;
-const markdownSyntax = /[\\*_~`[\]#|@&!]/g;
+const markdownSyntax = /[[\]*~`<>]/g;
 
 export function safeCardText(value: unknown, limit: number): string | undefined {
   if (typeof value !== "string") return;
@@ -41,7 +41,7 @@ function modelLabel(model: unknown, provider: unknown): string {
 }
 
 function markdownText(value: string): string {
-  return value.replace(markdownSyntax, "\\$&");
+  return value.replace(markdownSyntax, (character) => String.fromCharCode(character.charCodeAt(0) + 0xfee0));
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -73,7 +73,6 @@ function card(kind: keyof typeof status, header: string, sections: string[], foo
   return {
     msg_type: "interactive",
     card: {
-      schema: "1.0",
       config: { wide_screen_mode: true },
       header: { template: status[kind].template, title: { tag: "plain_text", content: header } },
       elements: [

@@ -25,14 +25,17 @@ const authStatuses = new Set([401, 403, 404]);
 const invalidRequestStatuses = new Set([400, 405, 413, 415, 422]);
 const preConnectErrorCodes = new Set([
   "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH",
-  "EADDRNOTAVAIL",
+  "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT",
 ]);
-const tlsErrorCodes = new Set([
-  "EPROTO", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "CERT_HAS_EXPIRED",
-  "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "ERR_TLS_CERT_ALTNAME_INVALID",
+const tlsHandshakeErrorCodes = new Set([
+  "ERR_SSL_WRONG_VERSION_NUMBER", "ERR_SSL_PACKET_LENGTH_TOO_LONG", "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
+  "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION", "ERR_SSL_TLSV1_ALERT_UNRECOGNIZED_NAME", "ERR_SSL_UNSUPPORTED_PROTOCOL",
+  "ERR_SSL_NO_PROTOCOLS_AVAILABLE", "ERR_SSL_WRONG_SSL_VERSION", "ERR_SSL_CERTIFICATE_VERIFY_FAILED",
+  "ERR_TLS_CERT_ALTNAME_INVALID", "ERR_TLS_HANDSHAKE_TIMEOUT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
 ]);
 const ambiguousErrorCodes = new Set([
-  "ECONNRESET", "ETIMEDOUT", "ESOCKETTIMEDOUT", "UND_ERR_CONNECT_TIMEOUT",
+  "ECONNRESET", "ETIMEDOUT", "ESOCKETTIMEDOUT", "EPROTO",
   "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
 ]);
 const uncertain: FeishuDeliveryResult = { kind: "uncertain" };
@@ -47,8 +50,10 @@ function preRequestFailure(error: unknown): FeishuPreRequestFailure | undefined 
     if ("code" in current && typeof current.code === "string") {
       const code = current.code;
       if (ambiguousErrorCodes.has(code)) return;
-      if (code.startsWith("ERR_SSL_") || code.startsWith("ERR_TLS_") || tlsErrorCodes.has(code)) {
+      if (tlsHandshakeErrorCodes.has(code)) {
         reason = "tls_handshake_failed";
+      } else if (code.startsWith("ERR_SSL_") || code.startsWith("ERR_TLS_")) {
+        return;
       } else if (preConnectErrorCodes.has(code)) {
         reason ??= "network_unreachable";
       }

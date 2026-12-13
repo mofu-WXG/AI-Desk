@@ -39,6 +39,18 @@ const resyncSummaries: Record<ResyncReason, string> = {
   anchor_changed: "来源已重新同步（游标锚点变更）",
 };
 const unfinished = "('pending', 'sending', 'failed_retryable', 'uncertain')";
+const supersedingTerminalDelivery = `EXISTS (
+  SELECT 1 FROM outbox AS prior
+  WHERE prior.source = outbox.source AND prior.project_id = outbox.project_id AND prior.channel = outbox.channel
+    AND prior.terminal_state IN ('completed', 'failed')
+    AND (prior.run_id = outbox.run_id OR prior.episode_id = outbox.episode_id)
+    AND (outbox.terminal_state = 'started' OR (
+      prior.rowid <> outbox.rowid
+      AND (prior.state NOT IN ('pending', 'failed_retryable') OR prior.rowid < outbox.rowid)
+      AND NOT (outbox.terminal_state = 'completed' AND prior.terminal_state = 'failed'
+        AND prior.state = 'uncertain' AND prior.run_id = outbox.run_id AND prior.attempt < outbox.attempt)
+    ))
+)`;
 const outboxTableSchema = `
   CREATE TABLE IF NOT EXISTS outbox (
     event_key TEXT NOT NULL REFERENCES events (event_key) ON DELETE CASCADE, channel TEXT NOT NULL,
@@ -756,8 +768,10 @@ export class DeskStore {
           WHERE source = @source AND project_id = @projectId AND channel = 'feishu'
             AND (
               (@kind = 'started' AND (run_id = @runId OR episode_id = @episodeId))
-              OR (@kind <> 'started' AND run_id = @runId AND terminal_state IN ('completed', 'failed')
-                AND NOT (@kind = 'completed' AND terminal_state = 'failed' AND state = 'uncertain' AND attempt < @attempt))
+              OR (@kind <> 'started' AND terminal_state IN ('completed', 'failed')
+                AND (run_id = @runId OR episode_id = @episodeId)
+                AND NOT (@kind = 'completed' AND terminal_state = 'failed' AND state = 'uncertain'
+                  AND run_id = @runId AND attempt < @attempt))
             )
         )
           AND NOT EXISTS (
@@ -775,7 +789,8 @@ export class DeskStore {
             (run_id = @runId AND (attempt < @attempt OR (attempt = @attempt
               AND terminal_state IN ('completed', 'failed') AND @state IN ('completed', 'failed') AND terminal_state <> @state)))
             OR (terminal_state = 'started' AND @terminalNotify = 1
-              AND ((run_id = @runId AND attempt <= @attempt) OR episode_id = @episodeId))
+              AND (run_id = @runId OR episode_id = @episodeId))
+            OR ((run_id = @runId OR episode_id = @episodeId) AND ${supersedingTerminalDelivery})
           )
       `);
       const existingRun = this.#db.prepare<
@@ -906,15 +921,21 @@ export class DeskStore {
   }
 
   claimNextOutbox(nowIso: string): ClaimedOutbox | undefined {
-    return this.#write(() => this.#db.prepare<[string], ClaimedOutbox>(`
-      UPDATE outbox SET state = 'sending', attempts = attempts + 1, next_try_at = NULL, error_class = NULL
-      WHERE rowid = (
-        SELECT rowid FROM outbox WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
-          AND (next_try_at IS NULL OR next_try_at <= ?)
-        ORDER BY rowid LIMIT 1
-      )
-      RETURNING ${outboxColumns}
-    `).get(nowIso));
+    return this.#write(() => {
+      this.#db.prepare(`
+        DELETE FROM outbox WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
+          AND ${supersedingTerminalDelivery}
+      `).run();
+      return this.#db.prepare<[string], ClaimedOutbox>(`
+        UPDATE outbox SET state = 'sending', attempts = attempts + 1, next_try_at = NULL, error_class = NULL
+        WHERE rowid = (
+          SELECT rowid FROM outbox WHERE channel = 'feishu' AND state IN ('pending', 'failed_retryable')
+            AND (next_try_at IS NULL OR next_try_at <= ?)
+          ORDER BY rowid LIMIT 1
+        )
+        RETURNING ${outboxColumns}
+      `).get(nowIso);
+    });
   }
 
   nextOutboxAt(): string | null {
@@ -931,7 +952,7 @@ export class DeskStore {
 
   listUncertainNotifications(options: { date?: string; page?: number; pageSize?: number } = {}): UncertainNotificationList {
     const date = options.date ?? null;
-    const page = Number.isSafeInteger(options.page) ? Math.max(1, options.page!) : 1;
+    const requestedPage = Number.isSafeInteger(options.page) ? options.page! : 1;
     const defaultPageSize = options.page === undefined && options.pageSize === undefined ? 50 : 20;
     const pageSize = Number.isSafeInteger(options.pageSize)
       ? Math.max(1, Math.min(50, options.pageSize!)) : defaultPageSize;
@@ -951,7 +972,8 @@ export class DeskStore {
         SELECT COUNT(*) AS total ${from}
       `).get(boundaries)!.total;
       const totalPages = Math.ceil(total / pageSize);
-      const notifications = page > totalPages ? [] : this.#db.prepare<{
+      const page = totalPages ? Math.min(totalPages, Math.max(1, requestedPage)) : 1;
+      const notifications = total === 0 ? [] : this.#db.prepare<{
         start: string | null; end: string | null; pageSize: number; offset: number;
         uncertainSummary: string; interruptedSummary: string;
       }, UncertainNotification>(`
@@ -1021,7 +1043,7 @@ export class DeskStore {
       SELECT event.source_time AS eventTime, (
         SELECT started.source_time FROM events AS started
         WHERE started.run_key = event.run_key AND started.type = 'task.started'
-          AND started.seq <= event.seq ORDER BY started.seq LIMIT 1
+          AND started.seq <= event.seq ORDER BY started.seq DESC LIMIT 1
       ) AS latestStartedAt
       FROM events AS event WHERE event.event_key = @eventKey
     `).get(row);
@@ -2378,13 +2400,10 @@ export class DeskStore {
 
   #isSupersededDelivery(row: ClaimedOutbox, storedCursor?: WatchCursor): boolean {
     if (this.#hasHigherObservedAttempt(row.projectId, row.runId, row.attempt, storedCursor)) return true;
-    if (row.terminalState === "started") {
-      return Boolean(this.#db.prepare<ClaimedOutbox>(`
-        SELECT 1 FROM outbox WHERE source = @source AND project_id = @projectId AND channel = @channel
-          AND terminal_state IN ('completed', 'failed') AND (run_id = @runId OR episode_id = @episodeId)
-        LIMIT 1
-      `).get(row));
-    }
+    const duplicate = this.#db.prepare<ClaimedOutbox>(`
+      SELECT 1 FROM outbox WHERE event_key = @eventKey AND channel = @channel AND ${supersedingTerminalDelivery}
+    `).get(row);
+    if (duplicate || row.terminalState === "started") return Boolean(duplicate);
     const reversedSameAttempt = this.#db.prepare<[string, string, string, number, string], { ok: number }>(`
       SELECT 1 AS ok FROM runs
       WHERE source = ? AND project_id = ? AND run_id = ? AND attempt = ?
