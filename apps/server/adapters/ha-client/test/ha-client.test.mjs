@@ -648,7 +648,7 @@ test("private URL validation rejects ambiguous IP encodings, access credentials 
 });
 
 test("connection addresses are normalized while retaining private URL validation", () => {
-  equal(normalizePrivateHomeAssistantUrl("  http://192.168.66.2:8123/\n"), "http://192.168.66.2:8123");
+  equal(normalizePrivateHomeAssistantUrl("  http://192.168.1.50:8123/\n"), "http://192.168.1.50:8123");
   equal(normalizePrivateHomeAssistantUrl(" HTTPS://HA.Office.local:443/ha/// "), "https://ha.office.local/ha");
   for (const url of ["http://8.8.8.8", "http://ha.example", "http://169.254.1.2", "http://user@localhost",
     "http://localhost/?token=secret", "http://localhost/#", "http://localhost\\path", "http://localhost:0",

@@ -9,8 +9,8 @@ const path = "/api/v1/home/connection";
 
 test("parseHomeConnectionConfig accepts valid payloads", () => {
   assert.deepEqual(
-    parseHomeConnectionConfig({ baseUrl: "http://192.168.66.2:8123", accessTokenConfigured: true }),
-    { baseUrl: "http://192.168.66.2:8123", accessTokenConfigured: true },
+    parseHomeConnectionConfig({ baseUrl: "http://192.168.1.50:8123", accessTokenConfigured: true }),
+    { baseUrl: "http://192.168.1.50:8123", accessTokenConfigured: true },
   );
   assert.deepEqual(
     parseHomeConnectionConfig({ baseUrl: null, accessTokenConfigured: false }),
@@ -39,11 +39,11 @@ test("requestConsoleSettings GET uses bearer token and parses config", async () 
   let captured;
   globalThis.fetch = async (url, init) => {
     captured = { url, init, headers: new Headers(init.headers) };
-    return Response.json({ baseUrl: "http://192.168.66.2:8123", accessTokenConfigured: true });
+    return Response.json({ baseUrl: "http://192.168.1.50:8123", accessTokenConfigured: true });
   };
   try {
     const result = await requestConsoleSettings(path, parseHomeConnectionConfig, { token: "  admin-tok  " });
-    assert.deepEqual(result, { baseUrl: "http://192.168.66.2:8123", accessTokenConfigured: true });
+    assert.deepEqual(result, { baseUrl: "http://192.168.1.50:8123", accessTokenConfigured: true });
     assert.equal(captured.url, path);
     assert.equal(captured.init.method, "GET");
     assert.equal(captured.init.body, undefined);
@@ -59,19 +59,19 @@ test("requestConsoleSettings POST sends JSON body and parses config", async () =
   let captured;
   globalThis.fetch = async (url, init) => {
     captured = { url, init, headers: new Headers(init.headers) };
-    return Response.json({ baseUrl: "http://192.168.66.2:8123", accessTokenConfigured: false });
+    return Response.json({ baseUrl: "http://192.168.1.50:8123", accessTokenConfigured: false });
   };
   try {
     const result = await requestConsoleSettings(path, parseHomeConnectionConfig, {
       token: "admin-tok",
-      body: { baseUrl: "http://192.168.66.2:8123/" },
+      body: { baseUrl: "http://192.168.1.50:8123/" },
     });
-    assert.deepEqual(result, { baseUrl: "http://192.168.66.2:8123", accessTokenConfigured: false });
+    assert.deepEqual(result, { baseUrl: "http://192.168.1.50:8123", accessTokenConfigured: false });
     assert.equal(captured.url, path);
     assert.equal(captured.init.method, "POST");
     assert.equal(captured.headers.get("Authorization"), "Bearer admin-tok");
     assert.equal(captured.headers.get("Content-Type"), "application/json");
-    assert.deepEqual(JSON.parse(captured.init.body), { baseUrl: "http://192.168.66.2:8123/" });
+    assert.deepEqual(JSON.parse(captured.init.body), { baseUrl: "http://192.168.1.50:8123/" });
   } finally {
     globalThis.fetch = original;
   }
@@ -80,7 +80,7 @@ test("requestConsoleSettings POST sends JSON body and parses config", async () =
 test("requestConsoleSettings maps connection errors to friendly Chinese messages", async () => {
   const original = globalThis.fetch;
   const cases = [
-    [400, "invalid_ha_url", "请输入有效的局域网、本机回环或 *.local 的 http(s) 地址（例如 http://192.168.66.2:8123）。"],
+    [400, "invalid_ha_url", "请输入有效的局域网、本机回环或 *.local 的 http(s) 地址（例如 http://192.168.1.50:8123）。"],
     [503, "ha_keychain_unavailable", "暂时无法访问本机 macOS Keychain 中的 Home Assistant 配置。"],
     [500, "ha_keychain_write_failed", "写入 macOS Keychain 失败，请确认本机钥匙串已解锁后重试。"],
     [409, "home_busy", "家居控制或授权变更正在进行，请稍后重试。"],

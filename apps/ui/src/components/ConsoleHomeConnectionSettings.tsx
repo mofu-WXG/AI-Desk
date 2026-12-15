@@ -64,7 +64,11 @@ export function ConsoleHomeConnectionSettings({ adminToken, onUpdated }: {
       setMessage(saved.accessTokenConfigured
         ? "Home Assistant 服务地址已保存，已触发重新连接。"
         : "地址已保存；访问令牌尚未配置，请通过 ha:keychain --set-token 写入后即可连接。");
-      await onUpdated();
+      try {
+        await onUpdated();
+      } catch {
+        // Keep the saved confirmation if the follow-up snapshot refresh fails transiently.
+      }
     } catch (error) {
       if (revision === settingsRevision.current) {
         setMessage(error instanceof Error ? error.message : "保存失败，请稍后再试。");
@@ -100,7 +104,7 @@ export function ConsoleHomeConnectionSettings({ adminToken, onUpdated }: {
       {token && (
         <form className="space-y-2" onSubmit={(event) => { event.preventDefault(); if (canSave) void save(); }}>
           <label htmlFor="ha-base-url" className="block text-xs font-medium">服务地址</label>
-          <input id="ha-base-url" type="url" maxLength={2048} placeholder="例如：http://192.168.66.2:8123"
+          <input id="ha-base-url" type="text" inputMode="url" autoComplete="off" spellCheck={false} maxLength={2048} placeholder="例如：http://192.168.1.50:8123"
             aria-describedby="ha-base-url-hint"
             className={fieldClass} value={baseUrlDraft} disabled={!loaded || saving}
             onChange={(event) => setBaseUrlDraft(event.target.value)} />
@@ -110,7 +114,7 @@ export function ConsoleHomeConnectionSettings({ adminToken, onUpdated }: {
           <div className="flex flex-wrap items-center gap-3">
             <button type="submit" disabled={!canSave}
               className={`${buttonClass} bg-[#315443] text-white`}>
-              {saving ? "正在保存" : "保存地址"}
+              {saving ? "保存并重连中..." : "保存并重连"}
             </button>
             {loadFailed && (
               <button type="button" className="text-sm underline"
