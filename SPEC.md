@@ -162,6 +162,8 @@
 - 动作执行三阶段记录：`requestedAt`（用户请求）→ `haAcceptedAt`（HA 服务受理）→ `confirmedAt`（回读确认）；单向红外或无回读设备返回 `outcome: "accepted_unconfirmed"`（文案「已发送，设备状态未确认」），不得伪装为已确认。
 - 接口扩展：
   - `GET /api/v1/home`：返回脱敏后的 `SmartHomeSnapshot`（不含 HA URL / Token / 本地路径）；
+  - `GET /api/v1/home/connection`：控制台管理员会话鉴权（`writeAccess(request, true)`，`Cache-Control: no-store`），返回 `{ baseUrl: string | null, accessTokenConfigured: boolean }`（仅返回已校验规范化的私网地址与令牌配置状态，绝不返回 `access-token` 明文）；
+  - `POST /api/v1/home/connection`：控制台写鉴权与限流（同源 `Origin` + 管理员令牌 + 限流，`Cache-Control: no-store`），接受 `{ baseUrl: string }`，经私网/回环/`*.local` 校验与规范化后写入 macOS Keychain（`com.ai-desk.ha` / `base-url`），变更地址时清除旧连接缓存并立即触发重连采样，返回更新后的 `{ baseUrl, accessTokenConfigured }`；
   - `POST /api/v1/home/action`：执行经 L0～L4 策略与能力校验的 `L1`/`L2` 动作，写入脱敏 `home.action` 审计事件并通过 WS 广播；
   - `GET /api/v1/desk` 新增可选 `home?: SmartHomeSnapshot`；`WS /api/v1/stream` 新增 `{ kind: "home", home }`；
   - `/desk` 右侧多面板注册表启用第 3 面板 `smart_home`（「智能家居」），`AI Desk.app` 菜单栏同步支持锁定/切换。

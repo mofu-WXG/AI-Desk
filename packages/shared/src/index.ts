@@ -381,6 +381,21 @@ export type HomeAllowlistResult = { entries: HomeAllowlistEntry[] } | {
   reason: "home_busy" | "invalid_allowlist" | "allowlist_conflict" | "device_not_eligible" | "allowlist_unavailable";
 };
 
+export interface HomeConnectionConfig {
+  baseUrl: string | null;
+  accessTokenConfigured: boolean;
+}
+
+export type HomeConnectionConfigReason =
+  | "invalid_ha_url"
+  | "home_busy"
+  | "ha_keychain_unavailable"
+  | "ha_keychain_write_failed";
+
+export type HomeConnectionConfigResult = HomeConnectionConfig | {
+  reason: HomeConnectionConfigReason;
+};
+
 export interface SmartHomeProvider {
   start(): void;
   stop(): void;
@@ -390,6 +405,8 @@ export interface SmartHomeProvider {
   refreshPendingDevice?(entityId: string): Promise<void>;
   getAllowlist?(): Promise<HomeAllowlistResult>;
   editAllowlist?(change: HomeAllowlistChange): Promise<HomeAllowlistResult>;
+  getConnectionConfig?(): Promise<HomeConnectionConfigResult>;
+  updateBaseUrl?(baseUrl: string): Promise<HomeConnectionConfigResult>;
 }
 
 export interface ComponentStatusDetail {
