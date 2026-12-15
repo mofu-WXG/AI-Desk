@@ -1,4 +1,4 @@
-import type { HomeAllowlistEntry } from "@ai-desk/shared";
+import type { HomeAllowlistEntry, HomeConnectionConfig } from "@ai-desk/shared";
 import { apiFetch } from "./api.js";
 
 const settingsErrors: Record<string, string> = {
@@ -15,6 +15,9 @@ const settingsErrors: Record<string, string> = {
   allowlist_unavailable: "暂时无法读取或保存本机设备白名单。",
   home_busy: "家居控制或授权变更正在进行，请稍后重试。",
   rate_limited: "操作过于频繁，请稍后重试。",
+  invalid_ha_url: "请输入有效的局域网、本机回环或 *.local 的 http(s) 地址（例如 http://192.168.66.2:8123）。",
+  ha_keychain_unavailable: "暂时无法访问本机 macOS Keychain 中的 Home Assistant 配置。",
+  ha_keychain_write_failed: "写入 macOS Keychain 失败，请确认本机钥匙串已解锁后重试。",
 };
 
 export async function requestConsoleSettings<T>(
@@ -40,6 +43,14 @@ export async function requestConsoleSettings<T>(
   const parsed = parse(body);
   if (parsed === undefined) throw new Error("无法读取配置响应。");
   return parsed;
+}
+
+export function parseHomeConnectionConfig(body: unknown): HomeConnectionConfig | undefined {
+  if (typeof body !== "object" || body === null) return;
+  const { baseUrl, accessTokenConfigured } = body as Record<string, unknown>;
+  if (baseUrl !== null && (typeof baseUrl !== "string" || baseUrl.length > 2048)) return;
+  if (typeof accessTokenConfigured !== "boolean") return;
+  return { baseUrl, accessTokenConfigured };
 }
 
 export function parseWakeWords(body: unknown): string[] | undefined {

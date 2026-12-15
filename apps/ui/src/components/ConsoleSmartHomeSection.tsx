@@ -34,6 +34,7 @@ import {
 } from "../lib/smart-home";
 import { HomeDeviceIcon } from "./HomeDeviceIcon";
 import { ConsoleHomeAllowlist } from "./ConsoleHomeAllowlist";
+import { ConsoleHomeConnectionSettings } from "./ConsoleHomeConnectionSettings";
 
 interface ConsoleSmartHomeSectionProps {
   home?: SmartHomeSnapshot;
@@ -550,6 +551,8 @@ export function ConsoleSmartHomeSection({
         </p>
       </div>
 
+      <ConsoleHomeConnectionSettings adminToken={adminToken} onUpdated={onActionComplete} />
+
       {showAllowlist && (
         <ConsoleHomeAllowlist home={home} adminToken={adminToken} onChange={onActionComplete} />
       )}
@@ -562,7 +565,7 @@ export function ConsoleSmartHomeSection({
               未接入 Home Assistant · 待部署
             </p>
             <p className="text-xs text-[#5b6864] leading-relaxed">
-              请通过 <code>ha:keychain</code> 将 Home Assistant 地址与令牌写入本机 macOS Keychain。
+              可在上方填写 Home Assistant 服务地址，并通过 <code>ha:keychain --set-token</code> 将访问令牌写入本机 macOS Keychain。
             </p>
           </div>
         </div>
