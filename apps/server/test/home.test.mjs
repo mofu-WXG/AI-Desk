@@ -376,6 +376,67 @@ async function withHa(t, options = {}) {
   return { fixture, ha, app, advance: (ms = 1_000) => { now += ms; } };
 }
 
+test("console connection settings enforce admin access and immediately switch HA instances", async (t) => {
+  const fixture = setup(t);
+  const old = await mockHa(t, fixture.directory, {
+    states: [state("light.old", "off")], areas: [{ name: "旧房间", entities: ["light.old"] }],
+  });
+  const next = await mockHa(t, fixture.directory, {
+    states: [state("light.new", "on")], areas: [{ name: "新房间", entities: ["light.new"] }],
+  });
+  let baseUrl = old.baseUrl;
+  let writes = 0;
+  const homeProvider = createHomeAssistantProvider({ entitiesPath: old.entitiesPath, credentialProvider: {
+    async read() { return { baseUrl, accessToken: haToken }; },
+    async readConnection() { return { baseUrl, accessTokenConfigured: true }; },
+    async setBaseUrl(address) { writes++; baseUrl = address; },
+  } });
+  const app = await fixture.start({ adminToken: token, homeProvider });
+  const messages = watch(fixture, app);
+  const oldHome = await until(() => json(app, homePath), (home) => home.inventory?.areas.includes("旧房间"));
+  deepEqual(oldHome.inventory.entities.map(({ entityId }) => entityId), ["light.old"]);
+  await until(() => messages.find(({ kind, home }) => kind === "home" && home.inventory?.areas.includes("旧房间")));
+
+  const url = `${homePath}/connection`;
+  const get = (requestHeaders = { authorization: headers.authorization }) => app.inject({ url, headers: requestHeaders });
+  const post = (payload, requestHeaders = headers) => app.inject({ method: "POST", url, headers: requestHeaders, payload });
+  const check = async (pending, status, body) => {
+    const result = await pending;
+    equal(result.statusCode, status, result.body);
+    equal(result.headers["cache-control"], "no-store");
+    deepEqual(result.json(), body);
+  };
+  const update = { baseUrl: ` ${next.baseUrl}/ ` };
+  const wrongOrigin = { ...headers, origin: "http://other.example" };
+  await check(get({}), 401, { reason: "session_required" });
+  await check(get(wrongOrigin), 403, { reason: "origin_rejected" });
+  await check(post(update, { origin: headers.origin }), 401, { ok: false, reason: "session_required" });
+  await check(post(update, wrongOrigin), 403, { ok: false, reason: "origin_rejected" });
+  await check(post(update, { authorization: headers.authorization }), 403, { ok: false, reason: "origin_rejected" });
+  await check(get(), 200, { baseUrl: old.baseUrl, accessTokenConfigured: true });
+
+  for (const payload of [{ baseUrl: "https://public.example" }, { ...update, accessToken: haToken },
+    { baseUrl: 123 }, {}, [update], "{"]) {
+    await check(post(payload, { ...headers, "content-type": "application/json" }), 400, { reason: "invalid_ha_url" });
+  }
+  equal(writes, 0);
+  const updated = { baseUrl: next.baseUrl, accessTokenConfigured: true };
+  await check(post(update), 200, updated);
+  equal(writes, 1);
+  await check(get(), 200, updated);
+
+  const home = await json(app, homePath);
+  deepEqual(home.inventory.areas, ["新房间"]);
+  deepEqual(home.inventory.entities.map(({ entityId, area, state }) => [entityId, area, state]), [["light.new", "新房间", "on"]]);
+  const desk = await json(app, "/api/v1/desk");
+  deepEqual(desk.home, home);
+  await until(() => messages.find(({ kind, home }) => kind === "home" && home.inventory?.areas.includes("新房间")));
+  const publicPayloads = JSON.stringify([home, desk, await json(app, healthPath), messages]);
+  for (const value of [old.baseUrl, next.baseUrl, haToken, '"baseUrl"', '"accessToken"']) {
+    equal(publicPayloads.includes(value), false);
+  }
+});
+
 test("console authorizes a discovered climate device, persists it, and revokes control", async (t) => {
   const { app, ha } = await withHa(t, { entries: [entity("light.desk", "桌灯", "light")] });
   const url = `${homePath}/allowlist`;
@@ -433,6 +494,12 @@ test("console can revoke a previously authorized device blocked by live HA metad
 test("unconfigured home keeps core health healthy and blocks L4 even with no provider", async (t) => {
   const fixture = setup(t);
   const app = await fixture.start({ adminToken: token });
+  for (const request of [{ method: "GET" }, { method: "POST", payload: { baseUrl: "http://ha.local" } }]) {
+    const config = await app.inject({ ...request, url: `${homePath}/connection`, headers });
+    equal(config.statusCode, 503);
+    equal(config.headers["cache-control"], "no-store");
+    deepEqual(config.json(), { reason: "ha_keychain_unavailable" });
+  }
   deepEqual(await json(app, homePath), emptyHomeSnapshot);
   deepEqual((await json(app, "/api/v1/desk")).home, emptyHomeSnapshot);
   const health = await until(() => json(app, healthPath), ({ status }) => status === "healthy");

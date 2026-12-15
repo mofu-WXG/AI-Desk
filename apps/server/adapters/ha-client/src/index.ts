@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { canConfirmHomeActionsTogether } from "@ai-desk/shared";
 import type {
   HomeActionConfirmation, HomeActionOptions, HomeActionRequest, HomeActionResponse,
-  HomeAllowlistChange, HomeAllowlistResult, SmartHomeDevice, SmartHomeProvider, SmartHomeSnapshot,
+  HomeAllowlistChange, HomeAllowlistResult, HomeConnectionConfigResult, SmartHomeDevice, SmartHomeProvider, SmartHomeSnapshot,
 } from "@ai-desk/shared";
 import { asRecord, cleanHomeLabel, getTemperatureUnit, homeService, matchesHomeAction, parseDevice } from "./device.js";
 import type { TemperatureUnit } from "./device.js";
@@ -13,8 +13,11 @@ import { isPrivateHomeInventoryEntity, observeHomeInventory, parseHomeAreas, pro
 import type { HomeAreas, HomeInventorySample } from "./inventory.js";
 import { parseHomeDeviceRegistry } from "./inventory-registry.js";
 import type { HomeDeviceRegistry } from "./inventory-registry.js";
-import { createMacKeychainHomeCredentialProvider, validateHomeAssistantToken, validatePrivateHomeAssistantUrl } from "./keychain.js";
-import type { HomeAssistantCredentialProvider } from "./keychain.js";
+import {
+  createMacKeychainHomeCredentialProvider, normalizePrivateHomeAssistantUrl,
+  validateHomeAssistantToken, validatePrivateHomeAssistantUrl,
+} from "./keychain.js";
+import type { HomeAssistantConnectionStatus, HomeAssistantCredentialProvider } from "./keychain.js";
 import { evaluateHomeActionPolicy, isForbiddenHomeDevice, parseHomeActionRequest } from "./policy.js";
 import { emptyHomeSnapshot, homeOutcomeMessages, newHomeActionResponse, rejectHomeAction } from "./response.js";
 import { HomeAssistantTransport } from "./transport.js";
@@ -23,7 +26,10 @@ import type { HomeConnection, TransportFailure } from "./transport.js";
 export { cleanHomeLabel, safeHomeState } from "./device.js";
 export { isPrivateHomeInventoryEntity } from "./inventory.js";
 export { isHomeInventoryDeviceId } from "./inventory-registry.js";
-export { checkHomeKeychain, deleteHomeKeychain, setHomeKeychain, validatePrivateHomeAssistantUrl } from "./keychain.js";
+export {
+  checkHomeKeychain, deleteHomeKeychain, normalizePrivateHomeAssistantUrl, setHomeKeychain, validatePrivateHomeAssistantUrl,
+} from "./keychain.js";
+export type { HomeAssistantConnectionStatus } from "./keychain.js";
 export {
   evaluateHomeActionPolicy, isForbiddenHomeDevice, isHomeActionName, isHomeEntityId, isHomeHvacMode, parseHomeActionRequest,
 } from "./policy.js";
@@ -89,6 +95,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
   #timer?: NodeJS.Timeout;
   #session?: Session;
   #editingAllowlist = false;
+  #updatingConfig = false;
 
   constructor(options: HomeAssistantOptions) {
     this.#entitiesPath = options.entitiesPath ?? defaultHomeEntitiesPath();
@@ -123,10 +130,81 @@ class HomeAssistantProvider implements SmartHomeProvider {
     return this.#snapshot;
   }
 
+  async getConnectionConfig(): Promise<HomeConnectionConfigResult> {
+    const provider = this.#credentialProvider;
+    try {
+      let status: HomeAssistantConnectionStatus;
+      if (provider.readConnection) {
+        status = await provider.readConnection();
+      } else {
+        const credentials = await provider.read();
+        status = { baseUrl: credentials?.baseUrl ?? null, accessTokenConfigured: Boolean(credentials?.accessToken) };
+      }
+      let baseUrl: string | null = null;
+      if (status.baseUrl !== null) {
+        try {
+          baseUrl = normalizePrivateHomeAssistantUrl(status.baseUrl);
+        } catch {
+          // Keep the token status available even if the stored address is invalid.
+        }
+      }
+      return { baseUrl, accessTokenConfigured: status.accessTokenConfigured };
+    } catch {
+      return { reason: "ha_keychain_unavailable" };
+    }
+  }
+
+  async updateBaseUrl(rawUrl: string): Promise<HomeConnectionConfigResult> {
+    let baseUrl: string;
+    try {
+      baseUrl = normalizePrivateHomeAssistantUrl(rawUrl);
+    } catch {
+      return { reason: "invalid_ha_url" };
+    }
+    const provider = this.#credentialProvider;
+    if (!provider.setBaseUrl) return { reason: "ha_keychain_unavailable" };
+    const session = this.#session;
+    if (this.#editingAllowlist || this.#updatingConfig || session?.actionPending) return { reason: "home_busy" };
+    this.#updatingConfig = true;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    let written = false;
+    try {
+      await session?.polling;
+      try {
+        await provider.setBaseUrl(baseUrl);
+        written = true;
+      } catch (error) {
+        return { reason: error instanceof Error && error.message === "ha_keychain_write_failed"
+          ? "ha_keychain_write_failed" : "ha_keychain_unavailable" };
+      }
+      const status = await this.getConnectionConfig();
+      const connection = session?.connection;
+      if (session && this.#session === session && connection && connection.baseUrl.href !== new URL(baseUrl).href) {
+        this.#resetConnection(session);
+        this.#publish(emptyHomeSnapshot);
+      }
+      return "reason" in status
+        ? { baseUrl, accessTokenConfigured: Boolean(connection?.accessToken) }
+        : { ...status, baseUrl: status.baseUrl ?? baseUrl };
+    } finally {
+      this.#updatingConfig = false;
+      const currentSession = this.#session;
+      if (currentSession) {
+        if (written) {
+          this.#poll(currentSession);
+          await currentSession.polling;
+        } else {
+          this.#schedule(currentSession);
+        }
+      }
+    }
+  }
+
   async refreshPendingDevice(entityId: string): Promise<void> {
     const session = this.#session;
     const active = this.#pending.get(entityId)?.some(({ deadline }) => deadline > performance.now());
-    if (!session || !active || this.#editingAllowlist || session.actionPending) return;
+    if (!session || !active || this.#editingAllowlist || this.#updatingConfig || session.actionPending) return;
     if (session.polling) return session.polling;
     const entry = this.#entities.allowed.get(entityId);
     const connection = session.connection;
@@ -159,7 +237,7 @@ class HomeAssistantProvider implements SmartHomeProvider {
 
   async editAllowlist(change: HomeAllowlistChange): Promise<HomeAllowlistResult> {
     const session = this.#session;
-    if (this.#editingAllowlist || session?.actionPending) return { reason: "home_busy" };
+    if (this.#editingAllowlist || this.#updatingConfig || session?.actionPending) return { reason: "home_busy" };
     this.#editingAllowlist = true;
     clearTimeout(this.#timer);
     try {
@@ -222,10 +300,11 @@ class HomeAssistantProvider implements SmartHomeProvider {
   async executeAction(request: HomeActionRequest, options?: HomeActionOptions): Promise<HomeActionResponse> {
     const response = newHomeActionResponse(request.entityId, this.#time());
     if (this.#isForbidden(request.entityId)) return rejectHomeAction(response, "forbidden_l4_device", "L4");
+    if (this.#updatingConfig) return rejectHomeAction(response, "home_busy");
     const session = this.#session;
     // The first configuration load can reveal an L4 alias, even with missing credentials.
     while (session?.polling) await session.polling;
-    if (this.#editingAllowlist) return rejectHomeAction(response, "home_busy");
+    if (this.#editingAllowlist || this.#updatingConfig) return rejectHomeAction(response, "home_busy");
     const checked = parseHomeActionRequest(request);
     if (this.#isForbidden(request.entityId)) return rejectHomeAction(response, "forbidden_l4_device", "L4");
     if (!checked) return rejectHomeAction(response, "invalid_home_action");
@@ -346,7 +425,8 @@ class HomeAssistantProvider implements SmartHomeProvider {
   }
 
   #schedule(session: Session): void {
-    if (this.#session !== session || session.actionPending || session.polling || this.#editingAllowlist) return;
+    if (this.#session !== session || session.actionPending || session.polling
+      || this.#editingAllowlist || this.#updatingConfig) return;
     clearTimeout(this.#timer);
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
@@ -355,7 +435,8 @@ class HomeAssistantProvider implements SmartHomeProvider {
   }
 
   #poll(session: Session): void {
-    if (this.#session !== session || session.actionPending || session.polling || this.#editingAllowlist) return;
+    if (this.#session !== session || session.actionPending || session.polling
+      || this.#editingAllowlist || this.#updatingConfig) return;
     session.polling = this.#sample(session).finally(() => {
       session.polling = undefined;
       this.#schedule(session);

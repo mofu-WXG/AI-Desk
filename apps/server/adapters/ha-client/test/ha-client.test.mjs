@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { createHomeAssistantProvider, validatePrivateHomeAssistantUrl } from "../dist/index.js";
+import { createHomeAssistantProvider, normalizePrivateHomeAssistantUrl, validatePrivateHomeAssistantUrl } from "../dist/index.js";
 import { entity, isAreaRead, isRegistryRead, mockHa, state, token } from "./mock-ha.mjs";
 
 async function setup(t, options = {}, providerOptions = {}) {
@@ -596,7 +596,8 @@ test("single-flight polling resumes after an in-flight action and blocks overlap
   let pollInFlight = 0;
   let maxPolls = 0;
   let finishWrite;
-  const { provider, posts } = await setup(t, {
+  let baseUrl;
+  const { provider, posts, baseUrl: address } = await setup(t, {
     handle({ method, path, send, devices }) {
       if (path === "/api/states") {
         maxPolls = Math.max(maxPolls, ++pollInFlight);
@@ -614,11 +615,17 @@ test("single-flight polling resumes after an in-flight action and blocks overlap
         return true;
       }
     },
-  }, { pollMs: 5 });
+  }, { pollMs: 5, credentialProvider: {
+    async read() { return { baseUrl, accessToken: token }; },
+    async setBaseUrl(url) { baseUrl = url; },
+  } });
+  baseUrl = address;
   await start(provider);
   const action = execute(provider, "light.desk", "turn_on");
   while (!finishWrite) await delay(5);
   rejected(await execute(provider, "light.desk", "turn_off"), "home_busy", "L1");
+  deepEqual(await provider.updateBaseUrl("http://ha.local"), { reason: "home_busy" });
+  equal(baseUrl, address);
   finishWrite();
   equal((await action).outcome, "confirmed");
   await delay(70);
@@ -638,6 +645,146 @@ test("private URL validation rejects ambiguous IP encodings, access credentials 
     "http://%31%32%37.0.0.1", "http://localhost./", "http://localhost/?", "http://localhost/#",
     "http://local\nhost", "http://localhost\\@evil.test", "http://localhost:65536",
   ]) throws(() => validatePrivateHomeAssistantUrl(url), { message: "invalid_ha_url" });
+});
+
+test("connection addresses are normalized while retaining private URL validation", () => {
+  equal(normalizePrivateHomeAssistantUrl("  http://192.168.66.2:8123/\n"), "http://192.168.66.2:8123");
+  equal(normalizePrivateHomeAssistantUrl(" HTTPS://HA.Office.local:443/ha/// "), "https://ha.office.local/ha");
+  for (const url of ["http://8.8.8.8", "http://ha.example", "http://169.254.1.2", "http://user@localhost",
+    "http://localhost/?token=secret", "http://localhost/#", "http://localhost\\path", "http://localhost:0",
+    `http://localhost/${"x".repeat(2_048)}`, `http://localhost/${"家".repeat(300)}`]) {
+    throws(() => normalizePrivateHomeAssistantUrl(url), { message: "invalid_ha_url" });
+  }
+});
+
+test("connection status prefers metadata and supports legacy credential readers", async () => {
+  let configuredUrl = " https://ha.local/desk/ ";
+  let fullReads = 0;
+  const provider = createHomeAssistantProvider({ credentialProvider: {
+    async read() { fullReads++; return null; },
+    async readConnection() { return { baseUrl: configuredUrl, accessTokenConfigured: true, accessToken: token }; },
+  } });
+  deepEqual(await provider.getConnectionConfig(), { baseUrl: "https://ha.local/desk", accessTokenConfigured: true });
+  configuredUrl = "https://public.example";
+  deepEqual(await provider.getConnectionConfig(), { baseUrl: null, accessTokenConfigured: true });
+  equal(fullReads, 0);
+  deepEqual(await provider.updateBaseUrl("http://localhost"), { reason: "ha_keychain_unavailable" });
+
+  let credentials = { baseUrl: " http://localhost:8123/ ", accessToken: token };
+  const legacy = createHomeAssistantProvider({ credentialProvider: { async read() { return credentials; } } });
+  deepEqual(await legacy.getConnectionConfig(), { baseUrl: "http://localhost:8123", accessTokenConfigured: true });
+  credentials = null;
+  deepEqual(await legacy.getConnectionConfig(), { baseUrl: null, accessTokenConfigured: false });
+});
+
+test("changing the HA address clears old device and metadata caches before awaiting the new sample", async (t) => {
+  const light = "light.desk";
+  const oldArea = "旧工作室";
+  const newArea = "新工作室";
+  const entries = [entity(light, "桌灯", "light")];
+  let baseUrl;
+  const old = await setup(t, {
+    entries, states: [state(light, "off"), state("switch.old_plug", "on")],
+    areas: [{ name: oldArea, entities: [light] }], registry: [registeredDevice(1, [light], { name: "旧灯具" })],
+  }, { credentialProvider: {
+    async read() { return { baseUrl, accessToken: token }; },
+    async readConnection() { return { baseUrl, accessTokenConfigured: true }; },
+    async setBaseUrl(address) { baseUrl = address; },
+  } });
+  baseUrl = old.baseUrl;
+  const acceptedTokens = [];
+  const next = await mockHa(t, old.directory, {
+    entries, tokens: acceptedTokens, states: [state(light, "on"), state("switch.new_plug", "off")],
+    areas: [{ name: newArea, entities: [light] }], registry: [registeredDevice(2, [light], { name: "新灯具" })],
+  });
+  const { provider } = old;
+  const before = await start(provider);
+  deepEqual(before.inventory.areas, [oldArea]);
+  equal(before.devices[0].state, "off");
+  deepEqual(await provider.updateBaseUrl("https://public.example"), { reason: "invalid_ha_url" });
+  equal(baseUrl, old.baseUrl);
+
+  const changed = { baseUrl: next.baseUrl, accessTokenConfigured: true };
+  deepEqual(await provider.updateBaseUrl(` ${next.baseUrl}/ `), changed);
+  deepEqual(await provider.getConnectionConfig(), changed);
+  equal(provider.getSnapshot().reason, "ha_auth_failed");
+  equal(provider.getSnapshot().inventory, undefined);
+  equal(provider.getSnapshot().lastOkAt, null);
+  equal(provider.getSnapshot().devices[0].available, false);
+
+  acceptedTokens.push(token);
+  deepEqual(await provider.updateBaseUrl(next.baseUrl), changed);
+  const current = provider.getSnapshot();
+  equal(current.devices[0].state, "on");
+  deepEqual(current.inventory.areas, [newArea]);
+  deepEqual(current.inventory.entities.map(({ entityId }) => entityId), [light, "switch.new_plug"]);
+  ok(next.calls.some(isAreaRead));
+  ok(next.calls.some(isRegistryRead));
+});
+
+test("address writes wait for polling and exclude concurrent settings changes and device actions", async (t) => {
+  const pollStarted = Promise.withResolvers();
+  const writeStarted = Promise.withResolvers();
+  const finishWrite = Promise.withResolvers();
+  let finishPoll;
+  let writing = false;
+  let baseUrl;
+  const { provider, baseUrl: address, posts } = await setup(t, {
+    handle({ path, send, devices }) {
+      if (path !== "/api/states" || finishPoll) return;
+      finishPoll = () => send([...devices.values()]);
+      pollStarted.resolve();
+      return true;
+    },
+  }, { credentialProvider: {
+    async read() { return { baseUrl, accessToken: token }; },
+    async setBaseUrl() { writing = true; writeStarted.resolve(); await finishWrite.promise; },
+  } });
+  t.after(() => finishWrite.resolve());
+  baseUrl = address;
+  provider.start();
+  await pollStarted.promise;
+  const update = provider.updateBaseUrl(address);
+  deepEqual(await provider.updateBaseUrl(address), { reason: "home_busy" });
+  deepEqual(await provider.editAllowlist({ operation: "remove", entityId: "light.desk" }), { reason: "home_busy" });
+  equal((await execute(provider, "light.desk", "turn_on")).reason, "home_busy");
+  equal(writing, false);
+  finishPoll();
+  await writeStarted.promise;
+  equal((await execute(provider, "light.desk", "turn_on")).reason, "home_busy");
+  equal(posts().length, 0);
+  finishWrite.resolve();
+  deepEqual(await update, { baseUrl: address, accessTokenConfigured: true });
+});
+
+test("Keychain errors are sanitized and failed address writes resume polling", async (t) => {
+  let baseUrl;
+  let writeError = "ha_keychain_write_failed";
+  let statusUnavailable = false;
+  const { provider, baseUrl: address } = await setup(t, {}, { pollMs: 15, credentialProvider: {
+    async read() { return { baseUrl, accessToken: token }; },
+    async readConnection() {
+      if (statusUnavailable) throw new Error(token);
+      return { baseUrl, accessTokenConfigured: true };
+    },
+    async setBaseUrl(url) {
+      if (writeError) throw new Error(writeError);
+      baseUrl = url;
+    },
+  } });
+  baseUrl = address;
+  await start(provider);
+  deepEqual(await provider.updateBaseUrl("http://ha.local"), { reason: "ha_keychain_write_failed" });
+  equal((await nextSnapshot(provider)).status, "healthy");
+  writeError = token;
+  deepEqual(await provider.updateBaseUrl("http://ha.local"), { reason: "ha_keychain_unavailable" });
+  equal(baseUrl, address);
+
+  statusUnavailable = true;
+  writeError = "";
+  deepEqual(await provider.getConnectionConfig(), { reason: "ha_keychain_unavailable" });
+  deepEqual(await provider.updateBaseUrl(address), { baseUrl: address, accessTokenConfigured: true });
+  equal(provider.getSnapshot().status, "healthy");
 });
 
 test("HTTP redirects are rejected without forwarding authentication", async (t) => {

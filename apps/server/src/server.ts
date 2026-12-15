@@ -12,7 +12,8 @@ import {
 import { HOST_TERMINAL_ID, isRemoteTerminalId, isTerminalId, schemaVersion } from "@ai-desk/shared";
 import type {
   DeskHealthSummary, DeskPanelCommandEvent, DeskSnapshotResponse, EventsPageResponse, HealthResponse,
-  HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
+  HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, HomeConnectionConfigResult,
+  HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
   SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
   VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
   RemoteTerminalId, TerminalId, TerminalSessionSnapshot, TerminalsOverview,
@@ -76,6 +77,7 @@ const notifyIntervalMs = 10_000;
 const homeActionWindowMs = 1_000;
 const homeActionWindowLimit = 6;
 const homeActionPath = "/api/v1/home/action";
+const homeConnectionPath = "/api/v1/home/connection";
 const voiceTurnPath = "/api/v1/voice/turn";
 const voiceTurnWindowMs = 10_000;
 const voiceTurnWindowLimit = 6;
@@ -201,6 +203,24 @@ function sendAllowlistResult(reply: FastifyReply, result: HomeAllowlistResult): 
   const { reason } = result;
   return reply.code(reason === "allowlist_unavailable" ? 503 : reason === "device_not_eligible" ? 422 : 409)
     .send({ reason });
+}
+
+function parseHomeConnectionUpdate(body: unknown): string | undefined {
+  if (!body || typeof body !== "object" || Object.getPrototypeOf(body) !== Object.prototype) return;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== "baseUrl") return;
+  const { baseUrl } = body as Record<string, unknown>;
+  return typeof baseUrl === "string" ? baseUrl : undefined;
+}
+
+function sendHomeConnectionResult(reply: FastifyReply, result: HomeConnectionConfigResult): FastifyReply {
+  reply.header("Cache-Control", "no-store");
+  if ("baseUrl" in result) {
+    const { baseUrl, accessTokenConfigured } = result;
+    return reply.code(200).send({ baseUrl, accessTokenConfigured });
+  }
+  const { reason } = result;
+  return reply.code(reason === "invalid_ha_url" ? 400 : reason === "home_busy" ? 409 : 503).send({ reason });
 }
 
 function parseVoiceStateUpdate(body: unknown): VoiceStateUpdateRequest | undefined {
@@ -1111,6 +1131,9 @@ export function createServer(
           newHomeActionResponse(undefined, new Date(now()).toISOString()), "invalid_home_action",
         ));
       }
+      if (request.routeOptions.url === homeConnectionPath && code === 400) {
+        return sendHomeConnectionResult(reply, { reason: "invalid_ha_url" });
+      }
       if (request.routeOptions.url === voiceTurnPath) {
         return rejectedVoiceTurn(reply, code, "invalid_voice_turn", "语音请求格式无效。");
       }
@@ -1193,6 +1216,19 @@ export function createServer(
     );
 
     routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
+
+    routes.get(homeConnectionPath, async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const denied = writeAccess(request, true);
+      if (denied) return reply.code(denied).send({ reason: denied === 403 ? "origin_rejected" : "session_required" });
+      return sendHomeConnectionResult(reply, await homeProvider?.getConnectionConfig?.() ?? { reason: "ha_keychain_unavailable" });
+    });
+
+    routes.post<{ Body: unknown }>(homeConnectionPath, { onRequest: guardConsoleSettingsWrite }, async (request, reply) => {
+      const baseUrl = parseHomeConnectionUpdate(request.body);
+      if (baseUrl === undefined) return sendHomeConnectionResult(reply, { reason: "invalid_ha_url" });
+      return sendHomeConnectionResult(reply, await homeProvider?.updateBaseUrl?.(baseUrl) ?? { reason: "ha_keychain_unavailable" });
+    });
 
     routes.get("/api/v1/home/scenes", () => ({
       work: homeScenes.isConfigured("work"),

@@ -6,13 +6,21 @@ export interface HomeAssistantCredentials {
   accessToken: string;
 }
 
+export interface HomeAssistantConnectionStatus {
+  baseUrl: string | null;
+  accessTokenConfigured: boolean;
+}
+
 export interface HomeAssistantCredentialProvider {
   read(): Promise<HomeAssistantCredentials | null>;
+  readConnection?(): Promise<HomeAssistantConnectionStatus>;
+  setBaseUrl?(baseUrl: string): Promise<void>;
 }
 
 const service = "com.ai-desk.ha";
 const accounts = ["base-url", "access-token"] as const;
 type Account = typeof accounts[number];
+const maxUrlLength = 2_048;
 const controls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const localDnsName = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+local$/i;
 
@@ -25,7 +33,7 @@ export function isPrivateHomeAssistantAddress(address: string): boolean {
 
 export function validatePrivateHomeAssistantUrl(rawUrl: string): URL {
   const fail = () => new TypeError("invalid_ha_url");
-  if (typeof rawUrl !== "string" || !rawUrl || rawUrl.length > 2_048
+  if (typeof rawUrl !== "string" || !rawUrl || rawUrl.length > maxUrlLength
     || controls.test(rawUrl) || /[\s?#\\]/u.test(rawUrl)) throw fail();
   const rawHost = /^https?:\/\/(\[::1\]|[a-z0-9.-]+)(?::[0-9]+)?(?:\/|$)/i.exec(rawUrl)?.[1]?.toLowerCase();
   if (!rawHost || !(rawHost === "localhost" || rawHost === "[::1]"
@@ -35,6 +43,13 @@ export function validatePrivateHomeAssistantUrl(rawUrl: string): URL {
   const url = URL.parse(rawUrl);
   if (!url || url.hostname !== rawHost || url.username || url.password || url.port === "0") throw fail();
   return url;
+}
+
+export function normalizePrivateHomeAssistantUrl(rawUrl: string): string {
+  const url = validatePrivateHomeAssistantUrl(rawUrl.trim());
+  const normalized = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  if (normalized.length > maxUrlLength) throw new TypeError("invalid_ha_url");
+  return normalized;
 }
 
 export function validateHomeAssistantToken(value: unknown): value is string {
@@ -70,6 +85,23 @@ export function createMacKeychainHomeCredentialProvider(): HomeAssistantCredenti
       const [url, token] = await Promise.all(accounts.map((account) => findAccount(account, true)));
       if (url == null || token == null) return null;
       return { baseUrl: url.replace(/\n$/, ""), accessToken: token.replace(/\n$/, "") };
+    },
+    async readConnection() {
+      if (process.platform !== "darwin") throw new Error("ha_keychain_unavailable");
+      const [url, tokenEntry] = await Promise.all([findAccount("base-url", true), findAccount("access-token", false)]);
+      let baseUrl: string | null = null;
+      if (url !== null) {
+        try {
+          baseUrl = normalizePrivateHomeAssistantUrl(url.replace(/\n$/, ""));
+        } catch {
+          // An invalid stored address is absent from the connection status.
+        }
+      }
+      return { baseUrl, accessTokenConfigured: tokenEntry !== null };
+    },
+    async setBaseUrl(baseUrl) {
+      if (process.platform !== "darwin") throw new Error("ha_keychain_unavailable");
+      await setHomeKeychain("base-url", normalizePrivateHomeAssistantUrl(baseUrl));
     },
   };
 }

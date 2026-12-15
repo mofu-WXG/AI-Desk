@@ -10,6 +10,8 @@
 
 ## 2. 配置 Home Assistant Keychain 凭据
 
+管理员可在控制台维护 Home Assistant 服务地址。保存后地址写入 macOS Keychain，适配器立即重新采样。控制台只显示访问令牌是否已配置，令牌通过下方命令维护。
+
 在仓库根目录执行（均通过 stdin 写入 macOS Keychain，命令行不留明文）：
 
 ```bash
