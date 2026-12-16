@@ -945,7 +945,11 @@ export function ConsoleVisionSection({
           {busy === "test-voice" ? "发送中..." : terminalId === "host" ? "测试本机坐姿语音" : "测试该终端坐姿语音"}
         </button>
       </div>
-      {!token && <p className="text-xs text-[#8a4d16]">这些操作需要当前标签页里的管理员会话令牌。</p>}
+      {!token && (
+        <p className="rounded-lg border border-[#e8bf98] bg-[#fff5ec] px-3 py-2 text-xs text-[#7c3b16]">
+          按钮当前为只读锁定状态（发暗不可点）：请先在页面顶部「本机管理会话未解锁」栏输入管理员会话令牌（或在「系统与通知 → 健康与安全会话」解锁；局域网 HTTPS 登录后自动具备权限）。
+        </p>
+      )}
 
       {study && (
         <div

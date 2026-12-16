@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Cpu,
   Home,
+  KeyRound,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -30,6 +31,9 @@ import type {
   ConsoleSharedActionContext,
 } from "../../lib/console-types";
 import { LayoutModeToggle } from "./LayoutModeToggle";
+
+const KEYCHAIN_ADMIN_TOKEN_CMD =
+  "/usr/bin/security find-generic-password -s com.ai-desk.admin -a console -w | /usr/bin/pbcopy";
 
 interface WorkspaceShellProps {
   navGroups: readonly ConsoleNavGroup[];
@@ -89,6 +93,9 @@ export function WorkspaceShell({
   children,
 }: WorkspaceShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [tokenCmdCopied, setTokenCmdCopied] = useState(false);
+  const [tokenCmdManual, setTokenCmdManual] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const drawerContainerRef = useRef<HTMLDivElement | null>(null);
   const wasMobileOpenRef = useRef(false);
@@ -174,6 +181,35 @@ export function WorkspaceShell({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [mobileOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const needsLocalAdminUnlock = !shared.isLanTls && !shared.adminToken.trim();
+
+  async function handleCopyTokenCmd() {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(KEYCHAIN_ADMIN_TOKEN_CMD);
+        setTokenCmdManual(false);
+        setTokenCmdCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => setTokenCmdCopied(false), 3000);
+        return;
+      }
+    } catch {
+      // 剪贴板不可用或权限被拒时回退为手动复制命令。
+    }
+    setTokenCmdCopied(false);
+    setTokenCmdManual(true);
+  }
 
   function handleSelectPage(pageId: ConsolePageId) {
     onSelectPage(pageId);
@@ -401,10 +437,22 @@ export function WorkspaceShell({
           ) : (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="inline-flex items-center gap-1.5 font-medium text-[#e0ede1]">
-                  <Lock className="h-3 w-3 text-[#a7e097]" />
-                  {shared.isLanTls ? "LAN TLS 会话" : "本机回环会话"}
-                </span>
+                {needsLocalAdminUnlock ? (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPage("system/health")}
+                    title="尚未输入本机管理员令牌，点击前往安全会话页解锁"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#e8bf98] bg-[#fff0e4] px-2 py-0.5 font-medium text-[#8a3f19] hover:bg-[#fde3cf] transition-colors cursor-pointer"
+                  >
+                    <Lock className="h-3 w-3 text-[#b45a1f]" />
+                    本机只读（未解锁令牌）
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[#e0ede1]">
+                    <Lock className="h-3 w-3 text-[#a7e097]" />
+                    {shared.isLanTls ? "LAN TLS 会话" : "本机回环会话"}
+                  </span>
+                )}
                 <span className="font-mono-tabular text-[10px] text-[#9cb3a4]">seq #{seq}</span>
               </div>
               <div className="truncate font-mono-tabular text-[10px] text-[#8ea597]">
@@ -536,6 +584,53 @@ export function WorkspaceShell({
 
         {/* Workspace Content */}
         <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+          {needsLocalAdminUnlock && (
+            <section
+              role="status"
+              aria-label="本机管理会话未解锁"
+              className="rounded-xl border border-[#e8bf98] bg-[#fff5ec] px-3.5 py-3 text-[#7c3b16] space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#8a3f19]">
+                  <KeyRound className="h-3.5 w-3.5 shrink-0" />
+                  本机管理会话未解锁 · 当前为只读视图
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSelectPage("system/health")}
+                  className="rounded-md border border-[#d5b597] bg-[#fffefa] px-2.5 py-1 text-[11px] font-medium text-[#7c3b16] hover:bg-[#fde8d5] transition-colors cursor-pointer"
+                >
+                  前往安全会话页
+                </button>
+              </div>
+              <p className="text-xs leading-relaxed text-[#7c3b16]">
+                摄像头预览、视觉模式切换、家居控制与系统设置按钮当前为锁定（发暗）状态，粘贴本机管理员令牌后立即启用（或改用局域网 HTTPS 控制台账号密码登录）。
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  placeholder="粘贴本机管理员会话令牌（macOS 钥匙串 com.ai-desk.admin）"
+                  aria-label="快捷输入本机管理员会话令牌"
+                  value={shared.storedAdminToken}
+                  onChange={(e) => shared.onSaveToken(e.target.value)}
+                  className="min-w-[240px] flex-1 rounded-lg border border-[#d5b597] bg-[#fffefa] px-3 py-1.5 text-xs font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#b45a1f]/30"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopyTokenCmd()}
+                  className="rounded-lg border border-[#d5b597] bg-[#fffefa] px-3 py-1.5 text-xs font-medium text-[#7c3b16] hover:bg-[#fde8d5] transition-colors cursor-pointer"
+                >
+                  {tokenCmdCopied ? "已复制命令，在终端执行后直接粘贴即可" : "复制取令牌命令"}
+                </button>
+              </div>
+              {tokenCmdManual && (
+                <code className="block select-all break-all rounded-lg border border-[#e8bf98] bg-[#fffefa] px-3 py-2 font-mono-tabular text-[11px] text-[#7c3b16]">
+                  {KEYCHAIN_ADMIN_TOKEN_CMD}
+                </code>
+              )}
+            </section>
+          )}
           {shared.isLanTls && shared.logoutError && (
             <p
               role="alert"

@@ -14,6 +14,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
+import { useState } from "react";
 
 import { ConsoleNotificationReview } from "../../ConsoleNotificationReview";
 import { LanCredentialsPanel } from "../LanCredentialsPanel";
@@ -40,6 +41,8 @@ interface SystemPageProps {
 
 const card = "rounded-2xl border border-[#d6dbd3] bg-[#fffefa]";
 const subCard = "rounded-xl border border-[#e4e7df] bg-[#fafbf7]";
+const KEYCHAIN_ADMIN_TOKEN_CMD =
+  "/usr/bin/security find-generic-password -s com.ai-desk.admin -a console -w | /usr/bin/pbcopy";
 
 function statusPill(status: string | undefined) {
   const ok = status === "healthy";
@@ -184,6 +187,7 @@ export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
 }
 
 export function SystemHealthPage({ stream, shared }: SystemPageProps) {
+  const [tokenCmdCopied, setTokenCmdCopied] = useState(false);
   const { state, nowMs, refreshSnapshot } = stream;
   const snapshot = state.snapshot;
   const health = snapshot?.health;
@@ -427,6 +431,25 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
               aria-label="本机管理员会话令牌"
               className="w-full rounded-lg border border-[#cdd2c9] bg-[#fcfcf9] px-3 py-2 text-xs font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#26382f]/30"
             />
+            <div className="space-y-1.5 rounded-lg border border-[#e4e7df] bg-[#fafbf7] px-3 py-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5b6864]">
+                <span>在终端执行以下命令可把钥匙串中的令牌复制到剪贴板：</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(KEYCHAIN_ADMIN_TOKEN_CMD).catch(() => undefined);
+                    setTokenCmdCopied(true);
+                    window.setTimeout(() => setTokenCmdCopied(false), 3000);
+                  }}
+                  className="rounded-md border border-[#cdd2c9] bg-[#fffefa] px-2 py-0.5 font-medium text-[#27362d] hover:bg-[#eef0e8] transition-colors cursor-pointer"
+                >
+                  {tokenCmdCopied ? "已复制" : "复制命令"}
+                </button>
+              </div>
+              <code className="block select-all break-all font-mono-tabular text-[11px] text-[#415246]">
+                {KEYCHAIN_ADMIN_TOKEN_CMD}
+              </code>
+            </div>
             {shared.tokenSavedNotice && (
               <p className="text-[11px] text-[#5b6864]">{shared.tokenSavedNotice}</p>
             )}

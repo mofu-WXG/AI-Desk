@@ -856,8 +856,8 @@ export function ConsoleCameraTester({
           )}
 
           {!token && (
-            <p className="text-xs text-[#8a4d16]">
-              开启 Mac mini 本机校准画面需要当前标签页的管理员会话令牌（局域网 TLS 登录后自动具备权限）。
+            <p className="rounded-lg border border-[#e8bf98] bg-[#fff5ec] px-3 py-2 text-xs leading-relaxed text-[#7c3b16]">
+              按钮当前为只读锁定状态（发暗不可点）：「开启 Mac mini Brio 505 校准画面」「反装旋转 180°」与「开始 3 秒校准」均需要管理员会话令牌。请先在页面顶部「本机管理会话未解锁」栏粘贴本机管理员令牌即可立即启用（或在「系统与通知 → 健康与安全会话」解锁；局域网 HTTPS 登录后自动具备权限）。
             </p>
           )}
 
