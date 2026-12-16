@@ -719,6 +719,20 @@ export class EdgeTtsService implements VoiceTtsService {
 
     const socket = this.#wsFactory(url, { headers });
 
+    // Keep an error listener for the entire socket lifetime. Terminating a
+    // pending handshake can emit an error after the handshake handlers are removed.
+    socket.on("close", () => {
+      if (this.#ws === socket) {
+        this.#ws = null;
+        this.#wsLastUsedAt = 0;
+      }
+    });
+    socket.on("error", () => {
+      if (this.#ws === socket) {
+        this.#dropConnection(socket);
+      }
+    });
+
     await new Promise<void>((resolveOpen, rejectOpen) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -784,19 +798,6 @@ export class EdgeTtsService implements VoiceTtsService {
       socket.on("error", onError);
       socket.on("close", onClose);
       socket.on("unexpected-response", onUnexpectedResponse);
-    });
-
-    // Attach idle lifecycle listeners so closed/errored sockets never crash Node.
-    socket.on("close", () => {
-      if (this.#ws === socket) {
-        this.#ws = null;
-        this.#wsLastUsedAt = 0;
-      }
-    });
-    socket.on("error", () => {
-      if (this.#ws === socket) {
-        this.#dropConnection(socket);
-      }
     });
 
     return socket;

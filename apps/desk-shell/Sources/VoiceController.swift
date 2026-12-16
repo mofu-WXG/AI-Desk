@@ -111,10 +111,12 @@ private final class AudioTapBridge: @unchecked Sendable {
         preRoll.setEnabled(true)
     }
 
-    func postPlaybackVoiceDetected() -> Bool {
+    func postPlaybackGuardState() -> VoicePostPlaybackGuardState {
         lock.lock()
         defer { lock.unlock() }
-        return heardAfterPlaybackGuard
+        return VoiceFollowUpAudio.guardState(
+            guardHostTime: playbackGuardHostTime, heardAfterGuard: heardAfterPlaybackGuard
+        )
     }
 
     func discardPlaybackTail() {
@@ -1129,6 +1131,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
         activeTriggerSource = source
         let previousState = state
+        let wasFollowUp = followUpDeadline != nil
+        if keepExistingSession && !followUp && wasFollowUp {
+            audioTapBridge.discardPlaybackTail()
+        }
         capturePrivacy.begin(memo: memo)
         followUpDeadline = followUp ? ContinuousClock.now.advanced(by: .seconds(VoiceEndpointTimings.followUpListeningSeconds)) : nil
         state = .listening
@@ -2977,20 +2983,12 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                     segments: segments.map { ($0.substring, $0.timestamp, $0.duration) }
                 )
             }
-            var blockedByPlayback = false
-            var postPlaybackVoice: Bool?
-            if let tail = postPlaybackTail, let text = transcript, !text.isEmpty,
-               let segments = result?.bestTranscription.segments {
-                let voiceDetected = audioTapBridge.postPlaybackVoiceDetected()
-                postPlaybackVoice = voiceDetected
-                transcript = voiceDetected ? VoiceFollowUpAudio.removePlaybackEcho(
-                    from: text,
-                    tail: tail,
-                    segments: segments.map { ($0.substring, $0.substringRange, $0.timestamp, $0.duration) },
-                    guardSeconds: VoiceFollowUpAudio.echoGuardSeconds
-                ) : nil
-                blockedByPlayback = transcript == nil
-            }
+            let filtered = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+                transcript,
+                tail: postPlaybackTail,
+                guardState: audioTapBridge.postPlaybackGuardState(),
+                segments: rawSegments.map { ($0.substring, $0.substringRange, $0.timestamp, $0.duration) }
+            )
             let nsError = error as NSError?
             let firstSegMs = rawSegments.first.map { Int(($0.timestamp * 1000).rounded()) }
             let lastSegEndMs = rawSegments.last.map { Int((($0.timestamp + $0.duration) * 1000).rounded()) }
@@ -3001,9 +2999,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 lastSegmentEndMs: lastSegEndMs,
                 errorDomain: nsError?.domain,
                 errorCode: nsError?.code,
-                postPlaybackVoice: postPlaybackVoice
+                postPlaybackVoice: filtered.postPlaybackVoice
             )
-            onUpdate(transcript, result?.isFinal ?? false, error != nil, blockedByPlayback, diag)
+            onUpdate(filtered.transcript, result?.isFinal ?? false, error != nil, filtered.blockedByPlayback, diag)
         }
     }
 }

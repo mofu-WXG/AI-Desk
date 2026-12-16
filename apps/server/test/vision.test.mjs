@@ -8,6 +8,7 @@ import WebSocket from "ws";
 import { addRun } from "../adapters/agent-watcher/test/fixture.mjs";
 import { DeskStore } from "../dist/store.js";
 import { VisionEngine } from "../dist/vision-engine.js";
+import { matchSpokenVisionCommand } from "../dist/voice-engine.js";
 import { dateAt, json, setup, until } from "./support.mjs";
 
 const adminToken = "synthetic-vision-admin";
@@ -292,6 +293,23 @@ test("sedentary time survives a 30 second absence, resets after two minutes away
   equal(frozen.todayStats.computer.breakCount, breaks);
 });
 
+test("spoken vision mode commands accept polite phrasing and keep home controls out", () => {
+  for (const phrase of [
+    "关闭感知", "帮我关闭视觉感知", "关闭视觉", "关掉视觉", "停止视觉感知", "关闭视觉感知功能", "关掉视觉感知功能",
+    "关闭摄像头", "关掉摄像头", "关闭监控", "停止监控", "关掉监控", "停止坐姿检测", "关掉坐姿检测",
+    "关闭电脑模式", "关闭写作业模式", "把视觉感知关闭", "把视觉感知关掉", "把视觉感知关了",
+    "把坐姿检测关掉啊", "把摄像头关掉呢", "你好小桌，请帮我把视觉感知关闭一下吧。",
+  ]) {
+    deepEqual(matchSpokenVisionCommand(phrase), { tool: "set_vision_mode", args: { mode: "off" } }, phrase);
+  }
+  for (const phrase of ["打开视觉", "开启视觉", "打开视觉感知功能", "小桌，开启视觉感知功能呀"]) {
+    deepEqual(matchSpokenVisionCommand(phrase), { tool: "set_vision_mode", args: { mode: "computer" } }, phrase);
+  }
+  for (const phrase of ["把客厅灯关掉", "把空调关闭", "把窗帘关了", "别把视觉感知关掉", "把摄像头关掉能省电吗"]) {
+    equal(matchSpokenVisionCommand(phrase), undefined, phrase);
+  }
+});
+
 test("offline Chinese vision commands and model tool calls return visionCommand", async (t) => {
   const fixture = setup(t);
   let now = Date.parse("2026-12-06T04:00:00.000Z");
@@ -331,7 +349,9 @@ test("offline Chinese vision commands and model tool calls return visionCommand"
     equal(opened.visionCommand.mode, "computer");
     match(opened.replyText, /摄像头正在启动/);
     equal((await json(app, "/api/v1/vision")).runtimeState, "starting");
-    await speak("关闭感知");
+    const closed = await speak("帮我把视觉感知关掉吧");
+    equal(closed.turn.mode, "local_fallback");
+    equal(closed.visionCommand.mode, "off");
     equal((await json(app, "/api/v1/vision")).runtimeState, "off");
   }
   match((await speak("摄像头")).replyText, /感知现在是关闭的/);

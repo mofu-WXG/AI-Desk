@@ -1,9 +1,10 @@
-import { deepEqual, equal, match, ok } from "node:assert/strict";
+import { deepEqual, equal, match, ok, rejects } from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate as waitForImmediate } from "node:timers/promises";
 import WebSocket from "ws";
 import { DeskStore } from "../dist/store.js";
 import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
@@ -240,6 +241,45 @@ test("EdgeTtsService reuses hot WebSocket across syntheses, auto-corrects 403 Da
   const recovered = await dropTts.synthesize("断线自动重连", "zh-CN-YunxiNeural");
   equal(dropHarness.connections.length, 2);
   equal(recovered.toString("utf8"), "ID3-MOCK:zh-CN-YunxiNeural:断线自动重连");
+});
+
+test("EdgeTtsService handles errors emitted by terminating a timed-out handshake", async (t) => {
+  for (const [label, emitError] of [
+    ["synchronous", (emit) => emit()],
+    ["asynchronous", (emit) => process.nextTick(emit)],
+  ]) {
+    await t.test(label, { timeout: 1_000 }, async (t) => {
+      // A mock socket has no underlying handle to keep the unref'ed connect timer alive.
+      const keepAlive = setInterval(() => {}, 1_000);
+      t.after(() => clearInterval(keepAlive));
+      const handledErrors = [];
+      const tts = new EdgeTtsService({
+        connectTimeoutMs: 10,
+        wsFactory: () => Object.assign(new EventEmitter(), {
+          readyState: WebSocket.CONNECTING,
+          terminate() {
+            const { readyState } = this;
+            this.readyState = WebSocket.CLOSING;
+            emitError(() => {
+              const listeners = this.listenerCount("error");
+              this.emit("error", new Error("WebSocket was closed before the connection was established"));
+              this.readyState = WebSocket.CLOSED;
+              this.emit("close");
+              handledErrors.push({ readyState, listeners });
+            });
+          },
+        }),
+      });
+
+      await rejects(tts.synthesize("握手超时测试", "zh-CN-XiaoxiaoNeural"), { message: "tts_connect_timeout" });
+      await waitForImmediate();
+      deepEqual(handledErrors, [
+        { readyState: WebSocket.CONNECTING, listeners: 1 },
+        { readyState: WebSocket.CONNECTING, listeners: 1 },
+      ], "the initial handshake and retry both kept a teardown error listener");
+      await tts.stop();
+    });
+  }
 });
 
 test("DeskStore voice_memories supports CRUD, dedup, 100-item eviction, sensitive hard-block, and ttsVoice persistence", (t) => {

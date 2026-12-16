@@ -844,8 +844,8 @@ function normalizeVisionUtterance(text: string): string {
     .replace(/[\s，。！？、,!?]/gu, "")
     .replace(/(?<!\d)\.(?!\d)/gu, "")
     .replace(/较准/gu, "校准")
-    .replace(/^(?:你好小桌|请帮我|帮我|请|小桌)+/u, "")
-    .replace(/(?:一下|吧|呀)$/u, "");
+    .replace(/^(?:你好小桌|请你帮我|请帮我|帮我|请你|请|小桌|嗯|啊)+/u, "")
+    .replace(/(?:一下|谢谢|吧|呀|啊|呢|哦)+$/u, "");
 }
 
 const calibrationClaimNegationOrAdvicePattern = /(?:没有|尚未|未曾|未启动|未开始|没开始|没启动|不会|不能|无法|不要|别|可以在|可在|去控制台|控制台|点击|点选|如需|如果想|请先打开|请先开启)/u;
@@ -884,15 +884,19 @@ export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | un
   }
   if ([
     "关闭坐姿检测", "关闭摄像头监控", "关掉视觉感知", "关闭视觉感知", "关闭视觉感知模式",
-    "关闭感知模式", "关闭感知", "结束写作业",
-  ].includes(spoken)) return { tool: "set_vision_mode", args: { mode: "off" } };
+    "关闭视觉", "关掉视觉", "停止视觉感知", "关闭视觉感知功能", "关掉视觉感知功能",
+    "关闭感知模式", "关闭感知", "结束写作业", "关闭监控", "停止监控", "关掉监控",
+    "关掉摄像头", "关闭摄像头", "停止坐姿检测", "关掉坐姿检测", "关闭电脑模式", "关闭写作业模式",
+  ].includes(spoken) || /^把(?:视觉感知|坐姿检测|摄像头)(?:关了|关掉|关闭)$/u.test(spoken)) {
+    return { tool: "set_vision_mode", args: { mode: "off" } };
+  }
   if ([
     "打开写作业模式", "开启学生坐姿检测", "切到写作业模式", "开始写作业了", "孩子要写作业了",
   ].includes(spoken)) return { tool: "set_vision_mode", args: { mode: "homework" } };
   if ([
     "打开电脑模式", "开启电脑坐姿检测", "切到电脑模式", "我要办公了",
     "打开感知", "开启感知", "打开感知模式", "开启感知模式", "打开视觉感知", "开启视觉感知",
-    "打开视觉感知模式", "开启视觉感知模式",
+    "打开视觉感知模式", "开启视觉感知模式", "打开视觉", "开启视觉", "打开视觉感知功能", "开启视觉感知功能",
   ].includes(spoken)) return { tool: "set_vision_mode", args: { mode: "computer" } };
   const pause = /^(?:暂停检测|先休息)(-?\d+(?:\.\d+)?|[零一二两三四五六七八九十]{1,3})分钟$/u.exec(spoken);
   if (pause?.[1]) {

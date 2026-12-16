@@ -680,6 +680,10 @@ func runVisionLogicTests() {
         ("打开电脑模式", .setMode(.computer)),
         ("开启感知", .setMode(.computer)),
         ("打开视觉感知", .setMode(.computer)),
+        ("打开视觉", .setMode(.computer)),
+        ("开启视觉", .setMode(.computer)),
+        ("打开视觉感知功能", .setMode(.computer)),
+        ("小桌，开启视觉感知功能呀", .setMode(.computer)),
         ("帮我打开感知模式吧", .setMode(.computer)),
         ("开启电脑坐姿检测", .setMode(.computer)),
         ("切到电脑模式", .setMode(.computer)),
@@ -693,6 +697,19 @@ func runVisionLogicTests() {
         ("关闭坐姿检测", .setMode(.off)),
         ("关闭摄像头监控", .setMode(.off)),
         ("关掉视觉感知", .setMode(.off)),
+        ("帮我关闭视觉感知", .setMode(.off)),
+        ("关闭视觉感知功能", .setMode(.off)),
+        ("关掉视觉感知功能", .setMode(.off)),
+        ("停止视觉感知", .setMode(.off)),
+        ("关闭视觉", .setMode(.off)),
+        ("关掉视觉", .setMode(.off)),
+        ("把视觉感知关掉", .setMode(.off)),
+        ("把视觉感知关了", .setMode(.off)),
+        ("你好小桌，请帮我把视觉感知关闭一下吧。", .setMode(.off)),
+        ("把坐姿检测关掉啊", .setMode(.off)),
+        ("把摄像头关掉呢", .setMode(.off)),
+        ("停止监控", .setMode(.off)),
+        ("关掉监控", .setMode(.off)),
         ("关闭感知模式", .setMode(.off)),
         ("结束写作业", .setMode(.off)),
         ("暂停检测十分钟", .pause(minutes: 10)),
@@ -716,7 +733,8 @@ func runVisionLogicTests() {
         expect(parseOfflineVisionCommand(phrase) == action, "parses offline vision command \(phrase)")
     }
     for phrase in ["暂停播报", "小桌停止说话", "继续说", "你好小桌", "打开电脑模式是什么意思",
-                   "打开感知模式是什么意思", "暂停检测六十一分钟", "先休息"] {
+                   "打开感知模式是什么意思", "暂停检测六十一分钟", "先休息",
+                   "把客厅灯关掉", "把空调关闭", "把窗帘关了", "别把视觉感知关掉", "把摄像头关掉能省电吗"] {
         expect(parseOfflineVisionCommand(phrase) == nil, "does not steal \(phrase)")
     }
     expect(parseOfflineVisionCommand("结束写作业") != .setMode(.homework), "ending homework turns monitoring off")

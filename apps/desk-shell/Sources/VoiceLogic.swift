@@ -84,8 +84,32 @@ enum VoiceSpeechHints {
     ]
 }
 
+enum VoicePostPlaybackGuardState: Equatable, Sendable {
+    case inactive, waitingForVoice, voiceDetected
+}
+
 enum VoiceFollowUpAudio {
     static let echoGuardSeconds = Double(VoiceEndpointTimings.postSpeechEchoGuardMilliseconds) / 1_000
+
+    static func guardState(guardHostTime: UInt64, heardAfterGuard: Bool) -> VoicePostPlaybackGuardState {
+        guard guardHostTime > 0 else { return .inactive }
+        return heardAfterGuard ? .voiceDetected : .waitingForVoice
+    }
+
+    static func filterPostPlaybackTranscript(
+        _ transcript: String?,
+        tail: String?,
+        guardState: VoicePostPlaybackGuardState,
+        segments: [(text: String, range: NSRange, start: TimeInterval, duration: TimeInterval)],
+        guardSeconds: TimeInterval = echoGuardSeconds
+    ) -> (transcript: String?, blockedByPlayback: Bool, postPlaybackVoice: Bool?) {
+        guard let tail, let transcript, !transcript.isEmpty, guardState != .inactive else {
+            return (transcript, false, nil)
+        }
+        guard guardState == .voiceDetected else { return (nil, true, false) }
+        let filtered = removePlaybackEcho(from: transcript, tail: tail, segments: segments, guardSeconds: guardSeconds)
+        return (filtered, filtered == nil, true)
+    }
 
     static func skippedFrames(gapNanoseconds: UInt64, sampleRate: Double, frameCount: Int) -> Int {
         guard sampleRate.isFinite, sampleRate > 0, frameCount > 0 else { return frameCount }

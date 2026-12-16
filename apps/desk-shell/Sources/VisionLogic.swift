@@ -1701,11 +1701,18 @@ enum VisionOfflineParser {
         "关闭摄像头监控": .setMode(.off),
         "关掉视觉感知": .setMode(.off),
         "关闭视觉感知": .setMode(.off),
+        "关闭视觉": .setMode(.off),
+        "关掉视觉": .setMode(.off),
+        "停止视觉感知": .setMode(.off),
+        "关闭视觉感知功能": .setMode(.off),
+        "关掉视觉感知功能": .setMode(.off),
         "关闭视觉感知模式": .setMode(.off),
         "关闭感知模式": .setMode(.off),
         "关闭感知": .setMode(.off),
         "结束写作业": .setMode(.off),
         "关闭监控": .setMode(.off),
+        "停止监控": .setMode(.off),
+        "关掉监控": .setMode(.off),
         "关掉摄像头": .setMode(.off),
         "停止坐姿检测": .setMode(.off),
         "关闭摄像头": .setMode(.off),
@@ -1746,6 +1753,10 @@ enum VisionOfflineParser {
         "开启感知模式": .setMode(.computer),
         "打开视觉感知": .setMode(.computer),
         "开启视觉感知": .setMode(.computer),
+        "打开视觉": .setMode(.computer),
+        "开启视觉": .setMode(.computer),
+        "打开视觉感知功能": .setMode(.computer),
+        "开启视觉感知功能": .setMode(.computer),
         "打开视觉感知模式": .setMode(.computer),
         "开启视觉感知模式": .setMode(.computer),
         "打开手势控制": .setGestures(true),
@@ -1758,6 +1769,7 @@ enum VisionOfflineParser {
         let text = normalize(raw)
         guard !text.isEmpty, text.count <= 24 else { return nil }
         if let exact = commands[text] { return exact }
+        if text.wholeMatch(of: /把(?:视觉感知|坐姿检测|摄像头)(?:关了|关掉|关闭)/) != nil { return .setMode(.off) }
         return pauseMinutes(in: text).map { .pause(minutes: $0) }
     }
 
@@ -1782,8 +1794,8 @@ enum VisionOfflineParser {
                 text.append(character)
             }
         }
-        let prefixes = ["请你帮我", "请帮我", "帮我", "请你", "请", "嗯", "啊"]
-        let suffixes = ["一下", "谢谢", "吧", "呀", "啊", "哦"]
+        let prefixes = ["你好小桌", "请你帮我", "请帮我", "帮我", "请你", "请", "小桌", "嗯", "啊"]
+        let suffixes = ["一下", "谢谢", "吧", "呀", "啊", "呢", "哦"]
         text = text.replacingOccurrences(of: "较准", with: "校准")
         var guardCount = 0
         var changed = true

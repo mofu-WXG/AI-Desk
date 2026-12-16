@@ -1077,6 +1077,46 @@ for interleaved in [false, true] {
 }
 
 let playbackTail = "卧室空调已关闭，下一步还想查哪个？"
+let visionOffTranscript = "关闭视觉感知"
+let waitingForFollowUp = VoiceFollowUpAudio.guardState(guardHostTime: 100, heardAfterGuard: false)
+expect(waitingForFollowUp == .waitingForVoice, "an armed follow-up guard waits for voice")
+let guardedVisionCommand = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+    visionOffTranscript, tail: playbackTail, guardState: waitingForFollowUp, segments: []
+)
+expect(guardedVisionCommand.transcript == nil && guardedVisionCommand.blockedByPlayback
+       && guardedVisionCommand.postPlaybackVoice == false, "an armed guard blocks transcripts before detecting voice")
+
+let followUpVoice = VoiceFollowUpAudio.guardState(guardHostTime: 100, heardAfterGuard: true)
+expect(followUpVoice == .voiceDetected, "the armed guard records detected voice")
+let heldEcho = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+    "哪个", tail: playbackTail, guardState: followUpVoice, segments: []
+)
+expect(heldEcho.transcript == nil && heldEcho.blockedByPlayback && heldEcho.postPlaybackVoice == true,
+       "an active guard still filters echo after detecting voice")
+let detectedVisionCommand = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+    visionOffTranscript, tail: playbackTail, guardState: followUpVoice, segments: []
+)
+expect(detectedVisionCommand.transcript == visionOffTranscript && !detectedVisionCommand.blockedByPlayback
+       && detectedVisionCommand.postPlaybackVoice == true, "an active guard passes distinct user speech")
+
+// Waking during follow-up clears the audio guard while the reused callback still holds its tail.
+for heardAfterGuard in [false, true] {
+    let clearedGuard = VoiceFollowUpAudio.guardState(guardHostTime: 0, heardAfterGuard: heardAfterGuard)
+    expect(clearedGuard == .inactive, "a cleared guard is inactive regardless of the voice flag")
+    let commandAfterWake = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+        visionOffTranscript, tail: playbackTail, guardState: clearedGuard, segments: []
+    )
+    expect(commandAfterWake.transcript == visionOffTranscript && !commandAfterWake.blockedByPlayback
+           && commandAfterWake.postPlaybackVoice == nil, "the reused recognizer accepts the vision command after wake")
+}
+for (transcript, tail) in [(visionOffTranscript, nil), (nil, playbackTail), ("", playbackTail)] as [(String?, String?)] {
+    let unfiltered = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+        transcript, tail: tail, guardState: waitingForFollowUp, segments: []
+    )
+    expect(unfiltered.transcript == transcript && !unfiltered.blockedByPlayback && unfiltered.postPlaybackVoice == nil,
+           "missing text or tail leaves the recognition update untouched")
+}
+
 let echoAndFollowUp = "哪个，帮我查客厅温度"
 expect(VoiceFollowUpAudio.removePlaybackEcho(from: echoAndFollowUp, tail: playbackTail, segments: [
     ("哪个", NSRange(location: 0, length: 2), 0.02, 0.13),
