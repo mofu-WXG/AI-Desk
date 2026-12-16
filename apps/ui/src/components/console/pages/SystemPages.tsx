@@ -14,7 +14,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ConsoleNotificationReview } from "../../ConsoleNotificationReview";
 import { LanCredentialsPanel } from "../LanCredentialsPanel";
@@ -188,6 +188,14 @@ export function SystemNotifyPage({ stream, shared }: SystemPageProps) {
 
 export function SystemHealthPage({ stream, shared }: SystemPageProps) {
   const [tokenCmdCopied, setTokenCmdCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
   const { state, nowMs, refreshSnapshot } = stream;
   const snapshot = state.snapshot;
   const health = snapshot?.health;
@@ -437,9 +445,14 @@ export function SystemHealthPage({ stream, shared }: SystemPageProps) {
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard?.writeText(KEYCHAIN_ADMIN_TOKEN_CMD).catch(() => undefined);
-                    setTokenCmdCopied(true);
-                    window.setTimeout(() => setTokenCmdCopied(false), 3000);
+                    if (!navigator.clipboard?.writeText) return;
+                    void navigator.clipboard.writeText(KEYCHAIN_ADMIN_TOKEN_CMD).then(() => {
+                      setTokenCmdCopied(true);
+                      if (copyTimerRef.current !== null) {
+                        window.clearTimeout(copyTimerRef.current);
+                      }
+                      copyTimerRef.current = window.setTimeout(() => setTokenCmdCopied(false), 3000);
+                    }).catch(() => undefined);
                   }}
                   className="rounded-md border border-[#cdd2c9] bg-[#fffefa] px-2 py-0.5 font-medium text-[#27362d] hover:bg-[#eef0e8] transition-colors cursor-pointer"
                 >
