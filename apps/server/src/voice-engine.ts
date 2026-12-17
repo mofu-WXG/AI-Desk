@@ -44,6 +44,7 @@ import type {
   VisionActiveMode,
   VisionCommandEvent,
   VisionMode,
+  VisionReminderLevel,
   VisionSnapshot,
 } from "@ai-desk/shared";
 import { homeActionReasonMessage, matchSpokenHomeScene } from "./home-scenes.js";
@@ -111,7 +112,7 @@ const systemPrompt = [
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
   "书桌视觉感知是只读 L0：打开感知默认用 set_vision_mode 切到 computer，切换写作业或关闭也用 set_vision_mode。3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询摄像头、模式、校准结果或统计必须调用 get_vision_status。播报必须以工具返回的 summary 和 runtimeState 为准，starting 只表示正在启动。严禁在未调用 calibrate_posture 工具时声称开始校准或让用户保持三秒；若用户意图不明，请简短确认。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
-  "用户问坐姿、校准是否完成或视觉感知提醒档位时，必须用 get_vision_status，查询当前或指定模式档位用 topic=tier，查询有哪些档用 topic=tier_options，查询校准状态或完成时间用 topic=calibration。",
+  "用户问坐姿、校准是否完成或视觉感知提醒档位时，必须用 get_vision_status，查询当前或指定模式档位用 topic=tier，查询有哪些档用 topic=tier_options，查询校准状态或完成时间用 topic=calibration。修改坐姿提醒档位用 set_vision_mode 的 reminderLevel。",
   "控制设备后的播报只能引用 control_smart_home 返回的 outcome、message 与 device 事实：outcome 为 accepted_unconfirmed 时只能说已发送、设备状态尚未确认，禁止声称已打开、已关闭或已切换模式；严禁根据目标温度猜测或推断空调模式。",
   "控制设备前必须先从 get_smart_home_status 返回的实体 entityId 字段取得目标设备的白名单实体 ID；不得使用设备分组 id、房间名、别名或猜测的 ID。若控制返回 entity_not_allowed，必须先查询设备再用返回的 entityId 重试。",
   "询问家居状态时调用 get_smart_home_status，将问句转成筛选条件。设备用 devices，实体用 entities，白名单用 controllable。在线状态和有可用数据分别查询。不要从问题或模型记忆中推断数量、设备名称和状态。",
@@ -379,12 +380,20 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "set_vision_mode",
-      description: "切换书桌视觉感知模式。mode 只能是 off、computer 或 homework。可选 gesturesEnabled 只开关本地手势，不控制灯光、关机或门锁。",
+      description: "切换书桌视觉感知模式、开关本地手势或修改坐姿提醒档位，可单独或组合操作。‘提醒太频繁了调轻松一点’或‘换个更严格的档位’等相对请求，先用 get_vision_status 查询目标模式的当前档位，再按 free、relaxed、strict、hell 从宽到严选择相邻档位。仅改某个模式的档位时用 levelTarget，无需切换 mode。",
       parameters: {
         type: "object",
         properties: {
           mode: { type: "string", enum: ["off", "computer", "homework"] },
           gesturesEnabled: { type: "boolean" },
+          reminderLevel: {
+            type: "string", enum: ["free", "relaxed", "strict", "hell"],
+            description: "可选，修改坐姿提醒档位：free（自在/自由，10分钟）、relaxed（宽松/轻松，5分钟）、strict（严格，3分钟）、hell（地狱，90秒）。",
+          },
+          levelTarget: {
+            type: "string", enum: ["computer", "homework", "all"],
+            description: "可选，提醒档位生效模式：未指定时，若传了 mode（computer/homework）则作用于该模式，否则作用于当前开启模式（当前未开启时同时更新电脑和写作业模式）。",
+          },
         },
         additionalProperties: false,
       },
@@ -800,11 +809,14 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 const visionModeLabels: Record<VisionMode, string> = { off: "关闭", computer: "电脑", homework: "写作业" };
 const visionTierChoices = "自在十分钟、宽松五分钟、严格三分钟、地狱九十秒";
 
+function visionTierIntervalSpeech(level: VisionReminderLevel): string {
+  const seconds = VISION_REMINDER_INTERVALS[level];
+  return seconds % 60 === 0 ? `${seconds / 60}分钟` : `${seconds}秒`;
+}
+
 function visionTierSpeech(snapshot: VisionSnapshot, mode: VisionActiveMode): string {
   const level = snapshot.settings.reminderLevels?.[mode] ?? "relaxed";
-  const seconds = VISION_REMINDER_INTERVALS[level];
-  const interval = seconds % 60 === 0 ? `${seconds / 60}分钟` : `${seconds}秒`;
-  return `${visionModeLabels[mode]}模式是${VISION_REMINDER_LABELS[level]}档，同类语音提醒间隔${interval}`;
+  return `${visionModeLabels[mode]}模式是${VISION_REMINDER_LABELS[level]}档，同类语音提醒间隔${visionTierIntervalSpeech(level)}`;
 }
 const visionRuntimeSpeech: Record<VisionSnapshot["runtimeState"], string> = {
   off: "视觉感知现在是关闭的",
@@ -877,6 +889,35 @@ function matchSpokenDeskStageView(text: string): DeskStageView | undefined {
   }
 }
 
+const spokenVisionTierAliases: Record<string, VisionReminderLevel> = {
+  自在: "free", 自由: "free", 佛系: "free",
+  宽松: "relaxed", 轻松: "relaxed", 温和: "relaxed",
+  严格: "strict", 严厉: "strict",
+  地狱: "hell", 魔鬼: "hell",
+};
+const spokenVisionTier = new RegExp(`(${Object.keys(spokenVisionTierAliases).join("|")})(档位?|模式)?$`, "u");
+
+function matchSpokenVisionTierCommand(spoken: string): SpokenVisionCommand | undefined {
+  if (/什么|哪个|哪一|多少|区别|吗|呢|有哪|空调|灯|窗帘|音乐|音色|面板/u.test(spoken)) return;
+  const command = spoken.replace(/^(?:请|帮我|把|将|给我)+/u, "").replace(/(?:吧|了|哦|呀|啊|一下|一点)+$/u, "");
+  const tier = spokenVisionTier.exec(command);
+  if (!tier?.[1]) return;
+  const reminderLevel = spokenVisionTierAliases[tier[1]];
+  const prefix = command.slice(0, tier.index);
+  const open = /^(?:打开|开启)(电脑|写?作业)模式$/u.exec(prefix);
+  if (open && tier[2]?.startsWith("档")) {
+    return { tool: "set_vision_mode", args: { mode: open[1] === "电脑" ? "computer" : "homework", reminderLevel } };
+  }
+  const scope = /^(?:(?<all>(?:全部|(?:所有|两个|两种)模式|电脑(?:模式)?(?:和|与|及|跟)写?作业(?:模式)?)都?|都)|(?<computer>电脑)(?:模式)?|(?<homework>写?作业)(?:模式)?)/u.exec(prefix);
+  const actionText = prefix.slice(scope?.[0].length ?? 0);
+  const action = /^(?:的)?(?:视觉感知|视觉|感知|坐姿提醒|姿态提醒|坐姿|姿态|提醒)?(档位?)?(?:修改(?:成|为)?|改(?:成|为)?|调(?:成|为|到)?|切换?(?:到|成)?|换(?:成|到)?|设置?(?:成|为)?|用|变成?|转(?:成|到)?)?$/u.exec(actionText);
+  const hasVerb = /(?:修改(?:成|为)?|改(?:成|为)?|调(?:成|为|到)?|切换?(?:到|成)?|换(?:成|到)?|设置?(?:成|为)?|用|变成?|转(?:成|到)?)$/u.test(actionText);
+  if (!action || !(action[1] || hasVerb || tier[2]?.startsWith("档"))) return;
+  const target = scope?.groups;
+  const levelTarget = target?.all ? "all" : target?.computer ? "computer" : target?.homework ? "homework" : undefined;
+  return { tool: "set_vision_mode", args: { reminderLevel, ...(levelTarget ? { levelTarget } : {}) } };
+}
+
 export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | undefined {
   const spoken = normalizeVisionUtterance(text);
   const calibrationQuestion = /^(?:你)?(电脑模式|写作业模式|作业模式|写作业|电脑)?(?:的)?(?:坐姿|姿态)?校准(?:完成了没有|完成了吗|完成没|好了没有|好了吗|结束了吗|结束了没有|怎么样了|状态)$/u.exec(spoken);
@@ -892,6 +933,10 @@ export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | un
   }
   if (/^(?:坐姿|感知|提醒)?(?:有哪几档|有哪些档位|档位有哪些|档位怎么分|不同档位有什么区别|各档位有什么区别)$/u.test(spoken)) {
     return { tool: "get_vision_status", args: { topic: "tier_options" } };
+  }
+  if (!/[?？呢]/u.test(text)) {
+    const tierCommand = matchSpokenVisionTierCommand(spoken);
+    if (tierCommand) return tierCommand;
   }
   if (["打开手势控制", "开启手势控制"].includes(spoken)) {
     return { tool: "set_vision_mode", args: { gesturesEnabled: true } };
@@ -2040,34 +2085,67 @@ export class VoiceEngine {
         return payload;
       }
       let result: VisionActionResponse;
+      let tierSummary: string | undefined;
       if (toolName === "set_vision_mode") {
-        const mode = args.mode;
+        const { mode, gesturesEnabled, reminderLevel, levelTarget } = args;
         const hasMode = mode !== undefined;
-        const hasGestures = args.gesturesEnabled !== undefined;
+        const hasGestures = gesturesEnabled !== undefined;
+        const level = typeof reminderLevel === "string" && Object.hasOwn(VISION_REMINDER_LABELS, reminderLevel)
+          ? reminderLevel as VisionReminderLevel : undefined;
         if (hasMode && mode !== "off" && mode !== "computer" && mode !== "homework") {
           const summary = "视觉模式只能是关闭、电脑或写作业";
           toolCalls.push({ name: toolName, ok: false, summary });
           return { ok: false, reason: "invalid_vision_mode", summary };
         }
-        if (hasGestures && typeof args.gesturesEnabled !== "boolean") {
+        if (hasGestures && typeof gesturesEnabled !== "boolean") {
           const summary = "手势开关必须是布尔值";
           toolCalls.push({ name: toolName, ok: false, summary });
           return { ok: false, reason: "invalid_vision_settings", summary };
         }
-        if (!hasMode && !hasGestures) {
-          const summary = "请说明视觉模式或手势开关";
+        if (reminderLevel !== undefined && !level) {
+          const summary = "提醒档位只能是自在、宽松、严格或地狱";
+          toolCalls.push({ name: toolName, ok: false, summary });
+          return { ok: false, reason: "invalid_vision_settings", summary };
+        }
+        if (levelTarget !== undefined && levelTarget !== "computer" && levelTarget !== "homework" && levelTarget !== "all") {
+          const summary = "提醒档位只能应用到电脑模式、写作业模式或两种模式";
+          toolCalls.push({ name: toolName, ok: false, summary });
+          return { ok: false, reason: "invalid_vision_settings", summary };
+        }
+        if (!hasMode && !hasGestures && !level) {
+          const summary = "请说明视觉模式、手势开关或提醒档位";
           toolCalls.push({ name: toolName, ok: false, summary });
           return { ok: false, reason: "invalid_vision_mode", summary };
         }
+        const target = level ? levelTarget ?? (mode === "computer" || mode === "homework" ? mode : vision.snapshot().mode) : undefined;
         const modeResult = hasMode ? vision.setMode({ mode, source: "voice" }) : undefined;
-        if (hasGestures && (!modeResult || modeResult.ok)) {
-          result = vision.updateSettings({ gesturesEnabled: args.gesturesEnabled });
-        } else if (modeResult) {
+        if (modeResult && (!modeResult.ok || (!hasGestures && !level))) {
           result = modeResult;
         } else {
-          const summary = "请说明视觉模式或手势开关";
-          toolCalls.push({ name: toolName, ok: false, summary });
-          return { ok: false, reason: "invalid_vision_mode", summary };
+          // Preserve the mode command if the subsequent settings write fails.
+          if (modeResult?.command) this.#visionCommand = modeResult.command;
+          const singleMode = target === "computer" || target === "homework" ? target : undefined;
+          result = vision.updateSettings({
+            ...(hasGestures ? { gesturesEnabled } : {}),
+            ...(level ? { reminderLevels: singleMode ? { [singleMode]: level } : { computer: level, homework: level } } : {}),
+          });
+          if (result.ok && level) {
+            const tier = `${VISION_REMINDER_LABELS[level]}档`;
+            const targetLabel = singleMode ? visionModeLabels[singleMode] : "电脑和写作业";
+            const change = `已将${targetLabel}模式提醒档位调整为${tier}`;
+            const parts: string[] = [];
+            if (mode === "computer" || mode === "homework") {
+              const selected = `已选择${visionModeLabels[mode]}模式`;
+              parts.push(mode === singleMode ? `${selected}并设为${tier}` : `${selected}，${change}`);
+            } else {
+              if (mode === "off") parts.push(modeResult?.message ?? "已关闭视觉感知");
+              parts.push(change);
+            }
+            parts.push(`同类语音提醒间隔${visionTierIntervalSpeech(level)}`);
+            if (mode === "computer" || mode === "homework") parts.push(visionRuntimeSpeech[result.snapshot.runtimeState]);
+            if (hasGestures) parts.push(gesturesEnabled ? "已打开手势控制" : "已关闭手势控制");
+            tierSummary = parts.join("，");
+          }
         }
       } else if (toolName === "calibrate_posture") {
         const mode = args.mode;
@@ -2089,7 +2167,9 @@ export class VoiceEngine {
       if (result.command) this.#visionCommand = result.command;
       const gesturesOnly = toolName === "set_vision_mode" && args.mode === undefined && typeof args.gesturesEnabled === "boolean";
       let summary = result.message ?? (result.ok ? "已处理视觉感知指令" : "视觉感知指令未执行");
-      if (gesturesOnly && result.ok) {
+      if (tierSummary) {
+        summary = tierSummary;
+      } else if (gesturesOnly && result.ok) {
         summary = args.gesturesEnabled ? "已打开手势控制" : "已关闭手势控制";
       } else if (result.ok && toolName === "set_vision_mode" && result.snapshot.mode !== "off") {
         summary = `已选择${visionModeLabels[result.snapshot.mode]}模式，${visionRuntimeSpeech[result.snapshot.runtimeState]}`;

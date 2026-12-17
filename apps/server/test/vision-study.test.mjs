@@ -1,8 +1,10 @@
-import { deepEqual, equal, ok } from "node:assert/strict";
+import { deepEqual, equal, match, ok } from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { json, setup } from "./support.mjs";
+import WebSocket from "ws";
+import { matchSpokenVisionCommand } from "../dist/voice-engine.js";
+import { json, setup, until } from "./support.mjs";
 
 const adminToken = "synthetic-vision-admin";
 const consoleHeaders = { origin: "http://localhost", authorization: `Bearer ${adminToken}` };
@@ -54,6 +56,18 @@ async function startApp(fixture, options = {}) {
   const bridge = readFileSync(voiceBridgeTokenPath, "utf8").trim();
   return { app, stateHeaders: { authorization: `Bearer ${bridge}` } };
 }
+
+async function voiceTurn(app, text, headers) {
+  const response = await post(app, "/api/v1/voice/turn", { text, source: "console" }, headers);
+  equal(response.statusCode, 200, response.body);
+  return response.json();
+}
+
+const testVoiceCredentials = {
+  async read() {
+    return { apiKey: "synthetic-vision-llm-key", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
+  },
+};
 
 test("legacy settings default both reminder tiers to relaxed and partial updates preserve unsubmitted modes", async (t) => {
   const fixture = setup(t);
@@ -172,6 +186,184 @@ test("voice tier queries read saved settings without requiring an LLM", async (t
   ok((await ask("写作业模式的提醒档位是什么")).includes("地狱档"));
   ok((await ask("当前是什么档")).includes("严格档"));
   ok((await ask("有哪些档位")).includes("自在十分钟"));
+});
+
+test("spoken tier changes recognize aliases, explicit scopes and combined mode changes", () => {
+  const cases = [
+    ["换成自由档", { reminderLevel: "free" }],
+    ["坐姿档位切到自在", { reminderLevel: "free" }],
+    ["请给我设为佛系吧", { reminderLevel: "free" }],
+    ["改成轻松档", { reminderLevel: "relaxed" }],
+    ["改成轻松", { reminderLevel: "relaxed" }],
+    ["调成轻松模式", { reminderLevel: "relaxed" }],
+    ["把档位改成轻松", { reminderLevel: "relaxed" }],
+    ["把视觉感知档位修改为严格", { reminderLevel: "strict" }],
+    ["调为轻松档", { reminderLevel: "relaxed" }],
+    ["把坐姿提醒改成轻松", { reminderLevel: "relaxed" }],
+    ["档位调成轻松", { reminderLevel: "relaxed" }],
+    ["用轻松档", { reminderLevel: "relaxed" }],
+    ["设置成宽松档", { reminderLevel: "relaxed" }],
+    ["将档位设为温和一点哦", { reminderLevel: "relaxed" }],
+    ["切到严格档", { reminderLevel: "strict" }],
+    ["切换到严格", { reminderLevel: "strict" }],
+    ["设为严格", { reminderLevel: "strict" }],
+    ["用严格模式", { reminderLevel: "strict" }],
+    ["档位改成严格", { reminderLevel: "strict" }],
+    ["把提醒档位调成严格", { reminderLevel: "strict" }],
+    ["帮我切到严厉档了", { reminderLevel: "strict" }],
+    ["换成地狱档", { reminderLevel: "hell" }],
+    ["提醒档位设为地狱", { reminderLevel: "hell" }],
+    ["给我魔鬼档呀", { reminderLevel: "hell" }],
+    ["把电脑模式改成严格档", { reminderLevel: "strict", levelTarget: "computer" }],
+    ["电脑模式切到轻松", { reminderLevel: "relaxed", levelTarget: "computer" }],
+    ["电脑档位改成自由", { reminderLevel: "free", levelTarget: "computer" }],
+    ["把电脑坐姿提醒改成严格", { reminderLevel: "strict", levelTarget: "computer" }],
+    ["写作业模式改成地狱档", { reminderLevel: "hell", levelTarget: "homework" }],
+    ["作业模式调成严格", { reminderLevel: "strict", levelTarget: "homework" }],
+    ["小桌，请帮我把写作业的提醒档位改成轻松一下吧！", { reminderLevel: "relaxed", levelTarget: "homework" }],
+    ["全部改成轻松档", { reminderLevel: "relaxed", levelTarget: "all" }],
+    ["所有模式都调成严格", { reminderLevel: "strict", levelTarget: "all" }],
+    ["电脑和写作业都改成严格档", { reminderLevel: "strict", levelTarget: "all" }],
+    ["两个模式都设成轻松", { reminderLevel: "relaxed", levelTarget: "all" }],
+    ["都改成严格档", { reminderLevel: "strict", levelTarget: "all" }],
+    ["打开写作业模式严格档", { mode: "homework", reminderLevel: "strict" }],
+    ["开启电脑模式轻松档", { mode: "computer", reminderLevel: "relaxed" }],
+  ];
+  for (const [text, args] of cases) {
+    deepEqual(matchSpokenVisionCommand(text), { tool: "set_vision_mode", args }, text);
+  }
+});
+
+test("tier questions, unrelated commands and casual speech cannot set a tier", () => {
+  deepEqual(matchSpokenVisionCommand("现在是什么档位"), {
+    tool: "get_vision_status", args: { topic: "tier", mode: undefined },
+  });
+  deepEqual(matchSpokenVisionCommand("各档位有什么区别"), {
+    tool: "get_vision_status", args: { topic: "tier_options" },
+  });
+  for (const text of [
+    "宽松和严格有什么区别", "宽松档和严格档有什么区别", "改成轻松档吗", "改成轻松档呢", "改成轻松档？",
+    "现在用哪个档", "今天很轻松", "老板很严格", "宽松", "不要调成严格档",
+    "空调调成自动模式", "把空调改成制冷模式", "客厅灯调成自然模式", "把窗帘调成宽松档",
+    "把音乐换成轻松模式", "把音色换成严格档", "把姿态仪切回正常面板", "把面板改成严格档",
+  ]) {
+    equal(matchSpokenVisionCommand(text), undefined, text);
+  }
+});
+
+test("deterministic voice turns update scoped tiers and return the settings command without the LLM", async (t) => {
+  const fixture = setup(t);
+  let llmRequests = 0;
+  const { app, stateHeaders } = await startApp(fixture, {
+    voiceLlmCredentialProvider: testVoiceCredentials,
+    voiceFetch: async () => { llmRequests++; throw new Error("unexpected LLM call"); },
+  });
+  const setTiers = await post(app, "/api/v1/vision/settings", { reminderLevels: { computer: "relaxed", homework: "free" } });
+  equal(setTiers.statusCode, 200, setTiers.body);
+  const cases = [
+    ["computer", "改成严格档", { computer: "strict", homework: "free" }, "电脑模式提醒档位调整为严格档，同类语音提醒间隔3分钟"],
+    ["homework", "把档位改成轻松", { computer: "strict", homework: "relaxed" }, "写作业模式提醒档位调整为宽松档，同类语音提醒间隔5分钟"],
+    ["off", "切到地狱档", { computer: "hell", homework: "hell" }, "电脑和写作业模式提醒档位调整为地狱档，同类语音提醒间隔90秒"],
+    ["computer", "把写作业模式改成自由档", { computer: "hell", homework: "free" }, "写作业模式提醒档位调整为自在档，同类语音提醒间隔10分钟"],
+    ["computer", "全部改成轻松档", { computer: "relaxed", homework: "relaxed" }, "电脑和写作业模式提醒档位调整为宽松档，同类语音提醒间隔5分钟"],
+  ];
+  for (const [mode, text, reminderLevels, summary] of cases) {
+    const setMode = await post(app, "/api/v1/vision/mode", { mode, sendReportOnEnd: false });
+    equal(setMode.statusCode, 200, setMode.body);
+
+    const result = await voiceTurn(app, text, stateHeaders);
+    equal(result.turn.mode, "local_fallback", text);
+    deepEqual(result.turn.toolCalls, [{ name: "set_vision_mode", ok: true, summary: `已将${summary}` }], text);
+    equal(result.replyText, `已将${summary}。`, text);
+    equal(result.visionCommand.action, "update_settings", text);
+    deepEqual(result.visionCommand.settings.reminderLevels, reminderLevels, text);
+    const snapshot = await json(app, "/api/v1/vision");
+    equal(snapshot.mode, mode, text);
+    deepEqual(snapshot.settings.reminderLevels, reminderLevels, text);
+  }
+  equal(llmRequests, 0);
+});
+
+test("LLM vision tools read tiers for relative changes, combine settings and reject invalid arguments", async (t) => {
+  const fixture = setup(t);
+  const entries = [
+    { tool: "get_vision_status", args: { topic: "tier" } },
+    { tool: "set_vision_mode", args: { reminderLevel: "strict" } },
+    { tool: "set_vision_mode", args: { mode: "homework", reminderLevel: "hell", gesturesEnabled: true } },
+    { tool: "set_vision_mode", args: { mode: "computer", reminderLevel: "free", levelTarget: "homework" } },
+    ...[
+      { reminderLevel: "ultra" }, { reminderLevel: null }, { reminderLevel: "constructor" },
+      { reminderLevel: "strict", levelTarget: "tablet" },
+    ].map((args) => ({ tool: "set_vision_mode", args: { mode: "homework", gesturesEnabled: false, ...args } })),
+  ];
+  const results = [];
+  let now = Date.parse("2026-12-08T04:00:00.000Z");
+  const { app, stateHeaders } = await startApp(fixture, {
+    now: () => now,
+    voiceLlmCredentialProvider: testVoiceCredentials,
+    voiceFetch: async (_url, init) => {
+      const request = JSON.parse(init.body);
+      const { description, parameters: { properties } } = request.tools.find(({ function: tool }) => tool.name === "set_vision_mode").function;
+      deepEqual(properties.reminderLevel.enum, ["free", "relaxed", "strict", "hell"]);
+      deepEqual(properties.levelTarget.enum, ["computer", "homework", "all"]);
+      match(description, /提醒太频繁了调轻松一点.*get_vision_status/u);
+
+      const lastMessage = request.messages.at(-1);
+      if (lastMessage.role === "tool") results.push(JSON.parse(lastMessage.content));
+      const index = results.length;
+      const entry = lastMessage.role !== "tool" || index === 1 ? entries[index] : undefined;
+      const message = entry ? { content: null, tool_calls: [{
+        id: `call_tier_${index}`, type: "function",
+        function: { name: entry.tool, arguments: JSON.stringify(entry.args) },
+      }] } : { content: "已处理" };
+      return Response.json({ choices: [{ message }] });
+    },
+  });
+  equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+  const socket = new WebSocket(`ws://127.0.0.1:${app.server.address().port}/api/v1/stream?after=0`);
+  fixture.onClose(() => socket.terminate());
+  const events = [];
+  socket.on("message", (data) => events.push(JSON.parse(data)));
+  await until(() => events.some(({ kind }) => kind === "vision"));
+  const commands = () => events.filter(({ kind }) => kind === "vision_command").map(({ command }) => command);
+
+  const relative = await voiceTurn(app, "换个更严格的档位", stateHeaders);
+  equal(relative.turn.mode, "llm");
+  deepEqual(relative.turn.toolCalls.map(({ name, ok }) => [name, ok]), [["get_vision_status", true], ["set_vision_mode", true]]);
+  deepEqual(results[0].reminderLevels, { computer: "relaxed", homework: "relaxed" });
+  deepEqual(relative.visionCommand.settings.reminderLevels, { computer: "strict", homework: "relaxed" });
+  match(relative.replyText, /严格档，同类语音提醒间隔3分钟/u);
+  await until(() => commands().length >= 1);
+
+  const combined = await voiceTurn(app, "开始作业检测，用最严格的一档，手势也一起开启", stateHeaders);
+  equal(combined.turn.mode, "llm");
+  equal(combined.visionCommand.action, "update_settings");
+  equal(combined.visionCommand.settings.gesturesEnabled, true);
+  deepEqual(combined.visionCommand.settings.reminderLevels, { computer: "strict", homework: "hell" });
+  match(combined.replyText, /已选择写作业模式并设为地狱档，同类语音提醒间隔90秒.*已打开手势控制/u);
+  await until(() => commands().some(({ id }) => id === combined.visionCommand.id));
+  deepEqual(commands().map(({ action }) => action), ["update_settings", "set_mode", "update_settings"]);
+  equal(commands()[1].mode, "homework");
+  deepEqual(commands()[2], combined.visionCommand);
+
+  const scoped = await voiceTurn(app, "我要回电脑那边，作业的坐姿提醒用最少的频率", stateHeaders);
+  equal(scoped.turn.mode, "llm");
+  match(scoped.replyText, /已选择电脑模式，已将写作业模式提醒档位调整为自在档/u);
+  deepEqual(scoped.visionCommand.settings.reminderLevels, { computer: "strict", homework: "free" });
+
+  now += 10_001;
+  for (const { args } of entries.slice(4)) {
+    const invalid = await voiceTurn(app, "尝试修改坐姿提醒的偏好", stateHeaders);
+    equal(invalid.turn.mode, "llm");
+    equal(invalid.turn.toolCalls[0].ok, false, JSON.stringify(args));
+    equal(results.at(-1).ok, false);
+    equal(results.at(-1).reason, "invalid_vision_settings");
+    equal(invalid.visionCommand, undefined);
+  }
+  const snapshot = await json(app, "/api/v1/vision");
+  equal(snapshot.mode, "computer");
+  equal(snapshot.settings.gesturesEnabled, true);
+  deepEqual(snapshot.settings.reminderLevels, { computer: "strict", homework: "free" });
 });
 
 test("fresh camera reports with unknown presence still keep the native engine online", async (t) => {
