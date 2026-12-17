@@ -582,10 +582,13 @@ export interface VoiceTurnRecord {
   presentation?: VoiceTurnPresentation;
 }
 
+export type DeskStageView = "normal" | "posture";
+
 export interface DeskPanelCommandEvent {
   id: string;
-  mode: "auto" | "lock" | "next";
+  mode: "auto" | "lock" | "next" | "stage";
   panelId?: DeskRightPanelId;
+  stageView?: DeskStageView;
   issuedAt: string;
 }
 
