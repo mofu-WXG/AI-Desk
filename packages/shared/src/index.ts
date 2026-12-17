@@ -678,7 +678,8 @@ export type PostureIssueKind =
   | "head_low"
   | "head_tilt"
   | "too_close"
-  | "shoulder_uneven";
+  | "shoulder_uneven"
+  | "posture_obscured";
 export type VisionAlertSeverity = "visual" | "voice";
 export type VisionGestureKind = "open_palm" | "ok_sign" | "quiet_finger" | "victory" | "custom_sign";
 export type VisionGestureAction =
