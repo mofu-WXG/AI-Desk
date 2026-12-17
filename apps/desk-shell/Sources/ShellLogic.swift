@@ -26,27 +26,45 @@ enum DeskPanelMode: Equatable, Sendable {
     }
 }
 
+enum DeskStageView: String, Codable, Equatable, Sendable {
+    case normal, posture
+}
+
 enum DeskPanelCommand: Equatable, Sendable {
     case setMode(DeskPanelMode)
     case next
+    case setStageView(DeskStageView)
+    case toggleStageView
 
     var javaScript: String {
+        let bridge: String
         let guardExpr: String
         let action: String
         switch self {
         case .setMode(.automatic):
+            bridge = "__aiDeskPanelControl"
             guardExpr = "typeof control.setAutoRotate === \"function\""
             action = "control.setAutoRotate(true);"
         case .setMode(.locked(let panel)):
+            bridge = "__aiDeskPanelControl"
             guardExpr = "typeof control.setPanel === \"function\" && typeof control.setAutoRotate === \"function\""
             action = "control.setPanel(\"\(panel.rawValue)\"); control.setAutoRotate(false);"
         case .next:
+            bridge = "__aiDeskPanelControl"
             guardExpr = "typeof control.next === \"function\""
             action = "control.next();"
+        case .setStageView(let view):
+            bridge = "__aiDeskStageControl"
+            guardExpr = "typeof control.setView === \"function\""
+            action = "control.setView(\"\(view.rawValue)\");"
+        case .toggleStageView:
+            bridge = "__aiDeskStageControl"
+            guardExpr = "typeof control.toggle === \"function\""
+            action = "control.toggle();"
         }
         return """
         (() => {
-            const control = window.__aiDeskPanelControl;
+            const control = window.\(bridge);
             if (!control || !(\(guardExpr))) return false;
             \(action)
             return true;

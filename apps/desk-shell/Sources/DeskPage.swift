@@ -14,6 +14,7 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var backoff = ReconnectBackoff()
     private var selectedPanelMode: DeskPanelMode?
     private var panelModeTask: Task<Void, Never>?
+    private var stageViewTask: Task<Void, Never>?
 
     var onPageReady: (() -> Void)?
     var panelMode: DeskPanelMode { selectedPanelMode ?? .automatic }
@@ -89,14 +90,22 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
             setPanelMode(mode)
         case .next:
             switchToNextPanel()
+        case .setStageView, .toggleStageView:
+            stageViewTask?.cancel()
+            stageViewTask = applyWhenBridgeReady(command)
         }
     }
 
     private func applyPanelMode() {
         panelModeTask?.cancel()
-        guard canSwitchPanel, let selectedPanelMode else { return }
-        let script = DeskPanelCommand.setMode(selectedPanelMode).javaScript
-        panelModeTask = Task { [weak self] in
+        guard let selectedPanelMode else { return }
+        panelModeTask = applyWhenBridgeReady(.setMode(selectedPanelMode))
+    }
+
+    private func applyWhenBridgeReady(_ command: DeskPanelCommand) -> Task<Void, Never>? {
+        guard canSwitchPanel else { return nil }
+        let script = command.javaScript
+        return Task { [weak self] in
             // The page can register its bridge after WebKit finishes navigation.
             for _ in 0..<30 {
                 guard !Task.isCancelled, let self, self.canSwitchPanel else { return }
@@ -109,6 +118,7 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     private func loadTarget() {
         panelModeTask?.cancel()
+        stageViewTask?.cancel()
         reconnectTask?.cancel()
         reconnectTask = nil
         navigation = nil
@@ -126,6 +136,7 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     private func showFailure() {
         panelModeTask?.cancel()
+        stageViewTask?.cancel()
         navigation = nil
         webView.isHidden = true
         placeholder.stringValue = "暂时无法连接本地 AI Desk\n正在自动重试…"
@@ -191,6 +202,7 @@ final class DeskPage: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         panelModeTask?.cancel()
+        stageViewTask?.cancel()
         self.navigation = navigation
     }
 

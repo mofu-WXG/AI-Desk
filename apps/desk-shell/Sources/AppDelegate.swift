@@ -77,6 +77,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let visionCalibrateItem = NSMenuItem()
     private let visionPauseItem = NSMenuItem()
     private let visionGesturesItem = NSMenuItem()
+    private let toggleStageViewItem = NSMenuItem()
+    private let postureStageViewItem = NSMenuItem()
+    private let normalStageViewItem = NSMenuItem()
     private var keyMonitor: Any?
 
     private var preferredDisplayID: UInt32?
@@ -177,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         page.onPageReady = { [weak self] in
             self?.voice.reportCurrentStateNow()
+            self?.refreshVisionMenu()
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
@@ -445,6 +449,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         visionMenu.addItem(visionCalibrateItem)
         visionMenu.addItem(visionPauseItem)
         visionMenu.addItem(visionGesturesItem)
+        visionMenu.addItem(.separator())
+        configure(toggleStageViewItem, title: "切换副屏视图（姿态仪 / 正常面板）", action: #selector(toggleStageView))
+        toggleStageViewItem.keyEquivalent = "p"
+        toggleStageViewItem.keyEquivalentModifierMask = [.command, .shift]
+        configure(postureStageViewItem, title: "副屏显示：实时姿态图形仪", action: #selector(showPostureStageView))
+        configure(normalStageViewItem, title: "副屏显示：正常主面板", action: #selector(showNormalStageView))
+        visionMenu.addItem(toggleStageViewItem)
+        visionMenu.addItem(postureStageViewItem)
+        visionMenu.addItem(normalStageViewItem)
         refreshVisionMenu()
 
         statusMenu.addItem(visibilityItem)
@@ -571,6 +584,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         visionPauseItem.title = vision.isPaused ? "恢复监测" : "暂停 10 分钟"
         visionGesturesItem.isEnabled = true
         visionGesturesItem.state = vision.gesturesEnabled ? .on : .off
+        let canSwitchStageView = page.canSwitchPanel && monitoring
+        toggleStageViewItem.isEnabled = canSwitchStageView
+        postureStageViewItem.isEnabled = canSwitchStageView
+        normalStageViewItem.isEnabled = canSwitchStageView
     }
 
     @objc private func screensChanged() {
@@ -725,6 +742,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if !speech.isEmpty {
             voice.speakVisionPrompt(speech)
         }
+    }
+
+    @objc private func toggleStageView() {
+        page.applyPanelCommand(.toggleStageView)
+    }
+
+    @objc private func showPostureStageView() {
+        page.applyPanelCommand(.setStageView(.posture))
+    }
+
+    @objc private func showNormalStageView() {
+        page.applyPanelCommand(.setStageView(.normal))
     }
 
     @objc private func openConsole() {

@@ -252,6 +252,8 @@ enum VoicePlaybackCommand: Equatable, Sendable {
     private static let phrases: [String: Self] = [
         "闭嘴": .stop, "马上闭嘴": .stop, "立即闭嘴": .stop, "先闭嘴": .stop,
         "停": .stop, "停止说话": .stop, "停止播报": .stop, "别说": .stop, "别说了": .stop, "不要再说了": .stop,
+        "退下": .stop, "先退下": .stop, "结束对话": .stop, "结束聊天": .stop, "停止对话": .stop,
+        "关闭对话": .stop, "退出对话": .stop, "取消对话": .stop,
         "暂停": .pause, "暂停一下": .pause, "暂停说话": .pause, "暂停播报": .pause, "暂停回复": .pause, "暂停回复说话": .pause,
         "继续": .resume, "继续说": .resume, "继续说话": .resume, "继续播报": .resume, "恢复播报": .resume,
         "听我说": .takeTurn, "让我说": .takeTurn, "我来说": .takeTurn,
@@ -553,9 +555,17 @@ enum VoiceTextCleaner {
         "小", "桌", "卓", "周", "酌", "洲", "猪", "左", "作", "嗯", "啊", "哦", "呃", "哈", "喂", "额", "唉", "诶",
     ]
 
-    private static let dismissalPhrases: [String] = [
-        "再见", "拜拜", "退下", "没事了", "好了没事", "不用了", "闭嘴", "停止对话", "先这样", "谢谢没事",
+    private static let immediateDismissals: Set<String> = [
+        "再见", "拜拜", "退下", "先退下", "结束对话", "结束聊天", "停止对话", "关闭对话", "退出对话", "取消对话",
+        "不用听了", "别听了", "不要听了", "停止聆听", "关闭聆听", "没事了", "没别的事", "不用了", "闭嘴",
     ]
+    private static let otherDismissals = ["没什么事", "好了没事", "不需要了", "先这样", "谢谢没事"]
+    private static let standaloneDismissals: Set<String> = ["关闭", "关掉", "退出", "结束", "算了", "好了", "没事"]
+    private static let restDismissals: Set<String> = ["休息吧", "去休息", "先休息"]
+    private static let dismissalPrefixes = [
+        "你好小桌", "小桌", "小卓", "小周", "好的", "好了", "行了", "那", "嗯", "请你", "请", "你可以", "你",
+    ]
+    private static let dismissalParticles: Set<Character> = ["吧", "了", "啊", "呀", "哦", "啦", "哈"]
 
     static func isNoiseFragment(_ text: String) -> Bool {
         let cleaned = clean(text, maxLength: 64)
@@ -565,10 +575,39 @@ enum VoiceTextCleaner {
     }
 
     static func isDismissalPhrase(_ text: String) -> Bool {
-        let cleaned = clean(text, maxLength: 64)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "，。！？、；：,.!? "))
-        guard !cleaned.isEmpty, cleaned.count <= 12 else { return false }
-        return dismissalPhrases.contains(where: { cleaned.contains($0) })
+        guard var command = dismissalCommand(text) else { return false }
+        if immediateDismissals.contains(where: { command.contains($0) })
+            || otherDismissals.contains(where: { command.contains($0) }) {
+            return true
+        }
+        repeat {
+            if standaloneDismissals.contains(command) || restDismissals.contains(command) { return true }
+        } while removeDismissalParticle(from: &command)
+        return false
+    }
+
+    static func isImmediateDismissalPhrase(_ text: String) -> Bool {
+        guard var command = dismissalCommand(text) else { return false }
+        repeat {
+            if immediateDismissals.contains(command) { return true }
+        } while removeDismissalParticle(from: &command)
+        return false
+    }
+
+    private static func dismissalCommand(_ text: String) -> String? {
+        var command = text.precomposedStringWithCompatibilityMapping.filter { $0.isLetter || $0.isNumber }
+        guard !command.isEmpty, command.count <= 14 else { return nil }
+        while let prefix = dismissalPrefixes.first(where: { command.hasPrefix($0) && command.count > $0.count }) {
+            if command.dropFirst(prefix.count).allSatisfy({ dismissalParticles.contains($0) }) { break }
+            command.removeFirst(prefix.count)
+        }
+        return command
+    }
+
+    private static func removeDismissalParticle(from command: inout String) -> Bool {
+        guard let last = command.last, dismissalParticles.contains(last) else { return false }
+        command.removeLast()
+        return true
     }
 
     static func clean(_ raw: String, maxLength: Int? = 500) -> String {
@@ -1000,12 +1039,14 @@ struct VoicePanelCommand: Codable, Equatable, Sendable {
     let id: String?
     let mode: String
     let panelId: String?
+    let stageView: String?
     let issuedAt: String?
 
-    init(id: String? = nil, mode: String, panelId: String? = nil, issuedAt: String? = nil) {
+    init(id: String? = nil, mode: String, panelId: String? = nil, stageView: String? = nil, issuedAt: String? = nil) {
         self.id = id
         self.mode = mode
         self.panelId = panelId
+        self.stageView = stageView
         self.issuedAt = issuedAt
     }
 
@@ -1020,6 +1061,9 @@ struct VoicePanelCommand: Codable, Equatable, Sendable {
             return .setMode(.locked(panel))
         case "next":
             return .next
+        case "stage":
+            guard let stageView, let view = DeskStageView(rawValue: stageView) else { return nil }
+            return .setStageView(view)
         default:
             return nil
         }

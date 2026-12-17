@@ -446,6 +446,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private var pendingWakeAckTask: Task<Void, Never>?
     private var pendingReminderShortAckTask: Task<Void, Never>?
     private var silenceEndpointTask: Task<Void, Never>?
+    private var dismissalSettleTask: Task<Void, Never>?
     private var noSpeechTimeoutTask: Task<Void, Never>?
     private var maxListeningTask: Task<Void, Never>?
     private var restartRetryTask: Task<Void, Never>?
@@ -1028,6 +1029,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     // MARK: - State Transitions
 
     private func enterStandby(transientReason: String? = nil) {
+        cancelDismissalSettle()
+        shouldOpenFollowUpAfterSpeech = false
         guard !isShutDown else { return }
         if capturePrivacy.suppressesTranscript {
             // Shut down and invalidate the engine tap before state transitions reset capturePrivacy,
@@ -1047,7 +1050,6 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         maxListeningTask?.cancel()
         maxListeningTask = nil
         followUpDeadline = nil
-        shouldOpenFollowUpAfterSpeech = false
         postSpeechResumeTask?.cancel()
         postSpeechResumeTask = nil
         rolloverTask?.cancel()
@@ -1111,6 +1113,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         postPlaybackTail: String? = nil
     ) {
         guard !isShutDown else { return }
+        cancelDismissalSettle()
         stopWakeFeedback()
         stoppedBadgeTask?.cancel()
         stoppedBadgeTask = nil
@@ -1194,7 +1197,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         scheduleMaxListeningTimeout()
 
         if let liveTranscript {
-            scheduleSilenceEndpoint(for: liveTranscript)
+            if VoiceTextCleaner.isImmediateDismissalPhrase(liveTranscript) {
+                settleListeningDismissal(isFinal: false)
+            } else {
+                scheduleSilenceEndpoint(for: liveTranscript)
+            }
         } else {
             if wakeAlreadySettled {
                 if wakeExchange?.takeAcknowledgement() == true { playWakeFeedback() }
@@ -1210,6 +1217,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func finishListening(timedOut: Bool, submitReason: String = "unspecified") {
         guard !isShutDown, state == .listening else { return }
+        cancelDismissalSettle()
         diagLogger.log(event: "finish_listening", fields: [
             "timedOut": timedOut,
             "submitReason": submitReason,
@@ -1262,6 +1270,12 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             return
         }
 
+        if VoiceTextCleaner.isDismissalPhrase(capturedText) {
+            liveTranscript = nil
+            enterStandby()
+            return
+        }
+
         if let action = parseOfflineVisionCommand(capturedText), action != .queryStatus {
             let outcome = offlineVisionHandler?(action) ?? (speech: offlineVisionReply?(action) ?? "", afterSpeech: nil)
             let reply = VoiceTextCleaner.clean(outcome.speech, maxLength: 200)
@@ -1278,7 +1292,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             return
         }
 
-        shouldOpenFollowUpAfterSpeech = !VoiceTextCleaner.isDismissalPhrase(capturedText)
+        shouldOpenFollowUpAfterSpeech = true
         state = .thinking
         liveTranscript = capturedText
         reason = nil
@@ -2040,6 +2054,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func stopRecognitionSession(clearPreRoll: Bool = false) {
+        cancelDismissalSettle()
         clearPlaybackCommandCandidate()
         recognitionGeneration &+= 1
         audioTapBridge.setRequest(nil, replayPreRoll: false, clearPreRoll: clearPreRoll)
@@ -2250,7 +2265,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                 // A short partial may still become a request mentioning this command.
                 wakeExchange?.revise(transcript: "", wakeMatch: nil)
                 applyListeningRevision(nil)
-                if playbackCommand == .takeTurn {
+                switch playbackCommand {
+                case .takeTurn:
+                    cancelDismissalSettle()
                     // Keep recognizing live audio, but never replay this control or its suffix.
                     audioTapBridge.disableReplayForCurrentRequest()
                     guard isFinal || hadError else { return }
@@ -2258,13 +2275,16 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                     if !hadError && wakeExchange == nil && followUpDeadline == nil
                         && ensureAudioEngineRunning() && startRecognitionSession(acceptFromNow: true) { return }
                     finishRecognitionUpdate(hadError: hadError)
-                    return
-                }
-                stopWakeFeedback()
-                if isFinal {
-                    enterStandby()
-                } else if hadError {
-                    finishRecognitionUpdate(hadError: true)
+                case .stop:
+                    settleListeningDismissal(isFinal: isFinal || hadError)
+                case .pause, .resume:
+                    cancelDismissalSettle()
+                    stopWakeFeedback()
+                    if isFinal {
+                        enterStandby()
+                    } else if hadError {
+                        finishRecognitionUpdate(hadError: true)
+                    }
                 }
                 return
             }
@@ -2292,7 +2312,40 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             applyListeningRevision(VoiceTextCleaner.isNoiseFragment(text) ? nil : text)
         }
 
+        if let liveTranscript, VoiceTextCleaner.isImmediateDismissalPhrase(liveTranscript) {
+            settleListeningDismissal(isFinal: isFinal || hadError)
+            return
+        }
+        if transcript != nil {
+            cancelDismissalSettle()
+        } else if dismissalSettleTask != nil {
+            settleListeningDismissal(isFinal: isFinal || hadError)
+            return
+        }
+
         if isFinal || hadError { finishRecognitionUpdate(hadError: hadError) }
+    }
+
+    private func settleListeningDismissal(isFinal: Bool) {
+        stopWakeFeedback()
+        if isFinal {
+            stopAudioCapture(keepEngineWarm: true, clearPreRoll: true)
+            enterStandby()
+            return
+        }
+        guard dismissalSettleTask == nil else { return }
+        let generation = recognitionGeneration
+        dismissalSettleTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self, self.recognitionGeneration == generation,
+                  self.state == .listening else { return }
+            self.settleListeningDismissal(isFinal: true)
+        }
+    }
+
+    private func cancelDismissalSettle() {
+        dismissalSettleTask?.cancel()
+        dismissalSettleTask = nil
     }
 
     private func finishRecognitionUpdate(hadError: Bool) {
@@ -2596,6 +2649,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func cancelAllTimersAndAsyncWork() {
+        cancelDismissalSettle()
         rolloverTask?.cancel()
         silenceEndpointTask?.cancel()
         noSpeechTimeoutTask?.cancel()

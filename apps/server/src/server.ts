@@ -50,8 +50,8 @@ import {
   parseTerminalSessionAction, TerminalSessionRegistry, terminalIdHeader, terminalLeaseHeader, validatePcm16Mono16kWav,
 } from "./pad-terminal.js";
 import {
-  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, runKeyPattern, safeHomeActionResponse, safeHomeSnapshot,
-  safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
+  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, isTimestamp, runKeyPattern, safeHomeActionResponse,
+  safeHomeSnapshot, safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
 import { streamEvents, streamTerminal } from "./stream.js";
 import { DeskStore, isNotificationDate } from "./store.js";
@@ -263,6 +263,16 @@ function parseVoiceStateUpdate(body: unknown): VoiceStateUpdateRequest | undefin
 function rejectedVoiceTurn(reply: FastifyReply, code: number, reason: string, message: string): FastifyReply {
   const response: VoiceTurnResponse = { ok: false, replyText: message, speechText: message, reason };
   return reply.code(code).send(response);
+}
+
+function sanitizeDeskPanelCommand(command: DeskPanelCommandEvent | undefined): DeskPanelCommandEvent | undefined {
+  if (command?.mode !== "stage") return safePanelCommand(command);
+
+  const { id, stageView, issuedAt } = command;
+  if (typeof id !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(id)
+    || typeof issuedAt !== "string" || !isTimestamp(issuedAt)
+    || (stageView !== "normal" && stageView !== "posture")) return;
+  return { id, mode: "stage", stageView, issuedAt };
 }
 
 export function createServer(
@@ -929,7 +939,7 @@ export function createServer(
       }
     }
     const { panelCommand, ...response } = result;
-    const command = host && panelCommand && safePanelCommand(panelCommand);
+    const command = host ? sanitizeDeskPanelCommand(panelCommand) : undefined;
     if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
     return reply.code(200).send({ ...response, ...(command ? { panelCommand: command } : {}), ...(transcript ? { transcript } : {}) });
   }

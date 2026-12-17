@@ -129,6 +129,22 @@ for (command, guardExpr, action) in panelScripts {
     """, "generates guarded panel command: \(action)")
 }
 
+let stageScripts: [(DeskPanelCommand, String, String)] = [
+    (.setStageView(.normal), "setView", "control.setView(\"normal\");"),
+    (.setStageView(.posture), "setView", "control.setView(\"posture\");"),
+    (.toggleStageView, "toggle", "control.toggle();"),
+]
+for (command, method, action) in stageScripts {
+    expect(command.javaScript == """
+    (() => {
+        const control = window.__aiDeskStageControl;
+        if (!control || !(typeof control.\(method) === "function")) return false;
+        \(action)
+        return true;
+    })()
+    """, "generates guarded stage command: \(action)")
+}
+
 let displaySleepSuite = "com.ai-desk.tests.display-sleep.\(UUID().uuidString)"
 let displaySleepDefaults = UserDefaults(suiteName: displaySleepSuite)!
 displaySleepDefaults.removePersistentDomain(forName: displaySleepSuite)
@@ -337,6 +353,20 @@ expect(VoicePanelCommand(mode: "lock", panelId: "model_usage").deskPanelCommand 
 expect(VoicePanelCommand(mode: "lock", panelId: "evil_panel").deskPanelCommand == nil, "rejects unknown panelId in panelCommand")
 expect(VoicePanelCommand(mode: "lock", panelId: nil).deskPanelCommand == nil, "rejects lock panelCommand without panelId")
 expect(VoicePanelCommand(mode: "reboot").deskPanelCommand == nil, "rejects unknown panelCommand mode")
+let stageResponses: [(String, DeskPanelCommand?)] = [
+    ("\"normal\"", .setStageView(.normal)),
+    ("\"posture\"", .setStageView(.posture)),
+    ("\"unknown\"", nil),
+    ("null", nil),
+]
+for (rawView, expected) in stageResponses {
+    let data = Data("""
+    {"id":"stage-command","mode":"stage","stageView":\(rawView),"issuedAt":"2026-12-17T00:00:00.000Z"}
+    """.utf8)
+    let decoded = try JSONDecoder().decode(VoicePanelCommand.self, from: data)
+    expect(decoded.deskPanelCommand == expected, "validates decoded stage view \(rawView)")
+}
+expect(VoicePanelCommand(mode: "stage").deskPanelCommand == nil, "requires stageView for stage mode")
 
 // 4. Bridge token validation & secure file loading (0600 regular file, no symlinks)
 let validHexToken = "0123456789abcdefABCDEF01234567890123456789abcdef0123456789abcdef"
@@ -552,6 +582,32 @@ expect(!VoiceTextCleaner.isNoiseFragment("开灯"), "two-char command is not noi
 expect(VoiceTextCleaner.isDismissalPhrase("再见"), "dismissal phrase ends follow-up window")
 expect(VoiceTextCleaner.isDismissalPhrase("好了没事了"), "没事了 ends follow-up window")
 expect(!VoiceTextCleaner.isDismissalPhrase("今天上海天气怎么样"), "normal question keeps follow-up window")
+for text in [
+    "再见", "拜拜", "退下", "小周，先退下啦", "小桌，请你结束对话吧！", "结束聊天", "停止对话",
+    "关闭对话", "退出对话", "取消对话", "不用听了", "别听了", "不要听了", "停止聆听", "关闭聆听",
+    "没事了", "没别的事", "没什么事", "不用了", "不需要了", "闭嘴", "先这样", "谢谢没事",
+    "好的，小卓，你可以去休息吧", "休息吧", "先休息", "关闭", "关掉", "退出", "结束", "算了", "小桌，好了吧", "没事",
+] {
+    expect(VoiceTextCleaner.isDismissalPhrase(text), "dismisses completed utterance \(text)")
+}
+for text in [
+    "关闭灯光", "关闭视觉感知", "关闭客厅灯", "关掉空调", "关闭姿态仪", "退出写作业模式",
+    "关闭坐姿监测", "关闭监控", "开始休息", "开始休息吧", "我要休息一下", "结束休息",
+    "帮我查一下关闭的PR", "请你先帮我关闭然后重新打开卧室的灯",
+] {
+    expect(!VoiceTextCleaner.isDismissalPhrase(text), "leaves completed command intact \(text)")
+    expect(!VoiceTextCleaner.isImmediateDismissalPhrase(text), "leaves partial command intact \(text)")
+}
+for text in [
+    "退下", "先退下", "小桌，好了，请结束对话吧。", "结束聊天", "停止对话", "关闭对话",
+    "退出对话", "取消对话", "不用听了", "别听了", "不要听了", "停止聆听", "关闭聆听",
+    "再见", "拜拜", "闭嘴", "没事了", "没别的事", "不用了",
+] {
+    expect(VoiceTextCleaner.isImmediateDismissalPhrase(text), "dismisses decisive partial utterance \(text)")
+}
+for text in ["关闭", "关掉", "退出", "结束", "算了", "好了", "没事", "请你关闭", "不用", "结束对", "退下是什么意思"] {
+    expect(!VoiceTextCleaner.isImmediateDismissalPhrase(text), "waits for endpoint on ambiguous partial \(text)")
+}
 
 // 7. V1.1-06 homophone wake words (小周/小酌/小洲), VoiceTtsVoice, and Edge TTS/wake-audio request builders
 expect(
@@ -872,6 +928,9 @@ expect(VoiceListeningInterruption.resolve(command: nil, wakeDeadline: automaticF
        "empty recognition at the original follow-up deadline does not reopen capture")
 for (text, command) in playbackCommands {
     expect(VoicePlaybackCommand.match(text) == command, "handles playback command \(text)")
+}
+for text in ["退下", "先退下", "结束对话", "结束聊天", "停止对话", "关闭对话", "退出对话", "取消对话"] {
+    expect(VoicePlaybackCommand.match("小桌，\(text)吧！") == .stop, "stops playback for \(text)")
 }
 for text in [
     "闭嘴", "暂停", "继续", "别说了", "你好小桌闭嘴", "AI Desk恢复播报", "小桌不要闭嘴", "小桌暂停滚动",

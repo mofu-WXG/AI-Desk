@@ -11,6 +11,7 @@ import type {
   DeskPanelCommandEvent,
   DeskRightPanelId,
   DeskRunCard,
+  DeskStageView,
   DeskVisualState,
   HomeActionConfirmation,
   HomeActionRequest,
@@ -92,7 +93,8 @@ const validPermissionStates = new Set<VoicePermissionState>([
   "granted", "denied", "not_determined", "unavailable",
 ]);
 const validPanelIds = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
-const validPanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
+const validPanelModes = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next", "stage"]);
+const validStageViews = new Set<DeskStageView>(["normal", "posture"]);
 const panelLabels: Record<DeskRightPanelId, string> = {
   host_metrics: "主机资源",
   model_usage: "模型用量",
@@ -167,19 +169,24 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "switch_desk_panel",
-      description: "切换或锁定副屏右侧信息面板，或恢复自动轮播。",
+      description: "切换或锁定副屏右侧信息面板、恢复自动轮播，或用 stage 在正常主面板和实时姿态图形仪之间切换。",
       parameters: {
         type: "object",
         properties: {
           mode: {
             type: "string",
-            enum: ["auto", "lock", "next"],
-            description: "auto 恢复自动轮播，next 切到下一个面板，lock 锁定到指定 panelId。",
+            enum: ["auto", "lock", "next", "stage"],
+            description: "auto 恢复自动轮播，next 切到下一个面板，lock 锁定到指定 panelId，stage 切换到指定 stageView。",
           },
           panelId: {
             type: "string",
             enum: ["host_metrics", "model_usage", "smart_home"],
             description: "当 mode 为 lock 时必填：host_metrics（主机资源）、model_usage（模型用量）、smart_home（智能家居）。",
+          },
+          stageView: {
+            type: "string",
+            enum: ["normal", "posture"],
+            description: "当 mode 为 stage 时必填：normal（正常主面板）、posture（实时姿态图形仪面板）。",
           },
         },
         required: ["mode"],
@@ -860,6 +867,16 @@ function isUnexecutedCalibrationClaim(text: string): boolean {
   });
 }
 
+function matchSpokenDeskStageView(text: string): DeskStageView | undefined {
+  const spoken = normalizeVisionUtterance(text.replace(/\p{P}/gu, "")).replace(/[吧了]+$/u, "");
+  if (/^(?:(?:切回|切换(?:到)?|回到|看)(?:正常(?:主)?面板|正常界面|主面板|研发面板)|(?:隐藏|收起|关闭|退出)姿态(?:仪|面板))$/u.test(spoken)) {
+    return "normal";
+  }
+  if (/^(?:打开|显示|切回|切换(?:到)?|切到|看)(?:姿态仪|姿态面板|坐姿面板|实时姿态(?:图形仪(?:面板)?)?)$/u.test(spoken)) {
+    return "posture";
+  }
+}
+
 export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | undefined {
   const spoken = normalizeVisionUtterance(text);
   const calibrationQuestion = /^(?:你)?(电脑模式|写作业模式|作业模式|写作业|电脑)?(?:的)?(?:坐姿|姿态)?校准(?:完成了没有|完成了吗|完成没|好了没有|好了吗|结束了吗|结束了没有|怎么样了|状态)$/u.exec(spoken);
@@ -883,7 +900,7 @@ export function matchSpokenVisionCommand(text: string): SpokenVisionCommand | un
     return { tool: "set_vision_mode", args: { gesturesEnabled: false } };
   }
   if ([
-    "关闭坐姿检测", "关闭摄像头监控", "关掉视觉感知", "关闭视觉感知", "关闭视觉感知模式",
+    "关闭坐姿检测", "关闭坐姿监测", "关闭摄像头监控", "关掉视觉感知", "关闭视觉感知", "关闭视觉感知模式",
     "关闭视觉", "关掉视觉", "停止视觉感知", "关闭视觉感知功能", "关掉视觉感知功能",
     "关闭感知模式", "关闭感知", "结束写作业", "关闭监控", "停止监控", "关掉监控",
     "关掉摄像头", "关闭摄像头", "停止坐姿检测", "关掉坐姿检测", "关闭电脑模式", "关闭写作业模式",
@@ -1209,9 +1226,10 @@ export class VoiceEngine {
         : undefined;
       const spokenVision = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery
         ? matchSpokenVisionCommand(userText) : undefined;
-      const weather = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision
+      const stageView = !spokenVision ? matchSpokenDeskStageView(userText) : undefined;
+      const weather = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision && !stageView
         ? matchWeatherQuestion(userText) : undefined;
-      const creds = allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || weather
+      const creds = allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || stageView || weather
         ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
@@ -1283,7 +1301,7 @@ export class VoiceEngine {
           replyText = committed.length > 0 ? committed.map((call) => call.summary).join("；")
             : await this.#runLocalFallback(userText, toolCalls, (cmd) => {
               panelCommand = cmd;
-            }, secretsToRedact);
+            }, secretsToRedact, stageView);
         }
       }
 
@@ -1732,22 +1750,36 @@ export class VoiceEngine {
         const panelId = typeof args.panelId === "string" && validPanelIds.has(args.panelId as DeskRightPanelId)
           ? args.panelId as DeskRightPanelId
           : undefined;
-        if (!mode || (mode === "lock" && !panelId)) {
+        const stageView = typeof args.stageView === "string" && validStageViews.has(args.stageView as DeskStageView)
+          ? args.stageView as DeskStageView
+          : undefined;
+        if (!mode || (mode === "lock" && !panelId) || (mode === "stage" && !stageView)) {
           toolCalls.push({ name: "switch_desk_panel", ok: false, summary: "面板切换参数无效" });
           return { ok: false, error: "invalid_panel_command" };
+        }
+        if (mode === "stage" && stageView === "posture") {
+          const visionMode = this.#context.vision?.snapshot().mode ?? "off";
+          if (visionMode === "off") {
+            const summary = "视觉感知当前未开启，请先打开电脑模式或写作业模式。";
+            toolCalls.push({ name: "switch_desk_panel", ok: false, summary });
+            return { ok: false, error: "vision_off", summary };
+          }
         }
         const command: DeskPanelCommandEvent = {
           id: randomUUID(),
           mode,
           ...(mode === "lock" && panelId ? { panelId } : {}),
+          ...(mode === "stage" && stageView ? { stageView } : {}),
           issuedAt: this.#isoNow(),
         };
         onPanelCommand(command);
-        const summary = mode === "auto"
-          ? "已恢复右侧面板自动轮播"
-          : mode === "next"
-            ? "已切换到下一个右侧面板"
-            : `已将右侧面板锁定为${panelLabels[panelId!]}`;
+        const summaries = {
+          auto: "已恢复右侧面板自动轮播",
+          next: "已切换到下一个右侧面板",
+          lock: `已将右侧面板锁定为${panelId ? panelLabels[panelId] : ""}`,
+          stage: stageView === "normal" ? "已切回正常主面板" : "已打开实时姿态图形仪面板",
+        };
+        const summary = summaries[mode];
         toolCalls.push({ name: "switch_desk_panel", ok: true, summary });
         return { ok: true, command, summary };
       }
@@ -2222,6 +2254,7 @@ export class VoiceEngine {
     toolCalls: VoiceToolCallRecord[],
     onPanelCommand: (command: DeskPanelCommandEvent) => void,
     secrets: readonly string[],
+    stageView?: DeskStageView,
   ): Promise<string> {
     const text = userText.trim();
     if (isReminderAcknowledgement(text) && this.#readReminderSummary()?.ringingReminder) {
@@ -2235,6 +2268,10 @@ export class VoiceEngine {
     }
 
     // 1. Panel switching commands
+    if (stageView) {
+      const result = await this.#executeTool("switch_desk_panel", { mode: "stage", stageView }, toolCalls, onPanelCommand);
+      return String(result.summary);
+    }
     if (/自动轮播|恢复轮播|取消锁定/.test(text)) {
       const result = await this.#executeTool("switch_desk_panel", { mode: "auto" }, toolCalls, onPanelCommand);
       return String(result.summary ?? "已恢复副屏面板自动轮播。");

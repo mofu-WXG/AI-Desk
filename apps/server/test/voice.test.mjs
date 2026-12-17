@@ -7,7 +7,7 @@ import WebSocket from "ws";
 import { addRun, secretPath } from "../adapters/agent-watcher/test/fixture.mjs";
 import { entity, mockHa, state } from "../adapters/ha-client/test/mock-ha.mjs";
 import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
-import { clarifyMandarinPronunciation } from "../dist/voice-engine.js";
+import { clarifyMandarinPronunciation, VoiceEngine } from "../dist/voice-engine.js";
 import { matchHomeInventoryQuestion, queryHomeInventory, summarizeHomeInventory } from "../dist/voice-home.js";
 import {
   isLoopbackLlmUrl,
@@ -216,6 +216,152 @@ test("voice bridge token creates 0600 file, reuses across restarts, rejects syml
 
   now += 10_000;
   equal((await postTurn({ authorization: `Bearer ${firstToken}` })).statusCode, 200);
+});
+
+test("spoken stage changes bypass the LLM and broadcast the sanitized host command", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  let llmRequests = 0;
+  const app = await fixture.start({
+    adminToken,
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: {
+      async read() { return { apiKey: fakeLlmApiKey, baseUrl: fakeLlmBaseUrl, model: "deepseek-chat" }; },
+    },
+    voiceFetch: async () => {
+      llmRequests++;
+      return makeChatResponse({ content: "unexpected LLM response" });
+    },
+  });
+  const messages = watchStream(fixture, app);
+  await until(() => messages.find(({ kind }) => kind === "voice"));
+  const turn = async (text) => {
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn",
+      headers: { authorization: `Bearer ${bridgeToken}` },
+      payload: { text, source: "wake_word" },
+    });
+    equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  const expectStage = async (text, stageView) => {
+    const result = await turn(text);
+    equal(result.turn.mode, "local_fallback");
+    equal(result.turn.toolCalls[0].name, "switch_desk_panel");
+    equal(result.turn.toolCalls[0].ok, true);
+    const { id, issuedAt } = result.panelCommand;
+    match(id, /^[a-zA-Z0-9._:-]{1,128}$/u);
+    match(issuedAt, isoPattern);
+    deepEqual(result.panelCommand, { id, mode: "stage", stageView, issuedAt });
+    const event = await until(() => messages.find((message) =>
+      message.kind === "panel_command" && message.command.id === id));
+    deepEqual(event.command, result.panelCommand);
+  };
+
+  const rejected = await turn("打开姿态仪");
+  equal(rejected.panelCommand, undefined);
+  deepEqual(rejected.turn.toolCalls, [{
+    name: "switch_desk_panel", ok: false, summary: "视觉感知当前未开启，请先打开电脑模式或写作业模式。",
+  }]);
+  await expectStage("小桌，请帮我切回正常面板吧！", "normal");
+  const enabled = await app.inject({
+    method: "POST", url: "/api/v1/vision/mode",
+    headers: { origin: "http://localhost", authorization: `Bearer ${adminToken}` },
+    payload: { mode: "computer" },
+  });
+  equal(enabled.statusCode, 200, enabled.body);
+  await expectStage("帮我显示实时姿态了。", "posture");
+  await expectStage("关闭姿态仪", "normal");
+  equal((await json(app, "/api/v1/vision")).mode, "computer");
+  const visionOff = await turn("关闭视觉感知");
+  equal(visionOff.panelCommand, undefined);
+  equal(visionOff.visionCommand.mode, "off");
+  equal(visionOff.turn.toolCalls[0].name, "set_vision_mode");
+  equal(llmRequests, 0);
+  equal(messages.filter(({ kind }) => kind === "panel_command").length, 3);
+});
+
+test("LLM stage tools reject invalid stageView and report vision_off", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  const stageViews = ["normal", "posture", "unknown", undefined];
+  const results = [];
+  const app = await fixture.start({
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: {
+      async read() { return { apiKey: fakeLlmApiKey, baseUrl: fakeLlmBaseUrl, model: "deepseek-chat" }; },
+    },
+    voiceFetch: async (_url, init) => {
+      const request = JSON.parse(init.body);
+      const last = request.messages.at(-1);
+      if (last.role === "tool") {
+        const result = JSON.parse(last.content);
+        results.push(result);
+        return makeChatResponse({ content: result.summary ?? "面板切换参数无效" });
+      }
+      const schema = request.tools.find(({ function: tool }) => tool.name === "switch_desk_panel").function.parameters;
+      ok(schema.properties.mode.enum.includes("stage"));
+      deepEqual(schema.properties.stageView.enum, ["normal", "posture"]);
+      return makeChatResponse({ content: null, tool_calls: [{
+        id: "call_stage", type: "function",
+        function: { name: "switch_desk_panel", arguments: JSON.stringify({ mode: "stage", stageView: stageViews[results.length] }) },
+      }] });
+    },
+  });
+
+  for (const [index, stageView] of stageViews.entries()) {
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn",
+      headers: { authorization: `Bearer ${bridgeToken}` },
+      payload: { text: "换一下副屏的主视图", source: "hotkey" },
+    });
+    equal(response.statusCode, 200, response.body);
+    const result = response.json();
+    equal(result.turn.mode, "llm");
+    equal(result.turn.toolCalls[0].ok, index === 0);
+    if (index === 0) {
+      equal(result.panelCommand.stageView, stageView);
+    } else {
+      equal(result.panelCommand, undefined);
+      equal(results[index].error, stageView === "posture" ? "vision_off" : "invalid_panel_command");
+    }
+  }
+});
+
+test("the voice response boundary drops malformed stage commands and strips extra fields", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  const expected = { id: "stage:normal.1", mode: "stage", stageView: "normal", issuedAt: dateAt(Date.now()) };
+  const commands = [
+    { ...expected, id: "" },
+    { ...expected, id: "unsafe/id" },
+    { ...expected, issuedAt: "not-a-timestamp" },
+    { ...expected, stageView: "unknown" },
+    { ...expected, panelId: "model_usage", debug: "synthetic" },
+  ];
+  t.mock.method(VoiceEngine.prototype, "handleTurn", async () => ({
+    ok: true, speechText: "", replyText: "", panelCommand: commands.shift(),
+  }));
+  const app = await fixture.start({ voiceEnabled: true, voiceBridgeTokenPath: tokenPath });
+  const messages = watchStream(fixture, app);
+  await until(() => messages.find(({ kind }) => kind === "voice"));
+
+  while (commands.length > 0) {
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn",
+      headers: { authorization: `Bearer ${bridgeToken}` },
+      payload: { text: "切回正常面板", source: "hotkey" },
+    });
+    equal(response.statusCode, 200, response.body);
+    deepEqual(response.json().panelCommand, commands.length > 0 ? undefined : expected);
+  }
+  await until(() => messages.some(({ kind }) => kind === "panel_command"));
+  deepEqual(messages.filter(({ kind }) => kind === "panel_command"), [{ kind: "panel_command", command: expected }]);
 });
 
 test("mock LLM multi-turn dialogue calls get_desk_status and switch_desk_panel, broadcasts WS, redacts secrets, and clears history", async (t) => {
@@ -689,6 +835,17 @@ test("unconfigured local fallback handles desk status, host metrics, model usage
   deepEqual([homePanel.panelCommand.mode, homePanel.panelCommand.panelId], ["lock", "smart_home"]);
   const autoPanel = await ask("自动轮播");
   equal(autoPanel.panelCommand.mode, "auto");
+  const vision = await app.inject({
+    method: "POST", url: "/api/v1/vision/mode",
+    headers: { origin: "http://localhost", authorization: `Bearer ${adminToken}` },
+    payload: { mode: "homework" },
+  });
+  equal(vision.statusCode, 200, vision.body);
+  const posturePanel = await ask("打开坐姿面板");
+  equal(posturePanel.turn.mode, "local_fallback");
+  deepEqual([posturePanel.panelCommand.mode, posturePanel.panelCommand.stageView], ["stage", "posture"]);
+  const normalPanel = await ask("回到正常界面");
+  deepEqual([normalPanel.panelCommand.mode, normalPanel.panelCommand.stageView], ["stage", "normal"]);
 
   const chatTurn = await ask("帮我讲一个编程笑话");
   equal(chatTurn.turn.mode, "local_fallback");
