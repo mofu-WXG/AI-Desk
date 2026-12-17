@@ -289,11 +289,25 @@ export function ConsolePostureDashboard({ vision }: { vision?: VisionSnapshot })
               {level && level !== "free" && !vision?.calibrations[activeMode]?.headForward && " 完成一次 3 秒校准后可启用遮挡时的头部前伸检测。"}
             </div>
           ) : !current ? (
-            <div className="flex items-start gap-1.5 rounded-lg border border-[#e5d9c3] bg-[#fff9ef] px-2.5 py-1.5 text-[11px] text-[#7a4b16]">
-              <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>{live?.missingKeypoints?.length
-                ? `当前未看清${live.missingKeypoints.map(missingKeypointLabel).join("、")}。`
-                : "正在确认坐姿。"}</span>
+            <div className="flex flex-col gap-1 rounded-lg border border-[#e5d9c3] bg-[#fff9ef] px-2.5 py-1.5 text-[11px] text-[#7a4b16]">
+              <div className="flex items-start gap-1.5">
+                <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{live?.missingKeypoints?.length
+                  ? `当前未看清${live.missingKeypoints.map(missingKeypointLabel).join("、")}。`
+                  : "正在确认坐姿。"}</span>
+              </div>
+              {hasIssues && live && (
+                <div className="flex flex-wrap justify-center gap-1">
+                  {live.activeIssues.map((issue) => (
+                    <span
+                      key={issue}
+                      className="rounded-full border border-[#e8bf98] bg-[#fff0e4] px-2 py-0.5 text-[11px] font-medium text-[#8a3f19]"
+                    >
+                      {postureIssueLabel(issue)}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           ) : hasIssues && live ? (
             <div className="flex flex-wrap justify-center gap-1">

@@ -598,6 +598,8 @@ export function postureIssueLabel(issue: PostureIssueKind): string {
       return "离得太近";
     case "shoulder_uneven":
       return "高低肩";
+    case "posture_obscured":
+      return "未看清双肩/偏出画面";
   }
 }
 

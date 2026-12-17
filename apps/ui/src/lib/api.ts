@@ -1651,6 +1651,7 @@ const POSTURE_ISSUES = new Set<PostureIssueKind>([
   "head_tilt",
   "too_close",
   "shoulder_uneven",
+  "posture_obscured",
 ]);
 const VISION_ALERT_KINDS = new Set<VisionAlertBanner["kind"]>([
   "posture",

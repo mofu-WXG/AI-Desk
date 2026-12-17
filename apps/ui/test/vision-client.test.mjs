@@ -466,6 +466,7 @@ test("vision labels, calibration countdown freeze, and good-posture percentage",
   assert.equal(postureIssueLabel("head_tilt"), "歪头");
   assert.equal(postureIssueLabel("too_close"), "离得太近");
   assert.equal(postureIssueLabel("shoulder_uneven"), "高低肩");
+  assert.equal(postureIssueLabel("posture_obscured"), "未看清双肩/偏出画面");
   assert.equal(voiceToolLabel("set_vision_mode"), "切换视觉模式");
   assert.equal(voiceToolLabel("calibrate_posture"), "校准坐姿");
   assert.equal(voiceToolLabel("pause_vision"), "暂停视觉感知");
@@ -1294,4 +1295,76 @@ test("Desk study display uses authoritative remainingSeconds without fake client
     Date.parse(T1),
   );
   assert.equal(state.snapshot.vision?.activeAlert?.kind, "study_break");
+});
+
+test("posture_obscured parses, renders its banner while in frame, and stays silent when away", async () => {
+  const liveMetrics = {
+    confidence: 0.4,
+    shoulderAngleDeg: 0,
+    headTiltDeg: 0,
+    headToShoulderRatio: 0.5,
+    scaleMetric: 0,
+    forwardLeanOffset: 0,
+    hasHeadTilt: false,
+    hasForwardLean: false,
+    hasShoulderAngle: false,
+    issueDurationSec: 2,
+    visualThresholdSec: 12,
+    voiceThresholdSec: 24,
+    cooldownRemainingSec: 0,
+    stage: "visual",
+    activeIssues: ["posture_obscured"],
+    partialPose: true,
+    missingKeypoints: ["left_shoulder"],
+  };
+  const obscured = makeVision({
+    presence: "unknown",
+    seatState: "unknown",
+    postureState: "warning",
+    activeIssue: "posture_obscured",
+    liveMetrics,
+  });
+  assert.equal(isVisionSnapshot(obscured), true);
+  const parsed = parseStreamMessage(JSON.stringify({ kind: "vision", vision: obscured }));
+  assert.equal(parsed?.kind, "vision");
+  assert.equal(parsed?.vision.activeIssue, "posture_obscured");
+  assert.deepEqual(parsed?.vision.liveMetrics?.activeIssues, ["posture_obscured"]);
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      assert.equal(url, "/api/v1/vision");
+      return new Response(JSON.stringify(obscured), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const fetched = await fetchVision();
+    assert.equal(fetched.activeIssue, "posture_obscured");
+    assert.deepEqual(fetched.liveMetrics?.activeIssues, ["posture_obscured"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const banner = visibleVisionAlert(obscured, Date.parse(T1));
+  assert.equal(banner?.issue, "posture_obscured");
+  assert.equal(banner?.message, "未看清双肩或头部，请坐正进入画面");
+  assert.equal(
+    visibleVisionAlert({ ...obscured, seatState: "left_seat" }, Date.parse(T1)),
+    null,
+  );
+  assert.equal(
+    visibleVisionAlert({ ...obscured, seatState: "out_of_frame" }, Date.parse(T1)),
+    null,
+  );
+
+  const bannerCopy = describeVisionAlertBanner({
+    id: "alert-obscured-1",
+    kind: "posture",
+    issue: "posture_obscured",
+    severity: "visual",
+    message: "",
+    triggeredAt: T1,
+    expiresAt: T2,
+  });
+  assert.equal(bannerCopy.title, "请坐正入镜");
+  assert.equal(bannerCopy.figure, "sit");
+  assert.equal(bannerCopy.hint, "未看清双肩或头部，请坐正进入画面");
 });

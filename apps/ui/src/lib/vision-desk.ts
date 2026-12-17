@@ -300,14 +300,17 @@ export function visibleVisionAlert(
   }
   const updatedAt = vision.lastUpdatedAt;
   const updatedMs = updatedAt ? Date.parse(updatedAt) : Number.NaN;
-  if (vision.runtimeState !== "active" || vision.presence !== "present" || !vision.activeIssue
+  const obscuredInFrame = vision.activeIssue === "posture_obscured" && !isAwayFromSeat(vision);
+  if (vision.runtimeState !== "active" || (vision.presence !== "present" && !obscuredInFrame) || !vision.activeIssue
     || vision.liveMetrics?.stage !== "visual" || !updatedAt || !Number.isFinite(updatedMs) || nowMs - updatedMs > 3_000) return null;
   return {
     id: `posture-${vision.activeIssue}`,
     kind: "posture",
     issue: vision.activeIssue,
     severity: "visual",
-    message: vision.liveMetrics.partialPose && vision.activeIssue === "slouch" ? "头有点向前伸，可以往回收一点。" : "",
+    message: obscuredInFrame
+      ? "未看清双肩或头部，请坐正进入画面"
+      : vision.liveMetrics.partialPose && vision.activeIssue === "slouch" ? "头有点向前伸，可以往回收一点。" : "",
     triggeredAt: updatedAt,
     expiresAt: new Date(updatedMs + 3_000).toISOString(),
   };
@@ -357,6 +360,13 @@ export function describeVisionAlertBanner(alert: VisionAlertBanner): DeskVisionA
       title: "抬抬头",
       hint: alert.message.trim() || "下巴轻轻抬起，眼睛离开桌面",
       figure: "head",
+    };
+  }
+  if (alert.issue === "posture_obscured") {
+    return {
+      title: "请坐正入镜",
+      hint: alert.message.trim() || "未看清双肩或头部，请坐正进入画面",
+      figure: "sit",
     };
   }
   return {
