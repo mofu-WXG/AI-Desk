@@ -315,10 +315,90 @@ private func activeEngine(_ mode: VisionMode, at date: Date) -> VisionEngine {
 }
 
 @MainActor
+private func verifyObscuredPostureReporting(at origin: Date) {
+    let region = VisionPersonRegion(minX: 0.35, maxX: 0.65, minY: 0.35, maxY: 0.65)
+    let seat = VisionSeatAnchor(centerX: 0.5, centerY: 0.5, shoulderWidth: 0.2)
+    let computerShoulderMessage = "摄像头没看清你的肩膀，可能侧身或偏出画面了，请坐正一点哦。"
+    let cases: [(VisionActiveMode, [String], VisionSeatState, String)] = [
+        (.computer, ["right_shoulder"], .present, computerShoulderMessage),
+        (.computer, ["right_shoulder"], .unknown, computerShoulderMessage),
+        (.homework, ["left_shoulder", "right_shoulder", "nose"], .unknown, "摄像头没看清你的肩膀，可能趴低或侧身了，请坐正露出双肩哦。"),
+        (.computer, ["nose", "neck"], .unknown, "摄像头没看清你的头部，请坐正进入画面哦。"),
+        (.homework, ["nose", "neck"], .unknown, "摄像头没看清你的头部和坐姿，请抬抬头坐正一点哦。"),
+    ]
+    for (mode, missing, expectedSeat, message) in cases {
+        var engine = VisionEngine(settings: .current)
+        engine.notePermission(.granted)
+        _ = engine.setMode(mode == .computer ? .computer : .homework, at: origin)
+        var baseline = VisionPostureDefaults.baseline(for: mode, deviceName: nil)
+        baseline.seat = seat
+        engine.replaceCalibrations(mode == .computer ? VisionCalibrationStore(computer: baseline)
+                                                      : VisionCalibrationStore(homework: baseline))
+        if expectedSeat == .present {
+            let full = VisionPostureFrameSample(confidence: 0.9, shoulderAngleDeg: baseline.shoulderAngleDeg,
+                headTiltDeg: baseline.headTiltDeg, headToShoulderRatio: baseline.headToShoulderRatio,
+                scaleMetric: baseline.scaleMetric, forwardLeanOffset: baseline.forwardLeanOffset, seat: seat)
+            for second in -4 ... -1 {
+                let time = Double(second)
+                _ = engine.ingest(VisionFrameObservation(at: origin.addingTimeInterval(time), lumaMean: 0.5,
+                    lumaStdDev: 0.2, personDetected: true, posture: full), monotonicAt: time)
+            }
+        }
+        let partial = VisionPartialPose(anchor: VisionJoint(x: 0.5, y: 0.5, confidence: 0.9),
+            missingKeypoints: missing, headForward: nil, headTilt: nil, shoulderAngle: nil)
+        // The shoulderless pose has a person region only. The other cases exercise the
+        // unconfirmed local partial pose and the frame-level telemetry fallback.
+        let hasPartial = missing.count < 3
+        func ingest(_ time: TimeInterval) -> VisionEngineEffect {
+            engine.ingest(VisionFrameObservation(at: origin.addingTimeInterval(time), lumaMean: 0.5,
+                lumaStdDev: 0.2, personDetected: true, posture: nil, missingKeypoints: missing,
+                regions: hasPartial ? [] : [region], partialPoses: hasPartial ? [partial] : []), monotonicAt: time)
+        }
+
+        for second in 0...9 { _ = ingest(Double(second)) }
+        let initial = engine.consumeReport()
+        expect(initial.seatState == expectedSeat && initial.postureState == .unknown && initial.activeIssue == nil
+               && initial.liveMetrics?.missingKeypoints == missing, "short occlusion still publishes the missing landmarks without a warning")
+        let confirmation = ingest(10)
+        let warning = engine.consumeReport()
+        expect(confirmation.changed && warning.seatState == expectedSeat && warning.presence == expectedSeat.presence
+               && warning.postureState == .warning && warning.activeIssue == .postureObscured,
+               "confirmed occlusion publishes a visual warning with seat state \(expectedSeat)")
+        expect(warning.liveMetrics?.activeIssues == [.postureObscured] && warning.liveMetrics?.missingKeypoints == missing
+               && warning.liveMetrics?.issueDurationSec == 10 && warning.liveMetrics?.visualThresholdSec == 10
+               && warning.liveMetrics?.voiceThresholdSec == 30 && warning.liveMetrics?.cooldownRemainingSec == 0
+               && warning.liveMetrics?.stage == .warning, "the warning publishes native escalation telemetry")
+
+        for second in 11...29 { _ = ingest(Double(second)) }
+        expect(engine.nextReminder(at: 29) == nil, "posture obscuration waits for the full voice threshold")
+        _ = ingest(30)
+        expect(engine.consumeReport().liveMetrics?.stage == .visual && engine.nextReminder(at: 33.1) == nil,
+               "due speech requires an observation no older than three seconds")
+        guard let intent = engine.nextReminder(at: 30) else {
+            expect(false, "confirmed obscuration can speak with seat state \(expectedSeat) in \(mode)")
+            continue
+        }
+        expect(intent.kind == .posture(.postureObscured) && intent.message == message,
+               "the reminder identifies the missing body area in \(mode)")
+        let token = engine.reserveReminder(intent)
+        engine.reminderStarted(intent, at: origin.addingTimeInterval(30))
+        expect(engine.peekReport().alertEvent?.issue == .postureObscured,
+               "voice playback emits a posture alert with the shared issue kind")
+        engine.reminderFinished(token, played: true, at: 30)
+        _ = ingest(31)
+        let cooldown = engine.peekReport()
+        expect(cooldown.postureState == .alert && cooldown.liveMetrics?.stage == .cooldown
+               && cooldown.liveMetrics?.cooldownRemainingSec == 299 && engine.nextReminder(at: 31) == nil,
+               "ongoing occlusion preserves the active alert and reports its cooldown")
+    }
+}
+
+@MainActor
 func runVisionLogicTests() {
     let start = checks
     let origin = LoopbackOrigin.target(from: "http://127.0.0.1:4170/desk")!.origin
     let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    verifyObscuredPostureReporting(at: t0)
 
     expect(VisionSettings.defaults.computer.alertDelaySec == 12, "computer visual delay is 12s")
     expect(VisionSettings.defaults.computer.voiceEscalationSec == 12, "computer voice delay is 12s")

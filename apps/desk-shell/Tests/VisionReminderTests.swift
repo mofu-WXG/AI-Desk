@@ -121,6 +121,7 @@ func runVisionReminderTests() {
            && strictMetrics?.appliedReminderLevel == .strict,
            "an unchanged pose crosses the new threshold immediately after a settings update")
     verifyPartialPoseTracking(at: origin)
+    verifyObscuredPostureReminders(at: origin)
 
     var reminder = VisionReminderCoordinator()
     func observe(_ second: Int, posture: VisionPostureFrameSample?, level: VisionReminderLevel = .relaxed,
@@ -285,6 +286,104 @@ func runVisionReminderTests() {
     engine.replaceSettings(rotated)
     expect(engine.calibrations.homework == nil, "flipping the camera discards the old seat calibration")
     print("VisionReminders: \(checks - start) checks passed (total \(checks))")
+}
+
+@MainActor
+private func verifyObscuredPostureReminders(at origin: Date) {
+    let seat = VisionSeatAnchor(centerX: 0.5, centerY: 0.5, shoulderWidth: 0.2)
+    var baseline = VisionPostureDefaults.baseline(for: .computer, deviceName: nil)
+    baseline.seat = seat
+    baseline.headForward = VisionHeadForward(noseX: 0.5, noseNeckOffset: 0)
+    let full = VisionPostureFrameSample(confidence: 1, shoulderAngleDeg: baseline.shoulderAngleDeg,
+        headTiltDeg: baseline.headTiltDeg, headToShoulderRatio: baseline.headToShoulderRatio,
+        scaleMetric: baseline.scaleMetric, forwardLeanOffset: baseline.forwardLeanOffset, seat: seat)
+    let partial = VisionPartialPose(anchor: VisionJoint(x: 0.5, y: 0.5, confidence: 1),
+        missingKeypoints: ["right_shoulder"], headForward: baseline.headForward, headTilt: nil, shoulderAngle: nil)
+
+    var reminders = VisionReminderCoordinator()
+    func observe(_ second: Int, full: VisionPostureFrameSample? = nil, partial: [VisionPartialPose] = [],
+                 missing: [String] = [], mode: VisionActiveMode = .computer, level: VisionReminderLevel = .relaxed) {
+        let time = Double(second)
+        reminders.observe(frame: VisionFrameObservation(at: origin.addingTimeInterval(time), lumaMean: 0.5,
+            lumaStdDev: 0.2, personDetected: full != nil || !partial.isEmpty, posture: full,
+            missingKeypoints: missing, partialPoses: partial), mode: mode, baseline: baseline,
+            level: level, direction: .right, at: time)
+    }
+    func due(_ second: Int, level: VisionReminderLevel, mode: VisionActiveMode = .computer) -> VisionReminderIntent? {
+        reminders.next(mode: mode, level: level, seatedSeconds: 0, sedentaryMinutes: 50, at: Double(second))
+    }
+
+    for (level, threshold) in [(VisionReminderLevel.relaxed, 30), (.strict, 25), (.hell, 20), (.free, 45)] {
+        reminders = VisionReminderCoordinator()
+        for second in 0...4 { observe(second, full: full, level: level) }
+        for second in 5...14 { observe(second, partial: [partial], level: level) }
+        expect(reminders.seat.state == .present && reminders.issues.isEmpty && reminders.obscuredElapsed == 9,
+               "\(level) seated shoulder loss is quiet for the first nine seconds")
+        observe(15, partial: [partial], level: level)
+        expect(reminders.issues == [.postureObscured] && reminders.durations[.postureObscured] == 10
+               && due(15, level: level) == nil, "\(level) confirmed obscuration appears before it is due for speech")
+
+        let firstVoice = 5 + threshold
+        for second in 16..<firstVoice { observe(second, partial: [partial], level: level) }
+        expect(due(firstVoice - 1, level: level) == nil, "\(level) does not speak before its obscuration threshold")
+        observe(firstVoice, partial: [partial], level: level)
+        guard let voice = due(firstVoice, level: level), voice.kind == .posture(.postureObscured) else {
+            expect(false, "\(level) seated obscuration speaks at \(threshold) seconds")
+            continue
+        }
+        expect(voice.message == "摄像头没看清你的肩膀，可能侧身或偏出画面了，请坐正一点哦。",
+               "\(level) reports the shoulder that the camera could not see")
+        let token = reminders.reserve(voice)
+        expect(due(firstVoice, level: level) == nil, "an in-flight obscuration reminder cannot be queued twice")
+        reminders.didFinish(token, played: true, at: Double(firstVoice))
+        let repeatAt = firstVoice + Int(level.repeatSeconds)
+        for second in (firstVoice + 1)..<repeatAt { observe(second, partial: [partial], level: level) }
+        expect(due(repeatAt - 1, level: level) == nil, "\(level) throttles repeated obscuration speech during cooldown")
+        observe(repeatAt, partial: [partial], level: level)
+        expect(due(repeatAt, level: level) == voice, "\(level) permits repeated obscuration speech at the cooldown boundary")
+        observe(repeatAt + 1, full: full, level: level)
+        expect(reminders.issues.isEmpty && reminders.obscuredElapsed == 0 && reminders.obscuredMissingKeypoints.isEmpty,
+               "one complete pose immediately clears \(level) obscuration")
+    }
+
+    var leaning = partial
+    leaning.headForward = VisionHeadForward(noseX: 0.6, noseNeckOffset: 0.1)
+    reminders = VisionReminderCoordinator()
+    for second in 0...4 { observe(second, full: full) }
+    for second in 5...55 { observe(second, partial: [leaning]) }
+    expect(reminders.issues == [.slouch] && reminders.obscuredElapsed == 0
+           && due(55, level: .relaxed)?.kind == .posture(.slouch), "measured slouch takes priority over a hidden shoulder")
+    for second in 56...65 { observe(second, partial: [partial]) }
+    expect(reminders.issues.isEmpty && reminders.obscuredElapsed == 9, "occlusion restarts when measured slouch clears")
+    observe(66, partial: [partial])
+    expect(reminders.issues == [.postureObscured], "ongoing obscuration qualifies after its own confirmation window")
+    reminders.observeUnknown(at: 67)
+    expect(reminders.issues.isEmpty && reminders.obscuredElapsed == 10, "unknown observations suspend reminders during the two-second tolerance")
+    observe(68, partial: [partial])
+    expect(reminders.issues == [.postureObscured], "fresh obscuration evidence within two seconds continues the window")
+    reminders.observeUnknown(at: 69)
+    reminders.observeUnknown(at: 71)
+    expect(reminders.obscuredElapsed == 0 && reminders.obscuredMissingKeypoints.isEmpty, "unknown input beyond the tolerance clears obscuration")
+    for second in 72...83 { observe(second, partial: [partial]) }
+    reminders.freeze()
+    expect(reminders.issues.isEmpty && reminders.obscuredElapsed == 0 && reminders.obscuredMissingKeypoints.isEmpty,
+           "freezing clears confirmed obscuration and its previous timestamp")
+
+    for second in 84...133 { observe(second, missing: ["person"]) }
+    expect(reminders.seat.state == .outOfFrame && reminders.issues.isEmpty && reminders.obscuredElapsed == 0,
+           "empty frames confirm absence without treating person as a missing posture landmark")
+    for second in 134...184 { observe(second, partial: [partial, partial], missing: ["right_shoulder"]) }
+    expect(reminders.seat.state == .unknown && reminders.issues.isEmpty && reminders.obscuredElapsed == 0,
+           "overlapping occupants cannot start an obscuration reminder")
+
+    reminders = VisionReminderCoordinator()
+    var rested = full
+    rested.headToShoulderRatio += 0.22
+    for second in 0...6 { observe(second, full: rested, mode: .homework) }
+    for second in 7...57 { observe(second, partial: [partial], mode: .homework) }
+    expect(reminders.study.hasRestInProgress && reminders.issues.isEmpty && reminders.obscuredElapsed == 0
+           && due(57, level: .relaxed, mode: .homework) == nil,
+           "a protected homework rest stays silent through prolonged ambiguous pose evidence")
 }
 
 @MainActor

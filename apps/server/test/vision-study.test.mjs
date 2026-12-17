@@ -439,6 +439,43 @@ test("partial pose telemetry and the optional calibration reference survive the 
   deepEqual((await json(app, "/api/v1/vision")).calibrations.computer.headForward, headForward);
 });
 
+test("unknown-seat obscuration projects warning telemetry and native voice alerts", async (t) => {
+  const fixture = setup(t);
+  const now = Date.parse("2026-12-08T04:00:00.000Z");
+  const { app, stateHeaders } = await startApp(fixture, { now: () => now });
+  equal((await post(app, "/api/v1/vision/mode", { mode: "computer" })).statusCode, 200);
+
+  const liveMetrics = {
+    confidence: 0, shoulderAngleDeg: 0, headTiltDeg: 0, headToShoulderRatio: 0,
+    scaleMetric: 0, forwardLeanOffset: 0, hasHeadTilt: false, hasForwardLean: false,
+    hasShoulderAngle: false, missingKeypoints: ["right_shoulder"], issueDurationSec: 10,
+    visualThresholdSec: 10, voiceThresholdSec: 30, cooldownRemainingSec: 0,
+    activeIssues: ["posture_obscured"], stage: "warning",
+  };
+  const state = report({
+    mode: "computer", reportId: "obscured-warning", presence: "unknown", seatState: "unknown",
+    postureState: "warning", activeIssue: "posture_obscured", liveMetrics,
+  });
+  const warning = await post(app, "/api/v1/vision/state", state, stateHeaders);
+  equal(warning.statusCode, 200, warning.body);
+  const snapshot = await json(app, "/api/v1/vision");
+  equal(snapshot.seatState, "unknown");
+  equal(snapshot.postureState, "warning");
+  equal(snapshot.activeIssue, "posture_obscured");
+  deepEqual(snapshot.liveMetrics, liveMetrics);
+
+  const voice = await post(app, "/api/v1/vision/state", {
+    ...state, reportId: "obscured-voice", postureState: "alert",
+    liveMetrics: { ...liveMetrics, issueDurationSec: 30, stage: "visual" },
+    alertEvent: { kind: "posture", issue: "posture_obscured", severity: "voice", triggeredAt: new Date(now).toISOString() },
+  }, stateHeaders);
+  equal(voice.statusCode, 200, voice.body);
+  const alert = (await json(app, "/api/v1/vision")).activeAlert;
+  equal(alert.kind, "posture");
+  equal(alert.issue, "posture_obscured");
+  equal(alert.severity, "voice");
+});
+
 test("calibration seat zones persist, are bounded, and a camera rotation purges every baseline", async (t) => {
   const fixture = setup(t);
   const now = Date.parse("2026-12-08T04:00:00.000Z");

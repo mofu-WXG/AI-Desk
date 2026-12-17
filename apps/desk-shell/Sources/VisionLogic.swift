@@ -106,6 +106,7 @@ enum PostureIssueKind: String, Codable, Equatable, Sendable {
     case headTilt = "head_tilt"
     case tooClose = "too_close"
     case shoulderUneven = "shoulder_uneven"
+    case postureObscured = "posture_obscured"
 }
 
 enum VisionAlertSeverity: String, Codable, Equatable, Sendable {
@@ -1575,15 +1576,18 @@ enum VisionAlertCopy {
             case .shoulderUneven: return "肩膀不平"
             case .tooClose: return mode == .homework ? "离书本有点近" : "离屏幕有点近"
             case .slouch: return "请挺直腰板"
+            case .postureObscured: return "未看清双肩或头部，请坐正入镜"
             }
         case .voice:
-            if mode == .homework { return "坐直一点、眼睛离书本远一点哦" }
+            if mode == .homework, issue != .postureObscured { return "坐直一点、眼睛离书本远一点哦" }
             switch issue {
             case .headLow: return "头低得有点久了，轻轻抬起来哦"
             case .headTilt: return "头有点歪，轻轻摆正哦"
             case .shoulderUneven: return "肩膀有点不平，放松一下哦"
             case .tooClose: return "离屏幕有点近了，往后坐一点哦"
             case .slouch: return "含胸有点久了，挺直腰板哦"
+            case .postureObscured:
+                return mode == .homework ? "摄像头没看清你的肩膀或坐姿，请坐正露出双肩哦" : "摄像头没看清你的肩膀或坐姿，请坐正一点哦"
             }
         }
     }
@@ -3155,6 +3159,10 @@ struct VisionEngine: Equatable, Sendable {
         presence = usesReminderLevels ? reminders.seat.state.presence : .unknown
         activeIssue = nil
         postureState = .unknown
+        if wasIssue == .postureObscured {
+            liveMetrics = nil
+            if activeAlert?.issue == .postureObscured { activeAlert = nil }
+        }
         if let activeMode {
             _ = escalator.observe(issue: nil, at: now, config: config(for: activeMode), mode: activeMode)
         } else {
@@ -3536,7 +3544,9 @@ struct VisionEngine: Equatable, Sendable {
         let appliedLevel = usesReminderLevels ? reminderLevel(for: activeMode) : nil
         let posture = usesReminderLevels ? reminders.currentPosture : frame.posture
         let partial = usesReminderLevels ? reminders.currentPartialPose : nil
-        guard presence == .present, posture != nil || partial != nil else {
+        let obscured = usesReminderLevels && reminders.issues.contains(.postureObscured)
+        let wasObscured = activeIssue == .postureObscured
+        guard obscured || (presence == .present && (posture != nil || partial != nil)) else {
             activeIssue = nil
             postureState = .unknown
             if usesReminderLevels, activeAlert?.kind == "posture" { activeAlert = nil }
@@ -3575,7 +3585,7 @@ struct VisionEngine: Equatable, Sendable {
                 activeIssues: [],
                 appliedReminderLevel: appliedLevel
             )
-            return .none
+            return VisionEngineEffect(voicePrompt: nil, changed: wasObscured)
         }
         if runtimeState == .starting { runtimeState = .active }
         let baseline = activeCalibrations[activeMode] ?? VisionPostureDefaults.baseline(for: activeMode, deviceName: deviceName)
@@ -3610,11 +3620,13 @@ struct VisionEngine: Equatable, Sendable {
         )
         if let level = appliedLevel, let issue = activeIssue {
             let threshold = level.duration(for: issue)
+            let visualThreshold = obscured ? Int(VisionReminderCoordinator.obscuredConfirmSeconds) : threshold
             let held = reminders.durations[issue] ?? 0
             let cooldown = reminders.lastPostureVoice[issue].map { max(0, level.repeatSeconds - (reminders.now - $0)) } ?? 0
-            progress = (held, threshold, threshold, cooldown, cooldown > 0 ? .cooldown : held >= Double(threshold) ? .visual : .warning)
+            progress = (held, visualThreshold, threshold, cooldown, cooldown > 0 ? .cooldown : held >= Double(threshold) ? .visual : .warning)
         }
         let stage: VisionEscalationStage = emission?.severity == .voice ? .voice : progress.stage
+        let missing = obscured ? reminders.obscuredMissingKeypoints : partial?.missingKeypoints ?? []
         liveMetrics = VisionLiveMetrics(
             confidence: min(1, max(0, posture?.confidence ?? partial?.anchor.confidence ?? 0)),
             shoulderAngleDeg: posture?.shoulderAngleDeg ?? partial?.shoulderAngle ?? 0,
@@ -3625,7 +3637,7 @@ struct VisionEngine: Equatable, Sendable {
             hasHeadTilt: posture?.hasHeadTilt ?? (partial?.headTilt != nil),
             hasForwardLean: posture?.hasForwardLean ?? false,
             hasShoulderAngle: posture?.hasShoulderAngle ?? (partial?.shoulderAngle != nil),
-            missingKeypoints: partial.flatMap { $0.missingKeypoints.isEmpty ? nil : $0.missingKeypoints },
+            missingKeypoints: missing.isEmpty ? nil : missing,
             issueDurationSec: progress.issueDurationSec,
             visualThresholdSec: progress.visualThresholdSec,
             voiceThresholdSec: progress.voiceThresholdSec,
@@ -3638,7 +3650,7 @@ struct VisionEngine: Equatable, Sendable {
             partialPose: partial.map { _ in true },
             headForwardDelta: partial == nil ? nil : reminders.headForwardDelta
         )
-        guard let emission else { return .none }
+        guard let emission else { return VisionEngineEffect(voicePrompt: nil, changed: wasObscured != obscured) }
         record(emission, at: frame.at)
         postureState = .alert
         return VisionEngineEffect(voicePrompt: emission.severity == .voice ? emission.message : nil,

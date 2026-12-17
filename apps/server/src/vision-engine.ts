@@ -37,7 +37,7 @@ const studyPhases = new Set<VisionStudyPhase>([
   "working", "waiting", "rest_ready", "resting", "rest_paused", "complete", "unknown",
 ]);
 const postures = new Set<VisionPostureState>(["good", "warning", "alert", "unknown"]);
-const issues = new Set<PostureIssueKind>(["slouch", "head_low", "head_tilt", "too_close", "shoulder_uneven"]);
+const issues = new Set<PostureIssueKind>(["slouch", "head_low", "head_tilt", "too_close", "shoulder_uneven", "posture_obscured"]);
 const severities = new Set<VisionAlertSeverity>(["visual", "voice"]);
 const escalationStages = new Set<VisionEscalationStage>(["good", "warning", "visual", "voice", "cooldown", "unknown"]);
 const missingKeypointKinds = new Set<VisionMissingKeypoint>(["person", "nose", "neck", "left_shoulder", "right_shoulder", "eyes", "ears"]);

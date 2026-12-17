@@ -25,6 +25,13 @@ enum VisionReminderLevel: String, Codable, Equatable, Sendable {
         switch issue {
         case .tooClose: self == .free ? 40 : 20
         case .slouch: 45
+        case .postureObscured:
+            switch self {
+            case .free: 45
+            case .relaxed: 30
+            case .strict: 25
+            case .hell: 20
+            }
         default: 25
         }
     }
@@ -192,6 +199,7 @@ struct VisionStudyClock: Equatable, Sendable {
 
     var target: Int { step == .longBreak ? 60 : 20 }
     var hasRestInProgress: Bool { rest > 0 && !didCompleteRest }
+    var protectsObscuredPosture: Bool { breakRequested || evidence == .resting || hasRestInProgress || step == .longBreak }
     var protectsAbsence: Bool { plannedAwayRemaining > 0 }
     var managesDeparture: Bool { protectsAbsence || completedWhileAway }
 
@@ -344,6 +352,9 @@ struct VisionReminderCoordinator: Equatable, Sendable {
     private(set) var issues: [PostureIssueKind] = []
     private(set) var durations: [PostureIssueKind: TimeInterval] = [:]
     private(set) var lastPostureVoice: [PostureIssueKind: TimeInterval] = [:]
+    private(set) var obscuredElapsed: TimeInterval = 0
+    private(set) var obscuredMissingKeypoints: [String] = []
+    private var lastObscuredAt: TimeInterval?
     private var lastSpeechEnd: TimeInterval?
     private var previousAt: TimeInterval?
     private var observationGapLimit: TimeInterval = 3
@@ -366,6 +377,8 @@ struct VisionReminderCoordinator: Equatable, Sendable {
 
     private static let shoulderAngleWindowSize = 3
     private static let minimumRelativeShoulderSpan = 0.55
+    static let obscuredConfirmSeconds: TimeInterval = 10
+    private static let obscuredBodyKeypoints: Set<String> = ["left_shoulder", "right_shoulder", "nose", "neck"]
 
     private struct Playback: Equatable, Sendable {
         var token: UUID
@@ -382,7 +395,7 @@ struct VisionReminderCoordinator: Equatable, Sendable {
         let input = selection.evidence
         seat.observe(input, at: time)
         let seated = seat.state == .present && input == .seated
-        var posture = selection.full
+        var posture = previousWasFullRecovery ? nil : selection.full
         var partialPose = selection.partial
         let wasPartial = currentPartialPose != nil
         if seated, var sample = posture {
@@ -463,47 +476,70 @@ struct VisionReminderCoordinator: Equatable, Sendable {
             }
         }
         if seat.state.isAway || seat.state == .unknown || (mode == .homework && study.evidence == .resting) {
-            resetPostureTracking()
+            resetMeasuredPostureTracking()
         } else {
             updatePosture(observations, elapsed: wasPartial == (currentPartialPose != nil) ? elapsed : 0)
+        }
+
+        let missing = (selection.partial?.missingKeypoints ?? frame.missingKeypoints)
+            .filter { Self.obscuredBodyKeypoints.contains($0) }
+        if selection.full != nil || seat.state.isAway || input == .leftSeat || input == .outOfFrame
+            || !frame.personDetected || protectsStudyRest(mode: mode) || !issues.isEmpty {
+            resetObscuration()
+        } else if !selection.multiPersonOverlap, !missing.isEmpty,
+                  seated ? currentPartialPose != nil : baseline?.seat == nil || selection.hasSeatPresenceEvidence {
+            let gap = lastObscuredAt.map { now - $0 }
+            obscuredElapsed = gap.map { $0 <= 2 ? obscuredElapsed + max(0, $0) : 0 } ?? 0
+            obscuredMissingKeypoints = missing
+            lastObscuredAt = now
+            if obscuredElapsed >= Self.obscuredConfirmSeconds {
+                issues.append(.postureObscured)
+                durations[.postureObscured] = obscuredElapsed
+                lastExceededAt[.postureObscured] = now
+            }
+        } else {
+            expireObscuration(at: now)
         }
     }
 
     private mutating func selectPose(frame: VisionFrameObservation, anchor: VisionSeatAnchor?, elapsed: TimeInterval)
-        -> (evidence: VisionSeatTracker.Evidence, full: VisionPostureFrameSample?, partial: VisionPartialPose?) {
+        -> (evidence: VisionSeatTracker.Evidence, full: VisionPostureFrameSample?, partial: VisionPartialPose?,
+            multiPersonOverlap: Bool, hasSeatPresenceEvidence: Bool) {
         let previousPartial = priorPartialAnchor
         let priorFullRecovery = previousWasFullRecovery
         priorPartialAnchor = nil
         previousWasFullRecovery = false
         guard let anchor else {
-            return (VisionSeatTracker.evidence(frame: frame, seat: nil), frame.posture, nil)
+            let overlap = frame.postures.count + frame.partialPoses.count > 1 || frame.regions.count > 1
+            return (VisionSeatTracker.evidence(frame: frame, seat: nil), frame.posture,
+                    overlap ? nil : frame.partialPoses.first, overlap, !overlap && frame.personDetected)
         }
         let full = frame.postures.filter { $0.seat.map(anchor.contains) ?? false }
         let partial = frame.partialPoses.filter { anchor.contains(x: $0.anchor.x, y: $0.anchor.y) }
-        guard full.count + partial.count <= 1,
-              frame.regions.filter({ $0.contains(anchor) }).count <= 1 else {
-            return (.unknown, nil, nil)
+        let seatRegions = frame.regions.filter { $0.contains(anchor) }
+        guard full.count + partial.count <= 1, seatRegions.count <= 1 else {
+            return (.unknown, nil, nil, true, false)
         }
         if let sample = full.first {
             if recoveringFullPose, !priorFullRecovery || elapsed > 2 {
                 previousWasFullRecovery = true
-                return (.seated, nil, nil)
+            } else {
+                recoveringFullPose = false
             }
-            recoveringFullPose = false
-            return (.seated, sample, nil)
+            return (.seated, sample, nil, false, true)
         }
-        if let sample = partial.first, seat.state == .present {
-            recoveringFullPose = true
-            priorPartialAnchor = sample.anchor
-            let stable = previousPartial.map {
-                elapsed <= 2 && hypot($0.x - sample.anchor.x, $0.y - sample.anchor.y) <= max(0.08, anchor.shoulderWidth)
-            } ?? false
-            return stable ? (.seated, nil, sample) : (.unknown, nil, nil)
+        if let sample = partial.first {
+            if seat.state == .present {
+                recoveringFullPose = true
+                priorPartialAnchor = sample.anchor
+                let stable = previousPartial.map {
+                    elapsed <= 2 && hypot($0.x - sample.anchor.x, $0.y - sample.anchor.y) <= max(0.08, anchor.shoulderWidth)
+                } ?? false
+                if stable { return (.seated, nil, sample, false, true) }
+            }
+            return (.unknown, nil, sample, false, true)
         }
-        if !partial.isEmpty {
-            return (.unknown, nil, nil)
-        }
-        return (VisionSeatTracker.evidence(frame: frame, seat: anchor), nil, nil)
+        return (VisionSeatTracker.evidence(frame: frame, seat: anchor), nil, nil, false, !seatRegions.isEmpty)
     }
 
     private mutating func updatePosture(_ observations: [(PostureIssueKind, PostureEvidence)], elapsed: TimeInterval) {
@@ -574,8 +610,9 @@ struct VisionReminderCoordinator: Equatable, Sendable {
         priorPartialAnchor = nil
         previousWasFullRecovery = false
         shoulderAngleHistory.removeAll()
-        if seat.state == .unknown { resetPostureTracking() }
+        if seat.state == .unknown { resetMeasuredPostureTracking() }
         else { updatePosture([], elapsed: 0) }
+        expireObscuration(at: now)
         wasConfirmedAway = false
         settling = true
     }
@@ -583,10 +620,31 @@ struct VisionReminderCoordinator: Equatable, Sendable {
     mutating func startBreak() { study.startBreak() }
 
     mutating func resetPostureTracking() {
+        resetMeasuredPostureTracking()
+        resetObscuration()
+    }
+
+    private mutating func resetMeasuredPostureTracking() {
         issues = []
         durations = [:]
         lastExceededAt = [:]
         shoulderAngleHistory = []
+    }
+
+    private mutating func expireObscuration(at time: TimeInterval) {
+        if let lastObscuredAt, time - lastObscuredAt > 2 { resetObscuration() }
+    }
+
+    private mutating func resetObscuration() {
+        obscuredElapsed = 0
+        obscuredMissingKeypoints = []
+        lastObscuredAt = nil
+        durations[.postureObscured] = nil
+        lastExceededAt[.postureObscured] = nil
+    }
+
+    private func protectsStudyRest(mode: VisionActiveMode) -> Bool {
+        mode == .homework && study.protectsObscuredPosture
     }
 
     private mutating func smoothShoulderAngle(_ angle: Double, reference: Double) -> Double {
@@ -620,8 +678,12 @@ struct VisionReminderCoordinator: Equatable, Sendable {
 
     func next(mode: VisionActiveMode, level: VisionReminderLevel, seatedSeconds: Int,
               sedentaryMinutes: Int, at time: TimeInterval) -> VisionReminderIntent? {
-        guard time - now <= (seat.state.isAway ? 5 : 3), !settling, inFlight == nil,
+        guard time - now <= (seat.state.isAway ? 5 : 3), inFlight == nil,
               lastSpeechEnd.map({ time - $0 >= 30 }) ?? true else { return nil }
+        let due = firstDueIssue(level: level, at: time)
+        let obscured = due == .postureObscured && !protectsStudyRest(mode: mode)
+        if seat.state == .unknown, obscured { return obscuredReminder(mode: mode) }
+        guard !settling else { return nil }
         if seat.state.isAway {
             guard seat.hasSeenSeated, awayCount < 5, mode != .homework || !study.protectsAbsence,
                   (awayCount == 0 && !nextAwayRestDelay) || departureElapsed >= level.repeatSeconds else { return nil }
@@ -631,10 +693,11 @@ struct VisionReminderCoordinator: Equatable, Sendable {
         if mode == .homework, let message = study.reminder(at: time) {
             return VisionReminderIntent(kind: .study(study.step), message: message)
         }
+        if obscured { return obscuredReminder(mode: mode) }
         if mode == .homework, study.evidence != .working || study.hasRestInProgress || study.step == .longBreak {
             guard currentPartialPose != nil, permitsPartialPosture(mode: mode) else { return nil }
         }
-        if let issue = firstDueIssue(level: level, at: time) {
+        if let issue = due, issue != .postureObscured {
             let message = issue == .slouch && currentPartialPose != nil
                 ? "头有点向前伸，可以往回收一点。"
                 : Self.postureMessage(mode: mode, issue: issue)
@@ -645,6 +708,18 @@ struct VisionReminderCoordinator: Equatable, Sendable {
             return VisionReminderIntent(kind: .sedentary, message: VisionAlertCopy.sedentary(severity: .voice))
         }
         return nil
+    }
+
+    private func obscuredReminder(mode: VisionActiveMode) -> VisionReminderIntent {
+        let missingShoulder = obscuredMissingKeypoints.contains("left_shoulder")
+            || obscuredMissingKeypoints.contains("right_shoulder")
+        let message = switch (mode, missingShoulder) {
+        case (.homework, true): "摄像头没看清你的肩膀，可能趴低或侧身了，请坐正露出双肩哦。"
+        case (.computer, true): "摄像头没看清你的肩膀，可能侧身或偏出画面了，请坐正一点哦。"
+        case (.homework, false): "摄像头没看清你的头部和坐姿，请抬抬头坐正一点哦。"
+        case (.computer, false): "摄像头没看清你的头部，请坐正进入画面哦。"
+        }
+        return VisionReminderIntent(kind: .posture(.postureObscured), message: message)
     }
 
     func firstDueIssue(level: VisionReminderLevel, at time: TimeInterval) -> PostureIssueKind? {
