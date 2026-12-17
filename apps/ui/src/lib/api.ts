@@ -4,6 +4,7 @@ import type {
   DeskRole,
   DeskRightPanelId,
   DeskSnapshotResponse,
+  DeskStageView,
   EventsPageResponse,
   HealthResponse,
   HomeActionOutcome,
@@ -744,8 +745,9 @@ const VALID_VOICE_REMINDER_STATUSES = new Set<VoiceReminderStatus>([
   "expired",
   "cancelled",
 ]);
-const VALID_PANEL_COMMAND_MODES = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next"]);
+const VALID_PANEL_COMMAND_MODES = new Set<DeskPanelCommandEvent["mode"]>(["auto", "lock", "next", "stage"]);
 const VALID_PANEL_IDS = new Set<DeskRightPanelId>(["host_metrics", "model_usage", "smart_home"]);
+const VALID_STAGE_VIEWS = new Set<DeskStageView>(["normal", "posture"]);
 
 function isVoiceTtsVoiceId(value: unknown): value is VoiceTtsVoiceId {
   return typeof value === "string" && VALID_VOICE_TTS_VOICES.has(value as VoiceTtsVoiceId);
@@ -1000,6 +1002,17 @@ export function isDeskPanelCommandEvent(value: unknown): value is DeskPanelComma
     obj.panelId !== undefined &&
     (typeof obj.panelId !== "string" || !VALID_PANEL_IDS.has(obj.panelId as DeskRightPanelId))
   ) {
+    return false;
+  }
+  if (
+    obj.stageView !== undefined &&
+    (typeof obj.stageView !== "string" || !VALID_STAGE_VIEWS.has(obj.stageView as DeskStageView))
+  ) {
+    return false;
+  }
+  if (obj.mode === "stage") {
+    if (obj.stageView !== "normal" && obj.stageView !== "posture") return false;
+  } else if (obj.mode === "lock" && typeof obj.panelId !== "string") {
     return false;
   }
   if (typeof obj.issuedAt !== "string" || obj.issuedAt.trim().length === 0) return false;

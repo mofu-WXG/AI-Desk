@@ -1,4 +1,10 @@
-import type { VisionAlertBanner, VisionGestureEvent, VisionSignRecordingProgress, VisionSnapshot } from "@ai-desk/shared";
+import type {
+  DeskStageView,
+  VisionAlertBanner,
+  VisionGestureEvent,
+  VisionSignRecordingProgress,
+  VisionSnapshot,
+} from "@ai-desk/shared";
 import {
   visionGestureActionLabel,
   visionGestureKindLabel,
@@ -136,12 +142,43 @@ function PostureFigure({ kind }: { kind: DeskVisionFigureKind }) {
 export function DeskVisionPill({
   vision,
   connected = true,
+  stageView,
+  onToggleStageView,
 }: {
   vision?: VisionSnapshot;
   connected?: boolean;
+  stageView?: DeskStageView;
+  onToggleStageView?: () => void;
 }) {
   const model = describeDeskVisionPill(vision, connected);
   if (!model) return null;
+  const interactive = Boolean(onToggleStageView && vision && vision.mode !== "off");
+  const stageCue = stageView === "posture" ? " · 切回正常" : " · 姿态仪";
+  if (interactive) {
+    const postureActive = stageView === "posture";
+    return (
+      <button
+        type="button"
+        onClick={onToggleStageView}
+        aria-label={
+          postureActive
+            ? "视觉感知状态：切换到正常 AI-Desk 面板"
+            : "视觉感知状态：打开实时姿态图形仪面板"
+        }
+        title={postureActive ? "切回正常 AI-Desk 面板" : "打开实时姿态图形仪"}
+        data-vision-tone={model.tone}
+        data-stage-view={stageView}
+        className={`desk-vision-pill inline-flex cursor-pointer items-center rounded-[0.65cqw] border px-[0.75cqw] py-[0.32cqw] text-[1.55cqw] font-medium tracking-[0.01em] whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7cf29f]/70 ${
+          postureActive
+            ? "border-[#6ea57c] bg-[#21372a] text-[#d8f7be] ring-1 ring-[#7cf29f]/40 hover:bg-[#294432]"
+            : `${pillClass(model.tone)} hover:border-[#6d8f77] hover:bg-[#263a2e]`
+        }`}
+      >
+        {model.text}
+        <span className={postureActive ? "text-[#a9e47c]" : "opacity-80"}>{stageCue}</span>
+      </button>
+    );
+  }
   return (
     <span
       aria-label="视觉感知状态"

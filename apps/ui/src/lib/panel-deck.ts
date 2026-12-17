@@ -166,6 +166,9 @@ export function applyPanelCommand(
   command: DeskPanelCommandEvent,
   enabledPanels: readonly DeskRightPanelId[] = getEnabledPanelIds(),
 ): PanelDeckState {
+  if (command.mode === "stage") {
+    return state;
+  }
   if (command.mode === "next") {
     return stepPanel(state, 1, enabledPanels);
   }

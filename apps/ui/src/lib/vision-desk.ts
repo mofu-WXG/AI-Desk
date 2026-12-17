@@ -1,4 +1,6 @@
 import type {
+  DeskPanelCommandEvent,
+  DeskStageView,
   VisionAlertBanner,
   VisionCalibrationProgress,
   VisionGestureEvent,
@@ -28,6 +30,92 @@ export interface DeskStudyCardModel {
   title: string;
   hint: string;
   authoritativeRemainingSec: number | null;
+}
+
+export interface DeskPostureStageState {
+  view: DeskStageView;
+  dismissedForActiveSession: boolean;
+  lastVisionActive: boolean;
+}
+
+export interface DeskStageControlState {
+  view: DeskStageView;
+  visionActive: boolean;
+}
+
+export interface AiDeskStageControlBridge {
+  setView: (view: DeskStageView | string) => DeskStageControlState;
+  toggle: () => DeskStageControlState;
+  getState: () => DeskStageControlState;
+}
+
+export function isVisionSessionActive(vision: VisionSnapshot | undefined): boolean {
+  return Boolean(vision && vision.mode !== "off");
+}
+
+export function createInitialDeskPostureStageState(vision?: VisionSnapshot): DeskPostureStageState {
+  const active = isVisionSessionActive(vision);
+  return {
+    view: active ? "posture" : "normal",
+    dismissedForActiveSession: false,
+    lastVisionActive: active,
+  };
+}
+
+export function syncDeskPostureStageWithVision(
+  state: DeskPostureStageState,
+  vision: VisionSnapshot | undefined,
+): DeskPostureStageState {
+  const active = isVisionSessionActive(vision);
+  if (!active) {
+    return { view: "normal", dismissedForActiveSession: false, lastVisionActive: false };
+  }
+  if (active && !state.lastVisionActive) {
+    return { view: "posture", dismissedForActiveSession: false, lastVisionActive: true };
+  }
+  return state;
+}
+
+export function setDeskPostureStageView(
+  state: DeskPostureStageState,
+  targetView: DeskStageView,
+  visionActive: boolean,
+): DeskPostureStageState {
+  if (!visionActive || targetView === "normal") {
+    return {
+      view: "normal",
+      dismissedForActiveSession: visionActive,
+      lastVisionActive: visionActive,
+    };
+  }
+  return { view: "posture", dismissedForActiveSession: false, lastVisionActive: true };
+}
+
+export function toggleDeskPostureStageView(
+  state: DeskPostureStageState,
+  visionActive: boolean,
+): DeskPostureStageState {
+  if (!visionActive) {
+    return { view: "normal", dismissedForActiveSession: false, lastVisionActive: false };
+  }
+  return setDeskPostureStageView(state, state.view === "posture" ? "normal" : "posture", visionActive);
+}
+
+export function applyDeskStagePanelCommand(
+  state: DeskPostureStageState,
+  command: DeskPanelCommandEvent,
+  visionActive: boolean,
+): DeskPostureStageState {
+  if (command.mode === "stage" && (command.stageView === "normal" || command.stageView === "posture")) {
+    return setDeskPostureStageView(state, command.stageView, visionActive);
+  }
+  if (command.mode === "lock" || command.mode === "auto" || command.mode === "next") {
+    if (state.view === "posture") {
+      return setDeskPostureStageView(state, "normal", visionActive);
+    }
+    return state;
+  }
+  return state;
 }
 
 export interface DeskVisionAlertModel {

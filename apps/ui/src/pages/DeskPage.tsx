@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { DeskStageView } from "@ai-desk/shared";
 import {
   Activity,
   AlertTriangle,
@@ -16,6 +17,7 @@ import { fetchLanSession, isLanTlsOrigin, markLanSessionConfirmedExpired, subscr
 import type { LanSessionEvent } from "../lib/api";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
+import { DeskPostureInstrument } from "../components/DeskPostureInstrument";
 import { DeskVisionOverlay, DeskVisionPill } from "../components/DeskVisionOverlay";
 import { DeskRoleAvatar } from "../components/DeskRoleAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
@@ -32,11 +34,28 @@ import {
 import { hasModelMetadata } from "../lib/model-brand";
 import { useDeskStream } from "../lib/useDeskStream";
 import {
+  applyDeskStagePanelCommand,
+  createInitialDeskPostureStageState,
+  isVisionSessionActive,
+  setDeskPostureStageView,
+  syncDeskPostureStageWithVision,
+  toggleDeskPostureStageView,
+  type AiDeskStageControlBridge,
+  type DeskPostureStageState,
+  type DeskStageControlState,
+} from "../lib/vision-desk";
+import {
   formatReminderTime,
   resolveDeskVoiceCapsule,
   resolveDeskVoiceSubtitle,
   type VoiceTone,
 } from "../lib/voice";
+
+declare global {
+  interface Window {
+    __aiDeskStageControl?: AiDeskStageControlBridge;
+  }
+}
 
 function voiceCapsuleStyleForTone(tone: VoiceTone): {
   pill: string;
@@ -236,6 +255,89 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
   const connected = state.connectionStatus === "live";
   const preferences = deskPreferencesFor(snapshot?.voice);
   const bubble = connected ? state.deskVoice.bubble : null;
+
+  const vision = snapshot?.vision;
+  const visionActive = isVisionSessionActive(vision);
+  const [stageState, setStageState] = useState<DeskPostureStageState>(() =>
+    createInitialDeskPostureStageState(snapshot?.vision),
+  );
+  const stageStateRef = useRef(stageState);
+  stageStateRef.current = stageState;
+  const visionActiveRef = useRef(visionActive);
+  visionActiveRef.current = visionActive;
+  const lastAppliedStageCommandIdRef = useRef<string | null>(null);
+
+  const commitStageState = useCallback(
+    (updater: (prev: DeskPostureStageState) => DeskPostureStageState): DeskStageControlState => {
+      const next = updater(stageStateRef.current);
+      stageStateRef.current = next;
+      setStageState(next);
+      return { view: next.view, visionActive: visionActiveRef.current };
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setStageState((prev) => {
+      const next = syncDeskPostureStageWithVision(prev, snapshot?.vision);
+      stageStateRef.current = next;
+      return next;
+    });
+  }, [snapshot?.vision]);
+
+  useEffect(() => {
+    const command = state.latestPanelCommand;
+    if (!command || command.id === lastAppliedStageCommandIdRef.current) return;
+    lastAppliedStageCommandIdRef.current = command.id;
+    setStageState((prev) => {
+      const next = applyDeskStagePanelCommand(prev, command, visionActiveRef.current);
+      stageStateRef.current = next;
+      return next;
+    });
+  }, [state.latestPanelCommand]);
+
+  const handleSetStageView = useCallback(
+    (view: DeskStageView | string) => {
+      const targetView: DeskStageView = view === "posture" ? "posture" : "normal";
+      return commitStageState((prev) =>
+        setDeskPostureStageView(prev, targetView, visionActiveRef.current),
+      );
+    },
+    [commitStageState],
+  );
+
+  const handleToggleStageView = useCallback(
+    () =>
+      commitStageState((prev) =>
+        toggleDeskPostureStageView(prev, visionActiveRef.current),
+      ),
+    [commitStageState],
+  );
+
+  const handleSwitchToNormal = useCallback(() => {
+    commitStageState((prev) =>
+      setDeskPostureStageView(prev, "normal", visionActiveRef.current),
+    );
+  }, [commitStageState]);
+
+  useEffect(() => {
+    const bridge: AiDeskStageControlBridge = {
+      setView: (view) => handleSetStageView(view),
+      toggle: () => handleToggleStageView(),
+      getState: () => ({
+        view: stageStateRef.current.view,
+        visionActive: visionActiveRef.current,
+      }),
+    };
+    window.__aiDeskStageControl = bridge;
+    return () => {
+      if (window.__aiDeskStageControl === bridge) {
+        delete window.__aiDeskStageControl;
+      }
+    };
+  }, [handleSetStageView, handleToggleStageView]);
+
+  const showPostureStage = stageState.view === "posture" && visionActive && Boolean(snapshot?.vision);
 
   const freshness = snapshot?.freshness ?? {
     status: "unknown" as const,
@@ -439,7 +541,12 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
             )}
           </div>
 
-          <DeskVisionPill vision={snapshot?.vision} connected={connected} />
+          <DeskVisionPill
+            vision={snapshot?.vision}
+            connected={connected}
+            stageView={stageState.view}
+            onToggleStageView={handleToggleStageView}
+          />
           <div className="desk-topbar-tools flex items-center gap-[1.5cqw] shrink-0">
             <button
               type="button"
@@ -479,6 +586,12 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
         )}
 
         {/* Main Split Body */}
+        {showPostureStage && snapshot?.vision ? (
+          <DeskPostureInstrument
+            vision={snapshot.vision}
+            onSwitchToNormal={handleSwitchToNormal}
+          />
+        ) : (
         <main className="grid grid-cols-[minmax(0,1.52fr)_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-[2.4cqw] flex-1 min-h-0">
           {/* Primary Task Stage */}
           <section className="desk-task-stage min-w-0 min-h-0" data-conversation={bubble ? "active" : undefined}>
@@ -546,6 +659,7 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
             onDetailCommand={controlDeskDetail}
           />
         </main>
+        )}
 
         {/* Event Highlight Band / Active Voice Live Subtitle Band */}
         {ringingReminder ? null : voiceSubtitle ? (

@@ -6,6 +6,7 @@ import {
   fetchDesk,
   fetchVision,
   fetchVisionSigns,
+  isDeskPanelCommandEvent,
   isVisionCommandEvent,
   isVisionSnapshot,
   parseStreamMessage,
@@ -46,12 +47,24 @@ import {
   visionStudyRemainingSeconds,
 } from "../dist-test/src/lib/format.js";
 import {
+  applyDeskStagePanelCommand,
+  createInitialDeskPostureStageState,
   describeDeskStudyCard,
   describeDeskVisionPill,
   describeVisionAlertBanner,
+  isVisionSessionActive,
   resolveDeskVisionOverlay,
+  setDeskPostureStageView,
+  syncDeskPostureStageWithVision,
+  toggleDeskPostureStageView,
   visibleVisionAlert,
 } from "../dist-test/src/lib/vision-desk.js";
+import {
+  applyPanelCommand,
+  createInitialPanelDeckState,
+  getEnabledPanelIds,
+  RIGHT_PANELS,
+} from "../dist-test/src/lib/panel-deck.js";
 import { voiceToolLabel } from "../dist-test/src/lib/voice.js";
 import { computeSilhouetteGeometry, evaluatePostureGauges, resolveActiveBaseline } from "../dist-test/src/lib/posture-visual.js";
 
@@ -1367,4 +1380,209 @@ test("posture_obscured parses, renders its banner while in frame, and stays sile
   assert.equal(bannerCopy.title, "请坐正入镜");
   assert.equal(bannerCopy.figure, "sit");
   assert.equal(bannerCopy.hint, "未看清双肩或头部，请坐正进入画面");
+});
+
+test("isDeskPanelCommandEvent accepts stage view commands and rejects invalid stageView values", () => {
+  const base = { id: "cmd-stage-1", issuedAt: T1 };
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "stage", stageView: "normal" }), true);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "stage", stageView: "posture" }), true);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "stage" }), false);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "stage", stageView: "invalid" }), false);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "stage", stageView: 1 }), false);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "auto", stageView: "nope" }), false);
+
+  // Existing auto / lock / next validation stays intact (lock requires a valid panelId).
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "auto" }), true);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "next" }), true);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "lock" }), false);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "lock", panelId: "host_metrics" }), true);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "lock", panelId: "unknown_panel" }), false);
+  assert.equal(isDeskPanelCommandEvent({ ...base, mode: "next", panelId: "unknown_panel" }), false);
+});
+
+test("applyPanelCommand ignores stage mode commands without changing the right panel deck", () => {
+  const enabled = getEnabledPanelIds(RIGHT_PANELS);
+  const deck = createInitialPanelDeckState(enabled);
+  const posture = applyPanelCommand(
+    deck,
+    { id: "cmd-stage-posture", mode: "stage", stageView: "posture", issuedAt: T1 },
+    enabled,
+  );
+  assert.equal(posture, deck);
+  const normal = applyPanelCommand(
+    posture,
+    { id: "cmd-stage-normal", mode: "stage", stageView: "normal", issuedAt: T2 },
+    enabled,
+  );
+  assert.equal(normal, deck);
+  assert.deepEqual(normal, { activePanelId: "host_metrics", autoRotate: true, locked: false });
+});
+
+test("DeskPostureStageState auto-pops on vision start, honors 3A dismissal, and resets after vision off", () => {
+  const off = makeVision({ mode: "off", runtimeState: "off" });
+  const computer = makeVision({ mode: "computer", runtimeState: "active" });
+  const homework = makeVision({ mode: "homework", runtimeState: "active" });
+  assert.equal(isVisionSessionActive(undefined), false);
+  assert.equal(isVisionSessionActive(off), false);
+  assert.equal(isVisionSessionActive(computer), true);
+  assert.equal(isVisionSessionActive(homework), true);
+
+  // 1. Initial state when vision off vs active
+  assert.deepEqual(createInitialDeskPostureStageState(undefined), {
+    view: "normal",
+    dismissedForActiveSession: false,
+    lastVisionActive: false,
+  });
+  assert.deepEqual(createInitialDeskPostureStageState(off), {
+    view: "normal",
+    dismissedForActiveSession: false,
+    lastVisionActive: false,
+  });
+  assert.deepEqual(createInitialDeskPostureStageState(computer), {
+    view: "posture",
+    dismissedForActiveSession: false,
+    lastVisionActive: true,
+  });
+
+  // 2. off -> computer auto-pops posture
+  let state = createInitialDeskPostureStageState(off);
+  state = syncDeskPostureStageWithVision(state, computer);
+  assert.deepEqual(state, {
+    view: "posture",
+    dismissedForActiveSession: false,
+    lastVisionActive: true,
+  });
+
+  // 3. User switches to normal; posture alerts / obscured states do NOT force-pop during same session
+  state = setDeskPostureStageView(state, "normal", true);
+  assert.deepEqual(state, {
+    view: "normal",
+    dismissedForActiveSession: true,
+    lastVisionActive: true,
+  });
+  const alerting = makeVision({
+    mode: "computer",
+    postureState: "alert",
+    activeIssue: "slouch",
+    liveMetrics: {
+      confidence: 0.9,
+      shoulderAngleDeg: 0,
+      headTiltDeg: 0,
+      headToShoulderRatio: 0.4,
+      scaleMetric: 1,
+      forwardLeanOffset: 0.3,
+      hasHeadTilt: true,
+      hasForwardLean: true,
+      hasShoulderAngle: true,
+      issueDurationSec: 4,
+      visualThresholdSec: 12,
+      voiceThresholdSec: 24,
+      cooldownRemainingSec: 0,
+      stage: "visual",
+      activeIssues: ["slouch"],
+    },
+  });
+  const obscured = makeVision({
+    mode: "computer",
+    postureState: "warning",
+    activeIssue: "posture_obscured",
+    liveMetrics: { ...alerting.liveMetrics, partialPose: true, activeIssues: ["posture_obscured"] },
+  });
+  assert.strictEqual(syncDeskPostureStageWithVision(state, alerting), state);
+  assert.strictEqual(syncDeskPostureStageWithVision(state, obscured), state);
+  assert.equal(syncDeskPostureStageWithVision(state, alerting).view, "normal");
+
+  // Toggle while active: normal -> posture (clears dismissal), posture -> normal (keeps session suppression)
+  const toggledOn = toggleDeskPostureStageView(state, true);
+  assert.deepEqual(toggledOn, {
+    view: "posture",
+    dismissedForActiveSession: false,
+    lastVisionActive: true,
+  });
+  const toggledOff = toggleDeskPostureStageView(toggledOn, true);
+  assert.deepEqual(toggledOff, {
+    view: "normal",
+    dismissedForActiveSession: true,
+    lastVisionActive: true,
+  });
+  assert.deepEqual(toggleDeskPostureStageView(toggledOn, false), {
+    view: "normal",
+    dismissedForActiveSession: false,
+    lastVisionActive: false,
+  });
+
+  // 4. computer -> off returns to normal and clears suppression; next off -> homework auto-pops again
+  state = syncDeskPostureStageWithVision(toggledOff, off);
+  assert.deepEqual(state, {
+    view: "normal",
+    dismissedForActiveSession: false,
+    lastVisionActive: false,
+  });
+  state = syncDeskPostureStageWithVision(state, homework);
+  assert.deepEqual(state, {
+    view: "posture",
+    dismissedForActiveSession: false,
+    lastVisionActive: true,
+  });
+});
+
+test("applyDeskStagePanelCommand drives stage view and exits posture on right-panel commands", () => {
+  const activeState = { view: "posture", dismissedForActiveSession: false, lastVisionActive: true };
+  const stageNormal = applyDeskStagePanelCommand(
+    activeState,
+    { id: "cmd-stage-normal", mode: "stage", stageView: "normal", issuedAt: T1 },
+    true,
+  );
+  assert.deepEqual(stageNormal, {
+    view: "normal",
+    dismissedForActiveSession: true,
+    lastVisionActive: true,
+  });
+
+  const stagePosture = applyDeskStagePanelCommand(
+    stageNormal,
+    { id: "cmd-stage-posture", mode: "stage", stageView: "posture", issuedAt: T2 },
+    true,
+  );
+  assert.deepEqual(stagePosture, {
+    view: "posture",
+    dismissedForActiveSession: false,
+    lastVisionActive: true,
+  });
+
+  // stage posture command is ignored while vision is off
+  const stageOff = applyDeskStagePanelCommand(
+    createInitialDeskPostureStageState(makeVision({ mode: "off", runtimeState: "off" })),
+    { id: "cmd-stage-off", mode: "stage", stageView: "posture", issuedAt: T2 },
+    false,
+  );
+  assert.deepEqual(stageOff, {
+    view: "normal",
+    dismissedForActiveSession: false,
+    lastVisionActive: false,
+  });
+
+  // stage command without a valid stageView leaves state unchanged
+  const unchanged = applyDeskStagePanelCommand(
+    activeState,
+    { id: "cmd-stage-missing", mode: "stage", issuedAt: T2 },
+    true,
+  );
+  assert.equal(unchanged, activeState);
+
+  // Right-panel commands (lock / next / auto) exit posture so the right panel is visible again
+  for (const [id, command] of [
+    ["cmd-lock", { id: "cmd-lock", mode: "lock", panelId: "host_metrics", issuedAt: T2 }],
+    ["cmd-next", { id: "cmd-next", mode: "next", issuedAt: T2 }],
+    ["cmd-auto", { id: "cmd-auto", mode: "auto", issuedAt: T2 }],
+  ]) {
+    const exited = applyDeskStagePanelCommand(activeState, command, true);
+    assert.deepEqual(exited, {
+      view: "normal",
+      dismissedForActiveSession: true,
+      lastVisionActive: true,
+    });
+    // Already in normal: returns the same state reference
+    assert.equal(applyDeskStagePanelCommand(exited, { ...command, id: `${id}-again` }, true), exited);
+  }
 });

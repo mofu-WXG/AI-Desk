@@ -157,6 +157,9 @@ function formatMemoryTimestamp(iso: string): string {
 }
 
 function panelCommandLabel(cmd: NonNullable<VoiceTurnResponse["panelCommand"]>): string {
+  if (cmd.mode === "stage") {
+    return cmd.stageView === "posture" ? "已打开副屏实时姿态图形仪" : "已切回副屏正常主面板";
+  }
   if (cmd.mode === "next") return "已切换至下一面板";
   if (cmd.mode === "auto") return "已恢复副屏自动轮播";
   const target =
