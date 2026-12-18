@@ -864,13 +864,23 @@ test("background quota sampling never invokes the CLI even with legacy opt-in an
   const binary = join(dirs.root, "agy");
   const marker = join(dirs.root, "called");
   writeFileSync(binary, '#!/bin/sh\ntouch "$(dirname "$0")/called"\n', { mode: 0o700 });
+  const previous = process.env.AI_DESK_AGY_BIN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AI_DESK_AGY_BIN;
+    else process.env.AI_DESK_AGY_BIN = previous;
+  });
+  process.env.AI_DESK_AGY_BIN = binary;
+  equal(resolveAntigravityCliBinary(), binary);
   let clock = now;
   const provider = start(t, {
     ...dirs, now: () => clock, pollMs: 15, antigravityPollMs: 10,
-    antigravityEnabled: true, antigravityBinaryPath: binary,
+    antigravityEnabled: true,
   });
   await until(() => provider.getSnapshot().sampledAt === iso(clock));
   clock += minute;
   await until(() => provider.getSnapshot().sampledAt === iso(clock));
+  const quota = provider.getSnapshot().quotas.find(q => q.providerInstanceId === "antigravity");
+  equal(quota?.status, "unavailable");
+  equal(quota?.reason, "quota_unavailable");
   equal(existsSync(marker), false);
 });
