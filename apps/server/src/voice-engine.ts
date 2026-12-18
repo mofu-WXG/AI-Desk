@@ -109,7 +109,7 @@ const systemPrompt = [
   "涉及天气、空气质量或穿衣建议时，必须调用 get_weather 工具。将城市传入 city，时间传入 when，例如明天、下周或未来七天。未指定城市时省略 city，使用控制台的默认城市。只根据工具返回的日期和数据回答。涉及当前日期、星期或时间时调用 get_current_time 工具。",
   "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造数字。",
   "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
-  "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
+  "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。模型每轮最多取消一条，批量取消仅由本地口令处理。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
   "书桌视觉感知是只读 L0：打开感知默认用 set_vision_mode 切到 computer，切换写作业或关闭也用 set_vision_mode。3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询摄像头、模式、校准结果或统计必须调用 get_vision_status。播报必须以工具返回的 summary 和 runtimeState 为准，starting 只表示正在启动。严禁在未调用 calibrate_posture 工具时声称开始校准或让用户保持三秒；若用户意图不明，请简短确认。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
   "用户问坐姿、校准是否完成或视觉感知提醒档位时，必须用 get_vision_status，查询当前或指定模式档位用 topic=tier，查询有哪些档用 topic=tier_options，查询校准状态或完成时间用 topic=calibration。修改坐姿提醒档位用 set_vision_mode 的 reminderLevel。",
@@ -355,14 +355,12 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "cancel_reminder",
-      description: "按 id、标题关键词 query 或 all=true 取消活跃提醒。三者只传其一。取消某一类别全部提醒时附加 kind。",
+      description: "按 id 或唯一标题关键词 query 取消一条活跃提醒，不可批量取消。",
       parameters: {
         type: "object",
         properties: {
           id: { type: "string" },
           query: { type: "string" },
-          all: { type: "boolean" },
-          kind: { type: "string", enum: ["alarm", "reminder"] },
         },
         additionalProperties: false,
       },
@@ -1275,8 +1273,8 @@ export class VoiceEngine {
       const weather = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision && !stageView
         ? matchWeatherQuestion(userText) : undefined;
       const parsedReminder = parseLocalReminder(userText, this.#now());
-      const localReminder = parsedReminder?.tool === "cancel_reminder" || parsedReminder?.tool === "set_reminder" && Number.isFinite(parsedReminder.args.delaySeconds)
-        && !/天气|气温|空气质量|怎么样|如何|[？?]/.test(userText) ? parsedReminder : undefined;
+      const localReminder = parsedReminder?.tool === "list_reminders" || parsedReminder?.tool === "cancel_reminder" || (parsedReminder?.tool === "set_reminder" && Number.isFinite(parsedReminder.args.delaySeconds)
+        && !/天气|气温|空气质量|怎么样|如何|[？?]/.test(userText)) ? parsedReminder : undefined;
       const creds = localReminder || allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || stageView || weather
         ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
@@ -1374,12 +1372,14 @@ export class VoiceEngine {
         replyText = "这次没有启动坐姿校准，请直接说「写作业模式校准」或「电脑模式校准」。";
       }
       const reminderTurn = toolCalls.some((call) => call.name === "list_reminders" || reminderMutationTools.has(call.name));
-      const reminderAction = toolCalls.some(call => reminderMutationTools.has(call.name));
-      const reminderRequest = /(?:定时|计时|倒计时|闹钟|提醒).{0,10}(?:怎么了|去哪了|还在吗)|(?:设置?|取消|删掉|删除|移除|关掉).{0,12}(?:闹钟|提醒|倒计时|计时器)|(?:秒钟?|分钟?|小时|点).{0,6}(?:提醒我|叫我)|^(?:请|帮我|给我)*(?:定时|倒计时|计时)[:：]?[0-9一二三四五六七八九十半]/.test(userText);
-      const claimsReminder = /(?:已经?|帮你|为你|我会|到点|分钟后|小时后|秒后).{0,16}(?:提醒[你您]|叫[你您]|闹钟|倒计时|定时|(?:设置|取消|删除|移除)了?提醒|任务移掉)/.test(replyText);
-      if (reminderAction && !visionResults.length && !homeResults.length) {
-        replyText = toolCalls.map(call => call.summary).join("；");
-      } else if (mode === "llm" && !reminderAction && (claimsReminder || (reminderRequest && this.#context.reminders && !reminderTurn &&
+      const reminderRequest = /(?:定时|计时|倒计时|闹钟|提醒).{0,10}(?:怎么了|去哪了|还在吗)|(?:定|设置?|取消|删掉|删除|移除|关掉).{0,12}(?:闹钟|提醒|倒计时|计时器)|(?:秒钟?|分钟?|小时|点).{0,6}(?:提醒我|叫我|喊我)|(?:闹钟|提醒|倒计时).{0,6}(?:取消|删|关掉)|^(?:请|帮我|给我)*(?:定时|倒计时|计时)[:：]?[0-9一二三四五六七八九十半]/.test(userText);
+      const claimsReminder = /(?:闹钟|倒计时|提醒).{0,6}已(?:经)?(?:设置|设好|取消|删除)|(?:已经?|帮你|为你|我会|到点|分钟后|小时后|秒后).{0,16}(?:提醒[你您]|叫[你您]|闹钟|倒计时|定时|(?:设置|取消|删除|移除)了?提醒|任务移掉)/.test(replyText);
+      if (reminderTurn && !visionResults.length && !homeResults.length) {
+        const onlyRead = !toolCalls.some(call => reminderMutationTools.has(call.name));
+        const attemptedChange = /(?:设置?|定个|取消|删掉|移除|叫我|喊我|提醒我)/.test(userText);
+        const prefix = onlyRead && attemptedChange ? "本次只查询了提醒，未作更改。" : "";
+        replyText = prefix + toolCalls.map(call => call.summary).join("；");
+      } else if (mode === "llm" && !reminderTurn && (claimsReminder || (reminderRequest && this.#context.reminders &&
           !homeResults.length && !visionResults.length && !homeControls.length))) {
         replyText = "没有收到提醒工具的确认。请查询当前闹钟，或说「定时十八分钟」。";
       }
@@ -1563,8 +1563,6 @@ export class VoiceEngine {
             type: "function",
             function: { name: call.name, arguments: JSON.stringify(call.args) },
           }))).filter(({ function: tool }) => (!inventoryOnly || tool?.name === "get_smart_home_status")
-            // Only the deterministic parser can authorize bulk cancellation.
-            && !(tool?.name === "cancel_reminder" && parseToolArgs(tool.arguments).all === true)
             && !(/[?？]$/.test(userText.trim()) && reminderMutationTools.has(tool?.name ?? "")));
 
       if (requestedCalls.length > 0) {
@@ -1733,11 +1731,17 @@ export class VoiceEngine {
     onPanelCommand: (command: DeskPanelCommandEvent) => void,
     secrets: readonly string[],
   ): Promise<void> {
+    const multipleCancels = calls.filter(call => call.function?.name === "cancel_reminder").length > 1;
     for (const call of calls) {
       const toolName = typeof call.function?.name === "string" ? call.function.name : "";
       const callId = typeof call.id === "string" && call.id ? call.id : randomUUID();
       const args = parseToolArgs(call.function?.arguments);
-      const result = await this.#executeTool(toolName, args, toolCalls, onPanelCommand, secrets);
+      const blocked = toolName === "cancel_reminder" && (args.all === true || multipleCancels ||
+        toolCalls.some(previous => previous.name === "cancel_reminder"));
+      const result = blocked
+        ? { ok: false, summary: "未执行这次取消。请指定一条提醒，或明确说取消全部闹钟和提醒。" }
+        : await this.#executeTool(toolName, args, toolCalls, onPanelCommand, secrets);
+      if (blocked) toolCalls.push({ name: "cancel_reminder", ok: false, summary: String(result.summary) });
       if (toolName === "control_smart_home") {
         controlOutcomes.push({
           action: typeof args.action === "string" ? args.action : "unknown",
@@ -2328,9 +2332,13 @@ export class VoiceEngine {
           if (keyword === "" || (keyword && keyword.length > 160) || id !== undefined || all || kind !== undefined) {
             return { ok: false, summary: "请明确要取消的提醒" };
           }
-          const matches = reminders.listVoiceReminders({ activeOnly: true, terminalId: remote }).filter(row =>
+          let matches = reminders.listVoiceReminders({ activeOnly: true, terminalId: remote }).filter(row =>
             (!singleKind || row.kind === singleKind) && (!countdownOnly || row.label === "倒计时") &&
+            (args.durationMs === undefined || Date.parse(row.fireAt) - Date.parse(row.createdAt) === args.durationMs) &&
             (!keyword || row.label.toLowerCase().includes(keyword)));
+          if (args.preferRinging && matches.some(row => row.status === "ringing")) {
+            matches = matches.filter(row => row.status === "ringing");
+          }
           if (matches.length > 1) return { ok: false, summary: "找到多条，尚未取消。请说出具体标题，或在控制台选择。" };
           if (!matches.length) return { ok: true, count: 0, summary: "没有找到符合条件的待响或响铃提醒" };
           id = matches[0]!.id;

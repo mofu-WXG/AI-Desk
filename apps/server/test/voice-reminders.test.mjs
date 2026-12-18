@@ -538,3 +538,39 @@ test("local cancellation distinguishes timers, reminders and explicit bulk reque
   equal(store.listVoiceReminders({ activeOnly: true }).length, 0);
   equal(store.tickVoiceReminders(baseTime + 1080000).newlyRinging.length, 0);
 });
+
+test("read-only or unrelated tools cannot invent timer state and model bulk cancels are refused", async t => {
+  const fixture = setup(t);
+  const store = openStore(fixture);
+  const a = addReminder(store), b = addReminder(store);
+  const replies = [
+    { tool_calls: [toolCall("list_reminders")] }, { content: "闹钟已经设好了" },
+    { tool_calls: [toolCall("get_current_time")] }, { content: "已为你设好" },
+    { tool_calls: [toolCall("cancel_reminder", { all: true })] }, { content: "已全部取消" },
+    { tool_calls: [a,b].map(row => toolCall("cancel_reminder", { id: row.id }, row.id)) }, { content: "已取消" },
+  ];
+  const app = await fixture.start({ adminToken, now: () => baseTime, voiceLlmCredentialProvider: llmProvider,
+    voiceFetch: async () => llmMessage(replies.shift()) });
+  match((await speak(app, "明天早上8点叫我")).replyText, /共有 2 条提醒/);
+  match((await speak(app, "过二十秒记得喊我喝水")).replyText, /没有收到提醒工具/);
+  for (const text of ["把它们处理一下", "撤销喝水计时"]) {
+    match((await speak(app, text)).replyText, /未执行这次取消/);
+  }
+  equal(store.listVoiceReminders({activeOnly:true}).length, 2);
+});
+
+test("stop ringing leaves scheduled alarms alone and duration cancellation selects the correct timer", async t => {
+  const fixture = setup(t);
+  const store = openStore(fixture);
+  const ringing = addReminder(store, { kind: "alarm", label: "起床", delaySeconds: undefined, fireAt: dateAt(baseTime) });
+  const later = addReminder(store, { kind: "alarm", label: "倒计时", delaySeconds: 1080 });
+  const app = await fixture.start({ adminToken, now: () => baseTime });
+  store.tickVoiceReminders(baseTime);
+  await speak(app, "停止闹钟");
+  equal(store.getVoiceReminderById(ringing.id).status, "cancelled");
+  equal(store.getVoiceReminderById(later.id).status, "scheduled");
+  await speak(app, "取消18分钟的闹钟");
+  equal(store.getVoiceReminderById(later.id).status, "cancelled");
+  addReminder(store);
+  match((await speak(app, "取消我的喝水提醒")).replyText, /已取消 1/);
+});

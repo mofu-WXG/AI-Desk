@@ -86,18 +86,27 @@ export function parseLocalReminder(text: string, nowMs: number): LocalReminderCo
     return { tool: "list_reminders", args: {} };
   }
   if (/[?？]$/.test(text.trim())) return;
-  const single = /^(?:取消|删除|删掉|关掉|停止)(?:我的|刚才的|那个)?(闹钟|提醒|倒计时|定时器)$/.exec(command);
+  const cancellation = command.replace(/^把(.+?)(?:都)?(?:取消|删除|删掉|关掉|删|关)(?:了)?$/, "取消$1");
+  const single = /^(?:取消|删除|删掉|关掉|停止)(?:我的|刚才的|那个)?(闹钟|提醒|倒计时|定时器)$/.exec(cancellation);
   if (single) return { tool: "cancel_reminder", args: {
+    preferRinging: /^(停止|关掉)/.test(command),
     singleKind: single[1] === "提醒" ? "reminder" : "alarm",
     countdownOnly: single[1] === "倒计时" || single[1] === "定时器",
   } };
-  const cancelAll = /^(?:(?:取消|删除|删掉|关掉)(?:全部|所有)|全部取消)(?:的)?(?:(闹钟|提醒)(?:[、/和及](闹钟|提醒))?)$/.exec(command);
+  const cancelAll = /^(?:(?:取消|删除|删掉|关掉)(?:全部|所有)|全部取消)(?:的)?(?:(闹钟|提醒)(?:[、/和及](闹钟|提醒))?)$/.exec(cancellation);
   if (cancelAll) {
     const kind = cancelAll[1] === "闹钟" ? "alarm" : "reminder";
     return { tool: "cancel_reminder", args: cancelAll[2] ? { all: true } : { all: true, kind } };
   }
-  const cancel = /^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(闹钟|提醒)$/.exec(command);
-  if (cancel?.[1]) return { tool: "cancel_reminder", args: { query: cancel[1].trim(), singleKind: cancel[2] === "闹钟" ? "alarm" : "reminder" } };
+  if (/坐姿|久坐|视觉|姿势/.test(cancellation)) return;
+  const cancel = /^(?:取消|删除|删掉|关掉)(?:我的|刚才的|那个)?(.+?)(?:的)?(闹钟|提醒|倒计时)$/.exec(cancellation);
+  if (cancel?.[1]) {
+    const duration = timerDuration.exec(cancel[1].trim());
+    const selector = duration ? { durationMs: chineseNumber(duration[1]!) * unitSeconds[duration[2]!]! * 1000 }
+      : { query: cancel[1].trim() };
+    return { tool: "cancel_reminder", args: { ...selector, singleKind: cancel[2] === "提醒" ? "reminder" : "alarm",
+      countdownOnly: cancel[2] === "倒计时" } };
+  }
 
   // Reuse the duration grammar, but require a complete standalone timer command.
   const phrase = command.replace(/^给我\s*/, "");
