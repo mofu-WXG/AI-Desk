@@ -300,8 +300,8 @@ const voiceReminderColumns = `id, kind, label, fire_at AS fireAt, status,
 
 function reminderSummary(record: VoiceReminderRecord | undefined): VoiceReminderSummary | null {
   if (!record) return null;
-  const { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, originTerminalId } = record;
-  return { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, originTerminalId };
+  const { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, createdAt, originTerminalId } = record;
+  return { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, createdAt, originTerminalId };
 }
 
 function safeReminderReason(reason: string, fallback: string): string {
@@ -2009,10 +2009,14 @@ export class DeskStore {
 
   getVoiceReminderSnapshotSummary(terminalId?: TerminalId) {
     const active = this.listVoiceReminders({ activeOnly: true, terminalId });
+    const activeReminders = active.slice(0, 10)
+      .map((record) => reminderSummary(record))
+      .filter((item): item is VoiceReminderSummary => item !== null);
     return {
       activeRemindersCount: active.length,
       nextReminder: reminderSummary(active.find((record) => record.status === "scheduled")),
       ringingReminder: reminderSummary(active.find((record) => record.status === "ringing")),
+      activeReminders,
     };
   }
 

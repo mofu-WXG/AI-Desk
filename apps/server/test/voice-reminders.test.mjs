@@ -118,16 +118,19 @@ test("reminder schema, persistent CRUD, validation, ordering and the active cap"
   deepEqual(store.listVoiceReminders().map(({ id }) => id), [first.id, later.id, clamped.id]);
   deepEqual(store.listVoiceReminders({ activeOnly: true }).map(({ id }) => id), [first.id, later.id]);
   deepEqual(store.listVoiceReminders({ historyLimit: 0 }).map(({ id }) => id), [first.id, later.id]);
+  const expectedRinging = {
+    id: first.id, kind: "alarm", label: "开会 准备", fireAt: first.fireAt, status: "ringing", originTerminalId: "host",
+    ringCount: 1, repeatIntervalSec: 5, maxRepeats: 20, nextRingAt: dateAt(baseTime + 8_000), createdAt: first.createdAt,
+  };
+  const expectedNext = {
+    id: later.id, kind: "reminder", label: "喝水", fireAt: later.fireAt, status: "scheduled", originTerminalId: "host",
+    ringCount: 0, repeatIntervalSec: 15, maxRepeats: 10, nextRingAt: null, createdAt: later.createdAt,
+  };
   deepEqual(store.getVoiceReminderSnapshotSummary(), {
     activeRemindersCount: 2,
-    nextReminder: {
-      id: later.id, kind: "reminder", label: "喝水", fireAt: later.fireAt, status: "scheduled", originTerminalId: "host",
-      ringCount: 0, repeatIntervalSec: 15, maxRepeats: 10, nextRingAt: null,
-    },
-    ringingReminder: {
-      id: first.id, kind: "alarm", label: "开会 准备", fireAt: first.fireAt, status: "ringing", originTerminalId: "host",
-      ringCount: 1, repeatIntervalSec: 5, maxRepeats: 20, nextRingAt: dateAt(baseTime + 8_000),
-    },
+    nextReminder: expectedNext,
+    ringingReminder: expectedRinging,
+    activeReminders: [expectedRinging, expectedNext],
   });
 
   for (let i = 0; i < 48; i++) addReminder(store, { delaySeconds: 60 });
@@ -242,7 +245,7 @@ test("voice summary permits only validated reminder fields and strips unsafe lab
     { label: "检查 /var/db/files" }, { label: "sk-synthetic" }, { id: "/tmp/path" }, { kind: "other" },
     { ringCount: 1 }, { maxRepeats: 0 }, { status: "ringing" }, { status: "cancelled" },
     { fireAt: "2026-02-31T04:00:00.000Z" }, { repeatIntervalSec: 5.5 },
-    { nextRingAt: dateAt(baseTime + 15_000) }, { label: "响".repeat(81) },
+    { nextRingAt: dateAt(baseTime + 15_000) }, { label: "响".repeat(81) }, { createdAt: "not-a-timestamp" },
   ]) {
     const invalid = safeVoiceSnapshot({
       ...emptyVoiceSnapshot, activeRemindersCount: 51, nextReminder: { ...next, ...field },
@@ -250,6 +253,18 @@ test("voice summary permits only validated reminder fields and strips unsafe lab
     equal(invalid.activeRemindersCount, undefined);
     equal(invalid.nextReminder, null);
   }
+  const activeSafe = safeVoiceSnapshot({
+    ...emptyVoiceSnapshot,
+    activeRemindersCount: 2,
+    activeReminders: [
+      { ...next, createdAt: dateAt(baseTime) },
+      { ...next, id: "bad-secret", label: "Bearer sk-1234567890" },
+      { ...next, id: "bad-status", status: "cancelled" },
+    ],
+  });
+  equal(activeSafe.activeReminders?.length, 1);
+  equal(activeSafe.activeReminders?.[0].id, next.id);
+  equal(activeSafe.activeReminders?.[0].createdAt, dateAt(baseTime));
 });
 
 test("DeepSeek gets the twenty-tool whitelist, live Beijing time and all four reminder tools", async (t) => {

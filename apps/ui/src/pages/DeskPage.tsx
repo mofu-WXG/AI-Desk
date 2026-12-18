@@ -3,8 +3,6 @@ import type { DeskStageView } from "@ai-desk/shared";
 import {
   Activity,
   AlertTriangle,
-  Bell,
-  BellRing,
   CheckCircle2,
   Folder,
   Mic,
@@ -17,12 +15,14 @@ import { fetchLanSession, isLanTlsOrigin, markLanSessionConfirmedExpired, subscr
 import type { LanSessionEvent } from "../lib/api";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
+import { DeskFloatingTimer } from "../components/DeskFloatingTimer";
 import { DeskPostureInstrument } from "../components/DeskPostureInstrument";
 import { DeskVisionOverlay, DeskVisionPill } from "../components/DeskVisionOverlay";
 import { DeskRoleAvatar } from "../components/DeskRoleAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
 import { computeDeskPresentation, computeDisplayElapsedSec } from "../lib/client-state";
 import { deskCompanionPose, deskConversationCue, deskPreferencesFor } from "../lib/desk-voice-presentation";
+import { resolveDeskFloatingTimer } from "../lib/floating-timer";
 import {
   formatClock,
   formatDuration,
@@ -36,7 +36,9 @@ import { useDeskStream } from "../lib/useDeskStream";
 import {
   applyDeskStagePanelCommand,
   createInitialDeskPostureStageState,
+  describeDeskVisionPill,
   isVisionSessionActive,
+  resolveDeskVisionOverlay,
   setDeskPostureStageView,
   syncDeskPostureStageWithVision,
   toggleDeskPostureStageView,
@@ -45,7 +47,6 @@ import {
   type DeskStageControlState,
 } from "../lib/vision-desk";
 import {
-  formatReminderTime,
   resolveDeskVoiceCapsule,
   resolveDeskVoiceSubtitle,
   type VoiceTone,
@@ -440,9 +441,17 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
   const VoiceCapsuleIcon = voiceCapsule.tone === "speaking" ? Volume2
     : voiceCapsule.tone === "thinking" ? Sparkles : voiceCapsule.micActive ? Mic : MicOff;
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
-  const nextReminder = connected && !ringingReminder ? snapshot?.voice?.nextReminder : null;
+  const hasVisionOverlay = resolveDeskVisionOverlay(snapshot?.vision, nowMs, connected) !== null;
+  const hasVisionPill = describeDeskVisionPill(snapshot?.vision, connected) !== null;
+  const floatingTimer = resolveDeskFloatingTimer(snapshot?.voice, nowMs, connected, hasVisionOverlay);
   const subtitle = ringingReminder ? null : resolveDeskVoiceSubtitle(snapshot?.voice, connected);
   const voiceSubtitle = bubble && subtitle?.state === "speaking" ? null : subtitle;
+  const stageDimClass =
+    floatingTimer?.dimLevel === "strong"
+      ? "opacity-35 blur-[1.4px]"
+      : floatingTimer?.dimLevel === "light"
+        ? "opacity-65"
+        : "";
 
   const voiceSubtitleStyle =
     voiceSubtitle?.state === "listening"
@@ -476,7 +485,8 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
     <div className="desk-viewport select-none">
       <div
         data-face={face}
-        className="desk-screen overflow-hidden flex flex-col justify-between px-[3cqw] pt-[2.2cqw] pb-[1.8cqw] gap-[1.5cqw]"
+        data-vision-pill={hasVisionPill ? "shown" : undefined}
+        className="desk-screen relative overflow-hidden flex flex-col justify-between px-[3cqw] pt-[2.2cqw] pb-[1.8cqw] gap-[1.5cqw]"
       >
         {/* Top Bar */}
         <header className="desk-topbar flex items-center justify-between border-b border-[#415046] pb-[1.3cqw] gap-[1.2cqw] shrink-0">
@@ -518,18 +528,6 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
               <VoiceCapsuleIcon aria-hidden="true" className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
               <span>{voiceCapsule.label}</span>
             </span>
-            {nextReminder && (
-              <span
-                title={`${formatReminderTime(nextReminder.fireAt, true)} ${nextReminder.label}`}
-                className="inline-flex min-w-0 max-w-[18cqw] items-center gap-[0.5cqw] text-[1.55cqw] text-[#afbaa8]"
-              >
-                <Bell aria-hidden="true" className="size-[1.45cqw] shrink-0" />
-                <time className="font-mono-tabular shrink-0" dateTime={nextReminder.fireAt}>
-                  {formatReminderTime(nextReminder.fireAt)}
-                </time>
-                <span className="truncate">{nextReminder.label}</span>
-              </span>
-            )}
             {activeCount > 0 && (
               <span
                 className={`rounded-[0.65cqw] border px-[0.88cqw] py-[0.35cqw] text-[1.6cqw] font-mono-tabular font-semibold whitespace-nowrap shrink-0 ${isSourceHealthy
@@ -566,26 +564,13 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
 
         <DeskVisionOverlay vision={snapshot?.vision} nowMs={nowMs} connected={connected} />
 
-        {ringingReminder && (
-          <div
-            role="alert"
-            className="reminder-ringing flex h-[5.5cqw] min-w-0 shrink-0 items-center gap-[1.15cqw] rounded-[0.65cqw] border border-l-[0.45cqw] border-[#d99148] bg-[#402719] px-[1.45cqw] text-[#ffe1a8]"
-          >
-            <BellRing aria-hidden="true" className="size-[2.45cqw] shrink-0 text-[#ffbd70]" />
-            <span className="shrink-0 text-[2.1cqw] font-semibold">
-              {ringingReminder.kind === "alarm" ? "闹钟响铃" : "时间提醒"}
-            </span>
-            <span className="font-mono-tabular shrink-0 rounded-[0.5cqw] bg-[#664020] px-[0.8cqw] py-[0.25cqw] text-[1.65cqw]">
-              第 {ringingReminder.ringCount}/{ringingReminder.maxRepeats} 次
-            </span>
-            <strong className="min-w-0 flex-1 truncate text-[3.15cqw] leading-tight text-[#fff5e3]">
-              {ringingReminder.label}
-            </strong>
-            <span className="shrink-0 text-[1.85cqw]">说“知道了”结束</span>
-          </div>
-        )}
+        {/* Floating Timer & Alarm Overlay (zero layout shift across normal & posture views) */}
+        <DeskFloatingTimer model={floatingTimer} />
 
         {/* Main Split Body */}
+        <div
+          className={`flex flex-1 min-h-0 flex-col transition-[opacity,filter] duration-300 ease-out ${stageDimClass}`}
+        >
         {showPostureStage && snapshot?.vision ? (
           <DeskPostureInstrument
             vision={snapshot.vision}
@@ -660,6 +645,7 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
           />
         </main>
         )}
+        </div>
 
         {/* Event Highlight Band / Active Voice Live Subtitle Band */}
         {ringingReminder ? null : voiceSubtitle ? (

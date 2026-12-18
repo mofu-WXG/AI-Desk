@@ -802,6 +802,7 @@ export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSu
     isIntegerInRange(obj.maxRepeats, 1, 20) &&
     isIntegerInRange(obj.ringCount, 0, obj.maxRepeats) &&
     (obj.nextRingAt === null || isReminderTimestamp(obj.nextRingAt)) &&
+    (obj.createdAt === undefined || isReminderTimestamp(obj.createdAt)) &&
     (obj.status !== "ringing" || obj.ringCount > 0) &&
     (obj.status !== "scheduled" || obj.ringCount === 0)
   );
@@ -908,6 +909,18 @@ export function isVoiceSnapshot(value: unknown): value is VoiceSnapshot {
   if (
     obj.ringingReminder !== undefined && obj.ringingReminder !== null &&
     (!isVoiceReminderSummary(obj.ringingReminder) || obj.ringingReminder.status !== "ringing")
+  ) {
+    return false;
+  }
+  if (
+    obj.activeReminders !== undefined &&
+    (!Array.isArray(obj.activeReminders) ||
+      obj.activeReminders.length > 10 ||
+      !obj.activeReminders.every(
+        (item) =>
+          isVoiceReminderSummary(item) &&
+          (item.status === "scheduled" || item.status === "ringing"),
+      ))
   ) {
     return false;
   }

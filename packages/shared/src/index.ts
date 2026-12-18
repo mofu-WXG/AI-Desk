@@ -518,6 +518,7 @@ export interface VoiceReminderSummary {
   maxRepeats: number;
   repeatIntervalSec: number;
   nextRingAt: string | null;
+  createdAt?: string;
   originTerminalId?: TerminalId | null;
 }
 
@@ -610,6 +611,7 @@ export interface VoiceSnapshot {
   activeRemindersCount?: number;
   nextReminder?: VoiceReminderSummary | null;
   ringingReminder?: VoiceReminderSummary | null;
+  activeReminders?: VoiceReminderSummary[];
   reason?: string;
 }
 

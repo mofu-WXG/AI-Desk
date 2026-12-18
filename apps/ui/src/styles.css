@@ -252,6 +252,39 @@ body,
   animation: reminder-glow 2s ease-in-out infinite;
 }
 
+@keyframes desk-timer-pulse {
+  0%, 100% {
+    box-shadow: 0 2.6cqw 6.4cqw rgba(0, 0, 0, 0.72), 0 0 4.2cqw rgba(255, 108, 56, 0.32);
+  }
+  50% {
+    box-shadow: 0 2.6cqw 6.4cqw rgba(0, 0, 0, 0.72), 0 0 6.4cqw rgba(255, 128, 68, 0.56);
+  }
+}
+
+@keyframes desk-bell-shake {
+  0%, 100% { transform: rotate(0deg); }
+  20% { transform: rotate(-14deg); }
+  40% { transform: rotate(14deg); }
+  60% { transform: rotate(-10deg); }
+  80% { transform: rotate(10deg); }
+}
+
+.desk-timer-pulse {
+  animation: desk-timer-pulse 1.05s ease-in-out infinite;
+}
+
+.desk-bell-shake {
+  animation: desk-bell-shake 1s ease-in-out infinite;
+}
+
+.desk-floating-timer-top {
+  top: 4.8cqw;
+}
+
+.desk-floating-timer-sprint {
+  top: 8.4cqw;
+}
+
 .desk-vision-pill {
   flex: 0 0 auto;
   max-width: 100%;
@@ -297,11 +330,21 @@ body,
     order: 1;
     flex: 1 0 100%;
   }
+
+  .desk-screen[data-vision-pill="shown"] .desk-floating-timer-top {
+    top: 10.2cqw;
+  }
+
+  .desk-screen[data-vision-pill="shown"] .desk-floating-timer-sprint {
+    top: 12.2cqw;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .reminder-ringing,
-  .desk-vision-figure {
+  .desk-vision-figure,
+  .desk-timer-pulse,
+  .desk-bell-shake {
     animation: none;
   }
 

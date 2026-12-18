@@ -1071,11 +1071,12 @@ function safeVoiceReminderSummary(
   status: "scheduled" | "ringing",
 ): VoiceReminderSummary | null {
   if (!summary || typeof summary !== "object" || summary.status !== status) return null;
-  const { id, kind, label, fireAt, ringCount, maxRepeats, repeatIntervalSec, nextRingAt } = summary;
+  const { id, kind, label, fireAt, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, createdAt } = summary;
   const cleanedLabel = cleanDisplayText(label, Infinity);
   if (typeof id !== "string" || !homeActionId.test(id) || (kind !== "alarm" && kind !== "reminder")
     || typeof label !== "string" || !cleanedLabel || [...cleanedLabel].length > 80 || isSensitiveReminderContent(label)
     || typeof fireAt !== "string" || !isTimestamp(fireAt)
+    || (createdAt !== undefined && (typeof createdAt !== "string" || !isTimestamp(createdAt)))
     || !Number.isSafeInteger(maxRepeats) || maxRepeats < 1 || maxRepeats > 20
     || !Number.isSafeInteger(repeatIntervalSec) || repeatIntervalSec < 5 || repeatIntervalSec > 120
     || !Number.isSafeInteger(ringCount) || ringCount < 0 || ringCount > maxRepeats
@@ -1084,8 +1085,24 @@ function safeVoiceReminderSummary(
     return null;
   }
   const origin = summary.originTerminalId;
-  return { id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt,
-    ...(isTerminalId(origin) ? { originTerminalId: origin } : {}) };
+  return {
+    id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt,
+    ...(createdAt ? { createdAt } : {}),
+    ...(isTerminalId(origin) ? { originTerminalId: origin } : {}),
+  };
+}
+
+function safeActiveReminders(reminders: readonly VoiceReminderSummary[] | undefined): VoiceReminderSummary[] | undefined {
+  if (!Array.isArray(reminders)) return undefined;
+  const result: VoiceReminderSummary[] = [];
+  for (const item of reminders.slice(0, 10)) {
+    if (!item || typeof item !== "object") continue;
+    const status = item.status === "ringing" ? "ringing" : item.status === "scheduled" ? "scheduled" : null;
+    if (!status) continue;
+    const safe = safeVoiceReminderSummary(item, status);
+    if (safe) result.push(safe);
+  }
+  return result;
 }
 
 export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
@@ -1119,6 +1136,7 @@ export function safeVoiceSnapshot(snapshot: VoiceSnapshot): VoiceSnapshot {
       && activeRemindersCount >= 0 && activeRemindersCount <= 50 ? { activeRemindersCount } : {}),
     ...(snapshot.nextReminder !== undefined ? { nextReminder: safeVoiceReminderSummary(snapshot.nextReminder, "scheduled") } : {}),
     ...(snapshot.ringingReminder !== undefined ? { ringingReminder: safeVoiceReminderSummary(snapshot.ringingReminder, "ringing") } : {}),
+    ...(snapshot.activeReminders !== undefined ? { activeReminders: safeActiveReminders(snapshot.activeReminders) } : {}),
     ...(reason ? { reason } : {}),
   };
 }
