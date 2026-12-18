@@ -385,19 +385,19 @@
 
 ---
 
-## 14. Antigravity CLI 分组配额采集与副屏大字轮播契约（`QUOTA-AGY`）
+## 14. Antigravity 分组配额采集与副屏大字轮播契约（`QUOTA-AGY`）
 
 ### 14.1 数据模型扩展（向后兼容）
 - `ModelQuotaWindow` 新增 3 个可选、严格白名单脱敏字段：
   - `groupId?: string`：公开安全分组标识（如 `"gemini"`、`"claude-gpt"`），仅允许 `cleanPublicModelToken` 字符集。
   - `groupLabel?: string`：严格白名单分组展示名（当前仅允许 `"Gemini"`、`"Claude & GPT"`），严禁透传 CLI 原始描述或错误文本。
   - `groupBrand?: ModelBrand`：分组品牌图标标识（`"gemini"` / `"claude"` 等），归属 `modelBrands` 白名单。
-- `ProviderQuotaSummary` 保持原有常驻 Provider 列表（`codex` / `antigravity` / `grok` / `opencode`），不新增伪造 Provider ID；Antigravity CLI 采样成功时更新 `providerInstanceId === "antigravity"` 条目。
+- `ProviderQuotaSummary` 保持原有常驻 Provider 列表（`codex` / `antigravity` / `grok` / `opencode`），不新增伪造 Provider ID。
 
-### 14.2 Antigravity CLI 低频异步探针与安全边界
-- **只读零 Token 采集**：在 `ModelUsageSampler` 内以独立低频单飞任务（默认 `5 分钟`，超时 `15s`，`maxBuffer = 256 KiB`，严禁 `shell: true`）通过 `execFile` 调用本机 Antigravity CLI（`-p "/usage" --output-format json --print-timeout 15s`，兼容 `v1.5.18+` 及未来 `agy usage --json`）。
-- **二进制定位与禁用守卫**：依次按 `AI_DESK_AGY_BIN`（若配置）→ `~/.t3/tools/antigravity-cli/antigravity` → `PATH` 中 `agy` 解析；若 `~/.t3/caches/antigravity.json` 明确标记 `enabled === false` 或 `installed === false`，则不触发探测；若 T3 缓存原生已提供有效 `usageLimits`，则优先使用原生缓存。
-- **归一化与诚实降级**：
+### 14.2 Antigravity 后台只读采集与安全边界
+- 生产环境的 `ModelUsageSampler` 只读取 T3 本地缓存中的 `usageLimits`。服务启动、周期采样、缓存缺失或过期、读取失败时均禁止启动 `agy` 或触发交互式登录。设置 `AI_DESK_AGY_BIN` 或旧开关不能开启后台 CLI。
+- 有效观测保留原始时间，满 30 分钟或全部定时窗口到期时标记 `stale`（`snapshot_stale`）。无可用观测时标记 `unavailable`（`quota_unavailable`），禁止伪造余量或泄露本地路径和命令输出。
+- **显式注入测试探针与 CLI 解析器的兼容规则**（生产后台不注入）：
   - 按分组归一化为 `Gemini`（`gemini`）与 `Claude & GPT`（`claude-gpt`），组内按窗口时长升序排列（`5小时窗口` 在前、`7天窗口` 在后）。
   - `remaining_fraction` 钳位至 `[0, 1]`，推导 `usedPercent` 与 `remainingPercent`；`reset_time` 为 Unix 零点（`<= 0`，如未消耗满额窗口的 `1970-01-01T00:00:00Z`）时归一化为 `resetAt: null, expired: false`，UI 展示为“未触发窗口”而非“已过期”。
   - 探测失败、超时或解析异常时**保留上次成功观测**，按 30 分钟新鲜度与定时窗口到期规则自然降级为 `stale`（`reason: "snapshot_stale"`）；从未成功时保持 `unavailable`（`reason: "quota_unavailable"`），绝不伪造余量，绝不泄露 CLI stderr/stdout/路径。
