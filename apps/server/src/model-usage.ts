@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { ModelQuotaWindow, ModelUsageProvider, ModelUsageSnapshot, ProviderQuotaSummary } from "@ai-desk/shared";
 import {
-  probeAntigravityQuotaCli,
   readAntigravityCacheStatus,
   type AntigravityQuotaObservation,
 } from "./antigravity-quota.js";
@@ -13,7 +12,6 @@ import { emptyModelUsage } from "./safe-data.js";
 
 const quotaFreshMs = 30 * 60_000;
 const defaultAntigravityPollMs = 300_000;
-const defaultAntigravityTimeoutMs = 15_000;
 
 export interface ModelUsageSamplerOptions {
   cachesDir?: string;
@@ -22,7 +20,6 @@ export interface ModelUsageSamplerOptions {
   now?: () => number;
   antigravityPollMs?: number;
   antigravityEnabled?: boolean;
-  antigravityBinaryPath?: string;
   antigravityProbe?: (nowMs: number) => Promise<AntigravityQuotaObservation | null>;
 }
 
@@ -67,7 +64,6 @@ export class ModelUsageSampler implements ModelUsageProvider {
   readonly #pollMs: number;
   readonly #antigravityPollMs: number;
   readonly #antigravityEnabled: boolean;
-  readonly #antigravityBinaryPath?: string;
   readonly #antigravityProbe?: (nowMs: number) => Promise<AntigravityQuotaObservation | null>;
   readonly #now: () => number;
   #baseSnapshot = emptyModelUsage;
@@ -78,7 +74,6 @@ export class ModelUsageSampler implements ModelUsageProvider {
   #antigravityTimer?: NodeJS.Timeout;
   #worker?: Worker;
   #antigravityInFlight = false;
-  #antigravityAbort?: AbortController;
   #running = false;
   #generation = 0;
 
@@ -87,10 +82,8 @@ export class ModelUsageSampler implements ModelUsageProvider {
     this.#userdataDir = resolve(options.userdataDir ?? resolve(homedir(), ".t3", "userdata"));
     this.#pollMs = options.pollMs ?? 60_000;
     this.#antigravityPollMs = options.antigravityPollMs ?? defaultAntigravityPollMs;
-    this.#antigravityEnabled = options.antigravityEnabled
-      ?? (options.antigravityProbe !== undefined
-        || (options.cachesDir === undefined && options.userdataDir === undefined));
-    this.#antigravityBinaryPath = options.antigravityBinaryPath;
+    // Background sampling must never launch agy: even print mode can open OAuth.
+    this.#antigravityEnabled = options.antigravityProbe !== undefined && options.antigravityEnabled !== false;
     this.#antigravityProbe = options.antigravityProbe;
     this.#now = options.now ?? Date.now;
     if (!Number.isSafeInteger(this.#pollMs) || this.#pollMs < 1 || this.#pollMs > 2_147_483_647) {
@@ -113,8 +106,6 @@ export class ModelUsageSampler implements ModelUsageProvider {
     this.#generation++;
     clearTimeout(this.#timer);
     clearTimeout(this.#antigravityTimer);
-    this.#antigravityAbort?.abort();
-    this.#antigravityAbort = undefined;
     void this.#worker?.terminate();
   }
 
@@ -212,8 +203,6 @@ export class ModelUsageSampler implements ModelUsageProvider {
     if (!this.#running || !this.#antigravityEnabled || this.#antigravityInFlight) return;
     const generation = this.#generation;
     this.#antigravityInFlight = true;
-    const abort = new AbortController();
-    this.#antigravityAbort = abort;
     try {
       const status = await readAntigravityCacheStatus(this.#cachesDir, this.#now());
       if (generation !== this.#generation || !this.#running) return;
@@ -232,14 +221,7 @@ export class ModelUsageSampler implements ModelUsageProvider {
       const probeNowMs = this.#now();
       let rawResult: AntigravityQuotaObservation | null = null;
       try {
-        rawResult = this.#antigravityProbe
-          ? await this.#antigravityProbe(probeNowMs)
-          : await probeAntigravityQuotaCli({
-              binaryPath: this.#antigravityBinaryPath,
-              timeoutMs: defaultAntigravityTimeoutMs,
-              nowMs: probeNowMs,
-              signal: abort.signal,
-            });
+        rawResult = await this.#antigravityProbe?.(probeNowMs) ?? null;
       } catch {
         rawResult = null;
       }
@@ -253,7 +235,6 @@ export class ModelUsageSampler implements ModelUsageProvider {
         this.#publish(this.#composeSnapshot(this.#now()));
       }
     } finally {
-      if (this.#antigravityAbort === abort) this.#antigravityAbort = undefined;
       this.#antigravityInFlight = false;
       if (generation !== this.#generation) {
         if (this.#running) void this.#sampleAntigravity();

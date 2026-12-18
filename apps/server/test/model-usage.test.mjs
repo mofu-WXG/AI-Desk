@@ -858,3 +858,19 @@ test("probeAntigravityQuotaCli kills SIGTERM-ignoring children via SIGKILL watch
   equal(agy(merged).status, "ok");
   equal(agy(merged).windows[0].remainingPercent, 96);
 });
+
+test("background quota sampling never invokes the CLI even with legacy opt-in and empty cache", async (t) => {
+  const dirs = directories(t);
+  const binary = join(dirs.root, "agy");
+  const marker = join(dirs.root, "called");
+  writeFileSync(binary, '#!/bin/sh\ntouch "$(dirname "$0")/called"\n', { mode: 0o700 });
+  let clock = now;
+  const provider = start(t, {
+    ...dirs, now: () => clock, pollMs: 15, antigravityPollMs: 10,
+    antigravityEnabled: true, antigravityBinaryPath: binary,
+  });
+  await until(() => provider.getSnapshot().sampledAt === iso(clock));
+  clock += minute;
+  await until(() => provider.getSnapshot().sampledAt === iso(clock));
+  equal(existsSync(marker), false);
+});
