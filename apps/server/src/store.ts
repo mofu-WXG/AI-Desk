@@ -1831,7 +1831,7 @@ export class DeskStore {
     }
     if ([...label].length > 80) return { ok: false, reason: "invalid_reminder" };
 
-    return this.#write((): CreateVoiceReminderResult => {
+    const result = this.#write((): CreateVoiceReminderResult => {
       const { count } = this.#db.prepare<[], { count: number }>(`
         SELECT COUNT(*) AS count FROM voice_reminders WHERE status IN ${reminderActiveStatuses}
       `).get()!;
@@ -1849,12 +1849,17 @@ export class DeskStore {
         VALUES (@id, @kind, @label, @fireAt, @status, @repeatIntervalSec, @maxRepeats, @ringCount,
           @nextRingAt, @lastRingAt, @acknowledgedAt, @ackReason, @source, @createdAt, @updatedAt, @originTerminalId)
       `).run(record);
-      const saved = this.#voiceReminderById(record.id);
-      if (!saved || saved.fireAt !== fireAt || saved.status !== "scheduled") {
+      return { ok: true, record };
+    });
+    if (!result.ok) return result;
+    return this.#access(() => {
+      const saved = this.getVoiceReminderById(result.record.id);
+      if (!saved || saved.fireAt !== fireAt || saved.status !== "scheduled" ||
+          saved.originTerminalId !== originTerminalId || saved.label !== label || saved.kind !== kind) {
         throw new Error("reminder_write_verification_failed");
       }
-      return { ok: true, record: saved };
-    });
+      return { ok: true as const, record: saved };
+    }, true);
   }
 
   listVoiceReminders({ activeOnly = false, historyLimit = 20, terminalId }: {
@@ -1968,6 +1973,11 @@ export class DeskStore {
       }
       return records;
     });
+    this.#access(() => {
+      for (const row of cancelled) {
+        if (this.#voiceReminderById(row.id)?.status !== "cancelled") throw new Error("reminder_cancel_verification_failed");
+      }
+    }, true);
     this.#emitReminderEvents("ack", cancelled.filter(({ lastRingAt }) => lastRingAt !== null));
     return cancelled.length;
   }

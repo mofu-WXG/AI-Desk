@@ -370,7 +370,7 @@ test("a configured LLM is bypassed for simple acknowledgment and a failed reply 
   equal(stopped.turn.toolCalls[0].name, "ack_reminder");
   equal(requests, 0);
 
-  const created = await speak(app, "20秒后提醒我喝水");
+  const created = await speak(app, "过二十秒记得喊我喝水");
   equal(requests, 2);
   equal(created.turn.toolCalls.length, 1);
   equal(created.turn.toolCalls[0].name, "set_reminder");
@@ -457,23 +457,84 @@ test("all reminder write routes participate in the rate limit and the window res
   equal((await app.inject({ method: "POST", url: path + "/ack-all", headers: consoleHeaders })).statusCode, 200);
 });
 
-test("18 minute timers bypass the configured model and ring once at the exact deadline", async t => {
+const timerPhrases = ["定时18分钟", "帮我定时十八分钟", "设一个18分钟的闹钟", "倒计时18分钟", "18分钟后提醒我",
+    "给我定时18分钟", "请给我定时18分钟", "给我倒计时18分钟", "18分钟倒计时", "18分钟的倒计时",
+    "定18分钟", "定时：18分钟", "设一个18分钟的定时", "18分钟后提醒我关火"];
+for (const offset of [0, 5, 10]) {
+test(`18 minute timers bypass the configured model and ring once (batch ${offset})`, async t => {
   const fixture = setup(t);
   const store = openStore(fixture);
   let requests = 0;
   const app = await fixture.start({ adminToken, now: () => baseTime, voiceLlmCredentialProvider: llmProvider,
     voiceFetch: async () => { requests++; return llmMessage({ content: "已经把任务移掉了" }); } });
-  const phrases = ["定时18分钟", "帮我定时十八分钟", "设一个18分钟的闹钟", "倒计时18分钟", "18分钟后提醒我"];
+  const phrases = timerPhrases.slice(offset, offset + 5);
   for (const phrase of phrases) {
     const result = await speak(app, phrase);
+    equal(result.turn.mode, "local_fallback");
     equal(result.turn.toolCalls[0].name, "set_reminder");
     match(result.replyText, /12:23:06/);
   }
   equal(requests, 0);
   const due = baseTime + 1080000;
+  for (const row of store.listVoiceReminders()) {
+    equal(row.status, "scheduled");
+    equal(row.fireAt, dateAt(due));
+  }
   equal(store.tickVoiceReminders(due - 1).newlyRinging.length, 0);
   equal(store.tickVoiceReminders(due).newlyRinging.length, phrases.length);
   equal(store.tickVoiceReminders(due).newlyRinging.length, 0);
   const reply = await speak(app, "刚才的倒计时怎么了");
   match(reply.replyText, /没有收到提醒工具的确认/);
+});
+
+}
+
+test("unrelated tools cannot confirm timers and questions do not create them", async t => {
+  const fixture = setup(t);
+  const replies = [
+    { tool_calls: [toolCall("get_current_time")] }, { content: "已为你设好" },
+    { tool_calls: [toolCall("set_reminder", { delaySeconds: 1080 })], content: "已设好定时" },
+    { content: "好的，18分钟后叫你" }, { content: "alarm clock" },
+  ];
+  const app = await fixture.start({ adminToken, now: () => baseTime, voiceLlmCredentialProvider: llmProvider,
+    voiceFetch: async () => llmMessage(replies.shift()) });
+  for (const text of ["刚才的倒计时怎么了", "定时18分钟？", "18分钟后提醒我？"]) {
+    match((await speak(app, text)).replyText, /没有收到提醒工具的确认/);
+  }
+  equal((await speak(app, "闹钟英文怎么说")).replyText, "alarm clock");
+  equal((await listed(app)).scheduledCount, 0);
+});
+
+test("readback mismatch after commit degrades storage without replay", t => {
+  const fixture = setup(t);
+  const store = openStore(fixture);
+  const reader = openStore(fixture);
+  t.mock.method(store, "getVoiceReminderById", id => {
+    const saved = reader.getVoiceReminderById(id);
+    ok(saved);
+    return { ...saved, label: "wrong" };
+  });
+  let error;
+  try { addReminder(store); } catch (e) { error = e; }
+  match(error.message, /reminder_write_verification_failed/);
+  equal(store.health.status, "degraded");
+  equal(reader.listVoiceReminders().length, 1);
+});
+
+test("local cancellation distinguishes timers, reminders and explicit bulk requests", async t => {
+  const fixture = setup(t);
+  const store = openStore(fixture);
+  const app = await fixture.start({ adminToken, now: () => baseTime, voiceLlmCredentialProvider: llmProvider });
+  addReminder(store, { kind: "alarm", label: "起床" });
+  addReminder(store, { label: "喝水" });
+  await speak(app, "定时十八分钟");
+  match((await speak(app, "取消闹钟")).replyText, /多条/);
+  match((await speak(app, "取消倒计时")).replyText, /已取消 1/);
+  match((await speak(app, "取消提醒")).replyText, /已取消 1/);
+  match((await speak(app, "取消闹钟")).replyText, /已取消 1/);
+  addReminder(store, { kind: "alarm" });
+  addReminder(store);
+  match((await speak(app, "取消全部闹钟和提醒")).replyText, /已取消 2/);
+  equal(store.listVoiceReminders({ activeOnly: true }).length, 0);
+  equal(store.tickVoiceReminders(baseTime + 1080000).newlyRinging.length, 0);
 });
