@@ -440,10 +440,23 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
   const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
   const VoiceCapsuleIcon = voiceCapsule.tone === "speaking" ? Volume2
     : voiceCapsule.tone === "thinking" ? Sparkles : voiceCapsule.micActive ? Mic : MicOff;
+  const disconnectedAtMsRef = useRef<number | null>(null);
+  if (connected) {
+    disconnectedAtMsRef.current = null;
+  } else if (disconnectedAtMsRef.current === null) {
+    disconnectedAtMsRef.current = nowMs;
+  }
+
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
   const hasVisionOverlay = resolveDeskVisionOverlay(snapshot?.vision, nowMs, connected) !== null;
   const hasVisionPill = describeDeskVisionPill(snapshot?.vision, connected) !== null;
-  const floatingTimer = resolveDeskFloatingTimer(snapshot?.voice, nowMs, connected, hasVisionOverlay);
+  const floatingTimer = resolveDeskFloatingTimer(
+    snapshot?.voice,
+    nowMs,
+    connected,
+    hasVisionOverlay,
+    disconnectedAtMsRef.current,
+  );
   const subtitle = ringingReminder ? null : resolveDeskVoiceSubtitle(snapshot?.voice, connected);
   const voiceSubtitle = bubble && subtitle?.state === "speaking" ? null : subtitle;
   const stageDimClass =
@@ -647,8 +660,8 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
         )}
         </div>
 
-        {/* Event Highlight Band / Active Voice Live Subtitle Band */}
-        {ringingReminder ? null : voiceSubtitle ? (
+        {/* Event Highlight Band / Active Voice Live Subtitle Band (kept in flow so ringing causes zero layout shift) */}
+        {voiceSubtitle ? (
           <div
             role="status"
             aria-live="polite"

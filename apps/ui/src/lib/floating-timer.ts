@@ -24,7 +24,9 @@ export interface DeskFloatingTimerModel {
   digits: string;
   subText: string;
   progressPct: number;
+  totalCount: number;
   extraCount: number;
+  hiddenCount: number;
   items: FloatingTimerItemModel[];
 }
 
@@ -84,27 +86,32 @@ export function formatRelativeRemaining(seconds: number): string {
 }
 
 function collectActiveReminders(voice: VoiceSnapshot): VoiceReminderSummary[] {
-  const byId = new Map<string, VoiceReminderSummary>();
+  const byId = new Map<string, { item: VoiceReminderSummary; order: number }>();
   const sources: Array<VoiceReminderSummary | null | undefined> = [
-    ...(voice.activeReminders ?? []),
     voice.ringingReminder,
+    ...(voice.activeReminders ?? []),
     voice.nextReminder,
   ];
+  let seq = 0;
   for (const item of sources) {
     if (!item) continue;
     if (item.status !== "scheduled" && item.status !== "ringing") continue;
     const existing = byId.get(item.id);
-    if (!existing || (existing.status !== "ringing" && item.status === "ringing")) {
-      byId.set(item.id, item);
+    if (!existing) {
+      byId.set(item.id, { item, order: seq++ });
+    } else if (existing.item.status !== "ringing" && item.status === "ringing") {
+      byId.set(item.id, { item, order: existing.order });
     }
   }
-  return [...byId.values()].sort((a, b) => {
-    if (a.status !== b.status) return a.status === "ringing" ? -1 : 1;
-    const aMs = Date.parse(a.fireAt);
-    const bMs = Date.parse(b.fireAt);
-    if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return aMs - bMs;
-    return a.id.localeCompare(b.id);
-  });
+  return [...byId.values()]
+    .sort((a, b) => {
+      if (a.item.status !== b.item.status) return a.item.status === "ringing" ? -1 : 1;
+      const aMs = Date.parse(a.item.fireAt);
+      const bMs = Date.parse(b.item.fireAt);
+      if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return aMs - bMs;
+      return a.order - b.order;
+    })
+    .map((entry) => entry.item);
 }
 
 function computeProgressPct(
@@ -137,6 +144,7 @@ export function resolveDeskFloatingTimer(
   nowMs: number,
   connected: boolean,
   avoidTopCenter = false,
+  frozenAtMs: number | null = null,
 ): DeskFloatingTimerModel | null {
   if (!voice) return null;
 
@@ -146,10 +154,16 @@ export function resolveDeskFloatingTimer(
   const primary = sorted[0]!;
   const disconnected = !connected;
 
-  // When offline, freeze countdown progression at the server's last known snapshot timestamp
-  // so we never fabricate a false ringing event or drift indefinitely while disconnected.
+  // When offline, freeze at the exact moment the connection dropped (falling back to lastUpdatedAt
+  // only if no disconnect timestamp was captured) so countdowns neither rewind nor keep ticking offline.
   const lastUpdatedMs = voice.lastUpdatedAt ? Date.parse(voice.lastUpdatedAt) : Number.NaN;
-  const effectiveNowMs = disconnected && Number.isFinite(lastUpdatedMs) ? lastUpdatedMs : nowMs;
+  const effectiveNowMs = disconnected
+    ? (frozenAtMs !== null && Number.isFinite(frozenAtMs)
+        ? frozenAtMs
+        : Number.isFinite(lastUpdatedMs)
+          ? lastUpdatedMs
+          : nowMs)
+    : nowMs;
 
   const fireMs = Date.parse(primary.fireAt);
   const rawRemainingSec = Number.isFinite(fireMs)
@@ -199,8 +213,13 @@ export function resolveDeskFloatingTimer(
     digits = "00:00";
     subText = `第 ${primary.ringCount}/${primary.maxRepeats} 次响铃`;
   } else if (disconnected) {
-    digits = isDistantAlarm ? clockText : formatCountdownDigits(Math.max(1, rawRemainingSec));
-    subText = "连接中断 · 保留上次倒计时";
+    if (primary.status === "ringing") {
+      digits = "00:00";
+      subText = `连接中断 · 上次响铃 ${primary.ringCount}/${primary.maxRepeats}`;
+    } else {
+      digits = isDistantAlarm ? clockText : formatCountdownDigits(rawRemainingSec);
+      subText = "连接中断 · 保留上次倒计时";
+    }
   } else if (stage === "final") {
     digits = String(rawRemainingSec).padStart(2, "0");
     subText = rawRemainingSec === 0 ? "即将响铃 · 等待服务确认" : `${clockText} 即将响铃`;
@@ -229,7 +248,9 @@ export function resolveDeskFloatingTimer(
     const itemDay = Number.isFinite(itemFireMs) ? formatDayPrefix(itemFireMs, effectiveNowMs) : "";
     const timeText =
       item.status === "ringing"
-        ? `响铃中 ${item.ringCount}/${item.maxRepeats}`
+        ? disconnected
+          ? `上次响铃 ${item.ringCount}/${item.maxRepeats}`
+          : `响铃中 ${item.ringCount}/${item.maxRepeats}`
         : item.kind === "alarm" && itemRem > 3600
           ? `${itemDay}${itemClock} · ${formatRelativeRemaining(itemRem)}`
           : formatCountdownDigits(itemRem);
@@ -244,11 +265,12 @@ export function resolveDeskFloatingTimer(
     };
   });
 
-  const reportedCount =
+  const totalCount =
     typeof voice.activeRemindersCount === "number" && Number.isFinite(voice.activeRemindersCount)
       ? Math.max(voice.activeRemindersCount, items.length)
       : items.length;
-  const extraCount = Math.max(0, reportedCount - 1);
+  const extraCount = Math.max(0, totalCount - 1);
+  const hiddenCount = Math.max(0, totalCount - items.length);
 
   return {
     stage,
@@ -260,7 +282,9 @@ export function resolveDeskFloatingTimer(
     digits,
     subText,
     progressPct,
+    totalCount,
     extraCount,
+    hiddenCount,
     items,
   };
 }

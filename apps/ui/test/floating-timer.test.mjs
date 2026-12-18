@@ -163,24 +163,49 @@ test("avoids top-center when DeskVisionOverlay is active except for final/ringin
   assert.equal(finalFocus?.placement, "center_focus");
 });
 
-test("disconnected state freezes countdown at lastUpdatedAt and never fakes ringing", () => {
+test("disconnected state freezes countdown at disconnect moment without rewinding and labels cached ringing", () => {
+  // 10-minute timer created 9m50s ago; voice.lastUpdatedAt is stale from creation time,
+  // while disconnect happened when 10s remained (frozenAtMs = NOW_MS - 20s).
+  const frozenAtMs = NOW_MS - 20_000;
   const voice = makeVoice({
-    lastUpdatedAt: new Date(NOW_MS - 60_000).toISOString(),
-    nextReminder: makeReminder({ fireAt: new Date(NOW_MS - 30_000).toISOString() }),
+    lastUpdatedAt: new Date(frozenAtMs - 590_000).toISOString(),
+    nextReminder: makeReminder({ fireAt: new Date(frozenAtMs + 10_000).toISOString() }),
   });
-  const offline = resolveDeskFloatingTimer(voice, NOW_MS, false);
+  const offline = resolveDeskFloatingTimer(voice, NOW_MS, false, false, frozenAtMs);
   assert.ok(offline);
   assert.equal(offline.disconnected, true);
   assert.notEqual(offline.stage, "ringing");
-  assert.equal(offline.remainingSec, 30);
-  assert.equal(offline.digits, "00:30");
+  assert.equal(offline.remainingSec, 10);
+  assert.equal(offline.digits, "00:10");
   assert.match(offline.subText, /连接中断/);
+
+  // Cached ringing reminder while offline must display last-known ringing status instead of 00:01 or live ringing.
+  const cachedRinging = makeReminder({
+    status: "ringing",
+    ringCount: 2,
+    fireAt: new Date(frozenAtMs - 15_000).toISOString(),
+    nextRingAt: new Date(frozenAtMs + 15_000).toISOString(),
+  });
+  const offlineRing = resolveDeskFloatingTimer(
+    makeVoice({ ringingReminder: cachedRinging, activeReminders: [cachedRinging] }),
+    NOW_MS,
+    false,
+    false,
+    frozenAtMs,
+  );
+  assert.ok(offlineRing);
+  assert.notEqual(offlineRing.stage, "ringing");
+  assert.equal(offlineRing.digits, "00:00");
+  assert.match(offlineRing.subText, /上次响铃 2\/10/);
+  assert.match(offlineRing.items[0].timeText, /上次响铃 2\/10/);
 });
 
-test("multi-reminder list sorts ringing first then fireAt ascending and computes extraCount", () => {
-  const r1 = makeReminder({ id: "later", label: "晚间复盘", fireAt: new Date(NOW_MS + 3_000_000).toISOString() });
-  const r2 = makeReminder({ id: "sooner", label: "关火", fireAt: new Date(NOW_MS + 900_000).toISOString() });
-  const r3 = makeReminder({
+test("multi-reminder list sorts ringing first, preserves server tie order, and tracks hiddenCount", () => {
+  const tiedAt = new Date(NOW_MS + 900_000).toISOString();
+  const zFirst = makeReminder({ id: "z-first", label: "先建的关火", fireAt: tiedAt });
+  const aSecond = makeReminder({ id: "a-second", label: "后建的喝水", fireAt: tiedAt });
+  const rLater = makeReminder({ id: "later", label: "晚间复盘", fireAt: new Date(NOW_MS + 3_000_000).toISOString() });
+  const rRinging = makeReminder({
     id: "ringing-now",
     label: "开会",
     status: "ringing",
@@ -190,24 +215,60 @@ test("multi-reminder list sorts ringing first then fireAt ascending and computes
   });
   const model = resolveDeskFloatingTimer(
     makeVoice({
-      activeRemindersCount: 4,
-      ringingReminder: r3,
-      nextReminder: r2,
-      activeReminders: [r1, r2, r3],
+      activeRemindersCount: 14,
+      ringingReminder: rRinging,
+      nextReminder: zFirst,
+      activeReminders: [rRinging, zFirst, aSecond, rLater],
     }),
     NOW_MS,
     true,
   );
   assert.ok(model);
   assert.equal(model.primary.id, "ringing-now");
-  assert.deepEqual(model.items.map((item) => item.id), ["ringing-now", "sooner", "later"]);
-  assert.equal(model.extraCount, 3);
+  assert.deepEqual(model.items.map((item) => item.id), ["ringing-now", "z-first", "a-second", "later"]);
+  assert.equal(model.totalCount, 14);
+  assert.equal(model.extraCount, 13);
+  assert.equal(model.hiddenCount, 10);
 });
 
-test("api validators accept createdAt and activeReminders and reject invalid entries", () => {
+test("api validators accept createdAt and activeReminders and enforce nextRingAt consistency", () => {
   const valid = makeReminder();
   assert.equal(isVoiceReminderSummary(valid), true);
   assert.equal(isVoiceReminderSummary({ ...valid, createdAt: "bad-date" }), false);
+  assert.equal(
+    isVoiceSnapshot(
+      makeVoice({
+        activeRemindersCount: 1,
+        activeReminders: [{ ...valid, nextRingAt: new Date(NOW_MS + 15_000).toISOString() }],
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isVoiceSnapshot(
+      makeVoice({
+        activeRemindersCount: 1,
+        activeReminders: [{ ...valid, status: "ringing", ringCount: 1, nextRingAt: null }],
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isVoiceSnapshot(
+      makeVoice({
+        activeRemindersCount: 1,
+        activeReminders: [
+          {
+            ...valid,
+            status: "ringing",
+            ringCount: 1,
+            nextRingAt: new Date(NOW_MS + 15_000).toISOString(),
+          },
+        ],
+      }),
+    ),
+    true,
+  );
   assert.equal(
     isVoiceSnapshot(makeVoice({ activeRemindersCount: 1, nextReminder: valid, activeReminders: [valid] })),
     true,

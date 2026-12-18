@@ -919,7 +919,8 @@ export function isVoiceSnapshot(value: unknown): value is VoiceSnapshot {
       !obj.activeReminders.every(
         (item) =>
           isVoiceReminderSummary(item) &&
-          (item.status === "scheduled" || item.status === "ringing"),
+          ((item.status === "scheduled" && item.nextRingAt === null) ||
+            (item.status === "ringing" && item.nextRingAt !== null)),
       ))
   ) {
     return false;

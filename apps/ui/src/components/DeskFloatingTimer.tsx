@@ -58,16 +58,17 @@ function ProgressRing({ pct, color, sizeClass }: { pct: number; color: string; s
 
 export function DeskFloatingTimer({ model }: DeskFloatingTimerProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const canExpandDrawer = Boolean(model && model.items.length > 1);
 
   useEffect(() => {
-    if (!model || model.extraCount === 0) {
+    if (!canExpandDrawer) {
       setDrawerOpen(false);
     }
-  }, [model?.extraCount, model === null]);
+  }, [canExpandDrawer]);
 
   if (!model) return null;
 
-  const { stage, placement, primary, disconnected, digits, subText, progressPct, extraCount, items } = model;
+  const { stage, placement, primary, disconnected, digits, subText, progressPct, totalCount, extraCount, hiddenCount, items } = model;
   const accent = ringAccentColor(stage, disconnected);
   const KindIcon = primary.kind === "alarm" ? AlarmClock : Timer;
 
@@ -81,16 +82,25 @@ export function DeskFloatingTimer({ model }: DeskFloatingTimerProps) {
           : "desk-floating-timer-top";
 
   const stackBadge = extraCount > 0 && (
-    <button
-      type="button"
-      onClick={() => setDrawerOpen((open) => !open)}
-      aria-expanded={drawerOpen}
-      aria-label={`还有 ${extraCount} 条活动提醒，点击展开列表`}
-      title={`查看全部 ${items.length} 条提醒`}
-      className="font-mono-tabular shrink-0 cursor-pointer rounded-full border border-white/25 bg-white/12 px-[0.85cqw] py-[0.22cqw] text-[1.45cqw] font-bold leading-none text-[#eef5ef] transition-colors hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7cf2b6]/70"
-    >
-      +{extraCount}
-    </button>
+    canExpandDrawer ? (
+      <button
+        type="button"
+        onClick={() => setDrawerOpen((open) => !open)}
+        aria-expanded={drawerOpen}
+        aria-label={`共 ${totalCount} 条活动提醒，点击展开列表`}
+        title={`查看当前 ${items.length}/${totalCount} 条提醒`}
+        className="font-mono-tabular shrink-0 cursor-pointer rounded-full border border-white/25 bg-white/12 px-[0.85cqw] py-[0.22cqw] text-[1.45cqw] font-bold leading-none text-[#eef5ef] transition-colors hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7cf2b6]/70"
+      >
+        +{extraCount}
+      </button>
+    ) : (
+      <span
+        aria-label={`共 ${totalCount} 条活动提醒`}
+        className="font-mono-tabular shrink-0 rounded-full border border-white/20 bg-white/10 px-[0.85cqw] py-[0.22cqw] text-[1.45cqw] font-bold leading-none text-[#dbe7df]"
+      >
+        +{extraCount}
+      </span>
+    )
   );
 
   const isPill = stage === "calm" || stage === "warming";
@@ -227,16 +237,18 @@ export function DeskFloatingTimer({ model }: DeskFloatingTimerProps) {
         )}
       </div>
 
-      {drawerOpen && extraCount > 0 && (
+      {drawerOpen && canExpandDrawer && (
         <div
           role="region"
           aria-label="全部活动提醒列表"
-          className="pointer-events-auto flex min-w-[32cqw] max-w-[48cqw] flex-col gap-[0.65cqw] rounded-[1.5cqw] border border-[#8aaf9b]/35 bg-[#101916]/94 px-[1.35cqw] py-[0.95cqw] shadow-[0_1.6cqw_3.6cqw_rgba(0,0,0,0.52)] backdrop-blur-md"
+          className={`pointer-events-auto absolute left-1/2 flex max-h-[24cqw] min-w-[32cqw] max-w-[48cqw] -translate-x-1/2 flex-col gap-[0.6cqw] overflow-y-auto overscroll-contain rounded-[1.5cqw] border border-[#8aaf9b]/35 bg-[#101916]/95 px-[1.35cqw] py-[0.95cqw] shadow-[0_1.6cqw_3.6cqw_rgba(0,0,0,0.52)] backdrop-blur-md ${
+            placement === "bottom_center" ? "bottom-full mb-[0.8cqw]" : "top-full mt-[0.8cqw]"
+          }`}
         >
           {items.map((item) => (
             <div
               key={item.id}
-              className="flex items-center justify-between gap-[1.5cqw] rounded-[0.75cqw] bg-white/[0.04] px-[0.8cqw] py-[0.45cqw] text-[1.45cqw] leading-tight text-[#d6e3da]"
+              className="flex shrink-0 items-center justify-between gap-[1.5cqw] rounded-[0.75cqw] bg-white/[0.04] px-[0.8cqw] py-[0.45cqw] text-[1.45cqw] leading-tight text-[#d6e3da]"
             >
               <span className="flex min-w-0 items-center gap-[0.6cqw]">
                 {item.kind === "alarm" ? (
@@ -255,6 +267,11 @@ export function DeskFloatingTimer({ model }: DeskFloatingTimerProps) {
               </span>
             </div>
           ))}
+          {hiddenCount > 0 && (
+            <p className="shrink-0 pt-[0.2cqw] text-center text-[1.2cqw] text-[#8fa497]">
+              另有 {hiddenCount} 条提醒，可在控制台查看全部
+            </p>
+          )}
         </div>
       )}
     </div>
