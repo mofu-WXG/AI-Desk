@@ -1849,7 +1849,11 @@ export class DeskStore {
         VALUES (@id, @kind, @label, @fireAt, @status, @repeatIntervalSec, @maxRepeats, @ringCount,
           @nextRingAt, @lastRingAt, @acknowledgedAt, @ackReason, @source, @createdAt, @updatedAt, @originTerminalId)
       `).run(record);
-      return { ok: true, record };
+      const saved = this.#voiceReminderById(record.id);
+      if (!saved || saved.fireAt !== fireAt || saved.status !== "scheduled") {
+        throw new Error("reminder_write_verification_failed");
+      }
+      return { ok: true, record: saved };
     });
   }
 

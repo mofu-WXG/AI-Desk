@@ -46,7 +46,9 @@ type LocalReminderCommand = {
   args: Record<string, unknown>;
 };
 
-const relativeTime = /^(半(?:\s*个)?|[0-9零〇一二两三四五六七八九十百]+(?:\s*个)?半?)\s*(秒钟?|分钟?|小时|钟头|天)\s*(?:以)?后[\s，,]*(.+)$/;
+const durationPattern = /(半(?:\s*个)?|[0-9零〇一二两三四五六七八九十百]+(?:\s*个)?半?)\s*(秒钟?|分钟?|小时|钟头|天)/;
+const timerDuration = new RegExp(`^${durationPattern.source}$`);
+const relativeTime = new RegExp(String.raw`^${durationPattern.source}\s*(?:以)?后[\s，,]*(.+)$`);
 const absoluteTime = /^(?:(后天|明天|今天|明|今)\s*)?(?:(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|早|晚)\s*)?([0-9零〇一二两三四五六七八九十]+)\s*(?:[点时]\s*(?:(半)|([0-9零〇一二两三四五六七八九十]+)\s*分?)?|[:：]\s*([0-9]{2}))[\s，,]*(.+)$/;
 const unitSeconds: Readonly<Record<string, number>> = {
   秒: 1, 秒钟: 1, 分: 60, 分钟: 60, 小时: 3_600, 钟头: 3_600, 天: 86_400,
@@ -90,6 +92,17 @@ export function parseLocalReminder(text: string, nowMs: number): LocalReminderCo
   }
   const cancel = /^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(?:闹钟|提醒)$/.exec(command);
   if (cancel?.[1]) return { tool: "cancel_reminder", args: { query: cancel[1].trim() } };
+
+  // Reuse the duration grammar, but require a complete standalone timer command.
+  const timer = /^(?:(?:给我)?(?:设(?:置)?|定|开(?:始)?)(?:一?个)?)?(?:倒计时|定时|计时)(?:器)?[，,]?(.+)$/.exec(command)
+    ?? /^(?:给我)?(?:设(?:置)?|定|开)(?:一?个)?(.+?)(?:的)?(?:闹钟|倒计时|计时器)$/.exec(command);
+  if (timer && !/[?？]$/.test(text.trim())) {
+    const duration = timerDuration.exec(timer[1]!.trim());
+    if (duration) {
+      return { tool: "set_reminder", args: { kind: "alarm", label: "倒计时",
+        delaySeconds: chineseNumber(duration[1]!) * unitSeconds[duration[2]!]! } };
+    }
+  }
 
   const relative = relativeTime.exec(command);
   if (relative) {

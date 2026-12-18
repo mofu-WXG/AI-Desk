@@ -456,3 +456,24 @@ test("all reminder write routes participate in the rate limit and the window res
   now += 10_000;
   equal((await app.inject({ method: "POST", url: path + "/ack-all", headers: consoleHeaders })).statusCode, 200);
 });
+
+test("18 minute timers bypass the configured model and ring once at the exact deadline", async t => {
+  const fixture = setup(t);
+  const store = openStore(fixture);
+  let requests = 0;
+  const app = await fixture.start({ adminToken, now: () => baseTime, voiceLlmCredentialProvider: llmProvider,
+    voiceFetch: async () => { requests++; return llmMessage({ content: "已经把任务移掉了" }); } });
+  const phrases = ["定时18分钟", "帮我定时十八分钟", "设一个18分钟的闹钟", "倒计时18分钟", "18分钟后提醒我"];
+  for (const phrase of phrases) {
+    const result = await speak(app, phrase);
+    equal(result.turn.toolCalls[0].name, "set_reminder");
+    match(result.replyText, /12:23:06/);
+  }
+  equal(requests, 0);
+  const due = baseTime + 1080000;
+  equal(store.tickVoiceReminders(due - 1).newlyRinging.length, 0);
+  equal(store.tickVoiceReminders(due).newlyRinging.length, phrases.length);
+  equal(store.tickVoiceReminders(due).newlyRinging.length, 0);
+  const reply = await speak(app, "刚才的倒计时怎么了");
+  match(reply.replyText, /没有收到提醒工具的确认/);
+});

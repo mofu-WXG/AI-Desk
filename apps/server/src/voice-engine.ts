@@ -1274,7 +1274,10 @@ export class VoiceEngine {
       const stageView = !spokenVision ? matchSpokenDeskStageView(userText) : undefined;
       const weather = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision && !stageView
         ? matchWeatherQuestion(userText) : undefined;
-      const creds = allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || stageView || weather
+      const parsedReminder = parseLocalReminder(userText, this.#now());
+      const localReminder = parsedReminder?.tool === "set_reminder" && parsedReminder.args.delaySeconds !== undefined
+        && ["倒计时", "时间提醒", "闹钟"].includes(String(parsedReminder.args.label)) ? parsedReminder : undefined;
+      const creds = localReminder?.tool === "set_reminder" || allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || stageView || weather
         ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
@@ -1294,7 +1297,10 @@ export class VoiceEngine {
 
       if (!this.#isSessionCurrent()) return expiredVoiceTurn();
       if (mode === "local_fallback") {
-        if (allowlist) {
+        if (!allowlist && localReminder?.tool === "set_reminder") {
+          const result = await this.#executeTool(localReminder.tool, localReminder.args, toolCalls, () => {}, secretsToRedact);
+          replyText = String(result.summary);
+        } else if (allowlist) {
           replyText = allowlist.summary;
           toolCalls.push({ name: "edit_home_allowlist", ok: allowlist.changed === true, summary: replyText });
         } else if (preference) {
@@ -1372,6 +1378,13 @@ export class VoiceEngine {
         replyText = homeResults.length || visionResults.length ? `${unsent}${replyText}` : unsent;
       }
       const reminderTurn = toolCalls.some((call) => call.name === "list_reminders" || reminderMutationTools.has(call.name));
+      if (reminderTurn && !visionResults.length && !homeResults.length) {
+        replyText = toolCalls.map(call => call.summary).join("；");
+      } else if (mode === "llm" && !toolCalls.length &&
+        (/(?:闹钟|倒计时|计时器|定时提醒|定时.{0,8}(?:分钟|小时|秒)|分钟后提醒|取消提醒|删除提醒)/.test(userText) ||
+         /(?:已|帮你|为你|我会).{0,16}(?:提醒你|闹钟|倒计时|定时器|设置提醒|取消提醒|移除提醒|把任务移掉)/.test(replyText))) {
+        replyText = "没有收到提醒工具的确认。请查询当前闹钟，或说「定时十八分钟」。";
+      }
       const publicReply = redactSecrets(replyText, secretsToRedact);
       const safeReply = reminderTurn && isSensitiveReminderContent(publicReply)
         ? "提醒指令已处理，涉及敏感信息的回复已隐藏。"
