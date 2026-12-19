@@ -745,6 +745,11 @@ export class GeminiLiveGateway {
     if (content.interrupted === true) {
       session.transcriptRaw.assistant = "";
       session.transcriptTurnSeq.assistant++;
+      if (session.assistantSpokeThisTurn) {
+        session.transcriptRaw.user = "";
+        session.transcriptTurnSeq.user++;
+        session.assistantSpokeThisTurn = false;
+      }
       this.#sendClient(session, { kind: "interrupted" });
     }
     for (const [field, role] of [["inputTranscription", "user"], ["outputTranscription", "assistant"]] as const) {
@@ -875,7 +880,9 @@ export class GeminiLiveGateway {
         continue;
       }
       if (name === "end_live_session") {
-        if (Object.keys(object(call?.args) ?? {}).length > 0) {
+        const rawArgs = call?.args;
+        const parsedArgs = rawArgs === undefined ? {} : object(rawArgs);
+        if (!parsedArgs || Object.keys(parsedArgs).length > 0) {
           this.#settleBatch(session, batch, { id, name, response: { ok: false, reason: "invalid_tool_args" } });
           continue;
         }

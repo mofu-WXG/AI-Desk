@@ -671,6 +671,34 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   const pong = await next(native.messages, (m) => m.kind === "pong");
   assert.equal(pong.ts, now);
 
+  // P2 R6: Barge-in user transcript arriving after interrupted and BEFORE previous turnComplete gets fresh turnSeq and is not redacted
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "http" } } });
+  const bargeHttp = await next(
+    deskStream.messages,
+    (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "http" && m !== userHttp,
+  );
+  push(upstream.socket, {
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.alloc(64).toString("base64") } }] },
+    },
+  });
+  await next(native.messages, (m) => m.kind === "audio_pcm24");
+  push(upstream.socket, { serverContent: { interrupted: true } });
+  await next(native.messages, (m) => m.kind === "interrupted");
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "://" } } });
+  const bargeSep = await next(
+    deskStream.messages,
+    (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "://" && m !== userSep,
+  );
+  assert.equal(bargeSep.event.text, "://");
+  assert.notEqual(bargeSep.event.turnSeq, bargeHttp.event.turnSeq);
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+
+  // P1 R6: Non-object args (e.g. array) on end_live_session are rejected with invalid_tool_args without closing the session
+  push(upstream.socket, { toolCall: { functionCalls: [{ id: "exit-bad", name: "end_live_session", args: ["extra"] }] } });
+  const badExitResp = await next(upstream.messages, (m) => m.toolResponse?.functionResponses?.[0]?.id === "exit-bad");
+  assert.deepEqual(badExitResp.toolResponse.functionResponses[0].response, { ok: false, reason: "invalid_tool_args" });
+
   // P1 R5: Spoken exit uses deterministic end_live_session tool -> closes cleanly with voice_exit
   push(upstream.socket, { toolCall: { functionCalls: [{ id: "exit-1", name: "end_live_session", args: {} }] } });
   const exitResp = await next(upstream.messages, (m) => m.toolResponse?.functionResponses?.[0]?.id === "exit-1");
