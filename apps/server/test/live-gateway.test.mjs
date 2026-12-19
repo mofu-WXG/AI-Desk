@@ -805,7 +805,7 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
     push(upstream.socket, { serverContent: { inputTranscription: { text: "打开书桌灯，" } } });
   }, 20);
   setTimeout(() => {
-    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后执行" } } });
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后执行", finished: true } } });
   }, 320);
   const blockedChunked = (await next(upstream.messages, (message) =>
     message.toolResponse?.functionResponses[0]?.id === "rogue-chunked-race")).toolResponse.functionResponses[0].response;
@@ -840,7 +840,7 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
     push(upstream.socket, { serverContent: { inputTranscription: { text: "打开书桌灯" } } });
   }, 20);
   setTimeout(() => {
-    push(upstream.socket, { serverContent: { inputTranscription: { text: " sk-secret1234567890" } } });
+    push(upstream.socket, { serverContent: { inputTranscription: { text: " sk-secret1234567890", finished: true } } });
   }, 120);
   const blockedRedacted = (await next(upstream.messages, (message) =>
     message.toolResponse?.functionResponses[0]?.id === "rogue-redacted-chunk")).toolResponse.functionResponses[0].response;

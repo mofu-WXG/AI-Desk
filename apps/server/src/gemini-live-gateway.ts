@@ -787,11 +787,13 @@ export class GeminiLiveGateway {
       const entry = object(content[field]);
       const raw = entry?.text;
       const finishedFlag = role === "user" && entry?.finished === true;
-      if (finishedFlag) {
-        session.userTranscriptFinished = true;
-        this.#notifyUserTranscriptWaiters(session);
+      if (typeof raw !== "string" || !raw.length) {
+        if (finishedFlag) {
+          session.userTranscriptFinished = true;
+          this.#notifyUserTranscriptWaiters(session);
+        }
+        continue;
       }
-      if (typeof raw !== "string" || !raw.length) continue;
       if (role === "assistant") {
         session.assistantSpokeThisTurn = true;
       } else if (session.assistantSpokeThisTurn) {
@@ -815,6 +817,7 @@ export class GeminiLiveGateway {
       session.transcriptAt[role] = nowMs;
       if (role === "user") {
         session.transcriptFromText = false;
+        if (finishedFlag) session.userTranscriptFinished = true;
         this.#notifyUserTranscriptWaiters(session);
       }
       const text = combinedSafe === "[已脱敏]" ? "[已脱敏]" : singleSafe;
