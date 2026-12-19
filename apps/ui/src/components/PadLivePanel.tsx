@@ -17,8 +17,7 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { pickFresherLiveStatus } from "../lib/client-state";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   GeminiLiveClient,
   LIVE_MAX_VIDEO_FRAME_BYTES,
@@ -55,6 +54,8 @@ export interface PadLivePanelProps {
   onLiveCameraActiveChange?: (active: boolean) => Promise<void> | void;
   /** Invoked when Live call active state changes so PadPage can display an indicator badge on the tab. */
   onLiveSessionActiveChange?: (info: { active: boolean; videoActive: boolean }) => void;
+  /** Syncs HTTP-fetched LiveStatusSnapshot into the shared useDeskStream store. */
+  onLiveStatusSync?: (live: LiveStatusSnapshot) => void;
   onRefresh?: () => void;
 }
 
@@ -148,15 +149,11 @@ export function PadLivePanel({
   ensureTerminalSession,
   onLiveCameraActiveChange,
   onLiveSessionActiveChange,
+  onLiveStatusSync,
   onRefresh,
 }: PadLivePanelProps) {
-  const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(propLiveStatus);
   const [statusLoading, setStatusLoading] = useState(false);
-  const liveStatus = useMemo(() => {
-    if (!propLiveStatus) return polledLiveStatus;
-    if (!polledLiveStatus) return propLiveStatus;
-    return pickFresherLiveStatus(polledLiveStatus, propLiveStatus);
-  }, [polledLiveStatus, propLiveStatus]);
+  const liveStatus = propLiveStatus;
 
   const [clientState, setClientState] = useState<LiveClientState>("idle");
   const [activeProfile, setActiveProfile] = useState<LiveProfile | null>(null);
@@ -180,12 +177,15 @@ export function PadLivePanel({
   const ensureTerminalSessionRef = useRef(ensureTerminalSession);
   const onLiveCameraActiveChangeRef = useRef(onLiveCameraActiveChange);
   const onLiveSessionActiveChangeRef = useRef(onLiveSessionActiveChange);
+  const onLiveStatusSyncRef = useRef(onLiveStatusSync);
   const onRefreshRef = useRef(onRefresh);
+  const statusAbortRef = useRef<AbortController | null>(null);
   adminTokenRef.current = adminToken;
   terminalIdRef.current = terminalId;
   ensureTerminalSessionRef.current = ensureTerminalSession;
   onLiveCameraActiveChangeRef.current = onLiveCameraActiveChange;
   onLiveSessionActiveChangeRef.current = onLiveSessionActiveChange;
+  onLiveStatusSyncRef.current = onLiveStatusSync;
   onRefreshRef.current = onRefresh;
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
@@ -206,32 +206,32 @@ export function PadLivePanel({
   const liveCameraReportedRef = useRef(false);
   const startingRef = useRef(false);
 
-  const applyIncomingLiveStatus = useCallback((incoming: LiveStatusSnapshot) => {
-    setPolledLiveStatus((prev) => pickFresherLiveStatus(prev, incoming));
-  }, []);
-
   const refreshLiveStatus = useCallback(async () => {
+    statusAbortRef.current?.abort();
+    const ac = new AbortController();
+    statusAbortRef.current = ac;
     setStatusLoading(true);
     try {
-      const res = await fetchLiveStatus(adminTokenRef.current.trim());
-      if (mountedRef.current && res.ok && res.status) {
-        applyIncomingLiveStatus(res.status);
+      const res = await fetchLiveStatus(adminTokenRef.current.trim(), ac.signal);
+      if (mountedRef.current && !ac.signal.aborted && res.ok && res.status) {
+        onLiveStatusSyncRef.current?.(res.status);
       }
     } finally {
-      if (mountedRef.current) setStatusLoading(false);
+      if (mountedRef.current && statusAbortRef.current === ac) {
+        statusAbortRef.current = null;
+        setStatusLoading(false);
+      }
     }
-  }, [applyIncomingLiveStatus]);
+  }, []);
 
   // P0-1: Load authoritative Live status on mount even before claiming a terminal lease.
   useEffect(() => {
     void refreshLiveStatus();
+    return () => {
+      statusAbortRef.current?.abort();
+      statusAbortRef.current = null;
+    };
   }, [adminToken, refreshLiveStatus]);
-
-  useEffect(() => {
-    if (propLiveStatus) {
-      applyIncomingLiveStatus(propLiveStatus);
-    }
-  }, [propLiveStatus, applyIncomingLiveStatus]);
 
   const stopCameraResources = useCallback((options: { keepVisionPaused?: boolean } = {}) => {
     cameraGenRef.current += 1;

@@ -1,4 +1,4 @@
-import type { PadSpeechEvent, TerminalEvictedEvent, TerminalReminderEvent } from "@ai-desk/shared";
+import type { LiveStatusSnapshot, PadSpeechEvent, TerminalEvictedEvent, TerminalReminderEvent } from "@ai-desk/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   buildStreamUrl,
@@ -12,6 +12,7 @@ import {
   applyConnectionState,
   applyDeskSnapshot,
   applyEventsPage,
+  applyLiveStatus,
   applyStreamMessage,
   createInitialDeskClientState,
   expireDeskBubble,
@@ -249,7 +250,12 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
         const snapshot = await fetchDesk(ac.signal);
         if (generation !== generationRef.current) return;
 
-        setState((prev) => applyDeskSnapshot(prev, snapshot, Date.now(), { allowSeqReset }));
+        setState((prev) =>
+          applyDeskSnapshot(prev, snapshot, Date.now(), {
+            allowSeqReset,
+            allowLiveEpochSwitch: true,
+          }),
+        );
 
         if (loadInitialTimeline) {
           try {
@@ -398,6 +404,12 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     }
   }, []);
 
+  const syncLiveStatus = useCallback((live: LiveStatusSnapshot) => {
+    setState((prev) =>
+      applyLiveStatus(prev, live, { allowEpochSwitch: prev.connectionStatus !== "live" }),
+    );
+  }, []);
+
   const controlDeskDetail = useCallback((turnId: string, command: "pause" | "resume" | "back") => {
     setState((current) => {
       const detail = current.deskVoice.detail;
@@ -513,6 +525,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     nowMs,
     initialTimelineError,
     refreshSnapshot,
+    syncLiveStatus,
     controlDeskDetail,
     retryInitialTimeline,
     loadOlderEvents,

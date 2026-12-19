@@ -1585,11 +1585,9 @@ export interface LiveStatusSnapshot {
   recentDays: LiveDailyUsage[];
   remainingBudgetUsd: number;
   remainingTokens: number | null;
-  /** Persistent monotonic gateway boot generation from SQLite so restarted processes strictly outrank superseded ones. */
-  statusGeneration?: number;
   /** Per-gateway-instance UUIDv4 epoch identifier. */
   statusEpoch?: string;
-  /** Monotonic server snapshot version shared by HTTP /api/v1/live/status and WS live_status within a generation. */
+  /** Monotonic server snapshot version shared by HTTP /api/v1/live/status and WS live_status within a process. */
   statusVersion?: number;
   lastError?: string | null;
 }

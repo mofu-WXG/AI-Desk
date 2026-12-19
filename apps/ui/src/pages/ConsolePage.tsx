@@ -453,7 +453,7 @@ function ConsoleDashboard({
     onLanSessionExpired,
     onStreamDisconnected: onLanSessionRecheck,
   });
-  const { state, nowMs, refreshSnapshot, loadOlderEvents } = stream;
+  const { state, nowMs, refreshSnapshot, syncLiveStatus, loadOlderEvents } = stream;
 
   const [storedAdminToken, setStoredAdminToken] = useState<string>(() =>
     isLanTls ? "" : readStoredToken(),
@@ -644,6 +644,7 @@ function ConsoleDashboard({
         state={state}
         nowMs={nowMs}
         refreshSnapshot={refreshSnapshot}
+        syncLiveStatus={syncLiveStatus}
         loadOlderEvents={loadOlderEvents}
         shared={shared}
       />

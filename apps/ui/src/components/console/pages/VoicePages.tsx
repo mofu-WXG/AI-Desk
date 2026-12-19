@@ -53,13 +53,14 @@ export function VoiceDialoguePage({ stream, shared }: VoicePageProps) {
  * voice/live —— Gemini Live 实时多模态：桌面单窗看屏排障、活跃会话强断与每日额度账本。
  */
 export function VoiceLivePage({ stream, shared }: VoicePageProps) {
-  const { state, refreshSnapshot } = stream;
+  const { state, refreshSnapshot, syncLiveStatus } = stream;
   return (
     <div className="space-y-5">
       <ConsoleLiveSection
         sectionMode="all"
-        liveStatus={state.snapshot?.live ?? null}
+        liveStatus={state.liveStatus ?? state.snapshot?.live ?? null}
         adminToken={shared.adminToken}
+        onLiveStatusSync={syncLiveStatus}
         onRefresh={refreshSnapshot}
       />
     </div>

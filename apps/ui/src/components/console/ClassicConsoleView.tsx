@@ -1,4 +1,5 @@
 import type { DeskRunCard } from "@ai-desk/shared";
+import type { LiveStatusSnapshot } from "@ai-desk/shared";
 import {
   Activity,
   AlertTriangle,
@@ -60,6 +61,8 @@ export interface ClassicConsoleViewProps {
   nowMs: number;
   /** 主动刷新快照；确认后需要重拉投影。 */
   refreshSnapshot: () => Promise<boolean>;
+  /** 将 HTTP 刷新得到的 Gemini Live 状态同步回唯一 useDeskStream 状态源。 */
+  syncLiveStatus?: (live: LiveStatusSnapshot) => void;
   /** 拉取更早事件（时间线分页）。 */
   loadOlderEvents: () => Promise<{ eventsAdded: number; floorReached: boolean; ok?: boolean; error?: string }>;
   /** 跨布局共享的管理会话 / 导航 / 布局模式上下文。 */
@@ -74,6 +77,7 @@ export function ClassicConsoleView({
   state,
   nowMs,
   refreshSnapshot,
+  syncLiveStatus,
   loadOlderEvents,
   shared,
 }: ClassicConsoleViewProps) {
@@ -797,8 +801,9 @@ export function ClassicConsoleView({
         {/* Gemini Live Realtime Multimodal Hub (V1.5) */}
         <ConsoleLiveSection
           sectionMode="all"
-          liveStatus={snapshot?.live ?? null}
+          liveStatus={state.liveStatus ?? snapshot?.live ?? null}
           adminToken={adminToken}
+          onLiveStatusSync={syncLiveStatus}
           onRefresh={refreshSnapshot}
         />
 

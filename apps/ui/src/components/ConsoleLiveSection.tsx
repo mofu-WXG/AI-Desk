@@ -27,9 +27,8 @@ import {
   Wallet,
   Wrench,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { isLanTlsOrigin } from "../lib/api";
-import { pickFresherLiveStatus } from "../lib/client-state";
 import { formatDateTimeWithSeconds, formatDuration, formatTimeWithSeconds } from "../lib/format";
 import {
   GeminiLiveClient,
@@ -56,6 +55,7 @@ import {
 export interface ConsoleLiveSectionProps {
   liveStatus: LiveStatusSnapshot | null;
   adminToken: string;
+  onLiveStatusSync?: (live: LiveStatusSnapshot) => void;
   onRefresh?: () => void;
   sectionMode?: "all" | "copilot" | "settings";
 }
@@ -447,51 +447,49 @@ function computeLuma(rgba: Uint8ClampedArray, pixelCount: number): Uint8Array {
 export function ConsoleLiveSection({
   liveStatus: propLiveStatus,
   adminToken,
+  onLiveStatusSync,
   onRefresh,
   sectionMode = "all",
 }: ConsoleLiveSectionProps) {
-  const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(propLiveStatus);
   const [refreshingLive, setRefreshingLive] = useState(false);
-  const liveStatus = useMemo(() => {
-    if (!propLiveStatus) return polledLiveStatus;
-    if (!polledLiveStatus) return propLiveStatus;
-    return pickFresherLiveStatus(polledLiveStatus, propLiveStatus);
-  }, [polledLiveStatus, propLiveStatus]);
-
-  const applyIncomingLiveStatus = useCallback((incoming: LiveStatusSnapshot) => {
-    setPolledLiveStatus((prev) => pickFresherLiveStatus(prev, incoming));
-  }, []);
-
-  useEffect(() => {
-    if (propLiveStatus) {
-      applyIncomingLiveStatus(propLiveStatus);
-    }
-  }, [propLiveStatus, applyIncomingLiveStatus]);
+  const liveStatus = propLiveStatus;
+  const onLiveStatusSyncRef = useRef(onLiveStatusSync);
+  onLiveStatusSyncRef.current = onLiveStatusSync;
+  const statusAbortRef = useRef<AbortController | null>(null);
 
   const handleRefreshLiveStatus = useCallback(async () => {
+    statusAbortRef.current?.abort();
+    const ac = new AbortController();
+    statusAbortRef.current = ac;
     setRefreshingLive(true);
     try {
-      const res = await fetchLiveStatus(adminToken.trim());
-      if (res.ok && res.status) {
-        applyIncomingLiveStatus(res.status);
+      const res = await fetchLiveStatus(adminToken.trim(), ac.signal);
+      if (!ac.signal.aborted && res.ok && res.status) {
+        onLiveStatusSyncRef.current?.(res.status);
       }
     } finally {
-      setRefreshingLive(false);
+      if (statusAbortRef.current === ac) {
+        statusAbortRef.current = null;
+        setRefreshingLive(false);
+      }
       onRefresh?.();
     }
-  }, [adminToken, onRefresh, applyIncomingLiveStatus]);
+  }, [adminToken, onRefresh]);
 
   useEffect(() => {
-    let active = true;
-    void fetchLiveStatus(adminToken.trim()).then((res) => {
-      if (active && res.ok && res.status) {
-        applyIncomingLiveStatus(res.status);
+    statusAbortRef.current?.abort();
+    const ac = new AbortController();
+    statusAbortRef.current = ac;
+    void fetchLiveStatus(adminToken.trim(), ac.signal).then((res) => {
+      if (!ac.signal.aborted && res.ok && res.status) {
+        onLiveStatusSyncRef.current?.(res.status);
       }
     });
     return () => {
-      active = false;
+      ac.abort();
+      if (statusAbortRef.current === ac) statusAbortRef.current = null;
     };
-  }, [adminToken, applyIncomingLiveStatus]);
+  }, [adminToken]);
 
   const [draft, setDraft] = useState<SettingsDraft>(() =>
     toSettingsDraft(liveStatus?.settings ?? DEFAULT_LIVE_SETTINGS),
@@ -1303,7 +1301,7 @@ export function ConsoleLiveSection({
     try {
       const result = await updateLiveSettings(parsed.patch, token);
       if (result.ok) {
-        if (result.status) applyIncomingLiveStatus(result.status);
+        if (result.status) onLiveStatusSyncRef.current?.(result.status);
         setSettingsFeedback({
           ok: true,
           text: result.message ? `设置已保存：${result.message}` : "Gemini Live 设置已保存并即时生效。",

@@ -87,34 +87,43 @@ const TERMINAL_HIGHLIGHT_MS = 15_000;
 export function pickFresherLiveStatus(
   prev: LiveStatusSnapshot | null,
   incoming: LiveStatusSnapshot,
+  options: { allowEpochSwitch?: boolean } = {},
 ): LiveStatusSnapshot {
   if (!prev) return incoming;
-  const prevGen = typeof prev.statusGeneration === "number" ? prev.statusGeneration : null;
-  const nextGen = typeof incoming.statusGeneration === "number" ? incoming.statusGeneration : null;
-  if (prevGen !== null && nextGen === null) {
-    // Never let an unversioned/legacy snapshot overwrite a generation-stamped snapshot.
-    return prev;
-  }
-  if (prevGen === null && nextGen !== null) {
-    return incoming;
-  }
-  if (prevGen !== null && nextGen !== null) {
-    if (nextGen > prevGen) return incoming;
-    if (nextGen < prevGen) return prev;
-  }
-  const prevEpoch = typeof prev.statusEpoch === "string" ? prev.statusEpoch : null;
-  const nextEpoch = typeof incoming.statusEpoch === "string" ? incoming.statusEpoch : null;
-  if (prevEpoch && nextEpoch && prevEpoch !== nextEpoch) {
-    return incoming;
-  }
-  if (
-    typeof prev.statusVersion === "number" &&
-    typeof incoming.statusVersion === "number" &&
-    incoming.statusVersion < prev.statusVersion
-  ) {
-    return prev;
+  const prevStamped = typeof prev.statusEpoch === "string" && typeof prev.statusVersion === "number";
+  const nextStamped = typeof incoming.statusEpoch === "string" && typeof incoming.statusVersion === "number";
+  if (prevStamped && !nextStamped) return prev;
+  if (!prevStamped && nextStamped) return incoming;
+  if (prevStamped && nextStamped) {
+    if (prev.statusEpoch !== incoming.statusEpoch) {
+      return options.allowEpochSwitch ? incoming : prev;
+    }
+    return incoming.statusVersion! < prev.statusVersion! ? prev : incoming;
   }
   return incoming;
+}
+
+export function applyLiveStatus(
+  state: DeskClientState,
+  live: LiveStatusSnapshot,
+  options: { allowEpochSwitch?: boolean } = {},
+): DeskClientState {
+  const nextLive = pickFresherLiveStatus(state.liveStatus, live, options);
+  if (nextLive === state.liveStatus && (!state.snapshot || state.snapshot.live === nextLive)) {
+    return state;
+  }
+  return {
+    ...state,
+    liveStatus: nextLive,
+    ...(state.snapshot
+      ? {
+          snapshot: {
+            ...state.snapshot,
+            live: nextLive,
+          },
+        }
+      : {}),
+  };
 }
 
 export function createInitialDeskClientState(): DeskClientState {
@@ -427,6 +436,8 @@ function captureFrozenIfNeeded(
 export interface ApplySnapshotOptions {
   /** Allow seq regression only after an explicit `cursor_ahead_of_store` resync. */
   allowSeqReset?: boolean;
+  /** Allow switching liveStatus to a new server epoch (only on a new/reconnected session generation). */
+  allowLiveEpochSwitch?: boolean;
 }
 
 export function applyDeskSnapshot(
@@ -499,7 +510,9 @@ export function applyDeskSnapshot(
     effectiveSnapshot = { ...effectiveSnapshot, vision: settledVision.vision };
   }
   const nextLiveStatus = effectiveSnapshot.live
-    ? pickFresherLiveStatus(state.liveStatus, effectiveSnapshot.live)
+    ? pickFresherLiveStatus(state.liveStatus, effectiveSnapshot.live, {
+        allowEpochSwitch: Boolean(options.allowLiveEpochSwitch || options.allowSeqReset),
+      })
     : state.liveStatus;
   if (nextLiveStatus && effectiveSnapshot.live !== nextLiveStatus) {
     effectiveSnapshot = { ...effectiveSnapshot, live: nextLiveStatus };
@@ -676,10 +689,7 @@ export function applyStreamMessage(
       return { ...state, terminalReminder: message.event };
     }
     if (message.kind === "live_status") {
-      return {
-        ...state,
-        liveStatus: pickFresherLiveStatus(state.liveStatus, message.live),
-      };
+      return applyLiveStatus(state, message.live, { allowEpochSwitch: true });
     }
     if (message.kind === "live_event") {
       return {
@@ -821,15 +831,7 @@ export function applyStreamMessage(
   }
 
   if (message.kind === "live_status") {
-    const nextLive = pickFresherLiveStatus(state.liveStatus, message.live);
-    return {
-      ...state,
-      liveStatus: nextLive,
-      snapshot: {
-        ...state.snapshot,
-        live: nextLive,
-      },
-    };
+    return applyLiveStatus(state, message.live, { allowEpochSwitch: true });
   }
 
   if (message.kind === "live_event") {

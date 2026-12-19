@@ -210,18 +210,10 @@ export function isLiveStatusSnapshot(value: unknown): value is LiveStatusSnapsho
   if (!Array.isArray(value.recentDays) || !value.recentDays.every(isLiveDailyUsage)) return false;
   if (!isFiniteNumber(value.remainingBudgetUsd)) return false;
   if (!(value.remainingTokens === null || isNonNegativeNumber(value.remainingTokens))) return false;
-  const hasGen = value.statusGeneration !== undefined;
   const hasEpoch = value.statusEpoch !== undefined;
   const hasVer = value.statusVersion !== undefined;
-  if (hasGen || hasEpoch || hasVer) {
-    if (!hasGen || !hasEpoch || !hasVer) return false;
-    if (
-      typeof value.statusGeneration !== "number" ||
-      !Number.isSafeInteger(value.statusGeneration) ||
-      value.statusGeneration < 1
-    ) {
-      return false;
-    }
+  if (hasEpoch || hasVer) {
+    if (!hasEpoch || !hasVer) return false;
     if (typeof value.statusEpoch !== "string" || !LIVE_UUID_V4_PATTERN.test(value.statusEpoch)) {
       return false;
     }
@@ -252,7 +244,7 @@ export function isLiveStatusSnapshot(value: unknown): value is LiveStatusSnapsho
 async function liveRequest(
   path: string,
   adminToken: string,
-  init: { method?: "GET" | "POST"; body?: unknown } = {},
+  init: { method?: "GET" | "POST"; body?: unknown; signal?: AbortSignal } = {},
 ): Promise<Response> {
   const token = adminToken.trim();
   const headers: Record<string, string> = {
@@ -262,6 +254,7 @@ async function liveRequest(
     method: init.method ?? "GET",
     credentials: "same-origin",
     headers,
+    ...(init.signal ? { signal: init.signal } : {}),
   };
   if (init.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -354,10 +347,13 @@ export interface FetchLiveStatusResult {
   message?: string;
 }
 
-export async function fetchLiveStatus(adminToken: string): Promise<FetchLiveStatusResult> {
+export async function fetchLiveStatus(
+  adminToken: string,
+  signal?: AbortSignal,
+): Promise<FetchLiveStatusResult> {
   let res: Response;
   try {
-    res = await liveRequest("/api/v1/live/status", adminToken);
+    res = await liveRequest("/api/v1/live/status", adminToken, { signal });
   } catch {
     return { ok: false, status: null, message: NETWORK_ERROR_MESSAGE };
   }

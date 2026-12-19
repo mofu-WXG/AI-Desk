@@ -652,7 +652,7 @@ function PadTerminalWorkspace({
     onLanSessionExpired();
   }, [clearLocalSessionState, onLanSessionExpired]);
 
-  const { state, nowMs, refreshSnapshot } = useDeskStream({
+  const { state, nowMs, refreshSnapshot, syncLiveStatus } = useDeskStream({
     terminalOnly: true,
     terminalId: myLeaseId ? terminalId : undefined,
     leaseId: myLeaseId ?? undefined,
@@ -1935,6 +1935,7 @@ function PadTerminalWorkspace({
             adminToken={adminToken}
             liveStatus={state.liveStatus ?? state.snapshot?.live ?? null}
             muted={muted}
+            onLiveStatusSync={syncLiveStatus}
             ensureTerminalSession={async () => {
               if (myLeaseIdRef.current && holdsActiveSessionRef.current) {
                 return terminalIdRef.current;
