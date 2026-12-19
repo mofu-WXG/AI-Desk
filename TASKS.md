@@ -365,4 +365,18 @@
 | `LIVE-11` | Phase 2-W1 | `apps/ui`：`/desk` 主机 Live 角色流式字幕、并发工具徽章（不透明 `callId`）、轮次号隔离（`turnSeq`）与今日赠送额度胶囊及单元测试 | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅（`e9d02c9`、`89ce5ac`、`98fb8a0`，UI 148/148 通过） |
 | `LIVE-12` | Phase 2-W2 | 异厂交叉只读终审（Codex 6.2 Sol R1～R9 闭环签收 `APPROVE`）、持久化代码签名打包发布与实机 `L08` 验收 | Codex 6.2 Sol（只读复审）⇄ Antigravity + 项目负责人 | **APPROVE 已签收 ✅**（最终签收提交 `356362f`，0 P0 / 0 P1 / 0 P2；已完成持久化签名打包与 Mac mini 热部署，待真机 `L08` 体验） |
 
+---
+
+### V1.5 增强 · 定时任务双分类：提醒类与智能设备定时执行（`SCHED-ACTION` · 2026-12-20）
+
+> 契约：[SPEC.md §16](SPEC.md#16-定时任务扩展提醒类与智能设备执行类sched-action)。目标：将定时提醒扩展为「提醒/闹钟」与「智能设备定时执行（L1 灯光 / L2 空调与窗帘 / `work`·`sleep` 场景）」两类任务，打通离线小桌、Gemini Live 与 `/console#/voice/reminders`，严格禁止 L3/L4、创建与执行双重校验、仅回读 `confirmed` 写为 `executed`、5 分钟离线宽限不补执行、重启中断不重试。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `SCHED-00` | Wave 0 | 锁定 [SPEC.md §16](SPEC.md#16-定时任务扩展提醒类与智能设备执行类sched-action)、`@ai-desk/shared` `VoiceReminderAction` 类型与 Swift `VoiceReminderKind.action` 前向兼容 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅（`06473d8`） |
+| `SCHED-01` | Wave 1 | `apps/server`：SQLite `action_json`/`execution_summary` 迁移与崩溃恢复、单飞到期执行器与双重白名单校验、离线中文确定性定时控制/查询/取消解析、Gemini Live 工具链与防立即下发守卫 | Codex 6.2 Sol（Cloud，独立 worktree）+ 主控收口 | 已完成 ✅（`379448b`、`9d3fe2f`，服务端 274/274 通过） |
+| `SCHED-02` | Wave 1 | `apps/ui`：`/console#/voice/reminders` 三类任务创建器（白名单设备/能力联动 + 场景选择器 + 自动标题 + 显式取消/删除 409 冲突保护与 `executionSummary` 展示） | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅（`2dc8538`、`7895615`，前端 149/149 通过） |
+| `SCHED-03` | Wave 2 | 异厂交叉只读终审（Codex 6.2 Sol R1～R6 + R7 边界捕获 → Codex 配额上限后由 Anthropic Claude Sonnet 5.5 R8 接力终审 `APPROVE`）、全仓验证与 Mac mini 热部署 | Codex 6.2 Sol + Claude Sonnet 5.5（异厂只读） | **APPROVE 已签收 ✅**（最终签收提交 `9d3fe2f`，0 P0 / 0 P1 / 0 P2） |
+
+
 
