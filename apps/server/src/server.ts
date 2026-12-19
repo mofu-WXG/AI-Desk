@@ -1865,11 +1865,19 @@ export function createServer(
         },
         onLiveEvent: (listener) => {
           const owner = liveOwnerKey(request);
-          const authenticated = (isViaLanGateway(request) && currentLanOwner(owner))
-            || (!hasGatewayHeaders(request) && (owner === "bridge" || writeAccess(request, true) === undefined));
-          if (!authenticated) return () => {};
+          const isLoopback = !hasGatewayHeaders(request);
+          const authenticatedLan = isViaLanGateway(request) && currentLanOwner(owner);
+          const authenticatedLoopback = isLoopback && (owner === "bridge" || writeAccess(request, true) === undefined);
+          if (!isLoopback && !authenticatedLan) return () => {};
           const forward = (eventOwner: string, message: Extract<StreamServerMessage, { kind: "live_event" }>) => {
-            if (eventOwner === owner && message.terminalId === HOST_TERMINAL_ID && currentLanOwner(owner === "bridge" ? "loopback" : owner)) {
+            if (message.terminalId !== HOST_TERMINAL_ID) return;
+            if (authenticatedLan) {
+              if ((eventOwner === owner || eventOwner === "bridge") && currentLanOwner(owner)) {
+                listener(message);
+              }
+              return;
+            }
+            if (eventOwner === "bridge" || (authenticatedLoopback && eventOwner === owner)) {
               listener(message);
             }
           };

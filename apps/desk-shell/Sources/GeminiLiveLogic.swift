@@ -33,17 +33,27 @@ enum GeminiLiveTriggerMatcher {
 
 /// Accumulates streaming `inputTranscription` chunks within a single user turn so
 /// multi-chunk spoken exit phrases (e.g. "退出" + "实时对话") match reliably without
-/// false-triggering on longer ordinary sentences.
+/// ever dropping leading negation/question words on long turns.
 struct GeminiLiveExitTranscriptBuffer {
-    private static let continuationWindowSeconds: TimeInterval = 3.0
-    private static let maxChars = 64
+    static let continuationWindowSeconds: TimeInterval = 3.0
+    static let assistantResetDelaySeconds: TimeInterval = 0.4
+    static let settleDelayMilliseconds = 650
+    private static let maxChars = 128
 
     private var accumulated = ""
+    private var overflowed = false
     private var lastChunkAt: Date?
 
     mutating func reset() {
         accumulated = ""
+        overflowed = false
         lastChunkAt = nil
+    }
+
+    mutating func noteAssistantActivity(at now: Date = Date()) {
+        if let last = lastChunkAt, now.timeIntervalSince(last) >= Self.assistantResetDelaySeconds {
+            reset()
+        }
     }
 
     mutating func appendUserChunk(_ text: String, at now: Date = Date(), wakeWords: [String] = VoiceWakeMatcher.defaultWakeWords) -> Bool {
@@ -51,14 +61,26 @@ struct GeminiLiveExitTranscriptBuffer {
         guard !trimmed.isEmpty else { return false }
         if let last = lastChunkAt, now.timeIntervalSince(last) > Self.continuationWindowSeconds {
             accumulated = ""
+            overflowed = false
         }
         lastChunkAt = now
+        if overflowed { return false }
+
+        let next: String
         if accumulated.isEmpty || trimmed.hasPrefix(accumulated) {
-            accumulated = String(trimmed.suffix(Self.maxChars))
-        } else if !accumulated.hasSuffix(trimmed) {
-            let combined = accumulated + trimmed
-            accumulated = String(combined.suffix(Self.maxChars))
+            next = trimmed
+        } else if accumulated.hasSuffix(trimmed) {
+            next = accumulated
+        } else {
+            next = accumulated + trimmed
         }
+
+        if next.count > Self.maxChars {
+            // Preserve prefix semantics: an over-long turn can never be an exact exit phrase.
+            overflowed = true
+            return false
+        }
+        accumulated = next
         return GeminiLiveTriggerMatcher.isExitTrigger(accumulated, wakeWords: wakeWords)
     }
 }

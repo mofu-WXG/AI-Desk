@@ -2646,4 +2646,61 @@ test("Phase 2 LIVE-11: host live_event drives /desk subtitle, tool badge, compan
     Date.parse(T1) + 1_400,
   );
   assert.equal(clearedBySnapshot.hostLive, null);
+
+  // P1-1: Chunked filesystem path cannot be reconstructed on /desk, and "[已脱敏]" replaces prior partial fragments
+  let redactedState = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));
+  for (const [idx, piece] of ["/", "Users", "/", "fixture", "/", "note.txt"].entries()) {
+    redactedState = applyStreamMessage(
+      redactedState,
+      { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "transcript", role: "user", text: piece, at: T1 } },
+      Date.parse(T1) + 100 * (idx + 1),
+    );
+  }
+  assert.equal(resolveDeskLiveSubtitle(redactedState.hostLive, hostSession, true)?.text, "[已脱敏]");
+
+  let serverRedacted = applyHostLiveEvent(null, "host-live-1", { kind: "transcript", role: "user", text: "/", at: T1 }, Date.parse(T1));
+  serverRedacted = applyHostLiveEvent(serverRedacted, "host-live-1", { kind: "transcript", role: "user", text: "[已脱敏]", at: T1 }, Date.parse(T1) + 100);
+  assert.equal(serverRedacted?.transcript, "[已脱敏]");
+
+  // P2-2: Parallel running tools keep thinking pose and remaining tool badge until all finish
+  let parallelState = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));
+  parallelState = applyStreamMessage(
+    parallelState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    Date.parse(T1) + 100,
+  );
+  parallelState = applyStreamMessage(
+    parallelState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_smart_home_status", label: "查询家居", state: "running", at: T1 } },
+    Date.parse(T1) + 200,
+  );
+  parallelState = applyStreamMessage(
+    parallelState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
+    Date.parse(T1) + 300,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(parallelState.hostLive, hostSession, true, Date.parse(T1) + 350), "thinking");
+  assert.equal(resolveDeskLiveSubtitle(parallelState.hostLive, hostSession, true)?.text, "正在查询家居…");
+  parallelState = applyStreamMessage(
+    parallelState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_smart_home_status", label: "查询家居", state: "done", at: T1 } },
+    Date.parse(T1) + 400,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(parallelState.hostLive, hostSession, true, Date.parse(T1) + 450), "listening");
+
+  // P2-3: Disconnect clears ephemeral hostLive so reconnect on same liveSessionId does not resurrect stale running tools
+  let reconnState = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));
+  reconnState = applyConnectionState(reconnState, "live", null, Date.parse(T1));
+  reconnState = applyStreamMessage(
+    reconnState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    Date.parse(T1) + 100,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(reconnState.hostLive, hostSession, true, Date.parse(T1) + 150), "thinking");
+  reconnState = applyConnectionState(reconnState, "disconnected", "ws_closed", Date.parse(T1) + 200);
+  assert.equal(reconnState.hostLive, null);
+  reconnState = applyConnectionState(reconnState, "live", null, Date.parse(T1) + 500);
+  reconnState = applyDeskSnapshot(reconnState, makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1) + 500);
+  assert.equal(reconnState.hostLive, null);
+  assert.equal(resolveDeskLiveCompanionPose(reconnState.hostLive, hostSession, true, Date.parse(T1) + 550), "listening");
 });

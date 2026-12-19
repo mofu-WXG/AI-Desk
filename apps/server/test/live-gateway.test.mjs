@@ -538,3 +538,66 @@ test("Live emits per-process UUIDv4 statusEpoch and monotonic statusVersion with
   assert.equal(s2a.statusVersion, 1);
   await app2.close();
 });
+
+test("native desktop Live streams redacted live_event to unauthenticated loopback /desk stream and marks recoverable errors fatal:false", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  const voiceBridgeTokenPath = join(fixture.directory, "voice-bridge.token");
+  const token = ensureVoiceBridgeToken(voiceBridgeTokenPath);
+  let now = Date.parse("2026-12-19T12:00:00.000Z");
+  const app = await fixture.start({
+    adminToken, liveCredentialProvider: model.provider, voiceBridgeTokenPath, now: () => now,
+  });
+  const client = local(app);
+
+  // Connect unauthenticated loopback /desk stream (adminToken IS configured, matching production Mac mini)
+  const deskStream = openWs(`${client.wsUrl}/api/v1/stream`, { origin: client.httpUrl }, fixture);
+  await next(deskStream.messages, (m) => m.kind === "live_status");
+
+  // Create native desktop_voice session with bridge bearer token
+  const headers = { host: client.headers.host, authorization: `Bearer ${token}` };
+  const created = await client.post(`${api}/sessions`, { profile: "desktop_voice", videoMode: "none" }, headers);
+  assert.equal(created.statusCode, 201, created.body);
+  const { liveSessionId, wsPath } = created.json();
+  const native = openWs(client.wsUrl + wsPath, { headers }, fixture);
+  const upstream = await until(() => model.connections[0]);
+  await next(upstream.messages, (m) => m.setup);
+  push(upstream.socket, { setupComplete: {} });
+  await next(native.messages, (m) => m.kind === "ready");
+
+  // P0: Normal transcript reaches unauthenticated loopback /desk stream
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "你好，小桌已就绪" } } });
+  const deskEvent = await next(
+    deskStream.messages,
+    (m) => m.kind === "live_event" && m.liveSessionId === liveSessionId && m.event.kind === "transcript",
+  );
+  assert.equal(deskEvent.terminalId, "host");
+  assert.equal(deskEvent.event.text, "你好，小桌已就绪");
+
+  // P1-1: Chunked filesystem path is redacted across chunk boundaries before reaching client or /desk
+  const receivedChunks = [];
+  for (const piece of ["/", "Users", "/", "fixture", "/", "note.txt"]) {
+    now += 100;
+    push(upstream.socket, { serverContent: { inputTranscription: { text: piece } } });
+    const ev = await next(
+      deskStream.messages,
+      (m) => m.kind === "live_event" && m.event.kind === "transcript" && m.event.role === "user" && !receivedChunks.includes(m),
+    );
+    receivedChunks.push(ev);
+  }
+  const joined = receivedChunks.map((m) => m.event.text).join("");
+  assert.equal(joined.includes("/Users/fixture/note.txt"), false, `leaked chunked path: ${joined}`);
+  assert.ok(receivedChunks.some((m) => m.event.text === "[已脱敏]"), "chunked path triggers redaction");
+
+  // P2-1: Invalid ping emits recoverable error with explicit fatal: false and keeps session alive
+  push(native.socket, { kind: "ping", ts: -1 });
+  const errMsg = await next(native.messages, (m) => m.kind === "error");
+  assert.equal(errMsg.code, "invalid_live_message");
+  assert.equal(errMsg.fatal, false);
+  push(native.socket, { kind: "ping", ts: now });
+  const pong = await next(native.messages, (m) => m.kind === "pong");
+  assert.equal(pong.ts, now);
+
+  push(native.socket, { kind: "close", reason: "user_hangup" });
+  await next(native.messages, (m) => m.kind === "closed");
+});

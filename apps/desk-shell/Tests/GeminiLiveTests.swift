@@ -38,6 +38,27 @@ func runGeminiLiveTests() throws {
     expect(!exitBuffer.appendUserChunk("退出", at: t0.addingTimeInterval(5.0)), "Expired window resets previous buffer")
     expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(5.5)), "Fresh chunked exit after window reset triggers")
 
+    // P1-2: Never drop negation prefix when padded with punctuation or overflowed, and follow-up chunks cancel exit
+    exitBuffer.reset()
+    expect(!exitBuffer.appendUserChunk("不要" + String(repeating: "，", count: 62), at: t0), "Punctuation-padded negation does not exit")
+    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.2)), "Negation prefix is retained across 64+ chars")
+    exitBuffer.reset()
+    expect(!exitBuffer.appendUserChunk("不要" + String(repeating: "，", count: 140), at: t0), "Over-long turn latches overflow")
+    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.2)), "Overflowed turn never drops prefix to match exit")
+    exitBuffer.reset()
+    expect(exitBuffer.appendUserChunk("挂断", at: t0), "Initial exit chunk arms settle timer")
+    expect(!exitBuffer.appendUserChunk("是什么意思", at: t0.addingTimeInterval(0.2)), "Continuation chunk cancels pending exit")
+
+    // P1-3: Interleaved assistant barge-in (<0.4s) preserves chunked user exit; real assistant reply (>=0.4s) resets previous turn
+    exitBuffer.reset()
+    expect(!exitBuffer.appendUserChunk("退出", at: t0), "First barge-in chunk stored")
+    exitBuffer.noteAssistantActivity(at: t0.addingTimeInterval(0.15))
+    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.45)), "Interleaved assistant overlap does not erase barge-in exit")
+    exitBuffer.reset()
+    expect(!exitBuffer.appendUserChunk("几点了", at: t0), "Previous user question stored")
+    exitBuffer.noteAssistantActivity(at: t0.addingTimeInterval(0.6))
+    expect(exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(1.1)), "Assistant reply resets previous user turn before hangup")
+
     for (rate, channels) in [(48_000, 4), (44_100, 2), (16_000, 1), (8_000, 1)] {
         let count = rate + 17
         func sample(_ frame: Int, _ channel: Int) -> Float {
@@ -127,6 +148,12 @@ func runGeminiLiveTests() throws {
            "Live codec decodes control frames")
     expect(decoded[3] == .transcript(.init(role: .user, text: "挂断", final: nil)), "Live accepts gateway transcripts without final")
     expect(decoded[4] == .transcript(.init(role: .assistant, text: "你好", final: true)), "Live preserves transcript role and final")
+    let omittedFatal = try decoder.decode(
+        GeminiLiveWireCodec.ServerMessage.self,
+        from: Data(#"{"kind":"error","code":"invalid_live_message","message":"未接收"}"#.utf8)
+    )
+    expect(omittedFatal == .error(.init(code: "invalid_live_message", message: "未接收", fatal: nil)),
+           "Live decodes error without fatal as non-fatal nil")
     for bad in [#"{"kind":"transcript","role":"tool","text":"挂断"}"#,
                 #"{"kind":"audio_pcm24","dataBase64":"AAA=","sampleRate":16000}"#, #"{"kind":"unknown"}"#] {
         expect((try? decoder.decode(GeminiLiveWireCodec.ServerMessage.self, from: Data(bad.utf8))) == nil,

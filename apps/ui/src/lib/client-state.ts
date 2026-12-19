@@ -38,12 +38,16 @@ export interface FrozenDeskPresentation {
   activeCount: number;
 }
 
+export interface DeskHostLiveTool {
+  toolName: string;
+  label: string;
+}
+
 export interface DeskHostLiveState {
   sessionId: string;
   role: "user" | "assistant" | null;
   transcript: string;
-  toolLabel: string | null;
-  toolState: "running" | "done" | "cancelled" | "failed" | null;
+  runningTools: readonly DeskHostLiveTool[];
   warningText: string | null;
   updatedAtMs: number;
 }
@@ -125,16 +129,41 @@ export function pickFresherLiveStatus(
 const MAX_HOST_LIVE_SUBTITLE_CHARS = 120;
 const HOST_LIVE_TRANSCRIPT_CONTINUE_WINDOW_MS = 4_000;
 const HOST_LIVE_SPEAKING_HOLD_MS = 3_500;
+const REDACTED_SUBTITLE = "[已脱敏]";
+
+const SENSITIVE_SUBTITLE_PATTERNS: readonly RegExp[] = [
+  /https?:\/\//i,
+  /\bfile:\/\//i,
+  /\bAIza[\w-]{20,}/i,
+  /(?<![A-Za-z0-9])sk-[\w-]{12,}/i,
+  /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]+/i,
+  /(?<![A-Za-z0-9])Bearer\s+\S+/i,
+  /\/(?:Users|etc|private|home|var|tmp|opt|Volumes)\//i,
+  /(?<![\p{L}\p{N}_/])\/[\p{L}\p{N}._~-]+/u,
+  /(?<![\w/])[\w.-]+[\\/][\w.-]+\.[a-z][a-z0-9]{0,9}\b/i,
+  /[A-Za-z]:[\\/][\w.-]+/i,
+  /(?:~|\.{1,2})[\\/][\p{L}\p{N}._~-]+/u,
+  /\x60{3}/,
+];
+
+function sanitizeHostLiveSubtitle(value: string): string {
+  if (value === REDACTED_SUBTITLE) return REDACTED_SUBTITLE;
+  if (SENSITIVE_SUBTITLE_PATTERNS.some((pattern) => pattern.test(value))) {
+    return REDACTED_SUBTITLE;
+  }
+  return value.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS);
+}
 
 function mergeHostLiveTranscript(existing: string, incoming: string): string {
   const next = incoming.trim();
   if (!next) return existing;
-  if (!existing) return next.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS);
-  if (next.startsWith(existing)) return next.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS);
-  if (existing.endsWith(next)) return existing;
+  if (next === REDACTED_SUBTITLE) return REDACTED_SUBTITLE;
+  if (!existing || existing === REDACTED_SUBTITLE) return sanitizeHostLiveSubtitle(next);
+  if (next.startsWith(existing)) return sanitizeHostLiveSubtitle(next);
+  if (existing.endsWith(next)) return sanitizeHostLiveSubtitle(existing);
   const needsSpace = /[A-Za-z0-9]$/.test(existing) && /^[A-Za-z0-9]/.test(next);
   const combined = needsSpace ? `${existing} ${next}` : `${existing}${next}`;
-  return combined.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS);
+  return sanitizeHostLiveSubtitle(combined);
 }
 
 export function applyHostLiveEvent(
@@ -153,8 +182,7 @@ export function applyHostLiveEvent(
           sessionId,
           role: null,
           transcript: "",
-          toolLabel: null,
-          toolState: null,
+          runningTools: [],
           warningText: null,
           updatedAtMs: nowMs,
         };
@@ -165,23 +193,30 @@ export function applyHostLiveEvent(
       base.role === event.role &&
       nowMs - base.updatedAtMs >= 0 &&
       nowMs - base.updatedAtMs <= HOST_LIVE_TRANSCRIPT_CONTINUE_WINDOW_MS;
+    const nextTranscript =
+      clean === REDACTED_SUBTITLE
+        ? REDACTED_SUBTITLE
+        : continuing
+          ? mergeHostLiveTranscript(base.transcript, clean)
+          : sanitizeHostLiveSubtitle(clean);
     return {
       ...base,
       role: event.role,
-      transcript: continuing
-        ? mergeHostLiveTranscript(base.transcript, clean)
-        : clean.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS),
-      toolLabel: event.role === "assistant" && base.toolState !== "running" ? null : base.toolLabel,
-      toolState: event.role === "assistant" && base.toolState !== "running" ? null : base.toolState,
+      transcript: nextTranscript,
       warningText: null,
       updatedAtMs: nowMs,
     };
   }
   if (event.kind === "tool_status") {
+    const label = event.label.trim() || event.toolName;
+    const withoutTool = base.runningTools.filter((item) => item.toolName !== event.toolName);
+    const nextTools =
+      event.state === "running"
+        ? [...withoutTool, { toolName: event.toolName, label }]
+        : withoutTool;
     return {
       ...base,
-      toolLabel: event.label.trim() || event.toolName,
-      toolState: event.state,
+      runningTools: nextTools,
       updatedAtMs: nowMs,
     };
   }
@@ -203,7 +238,7 @@ export function resolveDeskLiveCompanionPose(
 ): "listening" | "thinking" | "speaking" | null {
   if (!connected || !activeHostSession) return null;
   const scoped = hostLive && hostLive.sessionId === activeHostSession.id ? hostLive : null;
-  if (scoped?.toolState === "running") return "thinking";
+  if (scoped && scoped.runningTools.length > 0) return "thinking";
   if (
     scoped?.role === "assistant" &&
     scoped.transcript &&
@@ -229,11 +264,13 @@ export function resolveDeskLiveSubtitle(
       allowTwoLines: false,
     };
   }
-  if (scoped?.toolState === "running" && scoped.toolLabel) {
+  if (scoped && scoped.runningTools.length > 0) {
+    const latest = scoped.runningTools[scoped.runningTools.length - 1]!;
+    const suffix = scoped.runningTools.length > 1 ? `等 ${scoped.runningTools.length} 项` : "";
     return {
       tone: "thinking",
       tag: "Live 执行中",
-      text: `正在${scoped.toolLabel}…`,
+      text: `正在${latest.label}${suffix}…`,
       allowTwoLines: false,
     };
   }
@@ -745,6 +782,8 @@ export function applyConnectionState(
     connectionStatus,
     connectionReason: reason,
     frozenPresentation,
+    // Clear ephemeral live_event state on disconnect so reconnect never resurrects stale tool/subtitle badges.
+    hostLive: connectionStatus === "live" ? state.hostLive : null,
   };
 }
 

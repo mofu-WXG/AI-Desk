@@ -122,6 +122,8 @@ interface Session {
   seenToolCalls: Set<string>;
   videoEnabled: boolean;
   warned: Set<string>;
+  transcriptRaw: Record<"user" | "assistant", string>;
+  transcriptAt: Record<"user" | "assistant", number>;
 }
 
 function object(value: unknown): JsonObject | undefined {
@@ -452,6 +454,8 @@ export class GeminiLiveGateway {
       timer: setInterval(() => this.#checkSession(id, session), 250).unref(),
       pendingToolCalls: new Map(), seenToolCalls: new Set(), firstToolTurnPending: false,
       videoEnabled: videoMode !== "none", warned: new Set(),
+      transcriptRaw: { user: "", assistant: "" },
+      transcriptAt: { user: 0, assistant: 0 },
     };
     this.#sessions.set(id, session);
     this.events.emit("status");
@@ -725,9 +729,30 @@ export class GeminiLiveGateway {
 
     const content = object(message.serverContent);
     if (!content) return;
-    if (content.interrupted === true) this.#sendClient(session, { kind: "interrupted" });
+    if (content.interrupted === true) {
+      session.transcriptRaw.assistant = "";
+      this.#sendClient(session, { kind: "interrupted" });
+    }
     for (const [field, role] of [["inputTranscription", "user"], ["outputTranscription", "assistant"]] as const) {
-      const text = safeText(object(content[field])?.text, this.#secrets(session), 500);
+      const raw = object(content[field])?.text;
+      if (typeof raw !== "string" || !raw.length) continue;
+      const nowMs = this.options.now();
+      const otherRole = role === "user" ? "assistant" : "user";
+      if (role === "assistant" || nowMs - session.transcriptAt[otherRole] >= 400) {
+        session.transcriptRaw[otherRole] = "";
+      }
+      const prevRaw = nowMs - session.transcriptAt[role] <= 5_000 ? session.transcriptRaw[role] : "";
+      const secrets = this.#secrets(session);
+      const singleSafe = safeText(raw, secrets, 500);
+      const combinedRaw = (prevRaw && raw.startsWith(prevRaw) ? raw : `${prevRaw}${raw}`).slice(-500);
+      const combinedSafe = singleSafe === "[已脱敏]" ? "[已脱敏]" : safeText(combinedRaw, secrets, 500);
+      if (combinedSafe === "[已脱敏]") {
+        session.transcriptRaw[role] = "";
+      } else {
+        session.transcriptRaw[role] = combinedRaw;
+      }
+      session.transcriptAt[role] = nowMs;
+      const text = combinedSafe === "[已脱敏]" ? "[已脱敏]" : singleSafe;
       if (text) {
         this.#activity(session);
         this.#deliverEvent(session, { kind: "transcript", role, text });
@@ -743,6 +768,7 @@ export class GeminiLiveGateway {
       }
     }
     if (content.turnComplete === true) {
+      session.transcriptRaw.assistant = "";
       if (session.firstToolTurnPending) {
         session.firstToolTurnPending = false;
         this.#activity(session);
@@ -908,7 +934,7 @@ export class GeminiLiveGateway {
   }
 
   #clientError(session: Session, code: string) {
-    this.#sendClient(session, { kind: "error", code, message: "Live 消息未被接收。" });
+    this.#sendClient(session, { kind: "error", code, message: "Live 消息未被接收。", fatal: false });
   }
 
   #deliverEvent(session: Session, message: DirectEvent) {
