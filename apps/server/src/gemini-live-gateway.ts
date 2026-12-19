@@ -33,7 +33,7 @@ const maxVideoFrameBytes = 120 * 1024;
 const maxVideoFps = 2;
 const maxBufferedBytes = 1024 * 1024;
 const safeCloseReasons = new Set([
-  "user_hangup", "page_hidden", "unmount", "start_failed", "client_closed", "closed_by_admin",
+  "user_hangup", "page_hidden", "unmount", "start_failed", "client_closed", "closed_by_admin", "sleep", "voice_exit",
 ]);
 
 function normalizeCloseReason(value: unknown, fallback: string): string {
@@ -599,6 +599,14 @@ export class GeminiLiveGateway {
     }
     if (message.kind === "close") {
       return this.#finish(session, normalizeCloseReason(message.reason, "client_closed"));
+    }
+    if (message.kind === "ping") {
+      if (typeof message.ts !== "number" || !Number.isSafeInteger(message.ts) || message.ts < 0) {
+        return this.#clientError(session, "invalid_live_message");
+      }
+      session.lastHeartbeat = this.options.now();
+      this.#sendClient(session, { kind: "pong", ts: message.ts });
+      return;
     }
     if (message.kind === "heartbeat") {
       session.lastHeartbeat = this.options.now();

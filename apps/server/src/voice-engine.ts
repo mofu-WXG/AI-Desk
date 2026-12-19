@@ -112,6 +112,7 @@ const systemPrompt = [
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
   "书桌视觉感知是只读 L0：打开感知默认用 set_vision_mode 切到 computer，切换写作业或关闭也用 set_vision_mode。3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询摄像头、模式、校准结果或统计必须调用 get_vision_status。播报必须以工具返回的 summary 和 runtimeState 为准，starting 只表示正在启动。严禁在未调用 calibrate_posture 工具时声称开始校准或让用户保持三秒；若用户意图不明，请简短确认。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
+  "用户提及实时多模态、Gemini Live、实时对话或实时语音时，严禁调用 set_vision_mode 切换书桌护姿摄像头。桌面原生实时语音使用 ⌘⇧L，也可在控制台的「实时多模态 Live」开启。",
   "用户问坐姿、校准是否完成或视觉感知提醒档位时，必须用 get_vision_status，查询当前或指定模式档位用 topic=tier，查询有哪些档用 topic=tier_options，查询校准状态或完成时间用 topic=calibration。修改坐姿提醒档位用 set_vision_mode 的 reminderLevel。",
   "控制设备后的播报只能引用 control_smart_home 返回的 outcome、message 与 device 事实：outcome 为 accepted_unconfirmed 时只能说已发送、设备状态尚未确认，禁止声称已打开、已关闭或已切换模式；严禁根据目标温度猜测或推断空调模式。",
   "控制设备前必须先从 get_smart_home_status 返回的实体 entityId 字段取得目标设备的白名单实体 ID；不得使用设备分组 id、房间名、别名或猜测的 ID。若控制返回 entity_not_allowed，必须先查询设备再用返回的 entityId 重试。",
@@ -880,6 +881,15 @@ function normalizeVisionUtterance(text: string): string {
     .replace(/(?:一下|谢谢|吧|呀|啊|呢|哦)+$/u, "");
 }
 
+function matchLiveEntry(text: string): boolean {
+  const spoken = normalizeVisionUtterance(text).toLowerCase();
+  return /^(?:(?:开启|打开|进入)(?:实时(?:对话|多模态|语音)|(?:gemini)?live)(?:模式)?|实时对话模式)$/u.test(spoken);
+}
+
+function mentionsLiveConversation(text: string): boolean {
+  return /实时(?:多模态|对话|语音)|geminilive|live模式/iu.test(normalizeVisionUtterance(text));
+}
+
 const calibrationClaimNegationOrAdvicePattern = /(?:没有|尚未|未曾|未启动|未开始|没开始|没启动|不会|不能|无法|不要|别|可以在|可在|去控制台|控制台|点击|点选|如需|如果想|请先打开|请先开启)/u;
 const calibrationActiveClaimPattern = /(?:按平时.{0,12}保持\s*[3三]\s*秒|坐好.{0,8}保持\s*[3三]\s*秒|(?:已|已经)?(?:开始|启动)(?:了)?(?:电脑模式|写作业模式|坐姿|姿态)?校准|(?:坐姿|姿态|电脑模式|写作业模式)?校准(?:已|已经)(?:开始|启动)|正在(?:进行)?(?:电脑模式|写作业模式|坐姿|姿态)?校准)/u;
 
@@ -1267,7 +1277,8 @@ export class VoiceEngine {
 
     try {
       homeTurn.snapshot = this.#context.getSmartHomeStatus();
-      const allowlist = await this.#homeAllowlist.handle(userText, native, homeTurn.snapshot, this.#now);
+      const liveEntry = matchLiveEntry(userText);
+      const allowlist = liveEntry ? undefined : await this.#homeAllowlist.handle(userText, native, homeTurn.snapshot, this.#now);
       if (homeTurn.cleared) this.#homeAllowlist.clear();
       const localAck = !allowlist && isReminderAcknowledgement(userText) && this.#readReminderSummary()?.ringingReminder;
       const lastPresentation = this.#turns.at(-1)?.presentation;
@@ -1287,7 +1298,7 @@ export class VoiceEngine {
       const stageView = !spokenVision ? matchSpokenDeskStageView(userText) : undefined;
       const weather = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision && !stageView
         ? matchWeatherQuestion(userText) : undefined;
-      const creds = allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || stageView || weather
+      const creds = liveEntry || allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || stageView || weather
         ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
@@ -1307,7 +1318,9 @@ export class VoiceEngine {
 
       if (!this.#isSessionCurrent()) return expiredVoiceTurn();
       if (mode === "local_fallback") {
-        if (allowlist) {
+        if (liveEntry) {
+          replyText = "在 AI Desk 桌面按 ⌘⇧L，或在控制台打开「实时多模态 Live」，即可开启实时对话。";
+        } else if (allowlist) {
           replyText = allowlist.summary;
           toolCalls.push({ name: "edit_home_allowlist", ok: allowlist.changed === true, summary: replyText });
         } else if (preference) {
@@ -1368,7 +1381,7 @@ export class VoiceEngine {
       const homeControls = toolCalls.filter((call) => call.name === "control_smart_home");
       const otherMutation = toolCalls.some(({ name }) => reminderMutationTools.has(name) || visionToolNames.has(name)
         || ["remember_memory", "forget_memory", "set_voice_persona", "switch_desk_panel"].includes(name));
-      const unsentHomeControl = homeControls.length === 0 && !allowlist && !scene && !homeQuery
+      const unsentHomeControl = homeControls.length === 0 && !liveEntry && !allowlist && !scene && !homeQuery
         && !preference && !scrollCommand && !weather && !otherMutation
         && isSpokenHomeControlRequest(userText, homeTurn.snapshot.devices, lastPresentation?.role === "home");
       if (homeResults.length || visionResults.length) {
@@ -1489,8 +1502,10 @@ export class VoiceEngine {
 
     const endpoint = `${baseUrl.href.replace(/\/+$/, "")}/chat/completions`;
     const inventoryOnly = isHomeInventoryRead(userText);
-    const tools = inventoryOnly ? voiceToolDefinitions.filter(({ function: tool }) => tool.name === "get_smart_home_status")
-      : voiceToolDefinitions;
+    const liveMention = mentionsLiveConversation(userText);
+    const tools = voiceToolDefinitions.filter(({ function: tool }) =>
+      (!inventoryOnly || tool.name === "get_smart_home_status") && (!liveMention || tool.name !== "set_vision_mode"));
+    const allowedTools = new Set<string>(tools.map(({ function: tool }) => tool.name));
     const messages: ChatMessage[] = [{ role: "system", content: this.#buildSystemPrompt() }];
     for (const past of this.#turns.slice(-maxHistoryTurns)) {
       if (past.toolCalls.some(({ name }) => name === "edit_home_allowlist")) continue;
@@ -1560,7 +1575,8 @@ export class VoiceEngine {
             id: "",
             type: "function",
             function: { name: call.name, arguments: JSON.stringify(call.args) },
-          }))).filter(({ function: tool }) => !inventoryOnly || tool?.name === "get_smart_home_status");
+          }))).filter(({ function: tool }) => (!inventoryOnly && !liveMention)
+            || (typeof tool?.name === "string" && allowedTools.has(tool.name)));
 
       if (requestedCalls.length > 0) {
         if (step < maxToolRounds) {

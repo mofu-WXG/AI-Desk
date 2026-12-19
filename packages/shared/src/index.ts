@@ -1633,6 +1633,7 @@ export type LiveClientWsMessage =
   | { kind: "video_state"; active: boolean; mode?: LiveVideoMode }
   | { kind: "text_turn"; text: string }
   | { kind: "heartbeat"; videoActive?: boolean }
+  | { kind: "ping"; ts: number }
   | { kind: "close"; reason?: string };
 
 export type LiveServerWsMessage =
@@ -1647,6 +1648,7 @@ export type LiveServerWsMessage =
   | { kind: "audio_pcm24"; dataBase64: string; sampleRate: 24000 }
   | { kind: "interrupted" }
   | { kind: "turn_complete" }
+  | { kind: "pong"; ts: number }
   | { kind: "transcript"; role: "user" | "assistant"; text: string; final?: boolean }
   | { kind: "tool_status"; toolName: string; label: string; state: "running" | "done" | "cancelled" | "failed" }
   | {

@@ -10,6 +10,7 @@ import { createHomeAssistantProvider } from "@ai-desk/ha-client";
 import { entity, mockHa, state } from "../adapters/ha-client/test/mock-ha.mjs";
 import { createLanUserCredential } from "../dist/lan-auth.js";
 import { startLanGateway } from "../dist/lan-gateway.js";
+import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
 import { setup, until } from "./support.mjs";
 
 const adminToken = "synthetic-live-admin-token";
@@ -333,6 +334,39 @@ test("Live applies caps, short tickets, video opt-in/size/rate limits, and durab
 function wireInstruction(upstream) {
   return upstream.messages[0].setup.systemInstruction.parts[0].text;
 }
+
+test("native desktop Live uses the loopback bearer for create, ping and reasoned close", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  const voiceBridgeTokenPath = join(fixture.directory, "voice-bridge.token");
+  const token = ensureVoiceBridgeToken(voiceBridgeTokenPath);
+  let now = Date.now();
+  const app = await fixture.start({
+    adminToken, liveCredentialProvider: model.provider, voiceBridgeTokenPath, now: () => now,
+  });
+  const client = local(app);
+  const headers = { host: client.headers.host, authorization: `Bearer ${token}` };
+  const body = { profile: "desktop_voice", videoMode: "none" };
+  const created = await client.post(`${api}/sessions`, body, headers);
+  assert.equal(created.statusCode, 201, created.body);
+  const { liveSessionId, wsPath } = created.json();
+  assert.equal(wsPath, `${api}/ws?sessionId=${liveSessionId}`);
+  const native = openWs(client.wsUrl + wsPath, { headers }, fixture);
+  const upstream = await until(() => model.connections[0]);
+  await next(upstream.messages, (message) => message.setup);
+  push(upstream.socket, { setupComplete: {} });
+  await next(native.messages, (message) => message.kind === "ready");
+
+  now += 10_000;
+  push(native.socket, { kind: "ping", ts: now });
+  assert.deepEqual(await next(native.messages, (message) => message.kind === "pong"), { kind: "pong", ts: now });
+  now += 16_000;
+  const closed = await client.post(`${api}/sessions/${liveSessionId}/close`, { reason: "voice_exit" }, headers);
+  assert.equal(closed.statusCode, 200, closed.body);
+  const message = await next(native.messages, (event) => event.kind === "closed");
+  assert.equal(message.reason, "voice_exit");
+  assert.equal((await client.get(`${api}/status`)).json().activeSessions.length, 0);
+});
 
 test("Live enforces heartbeat and idle expiry without affecting normal server health", async (t) => {
   const fixture = setup(t);
