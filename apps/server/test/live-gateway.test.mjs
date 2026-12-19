@@ -795,28 +795,44 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
   assert.equal(blockedTextTurn.reason, "scheduled_action_must_use_set_reminder");
   assert.equal(ha.posts().length, 0);
 
-  // P0-1: Gemini Live handles chunked inputTranscription (20ms + 150ms, even when chunk 1 has no time cue) and late transcription (450ms)
+  // P0-1: Gemini Live handles 3-chunk inputTranscription (20ms + 150ms + 270ms) without firing HA early
   const speechPcm = Buffer.alloc(640);
   for (let i = 0; i < speechPcm.length; i += 2) speechPcm.writeInt16LE(1200, i);
   push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
   await next(upstream.messages, (m) => m.realtimeInput?.audio);
   call(upstream.socket, "rogue-chunked-race", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
   setTimeout(() => {
-    push(upstream.socket, { serverContent: { inputTranscription: { text: "把书桌灯打开，" } } });
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "打开" } } });
   }, 20);
   setTimeout(() => {
-    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后执行" } } });
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "书桌灯，" } } });
   }, 150);
+  setTimeout(() => {
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后执行" } } });
+  }, 270);
   const blockedChunked = (await next(upstream.messages, (message) =>
     message.toolResponse?.functionResponses[0]?.id === "rogue-chunked-race")).toolResponse.functionResponses[0].response;
   assert.equal(blockedChunked.ok, false);
   assert.equal(blockedChunked.reason, "scheduled_action_must_use_set_reminder");
   assert.equal(ha.posts().length, 0);
 
-  // Reset turn (finish tool turn + assistant reply turn), then test late full transcription arriving at 450ms
+  // Reset turn, verify "明天八时，打开书桌灯" is blocked while "现在打开书桌灯，十分钟后，提醒我喝水" is allowed
   push(upstream.socket, { serverContent: { turnComplete: true } });
   push(upstream.socket, { serverContent: { outputTranscription: { text: "好的" }, turnComplete: true } });
   await next(messages, (m) => m.kind === "turn_complete");
+  push(socket, { kind: "text_turn", text: "明天八时，打开书桌灯" });
+  await next(upstream.messages, (m) => m.realtimeInput?.text === "明天八时，打开书桌灯");
+  call(upstream.socket, "rogue-8shi", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  const blocked8Shi = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "rogue-8shi")).toolResponse.functionResponses[0].response;
+  assert.equal(blocked8Shi.ok, false);
+  assert.equal(blocked8Shi.reason, "scheduled_action_must_use_set_reminder");
+  assert.equal(ha.posts().length, 0);
+
+  // Reset turn, then test late full transcription arriving at 450ms
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "收到" }, turnComplete: true } });
+  await until(() => messages.filter((m) => m.kind === "turn_complete").length >= 2);
   const audioCountBefore = upstream.messages.filter((m) => m.realtimeInput?.audio).length;
   push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
   await until(() => upstream.messages.filter((m) => m.realtimeInput?.audio).length > audioCountBefore);
@@ -830,19 +846,32 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
   assert.equal(blockedLate.reason, "scheduled_action_must_use_set_reminder");
   assert.equal(ha.posts().length, 0);
 
-  // Reset turn, then test fail-closed when audio is sent but transcription never arrives
+  // Reset turn, then test fail-closed when audio is sent + early turnComplete with no transcription
   push(upstream.socket, { serverContent: { turnComplete: true } });
   push(upstream.socket, { serverContent: { outputTranscription: { text: "明白了" }, turnComplete: true } });
-  await until(() => messages.filter((m) => m.kind === "turn_complete").length >= 2);
+  await until(() => messages.filter((m) => m.kind === "turn_complete").length >= 3);
   const audioCountBefore2 = upstream.messages.filter((m) => m.realtimeInput?.audio).length;
   push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
   await until(() => upstream.messages.filter((m) => m.realtimeInput?.audio).length > audioCountBefore2);
+  push(upstream.socket, { serverContent: { turnComplete: true } });
   call(upstream.socket, "rogue-no-transcript", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
   const failClosed = (await next(upstream.messages, (message) =>
     message.toolResponse?.functionResponses[0]?.id === "rogue-no-transcript")).toolResponse.functionResponses[0].response;
   assert.equal(failClosed.ok, false);
   assert.equal(failClosed.reason, "live_transcript_pending");
   assert.equal(ha.posts().length, 0);
+
+  // Immediate control paired with comma-separated reminder ("现在打开书桌灯，十分钟后，提醒我喝水") must NOT be falsely blocked
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "请再说" }, turnComplete: true } });
+  await until(() => messages.filter((m) => m.kind === "turn_complete").length >= 4);
+  push(socket, { kind: "text_turn", text: "现在打开书桌灯，十分钟后，提醒我喝水" });
+  await next(upstream.messages, (m) => m.realtimeInput?.text === "现在打开书桌灯，十分钟后，提醒我喝水");
+  call(upstream.socket, "allowed-immediate-plus-reminder", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  const allowedMixed = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "allowed-immediate-plus-reminder")).toolResponse.functionResponses[0].response;
+  assert.equal(allowedMixed.ok, true);
+  assert.equal(ha.posts().length, 1);
 
   const closed = once(upstream.socket, "close");
   socket.terminate();

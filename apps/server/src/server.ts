@@ -68,7 +68,7 @@ import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bri
 import { maxVisionPreviewFrameBytes, VisionEngine, VisionEnginePool } from "./vision-engine.js";
 import { expiredVoiceTurn, homeActionLabels, TerminalVoiceSessions, VoiceEngine } from "./voice-engine.js";
 import type { VoiceEngineOptions } from "./voice-engine.js";
-import { hasStandaloneTimeCue, isTimedSmartHomeControlIntent } from "./voice-reminders.js";
+import { isBareTimeUtterance, isTimedSmartHomeControlIntent } from "./voice-reminders.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
@@ -646,7 +646,7 @@ export function createServer(
       if (signal.aborted) return { ok: false, reason: "tool_cancelled" };
       const blockImmediateHomeControl = Boolean(
         userTranscript && (isTimedSmartHomeControlIntent(userTranscript, home.devices, now())
-          || hasStandaloneTimeCue(userTranscript)),
+          || isBareTimeUtterance(userTranscript)),
       );
       if (name === "create_memo_draft") {
         const input = parseMemoInput(args);

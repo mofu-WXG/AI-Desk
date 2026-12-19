@@ -301,8 +301,10 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   equal(isTimedSmartHomeControlIntent("十分钟后把客厅空调切到制冷", devices, start), true);
   equal(isTimedSmartHomeControlIntent("十分钟后，打开书房台灯", devices, start), true);
   equal(isTimedSmartHomeControlIntent("十分钟后，执行睡眠场景", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("明天八时，打开书房台灯", devices, start), true);
   equal(isTimedSmartHomeControlIntent("十分钟后，提醒我喝水", devices, start), false);
   equal(isTimedSmartHomeControlIntent("现在打开书房灯，十分钟后提醒我喝水", devices, start), false);
+  equal(isTimedSmartHomeControlIntent("现在打开书桌灯，十分钟后，提醒我喝水", devices, start), false);
   equal(isTimedSmartHomeControlIntent("十分钟后开会", devices, start), false);
   equal(isTimedSmartHomeControlIntent("关闭客厅空调", devices, start), false);
 
@@ -489,6 +491,25 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   equal(afterUntimed.find((r) => r.id === mainStudy2.id).status, "cancelled");
   equal(afterUntimed.find((r) => r.id === smallStudyRow.id).status, "scheduled");
   await app.inject({ method: "DELETE", url: `${path}/${smallStudyRow.id}?mode=cancel`, headers });
+
+  // Same-room specificity: when "书房" has both "灯" (书房灯) and "台灯" (书房台灯), "书房灯" picks ONLY exact "书房灯"
+  now += 10_001;
+  const mainStudyExact = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 590 }))).json().record;
+  const deskLampRow = (await post(app, body(control({ entityId: deskLamp.entityId, action: "turn_on" }), { label: "打开书房台灯", delaySeconds: 600 }))).json().record;
+  const exactRoomCancel = await speak("取消十分钟后打开书房的灯");
+  match(exactRoomCancel.replyText, /已取消 1 条/);
+  const afterExactRoom = await records(app);
+  equal(afterExactRoom.find((r) => r.id === mainStudyExact.id).status, "cancelled");
+  equal(afterExactRoom.find((r) => r.id === deskLampRow.id).status, "scheduled");
+
+  now += 10_001;
+  const mainStudyExact2 = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 590 }))).json().record;
+  const untimedExactRoom = await speak("取消书房灯定时任务");
+  match(untimedExactRoom.replyText, /已取消 1 条/);
+  const afterUntimedRoom = await records(app);
+  equal(afterUntimedRoom.find((r) => r.id === mainStudyExact2.id).status, "cancelled");
+  equal(afterUntimedRoom.find((r) => r.id === deskLampRow.id).status, "scheduled");
+  await app.inject({ method: "DELETE", url: `${path}/${deskLampRow.id}?mode=cancel`, headers });
 
   // Alias match preserved: create with "十分钟后打开台灯" (saved as 书房台灯), cancel with "取消十分钟后打开台灯"
   now += 10_001;

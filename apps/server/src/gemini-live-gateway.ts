@@ -15,7 +15,6 @@ import { liveUpstreamWsUrl, normalizeLiveModel, validateLiveApiKey } from "./liv
 import { liveShanghaiDate } from "./store.js";
 import type { DeskStore, LiveUsageDelta } from "./store.js";
 import { liveVoiceToolDeclarations, scheduledActionPrompt } from "./voice-engine.js";
-import { hasStandaloneTimeCue } from "./voice-reminders.js";
 
 export interface LiveCredentialProvider {
   read(): Promise<{ apiKey?: string; baseUrl: string; model: string } | null>;
@@ -661,7 +660,7 @@ export class GeminiLiveGateway {
         session.transcriptAt.user = time;
         session.transcriptFromText = true;
         session.pendingAudioTurn = false;
-        this.#resolveUserTranscriptWaiters(session);
+        this.#notifyUserTranscriptWaiters(session);
         this.#sendRealtime(session, { text });
         break;
       }
@@ -799,7 +798,7 @@ export class GeminiLiveGateway {
       session.transcriptAt[role] = nowMs;
       if (role === "user") {
         session.transcriptFromText = false;
-        this.#resolveUserTranscriptWaiters(session);
+        this.#notifyUserTranscriptWaiters(session);
       }
       const text = combinedSafe === "[已脱敏]" ? "[已脱敏]" : singleSafe;
       if (text) {
@@ -829,9 +828,12 @@ export class GeminiLiveGateway {
         session.transcriptRaw.user = "";
         session.transcriptTurnSeq.user++;
         session.transcriptFromText = false;
+        session.pendingAudioTurn = false;
+        this.#notifyUserTranscriptWaiters(session);
+      } else if (!session.firstToolTurnPending && session.pendingToolCalls.size === 0 && session.transcriptRaw.user) {
+        session.pendingAudioTurn = false;
+        this.#notifyUserTranscriptWaiters(session);
       }
-      session.pendingAudioTurn = false;
-      this.#resolveUserTranscriptWaiters(session);
       session.assistantSpokeThisTurn = false;
       session.userChunkWhileAssistantActive = false;
       if (session.firstToolTurnPending) {
@@ -1057,11 +1059,9 @@ export class GeminiLiveGateway {
     this.#finish(session, reason, true);
   }
 
-  #resolveUserTranscriptWaiters(session: Session) {
+  #notifyUserTranscriptWaiters(session: Session) {
     if (!session.userTranscriptWaiters.size) return;
-    const waiters = [...session.userTranscriptWaiters];
-    session.userTranscriptWaiters.clear();
-    for (const resolve of waiters) resolve();
+    for (const notify of [...session.userTranscriptWaiters]) notify();
   }
 
   #waitForSettledUserTranscript(
@@ -1071,9 +1071,6 @@ export class GeminiLiveGateway {
     settleMs: number,
   ): Promise<{ settled: boolean; transcript: string }> {
     if (!session.pendingAudioTurn || signal.aborted) {
-      return Promise.resolve({ settled: true, transcript: session.transcriptRaw.user });
-    }
-    if (session.transcriptRaw.user && hasStandaloneTimeCue(session.transcriptRaw.user)) {
       return Promise.resolve({ settled: true, transcript: session.transcriptRaw.user });
     }
     return new Promise((resolve) => {
@@ -1093,11 +1090,11 @@ export class GeminiLiveGateway {
       const onUpdate = () => {
         if (!this.#sessions.has(session.summary.id) || signal.aborted) return finish(false);
         const current = session.transcriptRaw.user;
-        if (current && hasStandaloneTimeCue(current)) return finish(true);
         if (!session.pendingAudioTurn) return finish(Boolean(current));
         if (current) scheduleSettle();
       };
-      const hardTimer = setTimeout(() => finish(Boolean(session.transcriptRaw.user)), maxWaitMs).unref();
+      // Fail closed if transcription never arrives or keeps streaming past maxWaitMs without settling.
+      const hardTimer = setTimeout(() => finish(false), maxWaitMs).unref();
       signal.addEventListener("abort", onAbort, { once: true });
       session.userTranscriptWaiters.add(onUpdate);
       if (session.transcriptRaw.user) scheduleSettle();
@@ -1107,7 +1104,8 @@ export class GeminiLiveGateway {
   #finish(session: Session, reason: string, failed = false) {
     const { summary, client, upstream } = session;
     if (!this.#sessions.delete(summary.id)) return;
-    this.#resolveUserTranscriptWaiters(session);
+    this.#notifyUserTranscriptWaiters(session);
+    session.userTranscriptWaiters.clear();
     clearInterval(session.timer);
     for (const call of session.pendingToolCalls.values()) {
       clearTimeout(call.timeout);

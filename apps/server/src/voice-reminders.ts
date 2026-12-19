@@ -51,6 +51,9 @@ type LocalReminderCommand = {
   args: Record<string, unknown>;
 };
 
+const relativeTimeCore = "(?:半(?:\\s*个)?|[0-9零〇一二两三四五六七八九十百]+(?:\\s*个)?半?)\\s*(?:秒钟?|分钟?|小时|钟头|天)\\s*(?:以)?后";
+const absoluteTimeCore = "(?:(?:后天|明天|今天|明|今)\\s*)?(?:(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|早|晚)\\s*)?[0-9零〇一二两三四五六七八九十]+\\s*(?:[点时]\\s*(?:半|[0-9零〇一二两三四五六七八九十]+\\s*分?)?|[:：]\\s*[0-9]{2})";
+const timePhraseCore = `(?:${relativeTimeCore}|${absoluteTimeCore})`;
 const relativeTime = /^(半(?:\s*个)?|[0-9零〇一二两三四五六七八九十百]+(?:\s*个)?半?)\s*(秒钟?|分钟?|小时|钟头|天)\s*(?:以)?后[\s，,]*(.+)$/;
 const absoluteTime = /^(?:(后天|明天|今天|明|今)\s*)?(?:(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|早|晚)\s*)?([0-9零〇一二两三四五六七八九十]+)\s*(?:[点时]\s*(?:(半)|([0-9零〇一二两三四五六七八九十]+)\s*分?)?|[:：]\s*([0-9]{2}))[\s，,]*(.+)$/;
 const unitSeconds: Readonly<Record<string, number>> = {
@@ -126,7 +129,6 @@ const cancelAllReminders = new RegExp(
 const cancelReminder = new RegExp(`^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(${reminderTopic})$`, "u");
 const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|拉上|拉到|拉成|切到|切成|换到|换成|调到|调成|调至|调高|调低|调亮|调暗|调大|调小|升高|降低|升到|降到|加亮|减暗|开到|关到|设为|设到|设成|设至|执行|启动|切换|解锁|锁上|关机|开机|定时|[开关]/u;
 const scheduledHomeIntentTerms = /灯|空调|窗帘|亮度|温度|制冷|制热|除湿|送风|开合|工作场景|睡眠场景|工作模式|睡眠模式/u;
-const timePhraseCore = "(?:(?:[0-9.零〇一二两三四五六七八九十百半]+\\s*个?\\s*(?:秒钟?|分钟?|小时|钟头|天))\\s*以?\\s*后|(?:(?:今天|今晚|今早|明天|明早|明晚|后天)\\s*)?(?:(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚)\\s*)?(?:[0-9零〇一二两三四五六七八九十]{1,3})\\s*(?:点半|点(?:\\s*[0-9零〇一二两三四五六七八九十]{1,3}\\s*分?)?|[:：][0-5]\\d))";
 const embeddedTimeCue = new RegExp(`(?:${timePhraseCore}|定时(?:打开|开启|关闭|关掉|关上|拉|切|调|设|控制|执行|切换|启动))`, "u");
 const bareTimePrefix = new RegExp(`^(?:在)?${timePhraseCore}$`, "u");
 const bareTimeExecutionSuffix = new RegExp(`^(?:在)?${timePhraseCore}\\s*(?:再|去)?(?:执行|操作|控制|开启|打开|关闭|启动|生效|开始|做|处理)?$`, "u");
@@ -248,14 +250,10 @@ function hasSmartHomeControlSubject(text: string, devices: readonly SmartHomeDev
   });
 }
 
-export function hasStandaloneTimeCue(text: string): boolean {
+export function isBareTimeUtterance(text: string): boolean {
   const command = normalizeReminderCommand(text);
-  const clauses = command
-    .split(/[，,；;。！!？?]+/u)
-    .map((part) => part.trim().replace(/^(?:顺便|然后|并且|而且|再|并|另外)\s*/u, ""))
-    .filter(Boolean);
-  return clauses.some((clause) => !immediateCue.test(clause) && !/闹钟|提醒|叫我/u.test(clause)
-    && (bareTimePrefix.test(clause) || embeddedTimeCue.test(clause)));
+  return Boolean(command) && !immediateCue.test(command) && !/闹钟|提醒|叫我/u.test(command)
+    && (bareTimePrefix.test(command) || bareTimeExecutionSuffix.test(command));
 }
 
 export function isTimedSmartHomeControlIntent(text: string, devices: readonly SmartHomeDevice[], nowMs: number): boolean {
@@ -290,26 +288,32 @@ const hvacModeByLabel: Readonly<Record<string, string>> = {
   制冷: "cool", 制热: "heat", 除湿: "dry", 送风: "fan_only", 自动: "auto",
 };
 
-function matchesControlTarget(
+function controlTargetMatchRank(
   record: VoiceReminderRecord,
   wantedRaw: string,
   devices?: readonly SmartHomeDevice[],
-): boolean {
+): number {
   const action = record.action;
-  if (action?.type !== "smart_home_control") return false;
+  if (action?.type !== "smart_home_control") return 0;
   const wanted = canonicalTargetKey(wantedRaw);
-  if (!wanted) return false;
-  const domain = action.request.entityId.split(".")[0] as keyof typeof categoryNames;
-  const categoryWord = categoryNames[domain];
-  if (wanted === categoryWord) return true;
-  const specific = new Set<string>();
+  if (!wanted) return 0;
+  const exact = new Set<string>();
   const savedName = canonicalTargetKey(action.deviceName ?? "");
-  if (savedName) specific.add(savedName);
+  if (savedName) exact.add(savedName);
   const device = devices?.find((entry) => entry.entityId === action.request.entityId);
   if (device) {
-    for (const key of deviceTargetKeys(device)) specific.add(key);
+    const name = canonicalTargetKey(device.alias);
+    const area = canonicalTargetKey(device.room);
+    if (name) exact.add(name);
+    if (area && name) exact.add(area + name);
   }
-  return specific.has(wanted);
+  if (exact.has(wanted)) return 3;
+  if (device) {
+    const roomCategory = canonicalTargetKey(device.room) + categoryNames[device.category];
+    if (roomCategory && wanted === roomCategory) return 2;
+  }
+  const domain = action.request.entityId.split(".")[0] as keyof typeof categoryNames;
+  return wanted === categoryNames[domain] ? 1 : 0;
 }
 
 function matchesSpokenCommand(
@@ -328,57 +332,67 @@ function matchesSpokenCommand(
     : command.action === "turn_off" || command.action === "close";
 }
 
+function scheduledActionMatchRank(
+  record: VoiceReminderRecord,
+  query: string,
+  nowMs: number,
+  devices?: readonly SmartHomeDevice[],
+): number {
+  const timed = parseTimePrefix(query, nowMs);
+  const action = record.action;
+  if (!timed) {
+    const trimmed = query.trim();
+    if (!trimmed) return 0;
+    if (action?.type === "smart_home_scene") {
+      const scene = matchSpokenHomeScene(trimmed.replace(/模式$/u, "场景"));
+      if (scene) return scene === action.scene ? 3 : 0;
+      const wanted = canonicalTargetKey(trimmed.replace(/模式$/u, "场景"));
+      return wanted === (action.scene === "work" ? "工作场景" : "睡眠场景")
+        || actionQueryKey(record.label) === actionQueryKey(trimmed) ? 3 : 0;
+    }
+    if (action?.type === "smart_home_control") {
+      const spoken = spokenTargetAction(trimmed);
+      if (spoken) {
+        if (!matchesSpokenCommand(action.request, spoken)) return 0;
+        return controlTargetMatchRank(record, spoken.target, devices);
+      }
+      const rank = controlTargetMatchRank(record, trimmed, devices);
+      if (rank > 0) return rank;
+      return actionQueryKey(record.label) === actionQueryKey(trimmed) ? 3 : 0;
+    }
+    const key = actionQueryKey(trimmed);
+    return Boolean(key) && actionQueryKey(record.label) === key ? 3 : 0;
+  }
+  const { fireAt, delaySeconds } = timed.timing;
+  if (fireAt) {
+    if (timed.day ? fireAt.slice(0, 16) !== record.fireAt.slice(0, 16)
+      : fireAt.slice(11, 16) !== record.fireAt.slice(11, 16)) return 0;
+  } else if (delaySeconds !== undefined && Number.isFinite(delaySeconds)) {
+    const recordFireMs = Date.parse(record.fireAt);
+    const expectedFireMs = nowMs + delaySeconds * 1_000;
+    if (!Number.isFinite(recordFireMs) || Math.abs(recordFireMs - expectedFireMs) > 120_000) return 0;
+  } else {
+    return 0;
+  }
+
+  if (action?.type === "smart_home_scene") {
+    const scene = matchSpokenHomeScene(timed.actionText.replace(/模式$/u, "场景"));
+    if (scene) return scene === action.scene ? 3 : 0;
+    return actionQueryKey(record.label) === actionQueryKey(timed.actionText.replace(/模式$/u, "场景")) ? 3 : 0;
+  }
+  const target = spokenTargetAction(timed.actionText);
+  if (!target || action?.type !== "smart_home_control") return 0;
+  if (!matchesSpokenCommand(action.request, target)) return 0;
+  return controlTargetMatchRank(record, target.target, devices);
+}
+
 export function matchesScheduledActionQuery(
   record: VoiceReminderRecord,
   query: string,
   nowMs: number,
   devices?: readonly SmartHomeDevice[],
 ): boolean {
-  const timed = parseTimePrefix(query, nowMs);
-  const action = record.action;
-  if (!timed) {
-    const trimmed = query.trim();
-    if (!trimmed) return false;
-    if (action?.type === "smart_home_scene") {
-      const scene = matchSpokenHomeScene(trimmed.replace(/模式$/u, "场景"));
-      if (scene) return scene === action.scene;
-      const wanted = canonicalTargetKey(trimmed.replace(/模式$/u, "场景"));
-      return wanted === (action.scene === "work" ? "工作场景" : "睡眠场景")
-        || actionQueryKey(record.label) === actionQueryKey(trimmed);
-    }
-    if (action?.type === "smart_home_control") {
-      const spoken = spokenTargetAction(trimmed);
-      if (spoken) {
-        return matchesControlTarget(record, spoken.target, devices)
-          && matchesSpokenCommand(action.request, spoken);
-      }
-      return matchesControlTarget(record, trimmed, devices)
-        || actionQueryKey(record.label) === actionQueryKey(trimmed);
-    }
-    const key = actionQueryKey(trimmed);
-    return Boolean(key) && actionQueryKey(record.label) === key;
-  }
-  const { fireAt, delaySeconds } = timed.timing;
-  if (fireAt) {
-    if (timed.day ? fireAt.slice(0, 16) !== record.fireAt.slice(0, 16)
-      : fireAt.slice(11, 16) !== record.fireAt.slice(11, 16)) return false;
-  } else if (delaySeconds !== undefined && Number.isFinite(delaySeconds)) {
-    const recordFireMs = Date.parse(record.fireAt);
-    const expectedFireMs = nowMs + delaySeconds * 1_000;
-    if (!Number.isFinite(recordFireMs) || Math.abs(recordFireMs - expectedFireMs) > 120_000) return false;
-  } else {
-    return false;
-  }
-
-  if (action?.type === "smart_home_scene") {
-    const scene = matchSpokenHomeScene(timed.actionText.replace(/模式$/u, "场景"));
-    if (scene) return scene === action.scene;
-    return actionQueryKey(record.label) === actionQueryKey(timed.actionText.replace(/模式$/u, "场景"));
-  }
-  const target = spokenTargetAction(timed.actionText);
-  if (!target || action?.type !== "smart_home_control") return false;
-  return matchesControlTarget(record, target.target, devices)
-    && matchesSpokenCommand(action.request, target);
+  return scheduledActionMatchRank(record, query, nowMs, devices) > 0;
 }
 
 export function selectScheduledActionCancelTargets(
@@ -387,7 +401,12 @@ export function selectScheduledActionCancelTargets(
   nowMs: number,
   devices?: readonly SmartHomeDevice[],
 ): VoiceReminderRecord[] {
-  const matched = candidates.filter((record) => matchesScheduledActionQuery(record, query, nowMs, devices));
+  const scored = candidates
+    .map((record) => ({ record, rank: scheduledActionMatchRank(record, query, nowMs, devices) }))
+    .filter(({ rank }) => rank > 0);
+  if (!scored.length) return [];
+  const maxRank = Math.max(...scored.map(({ rank }) => rank));
+  const matched = scored.filter(({ rank }) => rank === maxRank).map(({ record }) => record);
   const delaySeconds = parseTimePrefix(query, nowMs)?.timing.delaySeconds;
   if (matched.length <= 1 || delaySeconds === undefined || !Number.isFinite(delaySeconds)) return matched;
   const expectedFireMs = nowMs + delaySeconds * 1_000;
