@@ -107,6 +107,8 @@ enum GeminiLivePcm24Decoder {
 }
 
 enum GeminiLiveStateMachine {
+    static let enteredAnnouncement = "已进入实时对话"
+
     enum CloseReason: String, Encodable, Sendable {
         case userHangup = "user_hangup"
         case sleep, unmount
@@ -142,6 +144,24 @@ enum GeminiLiveStateMachine {
             case .server("session_limit"): "实时对话已达到本次时长上限。"
             case .server("user_hangup"), .server("voice_exit"), .server("closed_by_admin"), .server("upstream_closed"), .local: nil
             case .server: "实时对话暂时不可用。"
+            }
+        }
+
+        var exitAnnouncement: String? {
+            switch self {
+            case .local(.sleep), .local(.unmount):
+                nil
+            case .local(.userHangup), .local(.voiceExit), .server("user_hangup"), .server("voice_exit"),
+                 .server("closed_by_admin"), .server("upstream_closed"):
+                "已退出实时对话"
+            case .server("idle_timeout"):
+                "长时间未说话，已退出实时对话"
+            case .server("session_limit"):
+                "已达到时长上限，已退出实时对话"
+            case .server("live_budget_exceeded"), .server("budget_exceeded"):
+                "今日额度已用完，已退出实时对话"
+            default:
+                notice ?? "已退出实时对话"
             }
         }
     }

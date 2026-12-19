@@ -342,6 +342,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private let diagLogger = VoiceDiagnosticLogger()
     private let synthesizer = AVSpeechSynthesizer()
     private let wakeFeedbackSynthesizer = AVSpeechSynthesizer()
+    private let liveCueSynthesizer = AVSpeechSynthesizer()
 
     private let configuredWakeWords: [String]
     private(set) var wakeWords: [String]
@@ -374,6 +375,9 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     private(set) var isLiveActive = false
     private var isSleeping = false
     private var liveResumeTask: Task<Void, Never>?
+    private var liveCueUtteranceID: ObjectIdentifier?
+    private var liveCueContinuation: CheckedContinuation<Bool, Never>?
+    private var liveCueTimeoutTask: Task<Void, Never>?
     private var liveNotice: (message: String, expires: ContinuousClock.Instant)?
     private var offlineVoiceSuspended: Bool { isSleeping || isLiveActive || liveResumeTask != nil }
 
@@ -499,6 +503,11 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         super.init()
         synthesizer.delegate = self
         wakeFeedbackSynthesizer.delegate = self
+        liveCueSynthesizer.delegate = self
+        liveAudio.onBeforeStartAudio = { [weak self] in
+            guard let self, !self.isShutDown, !self.isSleeping else { return }
+            await self.speakLiveCue(GeminiLiveStateMachine.enteredAnnouncement, tailMilliseconds: 180)
+        }
         liveAudio.onSessionEnded = { [weak self] end in self?.finishLive(end) }
     }
 
@@ -516,6 +525,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     func shutdown() {
         isShutDown = true
+        cancelLiveCue()
         liveResumeTask?.cancel()
         liveResumeTask = nil
         liveAudio.shutdown()
@@ -532,6 +542,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     func prepareForSleep() {
         guard !isShutDown else { return }
         isSleeping = true
+        cancelLiveCue()
         liveResumeTask?.cancel()
         liveResumeTask = nil
         liveAudio.stopAndWait(.sleep)
@@ -584,6 +595,7 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     func toggleLive() {
         guard !isShutDown, !isSleeping else { return }
         if isLiveActive {
+            cancelLiveCue()
             liveAudio.stop(.local(.userHangup))
         } else {
             startLive()
@@ -615,19 +627,76 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
     private func finishLive(_ end: GeminiLiveAudioClient.End) {
         isLiveActive = false
+        cancelLiveCue()
         guard !isShutDown, !isSleeping else { return }
         if let notice = end.notice {
             liveNotice = (notice, .now.advanced(by: .seconds(6)))
+        }
+        let exitAnnouncement = end.exitAnnouncement
+        if exitAnnouncement == nil, end.notice != nil {
             NSSound.beep()
         }
         liveResumeTask = Task { [weak self] in
+            guard let self else { return }
+            if let exitAnnouncement {
+                await self.speakLiveCue(exitAnnouncement, tailMilliseconds: 0)
+                guard !Task.isCancelled, !self.isShutDown, !self.isSleeping else { return }
+            }
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            guard let self, !self.isShutDown, !self.isSleeping else { return }
+            guard !Task.isCancelled, !self.isShutDown, !self.isSleeping else { return }
             self.liveResumeTask = nil
             self.enterStandby()
             self.announceNextRingingReminder()
         }
         onStateChanged?()
+    }
+
+    private func speakLiveCue(_ text: String, tailMilliseconds: Int) async {
+        guard !isShutDown, !isSleeping, !Task.isCancelled else { return }
+        cancelLiveCue()
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = Self.preferredChineseVoice()
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        utterance.volume = 0.85
+        let utteranceID = ObjectIdentifier(utterance)
+        let played = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                self.liveCueUtteranceID = utteranceID
+                self.liveCueContinuation = continuation
+                self.liveCueTimeoutTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                    guard let self, self.liveCueUtteranceID == utteranceID else { return }
+                    self.completeLiveCue(played: false, stopSynthesizer: true)
+                }
+                self.liveCueSynthesizer.speak(utterance)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelLiveCue()
+            }
+        }
+        guard played, tailMilliseconds > 0, !Task.isCancelled, !isShutDown, !isSleeping else { return }
+        try? await Task.sleep(for: .milliseconds(tailMilliseconds))
+    }
+
+    private func completeLiveCue(played: Bool, stopSynthesizer: Bool) {
+        liveCueTimeoutTask?.cancel()
+        liveCueTimeoutTask = nil
+        liveCueUtteranceID = nil
+        if stopSynthesizer {
+            liveCueSynthesizer.stopSpeaking(at: .immediate)
+        }
+        let continuation = liveCueContinuation
+        liveCueContinuation = nil
+        continuation?.resume(returning: played)
+    }
+
+    private func cancelLiveCue() {
+        completeLiveCue(played: false, stopSynthesizer: true)
     }
 
     func reportCurrentStateNow() {
@@ -1919,6 +1988,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
     }
 
     private func handleSynthesizerEnded(utteranceID: ObjectIdentifier, played: Bool) {
+        if liveCueUtteranceID == utteranceID {
+            completeLiveCue(played: played, stopSynthesizer: false)
+            return
+        }
         if wakeFeedbackUtteranceID == utteranceID {
             wakeFeedbackUtteranceID = nil
             if !isShutDown && !capturePrivacy.suppressesTranscript && state != .speaking {

@@ -112,6 +112,7 @@ final class GeminiLiveAudioClient {
     private var captureOutput: AsyncStream<Data>.Continuation?
     private var wakeWords = VoiceWakeMatcher.defaultWakeWords
 
+    var onBeforeStartAudio: (@MainActor () async -> Void)?
     var onSessionEnded: ((End) -> Void)?
 
     init(origin: LoopbackOrigin, tokenURL: URL = VoiceBridgeToken.defaultURL) {
@@ -207,6 +208,10 @@ final class GeminiLiveAudioClient {
                     guard ready.liveSessionId == sessionID else {
                         stop(.invalidResponse)
                         return
+                    }
+                    if let onBeforeStartAudio {
+                        await onBeforeStartAudio()
+                        guard state.isRunning(id) else { return }
                     }
                     if state.ready(id), !startAudio(socket: socket, attempt: id) {
                         stop(.microphoneUnavailable)

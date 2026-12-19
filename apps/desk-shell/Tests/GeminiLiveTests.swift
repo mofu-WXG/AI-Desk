@@ -151,8 +151,15 @@ func runGeminiLiveTests() throws {
     let secondAttempt = state.start()!
     expect(!state.isRunning(firstAttempt) && !state.finish(firstAttempt) && state.isRunning(secondAttempt),
            "A stale Live callback cannot affect the next attempt")
+    expect(GeminiLiveStateMachine.enteredAnnouncement == "已进入实时对话", "Live entry has Chinese spoken announcement")
     expect(GeminiLiveStateMachine.End.local(.voiceExit).closeReason == .voiceExit, "Live maps spoken hangup")
     expect(GeminiLiveStateMachine.End.server("voice_exit").notice == nil, "Server voice_exit closes cleanly without error beep")
+    expect(GeminiLiveStateMachine.End.local(.userHangup).exitAnnouncement == "已退出实时对话", "Manual hangup speaks exit cue")
+    expect(GeminiLiveStateMachine.End.server("voice_exit").exitAnnouncement == "已退出实时对话", "Spoken exit speaks exit cue")
+    expect(GeminiLiveStateMachine.End.server("idle_timeout").exitAnnouncement == "长时间未说话，已退出实时对话", "Idle timeout speaks reason")
+    expect(GeminiLiveStateMachine.End.server("live_budget_exceeded").exitAnnouncement == "今日额度已用完，已退出实时对话", "Budget limit speaks reason")
+    expect(GeminiLiveStateMachine.End.local(.sleep).exitAnnouncement == nil, "Sleep stays silent")
+    expect(GeminiLiveStateMachine.End.local(.unmount).exitAnnouncement == nil, "App shutdown stays silent")
     expect(GeminiLiveStateMachine.End.microphonePermission.notice != nil, "Live provides a mic permission hint")
     print("GeminiLiveLogic: \(checks - initialChecks) checks passed (total \(checks))")
 }
