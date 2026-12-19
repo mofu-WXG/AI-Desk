@@ -406,3 +406,55 @@
 - **控制台 `/console`**（首页看板、开发用量详情页、经典视图）：保持各 Provider 卡片结构；对含 `groupId` 的 Provider（如 Antigravity）按分组渲染清晰子区块（品牌图标 + 分组名 + `5小时窗口` / `7天窗口` 进度条与重置倒计时），与 Codex 风格完全一致且不截断任一分组。
 - **副屏 `/desk` 右侧「模型用量与期限」面板**：将所有可读 Provider/分组展平为大字轮播项（如 `Codex` → `Antigravity · Gemini` → `Antigravity · Claude & GPT`），每次仅展示 1 组（大字图标标题 + 2 条进度条，保持远距可读性），默认每 `5s` 自动轮播，展示 `当前/总数` 页标且支持点击切换。
 
+---
+
+## 15. V1.5 草案 · GPT-Live-1.2 全双工实时多模态网关契约
+
+> **状态**：草案（Draft，待 `LIVE-01` Step 0 探针实测锁定 Sideband 委派回传线协议事件名与最终字段后转正）。  
+> **完整架构设计与两阶段排期见**：[docs/ai-desk-v1.5/gpt-live-design.md](docs/ai-desk-v1.5/gpt-live-design.md)。  
+> **实施顺位**：Phase 1 先交付服务端 `LiveGateway` + `/pad` 移动全双工语音/看题伴学 + `/console` 桌面单窗看屏排障副驾驶（Swift 零改动）；Phase 2 在 `P0-AEC` 实测与 `VOICE-MIC` 就绪后再交付 Mac mini 桌面双轨语音引擎。
+
+### 15.1 凭据安全、传输代理与并发/费用红线
+- **独立 Keychain 凭据**：OpenAI Live 凭据仅存 macOS Keychain（service `com.ai-desk.live-llm`，accounts `api-key`、`base-url`、`model`；默认 `https://api.openai.com/v1` + `gpt-live-1.2`），通过 `pnpm --filter @ai-desk/server live:keychain` 经 stdin `security -i` 写入；拒绝公网明文 HTTP、`userinfo` 与重定向（`redirect: "error"`）；严禁将 `api-key` 下发给任何浏览器响应、WS 消息、SQLite 或日志。
+- **服务端 SDP 代理与 Sideband 权威控制**：
+  - 端侧生成本地 WebRTC SDP Offer 提交至 `POST /api/v1/live/sessions`（请求体上限 `64 KiB`）；服务端使用 Keychain 凭据代理调用上游 `POST /v1/live/sessions` 换取 `{ session.id, transport.sdp }`，并立即经 `wss://<host>/v1/live/sessions/{session_id}/attach` 建立 Sideband 控制通道；
+  - 严禁启用 24×7 Standby 挂机模式替代本地免费唤醒。
+- **并发与费用三道服务端硬熔断**：
+  - 全局活跃 Live 会话上限由 `AI_DESK_MAX_LIVE_SESSIONS` 控制（默认 **`1`**，范围 `1..2`），满额返回 HTTP **`409`**（`reason: "live_capacity_full"`）及当前占用脱敏终端概览，绝不静默踢掉在途会话；
+  - 默认单次会话硬上限 `maxSessionSeconds = 600`（范围 `60..1800`）、静默自动断开 `idleTimeoutSeconds = 60`（范围 `20..180`）、前端心跳断联强关 `25s`、按北京时间自然日累计的日预算上限 `dailyBudgetUsd = 1.50`（范围 `0.20..20.00`）；
+  - 触达任一上限或前端断联时，服务端必须主动经 Sideband 发送 `session.close`，并以 Sideband `session.closed` 返回的权威 `usage.seconds`（与服务端本地挂钟取较大值防漏计）落库 `live_usage_ledger`；超预算时新建连返回 HTTP **`429`**（`reason: "live_budget_exceeded"`），原有 V0.5～V1.4 免费/低成本语音与护姿链路不受影响。
+
+### 15.2 `Client Delegation` 工具边界与防幻觉规则
+- 建连请求强制配置 `delegation: { type: "client" }`，严禁使用托管 `Responses Delegation` 直连本机私有数据或设备控制接口。
+- Sideband 收到 `session.delegation.created` 后，由服务端 `LiveGateway` 统一路由至现有 `VoiceEngine` 确定性能力执行（单次委派执行超时 `12s`），回传给 `gpt-live-1.2` 的结果必须经现有脱敏规则清洗（不含 `workspace_root`、源码、提示词、原始命令输出、HA URL/Token 或 Keychain 凭据）。
+- **允许委派域**：L0 研发/主机/模型用量/天气只读查询、L0～L2 智能家居目录查询/白名单设备控制/工作睡眠场景（强制复用三阶段回读与确定性事实文案，严禁模型猜测空调模式或伪造回执）、闹钟增删查应答、长期记忆增删查、`MEM-01` 备忘**待确认草稿**写入、`/desk` 右侧面板切换。
+- **严禁暴露域**：L3 电脑关机、L4 门锁/安防/燃气/电热、家居控制白名单语音增删（仍限本机原生麦克风 3 位数字确认，见 §9.8）、直接写入 Obsidian Vault 终稿、直接修改源码或向 T3 Code 下发执行指令、修改管理凭据。
+- *待 Step 0 锁定项*：`session.delegation.created` 载荷明细与 `client` 模式结果回传的精确 Sideband 事件名及 schema（由 `LIVE-01` 实机探针确认后固化）。
+
+### 15.3 隐私隔离、视频轨 Opt-in 与多终端协同（Phase 1）
+- **日常护姿零上传铁律不变**：Brio 505 与 `/pad` 日常坐姿/护眼/手势检测保持 100% Apple `Vision` 本地内存运行，零原图上传；Live 视频轨默认关闭（`videoMode: "none"`），仅支持以下两种显式 Opt-in 场景：
+  1. **`/pad` `homework_tutor`（摄像头看题伴学）**：仅在用户手动开启并选择摄像头时发送视频轨；开启期间自动暂停该终端的 V1.4 本地 `Vision` JPEG 护姿抽帧并冻结护姿计时（避免浏览器抢占相机且不误报离席），会话结束后自动恢复；
+  2. **`/console` `dev_screen_copilot`（桌面单窗看屏排障）**：开启前弹出一次性安全提醒，仅通过浏览器 `getDisplayMedia()` 共享用户手动选定的窗口（建议上限 `1280×720 @ 2～5fps`），监听 `videoTrack.onended` 立即停止视频层计费；
+  3. **`/pad` `companion_audio`（全屋移动全双工语音）**：仅启用音频轨（`$0.05/min`），不影响该终端任何视觉状态。
+- **全局视觉指示与防后台漏费**：任意终端开启含视频/看屏的 Live 会话时，来源终端与 `/desk` 副屏必须持续显示醒目红色「LIVE 视频/看屏共享中」状态条、实时时长与估算费用及一键终止入口；移动端监听 `visibilitychange` / `pagehide` 立即释放媒体轨并发送 `close`（`keepalive: true`）。
+
+### 15.4 SQLite 持久化模型与接口/流契约
+- 新增 3 张 SQLite 表（严禁存储 API Key、原始音频或视频帧）：
+  1. `live_settings`：`enabled`、`default_voice`、`speech_eagerness`（`"low" | "medium" | "high"`）、`max_session_seconds`、`idle_timeout_seconds`、`daily_budget_usd`、`max_concurrent_sessions`、`updated_at`；
+  2. `live_sessions`（保留 30 天）：`id`、`openai_session_id`、`terminal_id`、`profile`（`"companion_audio" | "homework_tutor" | "dev_screen_copilot" | "desktop_voice"`）、`state`、`video_used`、`started_at`、`ended_at`、`end_reason`、`audio_seconds`、`video_seconds`、`estimated_cost_usd`、`delegation_count`；
+  3. `live_usage_ledger`（按 `Asia/Shanghai` 自然日聚合，保留 90 天）：`date_shanghai`、`session_count`、`audio_seconds`、`video_seconds`、`estimated_cost_usd`、`updated_at`。
+- 新增接口（全部校验管理员会话/回环鉴权、同源 `Origin` 与限流，纳入 `lan-gateway.ts` 显式放行与体量限制）：
+  - `GET /api/v1/live/status`：返回 `{ configured, enabled, settings, activeSessions, todayUsage, remainingBudgetUsd }`（零敏感字段）；
+  - `POST /api/v1/live/settings`：更新配置与预算上限；
+  - `POST /api/v1/live/sessions`：接受 `{ terminalId, profile, videoMode, sdpOffer }`，校验并发槽位与日预算后返回 `201 { liveSessionId, sdpAnswer, limits, expiresAt }`；
+  - `POST /api/v1/live/sessions/:id/heartbeat`：终端每 `10s` 上报活跃态与当前 `videoActive` 布尔值，维持租约并同步视频层计费计时；
+  - `POST /api/v1/live/sessions/:id/close`：来源终端或控制台管理员主动终止会话，触发 Sideband `session.close` 并落账。
+- `WS /api/v1/stream` 增量消息：
+  - `{ kind: "live_status", live }`（全局脱敏状态与今日用量，供 `/desk` 与 `/console` 展示）；
+  - `{ kind: "live_event", terminalId, liveSessionId, event }`（按 `terminalId` 定向推送的脱敏字幕片段、委派状态、预算预警与结束原因，不污染其他终端）。
+
+### 15.5 Phase 2 桌面双轨语音与 `AI Desk.app` 麦权交接约束（预留）
+- **前置门禁**：须先完成 `P0-AEC`（`UGREEN CM769` + `Mac mini 扬声器` 远场回声消除实测）并完成 `VOICE-MIC` 应用级锁麦，确认全双工播报不触发自听循环后方可启动 Phase 2 开发。
+- **零第三方依赖约束**：`AI Desk.app` 继续保持零第三方二进制依赖，通过内置隔离 `WKWebView` 音频桥承载主机纯音频 WebRTC（`profile: "desktop_voice"`），由 Swift `VoiceController` 统一仲裁 `AVAudioEngine` 离线唤醒与 Live 音频桥的互斥麦权交接（切入挂起离线监听、退出延迟 `250ms` 无缝恢复），并通过 `⌘⇧L` 与专属唤醒口令双向切换。
+
+

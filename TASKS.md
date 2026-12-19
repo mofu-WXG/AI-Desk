@@ -334,3 +334,35 @@
 | `QUOTA-05` | Wave 3 | 独立只读审查（Codex 6.2 Sol 遇容量上限，由 Antigravity 审查 Local 产出 + Claude Opus 5.5 独立只读全量终审：0 P0、4 P1 与核心 P2 全量修复并补齐回归单测） | Antigravity · Claude Opus 5.5（只读） | 已完成 ✅（0 P0，4/4 P1 闭环） |
 | `QUOTA-06` | Wave 4 | 全仓门禁（typecheck / build / test）、本机实测 `agy` 在线入流、PR 合入、服务热重启与 ROI 复盘 | 主控 | 已完成 ✅ |
 
+---
+
+### V1.5 · GPT-Live-1.2 全双工实时多模态网关（`LIVE` · 两阶段演进 · 2026-12-19 草案就绪）
+
+> 详细设计：[docs/ai-desk-v1.5/gpt-live-design.md](docs/ai-desk-v1.5/gpt-live-design.md) · 契约草案：[SPEC.md §15](SPEC.md#15-v15-草案--gpt-live-12-全双工实时多模态网关契约)。  
+> 实施路线：**Step 0 连通性与线协议探针 → Phase 1（统一 `LiveGateway` 底座 + `/pad` 移动全双工语音/看题伴学 + `/console` 桌面单窗看屏排障副驾驶，Swift 零改动）→ Phase 2（待 `P0-AEC` 实测与 `VOICE-MIC` 就绪后，扩展 Mac mini 主桌面双轨语音与 `AI Desk.app` 麦权交接）**。  
+> 安全与费用铁律：禁止 24×7 Standby 替代本地唤醒；OpenAI Key 仅存 macOS Keychain（`com.ai-desk.live-llm`）；服务端 SDP 代理 + Sideband `session.close` 硬熔断（静默 60s / 单次 10min / 日预算上限 / 并发上限 1）；强制 `Client Delegation` 复用 `VoiceEngine` L0～L2 白名单与脱敏防线；日常护姿保持 100% Apple `Vision` 本地零上传，云端视频/看屏严格显式 Opt-in。
+
+#### Phase 1（`LIVE-00` ～ `LIVE-08` · 统一底座 + `/pad` + `/console` 看屏，Swift 零改动）
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `LIVE-00` | Wave 0 | 落盘设计文档 [gpt-live-design.md](docs/ai-desk-v1.5/gpt-live-design.md)、起草 [SPEC.md §15](SPEC.md#15-v15-草案--gpt-live-12-全双工实时多模态网关契约) 与本排期；待 `LIVE-01` 锁定线协议后补充 `@ai-desk/shared` Live 共享类型 | Antigravity · Gemini 4 Neon（主控） | 设计与草案已完成（待负责人评审 + `LIVE-01` 探针后锁共享类型） |
+| `LIVE-01` | Step 0 探针 | 实机执行 `P0-NET`（WebRTC 代理/ICE 穿透）、`P0-WIRE`（`POST /v1/live/sessions` + `wss://.../attach` Sideband + `client` 委派回传事件实测）、`P0-PAD`（iPad/手机 AEC 与拍题清晰度），沉淀脱敏报告至 `docs/evidence/v1.5-live-probe.md` 并转正 `SPEC.md §15` | 主控 + 项目负责人（真机与 Key） | 待启动 |
+| `LIVE-02` | Wave 1 | `apps/server` 凭据与账本切片：`live-keychain.ts`、`live-keychain-cli.ts`（`security -i` stdin）、SQLite 3 表迁移（`live_settings` / `live_sessions` / `live_usage_ledger`）与账本单测 | OpenCode · Qwen4-35B-A3B 128K（模式 A）/ DeepSeek Flash（模式 B），微切片 ≤3 文件 | 待启动 |
+| `LIVE-03` | Wave 1 | `apps/server` 核心协议与网关：`live-gateway.ts`（SDP 代理、Sideband WS 控制面、心跳/静默/单次/日预算硬熔断、`Client Delegation` 对接 `VoiceEngine`、`/api/v1/live/*` 路由与 `lan-gateway.ts` 放行/体量限制）+ 隔离 Mock 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 待启动 |
+| `LIVE-04` | Wave 2 | `apps/ui/src/lib`：新增 `live-rtc.ts`（WebRTC 音视频/单窗 `getDisplayMedia`、10s 心跳、`visibilitychange` 防漏费挂断、媒体轨状态上报）与 `api.ts` Live 客户端及单测 | OpenCode · Qwen4-35B-A3B 128K（Local 串行）/ DeepSeek Flash | 待启动 |
+| `LIVE-05` | Wave 2 | `apps/ui` 核心视觉与交互：`/pad` 全双工通话与 `homework_tutor` 看题模式（含本地护姿暂停/恢复协同）、`/console` 单窗看屏排障副驾驶与安全确认卡、`/desk` 5 英寸副屏醒目「LIVE 中」状态条 | Antigravity · Gemini 4 Neon（Cloud UI，独立 worktree） | 待启动 |
+| `LIVE-06` | Wave 2 | `apps/ui` 控制台管理页：`ConsoleLiveSection.tsx`（开关、音色、`speech_eagerness`、日预算上限、活跃会话强制挂断与消费账本历史）+ 前端单测 | OpenCode · Qwen4-35B-A3B 128K（Local 串行）/ DeepSeek Flash | 待启动 |
+| `LIVE-07` | Wave 3 | 全分支集成 + 异厂交叉只读终审（Antigravity 审 Codex 网关与 Local 切片；Codex 6.2 Sol 审 Antigravity UI、安全与预算熔断）并闭环全部 P0/P1 | Antigravity ⇄ Codex 6.2 Sol（并行双路只读） | 待启动 |
+| `LIVE-08` | Wave 4 | `self-check.sh` 扩展 Keychain/脱敏检查、PR 合入、Mac mini 热部署与实机 `L01～L07` 验收留证（`docs/evidence/v1.5-live-acceptance.md`） | 主控 + 项目负责人（真机） | 待启动 |
+
+#### Phase 2（`LIVE-09` ～ `LIVE-12` · 桌面双轨全双工语音，待 Phase 1 稳定 + `P0-AEC` & `VOICE-MIC` 就绪后启动）
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `LIVE-09` | Phase 2-W0 | 实测 `P0-AEC`（`UGREEN CM769` + `Mac mini 扬声器` 在 `WKWebView`/Chrome 下远场回声表现），锁定桌面双轨接入策略并修订 `SPEC.md §15.5` | 主控 + 项目负责人 | 待前置条件就绪 |
+| `LIVE-10` | Phase 2-W1 | `apps/desk-shell`（Swift 6）：专属唤醒口令/`⌘⇧L` 触发双轨切换、`AVAudioEngine` 麦权挂起/交还、`WKWebView` 音频桥生命周期与菜单栏开关 + Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 待前置条件就绪 |
+| `LIVE-11` | Phase 2-W1 | `apps/ui`：`/desk` Live 音频桥接入、Live 角色表情、流式字幕与费用胶囊及视口验收 | Antigravity · Gemini 4 Neon（Cloud UI，独立 worktree） | 待前置条件就绪 |
+| `LIVE-12` | Phase 2-W2 | 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）、持久化代码签名打包发布与实机 `L08` 验收 | 主控 + 异厂审查 + 项目负责人 | 待前置条件就绪 |
+
+
