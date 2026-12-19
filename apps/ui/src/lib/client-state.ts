@@ -48,6 +48,7 @@ export interface DeskHostLiveTool {
 export interface DeskHostLiveState {
   sessionId: string;
   role: "user" | "assistant" | null;
+  turnSeq: number | null;
   transcript: string;
   runningTools: readonly DeskHostLiveTool[];
   warningText: string | null;
@@ -183,6 +184,7 @@ export function applyHostLiveEvent(
       : {
           sessionId,
           role: null,
+          turnSeq: null,
           transcript: "",
           runningTools: [],
           warningText: null,
@@ -191,8 +193,13 @@ export function applyHostLiveEvent(
   if (event.kind === "transcript") {
     const clean = event.text.trim();
     if (!clean) return base;
+    const sameTurn =
+      event.turnSeq === undefined ||
+      base.turnSeq === null ||
+      event.turnSeq === base.turnSeq;
     const continuing =
       base.role === event.role &&
+      sameTurn &&
       nowMs - base.updatedAtMs >= 0 &&
       nowMs - base.updatedAtMs <= HOST_LIVE_TRANSCRIPT_CONTINUE_WINDOW_MS;
     const nextTranscript =
@@ -204,6 +211,7 @@ export function applyHostLiveEvent(
     return {
       ...base,
       role: event.role,
+      turnSeq: event.turnSeq ?? (base.role === event.role ? base.turnSeq : null),
       transcript: nextTranscript,
       warningText: null,
       updatedAtMs: nowMs,

@@ -611,16 +611,33 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   );
   assert.equal(longRedacted.event.text, "[已脱敏]");
 
-  // P2-2 R3: Independent assistant turns separated by turnComplete / >5s gap are not falsely redacted ("web" + "hook")
-  push(upstream.socket, { serverContent: { outputTranscription: { text: "web" }, turnComplete: true } });
-  await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "web");
-  now += 6_000;
-  push(upstream.socket, { serverContent: { outputTranscription: { text: "hook" }, turnComplete: true } });
-  const separateHook = await next(
+  // P2-2 R3 & R4: Adjacent turns separated by turnComplete are not falsely redacted ("web"->"hook" at 1s, "http"->"://" with distinct turnSeq)
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "web" } } });
+  await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "web");
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "http" }, turnComplete: true } });
+  const turn1Http = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "http");
+  now += 1_000;
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "hook" } } });
+  const userHook = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "hook");
+  assert.equal(userHook.event.text, "hook");
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "://" }, turnComplete: true } });
+  const turn2Sep = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "://");
+  assert.equal(turn2Sep.event.text, "://");
+  assert.notEqual(turn2Sep.event.turnSeq, turn1Http.event.turnSeq);
+
+  // P1-2 R4: Upstream tool call IDs are never leaked to /desk; opaque per-session callId ("t1") is emitted instead
+  push(upstream.socket, { toolCall: { functionCalls: [{ id: "password:review-fixture", name: "get_current_time", args: {} }] } });
+  const toolRun = await next(
     deskStream.messages,
-    (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "hook",
+    (m) => m.kind === "live_event" && m.event.kind === "tool_status" && m.event.state === "running",
   );
-  assert.equal(separateHook.event.text, "hook");
+  assert.equal(toolRun.event.callId, "t1");
+  assert.equal(JSON.stringify(toolRun).includes("password:review-fixture"), false);
+  const toolDone = await next(
+    deskStream.messages,
+    (m) => m.kind === "live_event" && m.event.kind === "tool_status" && m.event.state === "done",
+  );
+  assert.equal(toolDone.event.callId, "t1");
 
   // P2-1: Invalid ping emits recoverable error with explicit fatal: false and keeps session alive
   push(native.socket, { kind: "ping", ts: -1 });

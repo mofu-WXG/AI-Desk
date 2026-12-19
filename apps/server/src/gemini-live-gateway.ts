@@ -89,6 +89,7 @@ interface PendingTool {
   controller: AbortController;
   timeout: NodeJS.Timeout;
   name: string;
+  publicCallId: string;
   batch: ToolBatch;
 }
 
@@ -124,6 +125,9 @@ interface Session {
   warned: Set<string>;
   transcriptRaw: Record<"user" | "assistant", string>;
   transcriptAt: Record<"user" | "assistant", number>;
+  nextToolCallSeq: number;
+  assistantTurnSeq: number;
+  assistantSpokeThisTurn: boolean;
 }
 
 function object(value: unknown): JsonObject | undefined {
@@ -456,6 +460,9 @@ export class GeminiLiveGateway {
       videoEnabled: videoMode !== "none", warned: new Set(),
       transcriptRaw: { user: "", assistant: "" },
       transcriptAt: { user: 0, assistant: 0 },
+      nextToolCallSeq: 0,
+      assistantTurnSeq: 1,
+      assistantSpokeThisTurn: false,
     };
     this.#sessions.set(id, session);
     this.events.emit("status");
@@ -730,11 +737,15 @@ export class GeminiLiveGateway {
     const content = object(message.serverContent);
     if (!content) return;
     if (content.interrupted === true) {
+      session.transcriptRaw.assistant = "";
+      session.assistantTurnSeq++;
+      session.assistantSpokeThisTurn = false;
       this.#sendClient(session, { kind: "interrupted" });
     }
     for (const [field, role] of [["inputTranscription", "user"], ["outputTranscription", "assistant"]] as const) {
       const raw = object(content[field])?.text;
       if (typeof raw !== "string" || !raw.length) continue;
+      if (role === "assistant") session.assistantSpokeThisTurn = true;
       const nowMs = this.options.now();
       const prevRaw = nowMs - session.transcriptAt[role] <= 5_000 ? session.transcriptRaw[role] : "";
       const secrets = this.#secrets(session);
@@ -751,7 +762,12 @@ export class GeminiLiveGateway {
       const text = combinedSafe === "[已脱敏]" ? "[已脱敏]" : singleSafe;
       if (text) {
         this.#activity(session);
-        this.#deliverEvent(session, { kind: "transcript", role, text });
+        this.#deliverEvent(session, {
+          kind: "transcript",
+          role,
+          text,
+          ...(role === "assistant" ? { turnSeq: session.assistantTurnSeq } : {}),
+        });
       }
     }
     const parts = object(content.modelTurn)?.parts;
@@ -759,12 +775,18 @@ export class GeminiLiveGateway {
       for (const part of parts) {
         const inline = object(object(part)?.inlineData);
         if (inline?.mimeType !== "audio/pcm;rate=24000" || !base64Bytes(inline.data, liveWsMaxPayload)) continue;
+        session.assistantSpokeThisTurn = true;
         this.#activity(session);
         this.#sendClient(session, { kind: "audio_pcm24", dataBase64: inline.data as string, sampleRate: 24_000 });
       }
     }
     if (content.turnComplete === true) {
       session.transcriptRaw.assistant = "";
+      session.assistantTurnSeq++;
+      if (session.assistantSpokeThisTurn) {
+        session.transcriptRaw.user = "";
+        session.assistantSpokeThisTurn = false;
+      }
       if (session.firstToolTurnPending) {
         session.firstToolTurnPending = false;
         this.#activity(session);
@@ -853,8 +875,9 @@ export class GeminiLiveGateway {
         controller.abort();
         this.#completeTool(session, id, { ok: false, reason: "tool_timeout" });
       }, toolTimeoutMs).unref();
-      session.pendingToolCalls.set(id, { controller, timeout, name, batch });
-      this.#toolEvent(session, id, name, "running");
+      const publicCallId = `t${++session.nextToolCallSeq}`;
+      session.pendingToolCalls.set(id, { controller, timeout, name, publicCallId, batch });
+      this.#toolEvent(session, publicCallId, name, "running");
       const args = object(call?.args) ?? {};
       const secrets = this.#secrets(session);
       const fields = object(toolDeclarations.find((tool) => tool.name === name)?.parameters.properties) ?? {};
@@ -895,7 +918,7 @@ export class GeminiLiveGateway {
     const response = JSON.stringify(safe).length <= 32_768 ? safe : { ok: false, reason: "tool_response_too_large" };
     this.#settleBatch(session, call.batch, { id, name: call.name, response });
     if (this.#sessions.has(session.summary.id)) {
-      this.#toolEvent(session, id, call.name, result.ok === false ? "failed" : "done");
+      this.#toolEvent(session, call.publicCallId, call.name, result.ok === false ? "failed" : "done");
     }
   }
 
@@ -916,7 +939,7 @@ export class GeminiLiveGateway {
       session.pendingToolCalls.delete(id);
       clearTimeout(call.timeout);
       call.controller.abort();
-      this.#toolEvent(session, id, call.name, "cancelled");
+      this.#toolEvent(session, call.publicCallId, call.name, "cancelled");
       this.#settleBatch(session, call.batch);
     }
   }

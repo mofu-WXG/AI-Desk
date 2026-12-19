@@ -70,6 +70,21 @@ func runGeminiLiveTests() throws {
     exitBuffer.noteInterrupted()
     expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.45)), "Barge-in interrupted does not erase chunked exit")
 
+    // P1-1 R4: Multi-turn barge-in after prior user utterance in <1s
+    exitBuffer.reset()
+    expect(!exitBuffer.appendUserChunk("几点了", at: t0), "Turn 1 user utterance stored")
+    exitBuffer.noteAssistantOutput()
+    expect(!exitBuffer.appendUserChunk("不要", at: t0.addingTimeInterval(0.3)), "Barge-in negation after assistant starts replying")
+    exitBuffer.noteTurnComplete()
+    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.7)), "Old turnComplete does not erase barge-in negation")
+
+    exitBuffer.reset()
+    expect(!exitBuffer.appendUserChunk("几点了", at: t0), "Turn 1 user utterance stored before barge-in exit")
+    exitBuffer.noteAssistantOutput()
+    expect(!exitBuffer.appendUserChunk("退出", at: t0.addingTimeInterval(0.3)), "Barge-in exit starts fresh without Turn 1 residue")
+    exitBuffer.noteInterrupted()
+    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.7)), "Barge-in chunked exit matches cleanly after Turn 1")
+
     for (rate, channels) in [(48_000, 4), (44_100, 2), (16_000, 1), (8_000, 1)] {
         let count = rate + 17
         func sample(_ frame: Int, _ channel: Int) -> Float {

@@ -44,7 +44,6 @@ struct GeminiLiveExitTranscriptBuffer {
     private var lastChunkAt: Date?
     private var assistantActive = false
     private var awaitingNewAssistantResponse = false
-    private var answeredCurrentUserTurn = false
 
     mutating func reset() {
         accumulated = ""
@@ -52,34 +51,24 @@ struct GeminiLiveExitTranscriptBuffer {
         lastChunkAt = nil
         assistantActive = false
         awaitingNewAssistantResponse = false
-        answeredCurrentUserTurn = false
-    }
-
-    private mutating func clearUserTurn() {
-        accumulated = ""
-        overflowed = false
-        lastChunkAt = nil
-        awaitingNewAssistantResponse = false
-        answeredCurrentUserTurn = false
     }
 
     mutating func noteAssistantOutput() {
         if !assistantActive && awaitingNewAssistantResponse {
-            answeredCurrentUserTurn = true
+            accumulated = ""
+            overflowed = false
+            lastChunkAt = nil
+            awaitingNewAssistantResponse = false
         }
         assistantActive = true
     }
 
     mutating func noteInterrupted() {
         assistantActive = false
-        answeredCurrentUserTurn = false
     }
 
     mutating func noteTurnComplete() {
         assistantActive = false
-        if answeredCurrentUserTurn {
-            clearUserTurn()
-        }
     }
 
     mutating func appendUserChunk(_ text: String, at now: Date = Date(), wakeWords: [String] = VoiceWakeMatcher.defaultWakeWords) -> Bool {
@@ -92,7 +81,6 @@ struct GeminiLiveExitTranscriptBuffer {
         lastChunkAt = now
         if !assistantActive {
             awaitingNewAssistantResponse = true
-            answeredCurrentUserTurn = false
         }
         if overflowed { return false }
 
