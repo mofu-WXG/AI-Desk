@@ -2460,6 +2460,10 @@ test("pickFresherLiveStatus and terminalOnly stream ignore stale live_status sna
   // Both A -> B -> late A AND [] -> B -> late A -> B/v2 keep restarted B cleanly
   assert.equal(pickFresherLiveStatus(restartedServer, lateOldProcess), restartedServer);
   assert.equal(pickFresherLiveStatus(restartedServer, restartedServerV2), restartedServerV2);
+  // Mixed protocol: a legacy snapshot lacking statusGeneration must never overwrite a generation-stamped snapshot
+  const legacyNoGen = { ...baseLive, configured: false, statusEpoch: epochA, statusVersion: 99 };
+  assert.equal(pickFresherLiveStatus(restartedServer, legacyNoGen), restartedServer);
+  assert.equal(pickFresherLiveStatus(legacyNoGen, restartedServer), restartedServer);
 
   let state = createInitialDeskClientState();
   state = applyStreamMessage(state, { kind: "live_status", live: fresherHttp }, Date.parse(T1));

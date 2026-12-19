@@ -744,16 +744,17 @@ export class DeskStore {
     return saved ? { ...saved, enabled: Boolean(saved.enabled) } : { ...DEFAULT_LIVE_SETTINGS };
   }
 
-  nextLiveStatusGeneration(): number {
+  nextLiveStatusGeneration(minFloor = 1): number {
+    const floor = Number.isSafeInteger(minFloor) && minFloor >= 1 ? minFloor : 1;
     return this.#db.transaction(() => {
       this.#db.prepare(
-        `INSERT INTO live_runtime_meta (key, value) VALUES ('status_generation', 1)
-         ON CONFLICT(key) DO UPDATE SET value = value + 1`,
-      ).run();
+        `INSERT INTO live_runtime_meta (key, value) VALUES ('status_generation', ?)
+         ON CONFLICT(key) DO UPDATE SET value = MAX(value + 1, excluded.value)`,
+      ).run(floor);
       const row = this.#db.prepare(
         `SELECT value FROM live_runtime_meta WHERE key = 'status_generation'`,
       ).get() as { value: number } | undefined;
-      return row?.value ?? 1;
+      return row?.value ?? floor;
     })();
   }
 

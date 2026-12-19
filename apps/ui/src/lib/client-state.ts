@@ -91,6 +91,13 @@ export function pickFresherLiveStatus(
   if (!prev) return incoming;
   const prevGen = typeof prev.statusGeneration === "number" ? prev.statusGeneration : null;
   const nextGen = typeof incoming.statusGeneration === "number" ? incoming.statusGeneration : null;
+  if (prevGen !== null && nextGen === null) {
+    // Never let an unversioned/legacy snapshot overwrite a generation-stamped snapshot.
+    return prev;
+  }
+  if (prevGen === null && nextGen !== null) {
+    return incoming;
+  }
   if (prevGen !== null && nextGen !== null) {
     if (nextGen > prevGen) return incoming;
     if (nextGen < prevGen) return prev;
@@ -98,7 +105,6 @@ export function pickFresherLiveStatus(
   const prevEpoch = typeof prev.statusEpoch === "string" ? prev.statusEpoch : null;
   const nextEpoch = typeof incoming.statusEpoch === "string" ? incoming.statusEpoch : null;
   if (prevEpoch && nextEpoch && prevEpoch !== nextEpoch) {
-    // Only reached when generation matches (e.g. brand-new recreated DB) or is omitted.
     return incoming;
   }
   if (

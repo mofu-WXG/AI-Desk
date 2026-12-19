@@ -623,20 +623,28 @@ test("client-state retains live_status even when snapshot is null in terminalOnl
   assert.equal(next.liveStatus.configured, true);
 });
 
-test("isLiveStatusSnapshot requires valid UUIDv4 format for statusEpoch and positive statusGeneration (LIVE-07 R5/R6)", () => {
+test("isLiveStatusSnapshot requires complete valid (statusGeneration, UUIDv4 statusEpoch, statusVersion) tuple (LIVE-07 R5/R7)", () => {
+  const uuid = "11111111-1111-4111-8111-111111111111";
   assert.equal(
     isLiveStatusSnapshot(
       makeSnapshot({
         statusGeneration: 2,
-        statusEpoch: "11111111-1111-4111-8111-111111111111",
+        statusEpoch: uuid,
         statusVersion: 1,
       }),
     ),
     true,
   );
-  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusEpoch: "not-a-uuid", statusVersion: 1 })), false);
-  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusEpoch: "", statusVersion: 1 })), false);
-  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusVersion: -1 })), false);
-  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 0 })), false);
-  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 1.5 })), false);
+  // Partial / mixed version tuples (e.g. missing statusGeneration) must be rejected
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusEpoch: uuid, statusVersion: 1 })), false);
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 2, statusVersion: 1 })), false);
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 2, statusEpoch: uuid })), false);
+  assert.equal(
+    isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 2, statusEpoch: "not-a-uuid", statusVersion: 1 })),
+    false,
+  );
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 2, statusEpoch: "", statusVersion: 1 })), false);
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 2, statusEpoch: uuid, statusVersion: 0 })), false);
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 0, statusEpoch: uuid, statusVersion: 1 })), false);
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusGeneration: 1.5, statusEpoch: uuid, statusVersion: 1 })), false);
 });

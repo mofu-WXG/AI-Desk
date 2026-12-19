@@ -485,20 +485,67 @@ test("Live accepts video_state(false, 'none'), larger PCM16 fallback frames, and
   assert.equal(live.messages.some((m) => m.kind === "error"), false);
 });
 
-test("Live statusGeneration increments persistently across restarts on the same SQLite store", async (t) => {
+test("Live statusGeneration uses HLC floor across restarts, recreated DBs, and transient SQLITE_BUSY", async (t) => {
+  let clockMs = Date.parse("2026-12-19T10:00:00.000Z");
   const fixture = setup(t);
-  const app1 = await fixture.start({ adminToken });
+  const app1 = await fixture.start({ adminToken, now: () => clockMs });
   const s1a = (await local(app1).get(`${api}/status`)).json();
   const s1b = (await local(app1).get(`${api}/status`)).json();
-  assert.equal(s1a.statusGeneration, 1);
-  assert.equal(s1b.statusGeneration, 1);
+  assert.equal(s1a.statusGeneration, clockMs);
+  assert.equal(s1b.statusGeneration, s1a.statusGeneration);
   assert.equal(s1b.statusEpoch, s1a.statusEpoch);
   assert.ok(s1b.statusVersion > s1a.statusVersion);
   await app1.close();
 
-  const app2 = await fixture.start({ adminToken });
+  // Same SQLite DB restart with frozen test clock -> MAX(prev + 1, now) strictly increments
+  const app2 = await fixture.start({ adminToken, now: () => clockMs });
   const s2a = (await local(app2).get(`${api}/status`)).json();
-  assert.equal(s2a.statusGeneration, 2);
+  assert.equal(s2a.statusGeneration, s1a.statusGeneration + 1);
   assert.notEqual(s2a.statusEpoch, s1a.statusEpoch);
   assert.equal(s2a.statusVersion, 1);
+  await app2.close();
+
+  // Recreated fresh SQLite DB at a later timestamp -> HLC floor strictly exceeds prior DB's generation
+  clockMs += 5_000;
+  const fixture2 = setup(t);
+  const app3 = await fixture2.start({ adminToken, now: () => clockMs });
+  const s3a = (await local(app3).get(`${api}/status`)).json();
+  assert.ok(s3a.statusGeneration > s2a.statusGeneration);
+  assert.notEqual(s3a.statusEpoch, s2a.statusEpoch);
+  assert.equal(s3a.statusVersion, 1);
+  await app3.close();
+
+  // Transient SQLITE_BUSY during startup -> retries persistence on next snapshot() and advances past prior generation
+  let busyOnce = true;
+  const fakeStore = {
+    nextLiveStatusGeneration(floor) {
+      if (busyOnce) {
+        busyOnce = false;
+        throw new Error("SQLITE_BUSY");
+      }
+      return Math.max(s2a.statusGeneration + 1, floor);
+    },
+    readLiveSettings: () => ({
+      enabled: true, model: "models/gemini-4-live", voiceName: "Aoede", vadSensitivity: "medium",
+      maxSessionSeconds: 600, idleTimeoutSeconds: 60, dailyBudgetUsd: 1.5, dailyMaxTokens: null,
+      maxConcurrentSessions: 1, updatedAt: null,
+    }),
+    readLiveDailyUsage: () => ({
+      date: "2026-12-19", sessionCount: 0, audioSeconds: 0, videoFrames: 0,
+      inputAudioTokens: 0, inputVideoTokens: 0, inputTextTokens: 0,
+      outputAudioTokens: 0, outputTextTokens: 0, totalTokens: 0, estimatedCostUsd: 0, updatedAt: null,
+    }),
+    readLiveHistory: () => ({ recentSessions: [], recentDays: [] }),
+    maintainLiveHistory: () => {},
+  };
+  const { GeminiLiveGateway } = await import("../dist/gemini-live-gateway.js");
+  const recovered = new GeminiLiveGateway({
+    store: fakeStore,
+    now: () => clockMs - 5_000,
+    secrets: [],
+    executeTool: async () => ({ ok: true, result: "ok" }),
+  });
+  const snapAfterUnlock = recovered.snapshot();
+  assert.equal(snapAfterUnlock.statusGeneration, s2a.statusGeneration + 1);
+  assert.equal(snapAfterUnlock.statusVersion, 1);
 });

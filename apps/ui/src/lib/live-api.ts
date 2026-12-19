@@ -210,20 +210,28 @@ export function isLiveStatusSnapshot(value: unknown): value is LiveStatusSnapsho
   if (!Array.isArray(value.recentDays) || !value.recentDays.every(isLiveDailyUsage)) return false;
   if (!isFiniteNumber(value.remainingBudgetUsd)) return false;
   if (!(value.remainingTokens === null || isNonNegativeNumber(value.remainingTokens))) return false;
-  if (
-    value.statusGeneration !== undefined &&
-    (!Number.isInteger(value.statusGeneration) || (value.statusGeneration as number) < 1)
-  ) {
-    return false;
-  }
-  if (
-    value.statusEpoch !== undefined &&
-    (typeof value.statusEpoch !== "string" || !LIVE_UUID_V4_PATTERN.test(value.statusEpoch))
-  ) {
-    return false;
-  }
-  if (value.statusVersion !== undefined && (!Number.isInteger(value.statusVersion) || (value.statusVersion as number) < 0)) {
-    return false;
+  const hasGen = value.statusGeneration !== undefined;
+  const hasEpoch = value.statusEpoch !== undefined;
+  const hasVer = value.statusVersion !== undefined;
+  if (hasGen || hasEpoch || hasVer) {
+    if (!hasGen || !hasEpoch || !hasVer) return false;
+    if (
+      typeof value.statusGeneration !== "number" ||
+      !Number.isSafeInteger(value.statusGeneration) ||
+      value.statusGeneration < 1
+    ) {
+      return false;
+    }
+    if (typeof value.statusEpoch !== "string" || !LIVE_UUID_V4_PATTERN.test(value.statusEpoch)) {
+      return false;
+    }
+    if (
+      typeof value.statusVersion !== "number" ||
+      !Number.isSafeInteger(value.statusVersion) ||
+      value.statusVersion < 1
+    ) {
+      return false;
+    }
   }
   if (
     !(

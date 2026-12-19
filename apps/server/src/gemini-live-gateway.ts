@@ -288,7 +288,8 @@ export class GeminiLiveGateway {
   #lastOkAt: string | null = null;
   #lastError: string | null = null;
   #historyDay?: string;
-  readonly #statusGeneration: number;
+  #statusGeneration: number;
+  #statusGenerationPersisted = false;
   readonly #statusEpoch = randomUUID();
   #statusVersion = 0;
   #closed = false;
@@ -297,13 +298,24 @@ export class GeminiLiveGateway {
 
   constructor(private readonly options: LiveGatewayOptions) {
     this.#envLimit = options.maxConcurrentEnv === "2" ? 2 : 1;
-    let generation = 1;
+    this.#statusGeneration = Math.max(1, Math.trunc(options.now()));
+    this.#ensureStatusGenerationPersisted();
+  }
+
+  #ensureStatusGenerationPersisted(): void {
+    if (this.#statusGenerationPersisted) return;
+    const floor = Math.max(this.#statusGeneration, Math.trunc(this.options.now()), 1);
     try {
-      generation = options.store.nextLiveStatusGeneration();
+      const persisted = this.options.store.nextLiveStatusGeneration(floor);
+      if (persisted > this.#statusGeneration) {
+        this.#statusGeneration = persisted;
+        this.#statusVersion = 0;
+      }
+      this.#statusGenerationPersisted = true;
     } catch {
-      generation = 1;
+      // Retain HLC floor (nowMs) and retry persisting once SQLite recovers from transient busy/lock.
+      this.#statusGeneration = floor;
     }
-    this.#statusGeneration = generation;
   }
 
   start(): void {
@@ -337,6 +349,7 @@ export class GeminiLiveGateway {
 
   snapshot(): LiveStatusSnapshot {
     const time = this.options.now();
+    this.#ensureStatusGenerationPersisted();
     const settings = this.options.store.readLiveSettings();
     if (!settings.updatedAt && this.#credentialModel) settings.model = this.#credentialModel;
     const todayUsage = this.options.store.readLiveDailyUsage(time);
