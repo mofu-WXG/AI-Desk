@@ -11,6 +11,7 @@ import type {
 import WebSocket from "ws";
 import type { RawData } from "ws";
 import { isSensitiveReminderContent } from "./safe-data.js";
+import { liveUpstreamWsUrl, normalizeLiveModel, validateLiveApiKey } from "./live-keychain.js";
 import { liveShanghaiDate } from "./store.js";
 import type { DeskStore, LiveUsageDelta } from "./store.js";
 import { liveVoiceToolDeclarations } from "./voice-engine.js";
@@ -31,6 +32,13 @@ const mediaFlushMs = 1_000;
 const maxVideoFrameBytes = 120 * 1024;
 const maxVideoFps = 2;
 const maxBufferedBytes = 1024 * 1024;
+const safeCloseReasons = new Set([
+  "user_hangup", "page_hidden", "unmount", "start_failed", "client_closed", "closed_by_admin",
+]);
+
+function normalizeCloseReason(value: unknown, fallback: string): string {
+  return typeof value === "string" && safeCloseReasons.has(value) ? value : fallback;
+}
 const profiles: Record<LiveProfile, string> = {
   companion_audio: "你是中文语音陪伴助手，回答简短自然。",
   homework_tutor: "你是中文伴学老师。用提问、提示和分步引导帮助学生自行推理，不直接给出答案。",
@@ -122,9 +130,10 @@ function object(value: unknown): JsonObject | undefined {
 
 function normalizeModel(value: unknown): string | undefined {
   if (typeof value !== "string") return;
-  const model = value.trim().toLowerCase().replace(/^models\//, "");
-  if (/^gemini-[a-z0-9][a-z0-9.-]{0,62}$/.test(model) && !/transcrib|translat|robotics/.test(model)) {
-    return `models/${model}`;
+  try {
+    return normalizeLiveModel(value);
+  } catch {
+    return;
   }
 }
 
@@ -174,14 +183,7 @@ export function parseLiveSettings(value: unknown): LiveSettingsUpdateRequest | u
 
 function upstreamUrl(baseUrl: string): string | undefined {
   try {
-    const url = new URL(baseUrl);
-    if (url.username || url.password || url.search || url.hash || url.pathname !== "/") return;
-    const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname);
-    if (url.protocol === "https:") url.protocol = "wss:";
-    else if (url.protocol === "http:" && loopback) url.protocol = "ws:";
-    if (url.protocol !== "wss:" && !(url.protocol === "ws:" && loopback)) return;
-    url.pathname = upstreamPath;
-    return url.toString();
+    return liveUpstreamWsUrl(baseUrl);
   } catch {
     return;
   }
@@ -362,7 +364,7 @@ export class GeminiLiveGateway {
     let credential: Credential | undefined;
     try {
       const input = await this.options.credentialProvider?.read();
-      if (input?.apiKey && /^[!-~]{1,512}$/.test(input.apiKey)) {
+      if (input?.apiKey && validateLiveApiKey(input.apiKey)) {
         const url = upstreamUrl(input.baseUrl);
         const model = normalizeModel(input.model);
         if (url && model && !url.includes(input.apiKey) && !model.includes(input.apiKey)) {
@@ -590,7 +592,9 @@ export class GeminiLiveGateway {
       this.#clientError(session, "invalid_live_message");
       return;
     }
-    if (message.kind === "close") return this.#finish(session, "client_closed");
+    if (message.kind === "close") {
+      return this.#finish(session, normalizeCloseReason(message.reason, "client_closed"));
+    }
     if (message.kind === "heartbeat") {
       session.lastHeartbeat = this.options.now();
       if (typeof message.videoActive === "boolean") this.#videoState(session, message.videoActive);
@@ -902,12 +906,12 @@ export class GeminiLiveGateway {
     });
   }
 
-  closeSession(id: string, owner: string): LiveCloseSessionResponse {
+  closeSession(id: string, owner: string, reason?: unknown): LiveCloseSessionResponse {
     const session = this.#sessions.get(id);
     if (!session || (owner === "bridge" && session.owner !== owner)) {
       return { ok: false, liveSessionId: id, state: "closed", reason: "live_session_not_found" };
     }
-    this.#finish(session, "closed_by_admin");
+    this.#finish(session, normalizeCloseReason(reason, "closed_by_admin"));
     return { ok: true, liveSessionId: id, state: session.summary.state };
   }
 

@@ -416,7 +416,8 @@ function PadTerminalWorkspace({
     videoActive: false,
   });
   const liveCameraActiveRef = useRef(false);
-  const livePausedVisionRef = useRef(false);
+  const livePausedVisionLeaseRef = useRef<string | null>(null);
+  const liveVisionHandoffChainRef = useRef<Promise<void>>(Promise.resolve());
   const [muted, setMuted] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [wakeLockSupported, setWakeLockSupported] = useState(true);
@@ -1922,38 +1923,56 @@ function PadTerminalWorkspace({
           <PadLivePanel
             terminalId={terminalId}
             adminToken={adminToken}
-            liveStatus={state.snapshot?.live ?? null}
+            liveStatus={state.liveStatus ?? state.snapshot?.live ?? null}
             muted={muted}
             ensureTerminalSession={async () => {
-              if (myLeaseIdRef.current && holdsActiveSessionRef.current) return true;
+              if (myLeaseIdRef.current && holdsActiveSessionRef.current) {
+                return terminalIdRef.current;
+              }
               await handleClaimSession("off");
-              return Boolean(myLeaseIdRef.current);
+              return myLeaseIdRef.current ? terminalIdRef.current : null;
             }}
             onLiveSessionActiveChange={setLiveSessionBadge}
             onLiveCameraActiveChange={(active) => {
-              liveCameraActiveRef.current = active;
-              const currentLease = myLeaseIdRef.current;
-              const currentTid = terminalIdRef.current;
-              if (active) {
-                stopCameraTracks();
-                if (currentLease && visionModeRef.current !== "off") {
-                  livePausedVisionRef.current = true;
-                  void pauseVision(
-                    { terminalId: currentTid, minutes: 15, source: "pad" },
-                    adminTokenRef.current,
-                    currentLease,
-                  );
-                }
-              } else {
-                if (livePausedVisionRef.current && currentLease) {
-                  livePausedVisionRef.current = false;
-                  void resumeVision(adminTokenRef.current, currentTid, currentLease).then(() => {
-                    void ensureCameraStreaming();
-                  });
+              // Serialize pause/resume handoffs on the same lease and never override user-paused posture (P1-2).
+              liveVisionHandoffChainRef.current = liveVisionHandoffChainRef.current.then(async () => {
+                liveCameraActiveRef.current = active;
+                const currentLease = myLeaseIdRef.current;
+                const currentTid = terminalIdRef.current;
+                if (active) {
+                  stopCameraTracks();
+                  if (
+                    currentLease &&
+                    visionModeRef.current !== "off" &&
+                    runtimeStateRef.current !== "paused"
+                  ) {
+                    const paused = await pauseVision(
+                      { terminalId: currentTid, minutes: 15, source: "pad" },
+                      adminTokenRef.current,
+                      currentLease,
+                    );
+                    if (paused.ok) {
+                      livePausedVisionLeaseRef.current = currentLease;
+                    }
+                  }
                 } else {
-                  void ensureCameraStreaming();
+                  const pausedLease = livePausedVisionLeaseRef.current;
+                  livePausedVisionLeaseRef.current = null;
+                  if (pausedLease && pausedLease === currentLease) {
+                    const resumed = await resumeVision(
+                      adminTokenRef.current,
+                      currentTid,
+                      currentLease,
+                    );
+                    if (resumed.ok) {
+                      await ensureCameraStreaming();
+                    }
+                  } else {
+                    await ensureCameraStreaming();
+                  }
                 }
-              }
+              });
+              return liveVisionHandoffChainRef.current;
             }}
             onRefresh={refreshSnapshot}
           />

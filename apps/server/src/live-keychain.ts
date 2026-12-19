@@ -31,8 +31,8 @@ const controls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const liveModelPattern = /^gemini-[a-z0-9][a-z0-9.-]{0,62}$/;
 const unsupportedLiveModelPattern = /transcrib|translat|robotics/;
 const loopbackHosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
-const rawAuthorityPattern = /^(https?):\/\/([^/?#\\]*)(?:[/?#]|$)/i;
-const loopbackRawHostPattern = /^https?:\/\/(\[::1\]|[a-z0-9.-]+)(?::[0-9]+)?(?:\/|$)/i;
+const rawAuthorityPattern = /^(https?|wss?):\/\/([^/?#\\]*)(?:[/?#]|$)/i;
+const loopbackRawHostPattern = /^(?:https?|wss?):\/\/(\[::1\]|[a-z0-9.-]+)(?::[0-9]+)?(?:\/|$)/i;
 const liveUpstreamPath = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 export function isLoopbackLiveUrl(rawUrl: string): boolean {
@@ -43,7 +43,7 @@ export function isLoopbackLiveUrl(rawUrl: string): boolean {
   const rawHost = loopbackRawHostPattern.exec(rawUrl)?.[1]?.toLowerCase();
   if (!rawHost || !loopbackHosts.has(rawHost)) return false;
   const url = URL.parse(rawUrl);
-  return Boolean(url && (url.protocol === "http:" || url.protocol === "https:")
+  return Boolean(url && (url.protocol === "http:" || url.protocol === "https:" || url.protocol === "ws:" || url.protocol === "wss:")
     && url.hostname === rawHost && !url.username && !url.password && url.port !== "0");
 }
 
@@ -65,10 +65,10 @@ export function validateLiveBaseUrl(rawUrl: string): URL {
   if (url.pathname !== "/") throw fail();
 
   const scheme = rawScheme.toLowerCase();
-  if (scheme === "https" && url.protocol === "https:") {
+  if ((scheme === "https" && url.protocol === "https:") || (scheme === "wss" && url.protocol === "wss:")) {
     return url;
   }
-  if (scheme === "http" && url.protocol === "http:") {
+  if ((scheme === "http" && url.protocol === "http:") || (scheme === "ws" && url.protocol === "ws:")) {
     const rawHost = loopbackRawHostPattern.exec(rawUrl)?.[1]?.toLowerCase();
     if (!rawHost || !loopbackHosts.has(rawHost) || url.hostname !== rawHost) throw fail();
     return url;

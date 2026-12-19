@@ -542,3 +542,70 @@ test("GeminiLiveClient pagehide also closes with page_hidden and detaches listen
   assert.equal(doc.listenerCount("visibilitychange"), 0);
   assert.equal(win.listenerCount("pagehide"), 0);
 });
+
+test("buildLiveWsUrl restricts to same-origin /api/v1/live/ws paths (P2-2)", () => {
+  assert.throws(() => buildLiveWsUrl("wss://evil.example/api/v1/live/ws", { protocol: "https:", host: "desk.local" }));
+  assert.throws(() => buildLiveWsUrl("//evil.example/api/v1/live/ws", { protocol: "https:", host: "desk.local" }));
+  assert.throws(() => buildLiveWsUrl("/api/v1/stream", { protocol: "https:", host: "desk.local" }));
+});
+
+test("GeminiLiveClient blocks connect() if already hidden before connect (P0-2)", () => {
+  let createdWsCount = 0;
+  let closedReason = null;
+  const client = new GeminiLiveClient({
+    createWebSocket: (url) => {
+      createdWsCount += 1;
+      return new MockWebSocket(url);
+    },
+    onClosed: (info) => {
+      closedReason = info.reason;
+    },
+  });
+  const doc = Object.assign({ hidden: true }, createEventTargetMock());
+  const win = createEventTargetMock();
+  client.attachVisibilityGuard(doc, win);
+  client.connect("wss://desk.local/api/v1/live/ws?sessionId=hidden-1");
+  assert.equal(createdWsCount, 0);
+  assert.equal(client.state, "closed");
+  assert.equal(closedReason, "page_hidden");
+});
+
+test("GeminiLiveClient packs 128-sample Worklet callbacks into 50ms PCM16 frames (P1-3)", () => {
+  let ws = null;
+  const client = new GeminiLiveClient({
+    createWebSocket: (url) => {
+      ws = new MockWebSocket(url);
+      return ws;
+    },
+  });
+  client.connect("wss://desk.local/api/v1/live/ws?sessionId=pack-1");
+  ws.open();
+  ws.emit({
+    kind: "ready",
+    liveSessionId: "pack-1",
+    model: "models/gemini-4-live",
+    voiceName: "Aoede",
+    limits: {
+      maxSessionSeconds: 600,
+      idleTimeoutSeconds: 60,
+      maxVideoFps: 1,
+      maxVideoFrameBytes: 120 * 1024,
+      heartbeatIntervalMs: 10_000,
+    },
+    expiresAt: "2026-12-19T12:00:00.000Z",
+  });
+
+  // 18 callbacks x 128 samples @ 48kHz = 2304 samples (< 2400) -> 0 packets sent yet
+  const block128 = new Float32Array(128).fill(0.25);
+  for (let i = 0; i < 18; i += 1) {
+    assert.equal(client.sendAudioPcm16(block128, 48_000), false);
+  }
+  assert.equal(ws.sent.filter((m) => m.kind === "audio_pcm16").length, 0);
+
+  // 19th callback reaches 2432 samples -> emits exactly 1 x 50ms packet (1600 bytes @ 16kHz), buffering 32 tail samples
+  assert.equal(client.sendAudioPcm16(block128, 48_000), true);
+  const audioMsgs = ws.sent.filter((m) => m.kind === "audio_pcm16");
+  assert.equal(audioMsgs.length, 1);
+  assert.equal(base64ToBytes(audioMsgs[0].dataBase64).byteLength, 1_600);
+  client.close("user_hangup");
+});

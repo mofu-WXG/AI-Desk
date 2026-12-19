@@ -277,10 +277,15 @@ export function createStaticFrameThrottle(options: StaticFrameThrottleOptions = 
 
 export function buildLiveWsUrl(wsPath: string, locationLike: { protocol: string; host: string }): string {
   const trimmed = wsPath.trim();
-  if (/^wss?:\/\//i.test(trimmed)) return trimmed;
+  if (!trimmed || /[\s\u0000-\u001f\\]/.test(trimmed) || /^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith("//")) {
+    throw new Error("invalid_live_ws_path");
+  }
+  const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  if (!/^\/api\/v1\/live\/ws(?:\?[^#]*)?$/.test(path)) {
+    throw new Error("invalid_live_ws_path");
+  }
   const secure = locationLike.protocol.toLowerCase() === "https:" || locationLike.protocol.toLowerCase() === "wss:";
   const protocol = secure ? "wss:" : "ws:";
-  const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
   return `${protocol}//${locationLike.host}${path}`;
 }
 
@@ -653,9 +658,8 @@ export async function startMicCapture(
     throw new Error("web_audio_unsupported");
   }
   const ctx = new Ctor();
-  const source = ctx.createMediaStreamSource(stream);
-  const sink = ctx.createGain();
-  sink.gain.value = 0;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let sink: GainNode | null = null;
   let stopped = false;
   let processor: ScriptProcessorNode | null = null;
   let workletNode: AudioWorkletNode | null = null;
@@ -685,15 +689,21 @@ export async function startMicCapture(
       }
       workletNode = null;
     }
-    try {
-      source.disconnect();
-    } catch {
-      // Ignore.
+    if (source) {
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore.
+      }
+      source = null;
     }
-    try {
-      sink.disconnect();
-    } catch {
-      // Ignore.
+    if (sink) {
+      try {
+        sink.disconnect();
+      } catch {
+        // Ignore.
+      }
+      sink = null;
     }
     stopStreamTracks(stream);
     try {
@@ -704,6 +714,9 @@ export async function startMicCapture(
   };
 
   try {
+    source = ctx.createMediaStreamSource(stream);
+    sink = ctx.createGain();
+    sink.gain.value = 0;
     const state = ctx.state as string;
     if (state === "suspended" || state === "interrupted") {
       try {
@@ -840,6 +853,10 @@ export class GeminiLiveClient {
   private videoMode: LiveVideoMode | undefined;
   private lastActivityAtMs = 0;
   private closedNotified = false;
+  private visibilityClosed = false;
+  private audioBufferSampleRate = 0;
+  private audioPendingChunks: Float32Array[] = [];
+  private audioPendingSamples = 0;
 
   constructor(options: GeminiLiveClientOptions = {}) {
     this.options = options;
@@ -920,9 +937,18 @@ export class GeminiLiveClient {
   }
 
   connect(wsUrl: string, limits?: Partial<LiveSessionLimits>): void {
+    if (this.visibilityClosed) {
+      this.setState("closed");
+      if (!this.closedNotified) {
+        this.closedNotified = true;
+        this.options.onClosed?.({ reason: "page_hidden", totalTokens: 0, estimatedCostUsd: 0 });
+      }
+      return;
+    }
     if (this.currentState === "connecting" || this.currentState === "active" || this.currentState === "closing") {
       this.close("reconnect");
     }
+    this.clearAudioBuffer();
     this.closedNotified = false;
     this.sessionId = null;
     this.currentLimits = mergeLimits(LIVE_CLIENT_DEFAULT_LIMITS, limits);
@@ -971,15 +997,18 @@ export class GeminiLiveClient {
   attachVisibilityGuard(doc: VisibilityDocumentLike, win: VisibilityWindowLike): void {
     this.detachVisibilityGuard();
     if (doc.hidden === true) {
+      this.visibilityClosed = true;
       this.close("page_hidden");
       return;
     }
     const onVisibility = () => {
       if (doc.hidden === true) {
+        this.visibilityClosed = true;
         this.close("page_hidden");
       }
     };
     const onPageHide = () => {
+      this.visibilityClosed = true;
       this.close("page_hidden");
     };
     doc.addEventListener("visibilitychange", onVisibility);
@@ -1003,9 +1032,13 @@ export class GeminiLiveClient {
     }
   }
 
-  sendAudioPcm16(samples: Float32Array, inputSampleRate: number): boolean {
-    if (this.currentState !== "active") return false;
-    if (!Number.isFinite(inputSampleRate) || inputSampleRate <= 0) return false;
+  private clearAudioBuffer(): void {
+    this.audioPendingChunks = [];
+    this.audioPendingSamples = 0;
+    this.audioBufferSampleRate = 0;
+  }
+
+  private emitPcm16Frame(samples: Float32Array, inputSampleRate: number): boolean {
     const resampled = resampleFloat32To16k(samples, inputSampleRate, LIVE_INPUT_SAMPLE_RATE);
     if (resampled.length === 0) return false;
     const gate = this.options.silenceRmsThreshold ?? 0;
@@ -1016,6 +1049,76 @@ export class GeminiLiveClient {
       dataBase64: bytesToBase64(bytes),
       sampleRate: LIVE_INPUT_SAMPLE_RATE,
     });
+  }
+
+  /**
+   * Accumulates continuous PCM input and emits 50 ms frames (800 samples / 1,600 bytes @ 16 kHz,
+   * within SPEC §15.3 40–100 ms framing) to avoid per-128-sample Worklet packet floods and
+   * resampling rounding drift.
+   */
+  sendAudioPcm16(samples: Float32Array, inputSampleRate: number): boolean {
+    if (this.currentState !== "active") return false;
+    if (!Number.isFinite(inputSampleRate) || inputSampleRate <= 0 || samples.length === 0) return false;
+
+    const frameInputSamples = Math.max(1, Math.round(inputSampleRate * 0.05));
+    if (this.audioBufferSampleRate !== 0 && this.audioBufferSampleRate !== inputSampleRate) {
+      this.clearAudioBuffer();
+    }
+    this.audioBufferSampleRate = inputSampleRate;
+
+    // Fast path when caller already provides >= 1 full frame with empty pending buffer
+    if (this.audioPendingSamples === 0 && samples.length === frameInputSamples) {
+      return this.emitPcm16Frame(samples, inputSampleRate);
+    }
+
+    this.audioPendingChunks.push(samples);
+    this.audioPendingSamples += samples.length;
+    if (this.audioPendingSamples < frameInputSamples) {
+      return false;
+    }
+
+    const merged = new Float32Array(this.audioPendingSamples);
+    let offset = 0;
+    for (const chunk of this.audioPendingChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    let sentAny = false;
+    let cursor = 0;
+    while (cursor + frameInputSamples <= merged.length) {
+      const slice = merged.subarray(cursor, cursor + frameInputSamples);
+      if (this.emitPcm16Frame(slice, inputSampleRate)) sentAny = true;
+      cursor += frameInputSamples;
+    }
+
+    const remainder = merged.length - cursor;
+    if (remainder > 0) {
+      const tail = new Float32Array(remainder);
+      tail.set(merged.subarray(cursor));
+      this.audioPendingChunks = [tail];
+      this.audioPendingSamples = remainder;
+    } else {
+      this.audioPendingChunks = [];
+      this.audioPendingSamples = 0;
+    }
+    return sentAny;
+  }
+
+  flushAudioPcm16(): boolean {
+    if (this.currentState !== "active" || this.audioPendingSamples === 0 || this.audioBufferSampleRate <= 0) {
+      this.clearAudioBuffer();
+      return false;
+    }
+    const merged = new Float32Array(this.audioPendingSamples);
+    let offset = 0;
+    for (const chunk of this.audioPendingChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    const rate = this.audioBufferSampleRate;
+    this.clearAudioBuffer();
+    return this.emitPcm16Frame(merged, rate);
   }
 
   sendVideoJpeg(bytes: Uint8Array, width?: number, height?: number): boolean {

@@ -1358,7 +1358,8 @@ export function createServer(
       if (!/^[0-9a-f-]{36}$/.test(request.params.id)) {
         return reply.code(400).send({ ok: false, reason: "invalid_live_session" });
       }
-      const result = live.closeSession(request.params.id, liveOwnerKey(request));
+      const closeBody = recordBody(request);
+      const result = live.closeSession(request.params.id, liveOwnerKey(request), closeBody?.reason);
       return reply.code(result.ok ? 200 : 404).send(result);
     });
 

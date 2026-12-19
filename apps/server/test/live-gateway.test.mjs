@@ -462,3 +462,25 @@ test("LAN Live upgrades require the ticket owner's verified session and use a se
   assert.equal((await browserClosed)[0], 1009);
   await until(() => model.wss.clients.size === 0);
 });
+
+test("Live accepts video_state(false, 'none'), larger PCM16 fallback frames, and preserves safe close reasons", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  const app = await fixture.start({ adminToken, liveCredentialProvider: model.provider });
+  const client = local(app);
+  const live = await begin(client, fixture, model, "dev_screen_copilot", "screen");
+
+  // Stop screen share with mode: "none" must succeed without invalid_video_state error
+  push(live.socket, { kind: "video_state", active: false, mode: "none" });
+  // Accept 8,192-byte PCM16 fallback buffer (256ms @ 16kHz)
+  const pcmFallback = Buffer.alloc(8_192, 0x20);
+  push(live.socket, { kind: "audio_pcm16", dataBase64: pcmFallback.toString("base64"), sampleRate: 16_000 });
+  const forwardedAudio = await next(live.upstream.messages, (m) => m.realtimeInput?.audio);
+  assert.equal(Buffer.from(forwardedAudio.realtimeInput.audio.data, "base64").length, 8_192);
+
+  // Preserve safe close reason "page_hidden"
+  push(live.socket, { kind: "close", reason: "page_hidden" });
+  const closed = await next(live.messages, (m) => m.kind === "closed");
+  assert.equal(closed.reason, "page_hidden");
+  assert.equal(live.messages.some((m) => m.kind === "error"), false);
+});

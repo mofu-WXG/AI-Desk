@@ -28,6 +28,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { isLanTlsOrigin } from "../lib/api";
 import { formatDateTimeWithSeconds, formatDuration, formatTimeWithSeconds } from "../lib/format";
 import {
   GeminiLiveClient,
@@ -44,6 +45,7 @@ import {
   LIVE_VOICES,
   closeLiveSession,
   createLiveSession,
+  fetchLiveStatus,
   formatLiveTokens,
   formatLiveUsd,
   liveProfileLabel,
@@ -442,11 +444,46 @@ function computeLuma(rgba: Uint8ClampedArray, pixelCount: number): Uint8Array {
 }
 
 export function ConsoleLiveSection({
-  liveStatus,
+  liveStatus: propLiveStatus,
   adminToken,
   onRefresh,
   sectionMode = "all",
 }: ConsoleLiveSectionProps) {
+  const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(null);
+  const [refreshingLive, setRefreshingLive] = useState(false);
+  const liveStatus = polledLiveStatus ?? propLiveStatus;
+
+  useEffect(() => {
+    if (propLiveStatus) {
+      setPolledLiveStatus(propLiveStatus);
+    }
+  }, [propLiveStatus]);
+
+  const handleRefreshLiveStatus = useCallback(async () => {
+    setRefreshingLive(true);
+    try {
+      const res = await fetchLiveStatus(adminToken.trim());
+      if (res.ok && res.status) {
+        setPolledLiveStatus(res.status);
+      }
+    } finally {
+      setRefreshingLive(false);
+      onRefresh?.();
+    }
+  }, [adminToken, onRefresh]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchLiveStatus(adminToken.trim()).then((res) => {
+      if (active && res.ok && res.status) {
+        setPolledLiveStatus(res.status);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [adminToken]);
+
   const [draft, setDraft] = useState<SettingsDraft>(() =>
     toSettingsDraft(liveStatus?.settings ?? DEFAULT_LIVE_SETTINGS),
   );
@@ -807,21 +844,34 @@ export function ConsoleLiveSection({
     videoMode: "screen" | "none",
   ): Promise<void> {
     const token = adminToken.trim();
-    if (!token) {
-      setCopilotError("请先填写本地管理员令牌后再开启实时会话。");
+    if (callInProgress) return;
+    if (typeof document !== "undefined" && document.hidden) {
+      setCopilotError("当前页面处于后台或隐藏状态，请切回前台后再开启实时会话。");
       return;
     }
-    if (callInProgress) return;
+
+    const mediaDevices = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
+    if (!mediaDevices || typeof mediaDevices.getUserMedia !== "function") {
+      setCopilotError("当前浏览器不支持麦克风采集（请使用 HTTPS 或 localhost 访问控制台）。");
+      return;
+    }
+    if (videoMode === "screen" && typeof mediaDevices.getDisplayMedia !== "function") {
+      setCopilotError("当前浏览器不支持单窗看屏采集（缺少 getDisplayMedia）。");
+      return;
+    }
 
     const attempt = callTokenRef.current + 1;
     callTokenRef.current = attempt;
-    const stale = () => disposedRef.current || callTokenRef.current !== attempt;
+    const stale = () =>
+      disposedRef.current ||
+      callTokenRef.current !== attempt ||
+      (typeof document !== "undefined" && document.hidden);
 
     const previousClient = clientRef.current;
     clientRef.current = null;
     if (previousClient) {
       try {
-        previousClient.close("restart");
+        previousClient.close("user_hangup");
       } catch {
         // Ignore close errors.
       }
@@ -852,86 +902,85 @@ export function ConsoleLiveSection({
     setVideoFramesSent(0);
 
     let createdSid: string | null = null;
-    let mediaStage: "mic" | "screen" = "mic";
+    let mediaStage: "mic" | "screen" = videoMode === "screen" ? "screen" : "mic";
 
     try {
-      const created = await createLiveSession({ profile, videoMode }, token);
-      if (stale()) {
-        if (created.ok && created.liveSessionId) {
-          void closeLiveSession(created.liveSessionId, token, "client_aborted").catch(
-            () => undefined,
+      // P1-1 & P0-3: Invoke getDisplayMedia FIRST inside the click user-activation window,
+      // strictly verify displaySurface === "window", and only mint a 30s server ticket after media is ready.
+      if (videoMode === "screen") {
+        mediaStage = "screen";
+        const displayStream = await mediaDevices.getDisplayMedia({
+          video: {
+            width: { max: 1280 },
+            height: { max: 720 },
+            frameRate: { max: 2 },
+            ...({ displaySurface: "window" } as MediaTrackConstraints),
+          },
+          audio: false,
+        });
+        if (stale()) {
+          stopMediaStream(displayStream);
+          return;
+        }
+        const videoTracks = displayStream.getVideoTracks();
+        const track = videoTracks[0];
+        if (!track) {
+          stopMediaStream(displayStream);
+          throw new Error("未获取到应用窗口视频轨，已取消本次看屏会话。");
+        }
+        const settings =
+          typeof track.getSettings === "function"
+            ? (track.getSettings() as MediaTrackSettings & { displaySurface?: string })
+            : undefined;
+        if (settings?.displaySurface !== "window") {
+          stopMediaStream(displayStream);
+          throw new Error(
+            "安全红线：仅允许共享单个应用窗口，已自动拦截整屏/标签页共享。请重新点击并选择具体应用窗口。",
           );
         }
-        return;
-      }
-      if (!created.ok || !created.liveSessionId || !created.wsPath) {
-        setCallPhase("idle");
-        setCallStartedAtMs(null);
-        setCallVideoActive(false);
-        setCallError(created.message ?? "开启 Gemini Live 会话失败，请稍后重试。");
-        void onRefreshRef.current?.();
-        return;
-      }
-      createdSid = created.liveSessionId;
-      liveSessionIdRef.current = created.liveSessionId;
-
-      const mediaDevices = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
-      if (!mediaDevices || typeof mediaDevices.getUserMedia !== "function") {
-        throw new Error("当前浏览器不支持麦克风采集（请使用 HTTPS 或 localhost 访问控制台）。");
+        displayStreamRef.current = displayStream;
+        const handler = () => {
+          handleScreenShareEnded();
+        };
+        endedTrackRef.current = { track, handler };
+        try {
+          track.addEventListener("ended", handler);
+        } catch {
+          // Ignore listener errors on older browsers.
+        }
       }
 
-      setCallPhase("connecting");
       mediaStage = "mic";
       const micStream = await mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
       if (stale()) {
         stopMediaStream(micStream);
-        void closeLiveSession(created.liveSessionId, token, "client_aborted").catch(
-          () => undefined,
-        );
+        releaseCallResources();
         return;
       }
       micStreamRef.current = micStream;
 
-      if (videoMode === "screen") {
-        mediaStage = "screen";
-        if (typeof mediaDevices.getDisplayMedia !== "function") {
-          throw new Error("当前浏览器不支持单窗看屏采集（缺少 getDisplayMedia）。");
+      setCallPhase("connecting");
+      const created = await createLiveSession({ profile, videoMode }, token);
+      if (stale()) {
+        releaseCallResources();
+        if (created.ok && created.liveSessionId) {
+          void closeLiveSession(created.liveSessionId, token, "start_failed").catch(() => undefined);
         }
-        const displayStream = await mediaDevices.getDisplayMedia({
-          video: { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 2 } },
-          audio: false,
-        });
-        if (stale()) {
-          stopMediaStream(displayStream);
-          stopMediaStream(micStream);
-          void closeLiveSession(created.liveSessionId, token, "client_aborted").catch(
-            () => undefined,
-          );
-          return;
-        }
-        const videoTracks = displayStream.getVideoTracks();
-        if (videoTracks.length === 0) {
-          stopMediaStream(displayStream);
-          setCallVideoActive(false);
-          setScreenEndedNotice("未获取到窗口视频轨，已按纯音频模式继续通话。");
-        } else {
-          displayStreamRef.current = displayStream;
-          const track = videoTracks[0];
-          if (track) {
-            const handler = () => {
-              handleScreenShareEnded();
-            };
-            endedTrackRef.current = { track, handler };
-            try {
-              track.addEventListener("ended", handler);
-            } catch {
-              // Ignore listener errors on older browsers.
-            }
-          }
-        }
+        return;
       }
+      if (!created.ok || !created.liveSessionId || !created.wsPath) {
+        releaseCallResources();
+        setCallPhase("idle");
+        setCallStartedAtMs(null);
+        setCallVideoActive(false);
+        setCallError(created.message ?? "开启 Gemini Live 会话失败，请稍后重试。");
+        void handleRefreshLiveStatus();
+        return;
+      }
+      createdSid = created.liveSessionId;
+      liveSessionIdRef.current = created.liveSessionId;
 
       const client = new GeminiLiveClient({
         onReady: (message) => {
@@ -965,9 +1014,21 @@ export function ConsoleLiveSection({
               })
               .catch((error: unknown) => {
                 if (clientRef.current !== client) return;
-                setCallError(
-                  `麦克风音频采集启动失败：${error instanceof Error ? error.message : "未知错误"}`,
-                );
+                const errMsg = `麦克风音频采集启动失败，已自动终止本次会话：${error instanceof Error ? error.message : "未知错误"}`;
+                clientRef.current = null;
+                try {
+                  client.close("start_failed");
+                } catch {
+                  // Ignore close errors.
+                }
+                releaseCallResources();
+                const sid = liveSessionIdRef.current;
+                liveSessionIdRef.current = null;
+                setReadyInfo(null);
+                setCallWarning(null);
+                setCallPhase("failed");
+                setCallError(errMsg);
+                closeServerSessionQuietly(sid, "start_failed");
               });
           }
 
@@ -1124,10 +1185,10 @@ export function ConsoleLiveSection({
         },
       });
       clientRef.current = client;
+      client.attachVisibilityGuard(document, window);
+      if (clientRef.current !== client || stale()) return;
       const wsUrl = buildLiveWsUrl(created.wsPath, window.location);
       client.connect(wsUrl, created.limits);
-      if (clientRef.current !== client) return;
-      client.attachVisibilityGuard(document, window);
     } catch (error) {
       if (stale()) return;
       releaseCallResources();
@@ -1153,10 +1214,6 @@ export function ConsoleLiveSection({
   async function handleSaveSettings(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     const token = adminToken.trim();
-    if (!token) {
-      setSettingsFeedback({ ok: false, text: "请先填写本地管理员令牌后再保存设置。" });
-      return;
-    }
     const parsed = parseSettingsDraft(draft);
     if (!parsed.ok) {
       setSettingsFeedback({ ok: false, text: parsed.message });
@@ -1167,11 +1224,12 @@ export function ConsoleLiveSection({
     try {
       const result = await updateLiveSettings(parsed.patch, token);
       if (result.ok) {
+        if (result.status) setPolledLiveStatus(result.status);
         setSettingsFeedback({
           ok: true,
           text: result.message ? `设置已保存：${result.message}` : "Gemini Live 设置已保存并即时生效。",
         });
-        onRefresh?.();
+        void handleRefreshLiveStatus();
       } else {
         setSettingsFeedback({
           ok: false,
@@ -1187,11 +1245,11 @@ export function ConsoleLiveSection({
 
   async function handleForceClose(session: LiveActiveSessionSummary): Promise<void> {
     const token = adminToken.trim();
-    if (!token || closingSessionId !== null) return;
+    if (closingSessionId !== null) return;
     setClosingSessionId(session.id);
     setSessionFeedback(null);
     try {
-      const result = await closeLiveSession(session.id, token, "admin_force_closed");
+      const result = await closeLiveSession(session.id, token, "closed_by_admin");
       if (result.ok) {
         setSessionFeedback({
           ok: true,
@@ -1215,7 +1273,7 @@ export function ConsoleLiveSection({
     }
   }
 
-  const hasAdminToken = adminToken.trim().length > 0;
+  const hasAdminToken = adminToken.trim().length > 0 || isLanTlsOrigin();
   const configured = liveStatus?.configured === true;
   const liveEnabled = liveStatus?.enabled === true;
   const showCopilot = sectionMode === "all" || sectionMode === "copilot";
@@ -1374,12 +1432,15 @@ export function ConsoleLiveSection({
                   </p>
                 </div>
               </div>
-              {onRefresh && (
-                <button type="button" className={SECONDARY_BUTTON} onClick={onRefresh}>
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  刷新状态
-                </button>
-              )}
+              <button
+                type="button"
+                className={SECONDARY_BUTTON}
+                disabled={refreshingLive}
+                onClick={() => void handleRefreshLiveStatus()}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshingLive ? "animate-spin" : ""}`} />
+                刷新状态
+              </button>
             </div>
           ) : (
             <>

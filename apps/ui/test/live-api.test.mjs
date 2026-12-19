@@ -608,3 +608,17 @@ test("display helpers format live profiles, USD costs, token counts, and Keychai
     "pnpm --filter @ai-desk/server live:keychain --set-api-key",
   );
 });
+
+test("client-state retains live_status even when snapshot is null in terminalOnly /pad mode (P0-1)", async () => {
+  const { createInitialDeskClientState, applyStreamMessage } = await import(
+    "../dist-test/src/lib/client-state.js"
+  );
+  const initial = createInitialDeskClientState();
+  assert.equal(initial.snapshot, null);
+  assert.equal(initial.liveStatus, null);
+  const live = makeSnapshot();
+  const next = applyStreamMessage(initial, { kind: "live_status", live });
+  assert.equal(next.snapshot, null);
+  assert.deepEqual(next.liveStatus, live);
+  assert.equal(next.liveStatus.configured, true);
+});

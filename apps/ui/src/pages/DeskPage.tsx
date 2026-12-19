@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { fetchLanSession, isLanTlsOrigin, markLanSessionConfirmedExpired, subscribeLanSessionRecheck } from "../lib/api";
 import type { LanSessionEvent } from "../lib/api";
+import { closeLiveSession } from "../lib/live-api";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
 import { DeskPostureInstrument } from "../components/DeskPostureInstrument";
@@ -438,10 +439,11 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
 
   const voiceCapsule = resolveDeskVoiceCapsule(snapshot?.voice, connected);
   const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
-  const activeLiveSession = connected ? (snapshot?.live?.activeSessions[0] ?? null) : null;
-  const activeLiveHasVideo = Boolean(
-    activeLiveSession && (activeLiveSession.videoActive || activeLiveSession.videoMode !== "none"),
-  );
+  const liveActiveList = connected ? (snapshot?.live?.activeSessions ?? []) : [];
+  // Prefer any session actively streaming video/screen so multi-session never hides a video indicator.
+  const activeLiveSession =
+    liveActiveList.find((session) => session.videoActive) ?? liveActiveList[0] ?? null;
+  const activeLiveHasVideo = Boolean(activeLiveSession?.videoActive);
   const activeLiveElapsedSec = activeLiveSession
     ? Math.max(
         activeLiveSession.audioSeconds,
@@ -449,12 +451,22 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
       )
     : 0;
   const activeLiveLabel = activeLiveSession
-    ? activeLiveSession.videoMode === "screen" && activeLiveHasVideo
+    ? activeLiveHasVideo && activeLiveSession.videoMode === "screen"
       ? `LIVE 看屏中 · ${formatDuration(activeLiveElapsedSec)}`
       : activeLiveHasVideo
         ? `LIVE 视频中 · ${formatDuration(activeLiveElapsedSec)}`
         : `LIVE 通话中 · ${formatDuration(activeLiveElapsedSec)}`
     : null;
+  const handleStopDeskLive = useCallback(() => {
+    if (!activeLiveSession) return;
+    let token = "";
+    try {
+      token = window.sessionStorage.getItem("ai_desk_admin_session_token") ?? "";
+    } catch {
+      token = "";
+    }
+    void closeLiveSession(activeLiveSession.id, token, "closed_by_admin");
+  }, [activeLiveSession]);
   const VoiceCapsuleIcon = voiceCapsule.tone === "speaking" ? Volume2
     : voiceCapsule.tone === "thinking" ? Sparkles : voiceCapsule.micActive ? Mic : MicOff;
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
@@ -553,6 +565,15 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
                 />
                 <Radio aria-hidden="true" className="w-[1.5cqw] h-[1.5cqw] shrink-0" />
                 <span>{activeLiveLabel}</span>
+                <button
+                  type="button"
+                  onClick={handleStopDeskLive}
+                  title="立即结束当前 Gemini Live 会话"
+                  aria-label="停止当前 Live 会话"
+                  className="ml-[0.35cqw] rounded-[0.4cqw] border border-current/35 bg-black/25 px-[0.55cqw] py-[0.1cqw] text-[1.35cqw] leading-tight hover:bg-black/45 cursor-pointer"
+                >
+                  停止
+                </button>
               </span>
             )}
             {nextReminder && (

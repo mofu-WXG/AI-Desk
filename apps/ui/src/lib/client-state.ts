@@ -4,6 +4,7 @@ import type {
   DeskSnapshotResponse,
   DeskVisualState,
   HostMetricsSnapshot,
+  LiveStatusSnapshot,
   LiveStreamEvent,
   PadLeaseSnapshot,
   PadSpeechEvent,
@@ -50,6 +51,8 @@ export interface DeskClientState {
   terminalEviction: TerminalEvictedEvent | null;
   /** Last terminal reminder (ring/ack) for the console toasts. */
   terminalReminder: TerminalReminderEvent | null;
+  /** Latest Gemini Live status snapshot (persists even in terminalOnly /pad mode when desk snapshot is null). */
+  liveStatus: LiveStatusSnapshot | null;
   /** Last targeted Gemini Live stream event (transcript/tool/warning/closed). */
   latestLiveEvent: { terminalId: TerminalId; liveSessionId: string; event: LiveStreamEvent } | null;
   events: StoredEvent[];
@@ -88,6 +91,7 @@ export function createInitialDeskClientState(): DeskClientState {
     remoteVisions: {},
     terminalEviction: null,
     terminalReminder: null,
+    liveStatus: null,
     latestLiveEvent: null,
     events: [],
     timelineLimit: DEFAULT_TIMELINE_LIMIT,
@@ -473,6 +477,7 @@ export function applyDeskSnapshot(
     // HTTP snapshots carry the terminals overview (optional field); a missing
     // field keeps the last known overview instead of clearing it.
     terminals: effectiveSnapshot.terminals ?? state.terminals,
+    liveStatus: effectiveSnapshot.live ?? state.liveStatus,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
       : state.deskVoice,
@@ -631,6 +636,9 @@ export function applyStreamMessage(
     if (message.kind === "terminal_reminder") {
       return { ...state, terminalReminder: message.event };
     }
+    if (message.kind === "live_status") {
+      return { ...state, liveStatus: message.live };
+    }
     if (message.kind === "live_event") {
       return {
         ...state,
@@ -773,6 +781,7 @@ export function applyStreamMessage(
   if (message.kind === "live_status") {
     return {
       ...state,
+      liveStatus: message.live,
       snapshot: {
         ...state.snapshot,
         live: message.live,

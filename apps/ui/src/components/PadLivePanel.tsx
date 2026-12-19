@@ -31,6 +31,7 @@ import {
   LIVE_KEYCHAIN_SETUP_CMD,
   closeLiveSession,
   createLiveSession,
+  fetchLiveStatus,
   formatLiveTokens,
   formatLiveUsd,
   liveProfileLabel,
@@ -41,10 +42,16 @@ export interface PadLivePanelProps {
   adminToken: string;
   liveStatus: LiveStatusSnapshot | null;
   muted: boolean;
-  /** Ensures the remote terminal holds an active V1.4 session before requesting a Live ticket. */
-  ensureTerminalSession?: () => Promise<boolean>;
-  /** Invoked when Live homework_tutor starts/stops using the device camera so PadPage can pause/resume local posture streaming. */
-  onLiveCameraActiveChange?: (active: boolean) => void;
+  /**
+   * Ensures the remote terminal holds an active V1.4 session before requesting a Live ticket,
+   * returning the authoritative terminalId after claim/rotation (or null if claim failed).
+   */
+  ensureTerminalSession?: () => Promise<RemoteTerminalId | null>;
+  /**
+   * Invoked when Live homework_tutor starts/stops using the device camera so PadPage can
+   * serialize pause/resume of local posture streaming without racing.
+   */
+  onLiveCameraActiveChange?: (active: boolean) => Promise<void> | void;
   /** Invoked when Live call active state changes so PadPage can display an indicator badge on the tab. */
   onLiveSessionActiveChange?: (info: { active: boolean; videoActive: boolean }) => void;
   onRefresh?: () => void;
@@ -71,6 +78,17 @@ function formatTimer(seconds: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function stopStreamTracks(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    try {
+      track.stop();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 async function captureJpegFrame(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
@@ -92,7 +110,6 @@ async function captureJpegFrame(
   if (!ctx) return null;
   ctx.drawImage(video, 0, 0, width, height);
 
-  // Build 32x18 grayscale thumbnail for static-frame throttling
   const lw = 32;
   const lh = 18;
   if (lumaCanvas.width !== lw || lumaCanvas.height !== lh) {
@@ -125,13 +142,17 @@ async function captureJpegFrame(
 export function PadLivePanel({
   terminalId,
   adminToken,
-  liveStatus,
+  liveStatus: propLiveStatus,
   muted,
   ensureTerminalSession,
   onLiveCameraActiveChange,
   onLiveSessionActiveChange,
   onRefresh,
 }: PadLivePanelProps) {
+  const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(null);
+  const [statusLoading, setStatusLoading] = useState(false);
+  const liveStatus = propLiveStatus ?? polledLiveStatus;
+
   const [clientState, setClientState] = useState<LiveClientState>("idle");
   const [activeProfile, setActiveProfile] = useState<LiveProfile | null>(null);
   const [videoMode, setVideoMode] = useState<LiveVideoMode>("none");
@@ -144,6 +165,23 @@ export function PadLivePanel({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [usage, setUsage] = useState<LiveUsageCounter | null>(null);
   const [frameThrottled, setFrameThrottled] = useState(false);
+
+  // Refs stabilizing parent callbacks & generation counters (P0-2: prevents re-render auto-hangup & stale async leaks)
+  const mountedRef = useRef(true);
+  const callGenRef = useRef(0);
+  const cameraGenRef = useRef(0);
+  const adminTokenRef = useRef(adminToken);
+  const terminalIdRef = useRef(terminalId);
+  const ensureTerminalSessionRef = useRef(ensureTerminalSession);
+  const onLiveCameraActiveChangeRef = useRef(onLiveCameraActiveChange);
+  const onLiveSessionActiveChangeRef = useRef(onLiveSessionActiveChange);
+  const onRefreshRef = useRef(onRefresh);
+  adminTokenRef.current = adminToken;
+  terminalIdRef.current = terminalId;
+  ensureTerminalSessionRef.current = ensureTerminalSession;
+  onLiveCameraActiveChangeRef.current = onLiveCameraActiveChange;
+  onLiveSessionActiveChangeRef.current = onLiveSessionActiveChange;
+  onRefreshRef.current = onRefresh;
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
   const micHandleRef = useRef<MicCaptureHandle | null>(null);
@@ -161,55 +199,69 @@ export function PadLivePanel({
   const liveCameraReportedRef = useRef(false);
   const startingRef = useRef(false);
 
-  const stopCameraResources = useCallback(() => {
+  const refreshLiveStatus = useCallback(async () => {
+    setStatusLoading(true);
+    try {
+      const res = await fetchLiveStatus(adminTokenRef.current.trim());
+      if (mountedRef.current && res.ok && res.status) {
+        setPolledLiveStatus(res.status);
+      }
+    } finally {
+      if (mountedRef.current) setStatusLoading(false);
+    }
+  }, []);
+
+  // P0-1: Load authoritative Live status on mount even before claiming a terminal lease.
+  useEffect(() => {
+    void refreshLiveStatus();
+  }, [adminToken, refreshLiveStatus]);
+
+  useEffect(() => {
+    if (propLiveStatus) {
+      setPolledLiveStatus(propLiveStatus);
+    }
+  }, [propLiveStatus]);
+
+  const stopCameraResources = useCallback((options: { keepVisionPaused?: boolean } = {}) => {
+    cameraGenRef.current += 1;
     if (frameTimerRef.current !== null) {
       window.clearInterval(frameTimerRef.current);
       frameTimerRef.current = null;
     }
-    if (cameraStreamRef.current) {
-      for (const track of cameraStreamRef.current.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // ignore
-        }
-      }
-      cameraStreamRef.current = null;
-    }
+    stopStreamTracks(cameraStreamRef.current);
+    cameraStreamRef.current = null;
     if (videoElRef.current) {
       videoElRef.current.srcObject = null;
     }
-    if (liveCameraReportedRef.current) {
+    if (!options.keepVisionPaused && liveCameraReportedRef.current) {
       liveCameraReportedRef.current = false;
-      onLiveCameraActiveChange?.(false);
+      void onLiveCameraActiveChangeRef.current?.(false);
     }
-  }, [onLiveCameraActiveChange]);
+  }, []);
 
   const cleanupAll = useCallback(
     async (notifyServerReason?: string) => {
+      // Advance generations immediately so any in-flight getUserMedia/createLiveSession/startMicCapture aborts cleanly.
+      callGenRef.current += 1;
+      startingRef.current = false;
+
       if (elapsedTimerRef.current !== null) {
         window.clearInterval(elapsedTimerRef.current);
         elapsedTimerRef.current = null;
       }
-      stopCameraResources();
-      if (micHandleRef.current) {
+      stopCameraResources({ keepVisionPaused: false });
+      const micHandle = micHandleRef.current;
+      micHandleRef.current = null;
+      if (micHandle) {
         try {
-          await micHandleRef.current.stop();
+          await micHandle.stop();
         } catch {
           // ignore
         }
-        micHandleRef.current = null;
       }
-      if (micStreamRef.current) {
-        for (const track of micStreamRef.current.getTracks()) {
-          try {
-            track.stop();
-          } catch {
-            // ignore
-          }
-        }
-        micStreamRef.current = null;
-      }
+      stopStreamTracks(micStreamRef.current);
+      micStreamRef.current = null;
+
       const existingClient = clientRef.current;
       clientRef.current = null;
       if (existingClient) {
@@ -222,34 +274,66 @@ export function PadLivePanel({
       const sid = sessionIdRef.current;
       sessionIdRef.current = null;
       if (sid && notifyServerReason) {
-        void closeLiveSession(sid, adminToken, notifyServerReason);
+        void closeLiveSession(sid, adminTokenRef.current.trim(), notifyServerReason);
       }
-      setClientState("idle");
-      setActiveProfile(null);
-      setVideoMode("none");
-      setToolBadge(null);
-      setFrameThrottled(false);
-      onLiveSessionActiveChange?.({ active: false, videoActive: false });
-      onRefresh?.();
+      if (mountedRef.current) {
+        setClientState("idle");
+        setActiveProfile(null);
+        setVideoMode("none");
+        setToolBadge(null);
+        setFrameThrottled(false);
+      }
+      onLiveSessionActiveChangeRef.current?.({ active: false, videoActive: false });
+      onRefreshRef.current?.();
+      void refreshLiveStatus();
     },
-    [adminToken, onLiveSessionActiveChange, onRefresh, stopCameraResources],
+    [refreshLiveStatus, stopCameraResources],
   );
 
+  // Stable unmount-only cleanup: never triggered by parent 1-second re-renders (P0-2).
   useEffect(() => {
+    mountedRef.current = true;
+    const onVisibility = () => {
+      if (document.hidden && (startingRef.current || clientRef.current || sessionIdRef.current)) {
+        void cleanupAll("page_hidden");
+      }
+    };
+    const onPageHide = () => {
+      if (startingRef.current || clientRef.current || sessionIdRef.current) {
+        void cleanupAll("page_hidden");
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
     return () => {
+      mountedRef.current = false;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
       void cleanupAll("unmount");
     };
   }, [cleanupAll]);
 
   const startCameraTrack = useCallback(
-    async (facing: "environment" | "user", client: GeminiLiveClient) => {
-      stopCameraResources();
+    async (facing: "environment" | "user", client: GeminiLiveClient, callGen: number) => {
+      // Keep local posture paused while switching lenses (P1-2).
+      stopCameraResources({ keepVisionPaused: true });
+      const camGen = ++cameraGenRef.current;
+      const isStale = () =>
+        !mountedRef.current ||
+        document.hidden ||
+        callGenRef.current !== callGen ||
+        cameraGenRef.current !== camGen ||
+        clientRef.current !== client;
+
       if (!liveCameraReportedRef.current) {
         liveCameraReportedRef.current = true;
-        onLiveCameraActiveChange?.(true);
+        await onLiveCameraActiveChangeRef.current?.(true);
       }
-      // Give PadPage a brief tick to release local posture camera cleanly on iPadOS Safari
+      if (isStale()) return;
+
+      // Brief settle window for iPadOS Safari hardware camera release
       await new Promise((r) => window.setTimeout(r, 150));
+      if (isStale()) return;
 
       const camStream = await navigator.mediaDevices.getUserMedia({
         video: {
@@ -259,14 +343,20 @@ export function PadLivePanel({
         },
         audio: false,
       });
+      if (isStale()) {
+        stopStreamTracks(camStream);
+        return;
+      }
+
       cameraStreamRef.current = camStream;
       const track = camStream.getVideoTracks()[0];
       if (track) {
         track.onended = () => {
-          stopCameraResources();
-          setVideoMode("none");
+          if (cameraStreamRef.current !== camStream) return;
+          stopCameraResources({ keepVisionPaused: false });
+          if (mountedRef.current) setVideoMode("none");
           client.setVideoState(false, "none");
-          onLiveSessionActiveChange?.({ active: true, videoActive: false });
+          onLiveSessionActiveChangeRef.current?.({ active: true, videoActive: false });
         };
       }
       if (videoElRef.current) {
@@ -274,9 +364,15 @@ export function PadLivePanel({
         try {
           await videoElRef.current.play();
         } catch {
-          // ignore autoplay restriction after gesture
+          // ignore autoplay restriction after user gesture
         }
       }
+      if (isStale()) {
+        stopStreamTracks(camStream);
+        if (cameraStreamRef.current === camStream) cameraStreamRef.current = null;
+        return;
+      }
+
       if (!canvasRef.current) canvasRef.current = document.createElement("canvas");
       if (!lumaCanvasRef.current) lumaCanvasRef.current = document.createElement("canvas");
       throttleRef.current = createStaticFrameThrottle({
@@ -288,11 +384,13 @@ export function PadLivePanel({
 
       let capturing = false;
       frameTimerRef.current = window.setInterval(() => {
-        if (capturing || !videoElRef.current || !canvasRef.current || !lumaCanvasRef.current) return;
+        if (capturing || isStale() || !videoElRef.current || !canvasRef.current || !lumaCanvasRef.current) {
+          return;
+        }
         capturing = true;
         void captureJpegFrame(videoElRef.current, canvasRef.current, lumaCanvasRef.current, 768, 0.65)
           .then((frame) => {
-            if (!frame || clientRef.current !== client) return;
+            if (!frame || isStale()) return;
             const decision = throttleRef.current.evaluate(frame.luma, Date.now());
             setFrameThrottled(decision.isStatic);
             if (decision.send) {
@@ -304,13 +402,20 @@ export function PadLivePanel({
           });
       }, 1000);
     },
-    [onLiveCameraActiveChange, onLiveSessionActiveChange, stopCameraResources],
+    [stopCameraResources],
   );
 
   const handleStartSession = useCallback(
     async (profile: LiveProfile, mode: LiveVideoMode) => {
       if (startingRef.current || clientState === "connecting" || clientState === "active") return;
+      if (document.hidden) {
+        setErrorBanner("当前页面处于后台，请切回前台后再开启实时会话。");
+        return;
+      }
       startingRef.current = true;
+      const myGen = ++callGenRef.current;
+      const isStale = () => !mountedRef.current || document.hidden || callGenRef.current !== myGen;
+
       setErrorBanner(null);
       setWarningBanner(null);
       setTranscripts([]);
@@ -332,35 +437,58 @@ export function PadLivePanel({
           },
           video: false,
         });
+        if (isStale()) {
+          stopStreamTracks(micStream);
+          return;
+        }
         micStreamRef.current = micStream;
 
-        // 2. Ensure remote terminal holds an active V1.4 session, then request Live session ticket
-        if (ensureTerminalSession) {
-          const ready = await ensureTerminalSession();
-          if (!ready) {
+        // 2. Ensure remote terminal holds an active V1.4 session and read authoritative final terminalId (P1-2)
+        let activeTid: RemoteTerminalId = terminalIdRef.current;
+        if (ensureTerminalSessionRef.current) {
+          const claimedTid = await ensureTerminalSessionRef.current();
+          if (isStale()) {
+            await cleanupAll("start_failed");
+            return;
+          }
+          if (!claimedTid) {
             throw new Error("请先在顶部完成本终端接入后再开启实时 Live");
           }
+          activeTid = claimedTid;
         }
+
+        // 3. Mint Live session ticket
         const created = await createLiveSession(
-          { terminalId, profile, videoMode: mode },
-          adminToken,
+          { terminalId: activeTid, profile, videoMode: mode },
+          adminTokenRef.current.trim(),
         );
+        if (isStale()) {
+          if (created.ok && created.liveSessionId) {
+            void closeLiveSession(created.liveSessionId, adminTokenRef.current.trim(), "page_hidden");
+          }
+          await cleanupAll("page_hidden");
+          return;
+        }
         if (!created.ok || !created.liveSessionId || !created.wsPath) {
           throw new Error(created.message || created.reason || "无法创建 Gemini Live 会话");
         }
         sessionIdRef.current = created.liveSessionId;
 
-        // 3. Create GeminiLiveClient and connect WS
+        // 4. Create GeminiLiveClient, attach visibility guard BEFORE connect() (P0-2)
         const client = new GeminiLiveClient({
-          onStateChange: (next) => setClientState(next),
+          onStateChange: (next) => {
+            if (clientRef.current === client && mountedRef.current) setClientState(next);
+          },
           onReady: () => {
+            if (clientRef.current !== client || isStale()) return;
             setClientState("active");
-            onLiveSessionActiveChange?.({ active: true, videoActive: mode === "camera" });
+            onLiveSessionActiveChangeRef.current?.({ active: true, videoActive: mode === "camera" });
             elapsedTimerRef.current = window.setInterval(() => {
               setElapsedSec((prev) => prev + 1);
             }, 1000);
           },
           onTranscript: (msg) => {
+            if (clientRef.current !== client || !mountedRef.current) return;
             const text = msg.text.trim();
             if (!text) return;
             setTranscripts((prev) => {
@@ -372,14 +500,21 @@ export function PadLivePanel({
             });
           },
           onToolStatus: (msg) => {
+            if (clientRef.current !== client || !mountedRef.current) return;
             if (msg.state === "running") {
               setToolBadge({ label: msg.label, state: msg.state });
             } else {
-              setToolBadge({ label: `${msg.label}（${msg.state === "done" ? "已完成" : msg.state === "cancelled" ? "已取消" : "失败"}）`, state: msg.state });
-              window.setTimeout(() => setToolBadge(null), 2500);
+              setToolBadge({
+                label: `${msg.label}（${msg.state === "done" ? "已完成" : msg.state === "cancelled" ? "已取消" : "失败"}）`,
+                state: msg.state,
+              });
+              window.setTimeout(() => {
+                if (mountedRef.current) setToolBadge(null);
+              }, 2500);
             }
           },
           onUsage: (msg) => {
+            if (clientRef.current !== client || !mountedRef.current) return;
             setUsage({
               audioSeconds: msg.audioSeconds,
               videoFrames: msg.videoFrames,
@@ -389,55 +524,63 @@ export function PadLivePanel({
             });
           },
           onWarning: (msg) => {
-            setWarningBanner(msg.message);
+            if (clientRef.current === client && mountedRef.current) setWarningBanner(msg.message);
           },
           onError: (err) => {
-            setErrorBanner(err.message);
-            if (err.fatal) {
-              void cleanupAll();
-            }
+            if (clientRef.current !== client) return;
+            if (mountedRef.current) setErrorBanner(err.message);
+            if (err.fatal) void cleanupAll();
           },
           onClosed: (info) => {
-            if (info.message) setWarningBanner(info.message);
+            if (clientRef.current !== client) return;
+            if (info.message && mountedRef.current) setWarningBanner(info.message);
             void cleanupAll();
           },
         });
         clientRef.current = client;
         client.attachVisibilityGuard(document, window);
+        if (isStale() || client.state === "closed") {
+          await cleanupAll("page_hidden");
+          return;
+        }
 
         const wsUrl = buildLiveWsUrl(created.wsPath, window.location);
         client.connect(wsUrl, created.limits);
 
-        // 4. Start PCM16 microphone capture
+        // 5. Start PCM16 microphone capture
         const micHandle = await startMicCapture(micStream, (samples, sampleRate) => {
-          if (micMutedRef.current) return;
+          if (micMutedRef.current || clientRef.current !== client) return;
           client.sendAudioPcm16(samples, sampleRate);
         });
+        if (isStale() || clientRef.current !== client) {
+          try {
+            await micHandle.stop();
+          } catch {
+            // ignore
+          }
+          await cleanupAll("start_failed");
+          return;
+        }
         micHandleRef.current = micHandle;
 
-        // 5. If camera tutor mode, start camera capture after releasing local posture camera
+        // 6. If camera tutor mode, start camera capture after serialized posture pause
         if (mode === "camera") {
-          await startCameraTrack(facingMode, client);
+          await startCameraTrack(facingMode, client, myGen);
+          if (isStale() || clientRef.current !== client) return;
           client.setVideoState(true, "camera");
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : "启动 Gemini Live 失败";
-        setErrorBanner(message);
+        if (mountedRef.current && callGenRef.current === myGen) {
+          setErrorBanner(err instanceof Error ? err.message : "启动 Gemini Live 失败");
+        }
         await cleanupAll("start_failed");
       } finally {
-        startingRef.current = false;
+        if (callGenRef.current === myGen) {
+          startingRef.current = false;
+        }
       }
     },
-    [
-      adminToken,
-      cleanupAll,
-      clientState,
-      ensureTerminalSession,
-      facingMode,
-      onLiveSessionActiveChange,
-      startCameraTrack,
-      terminalId,
-    ],
+    [cleanupAll, clientState, facingMode, startCameraTrack],
   );
 
   const handleFlipCamera = useCallback(async () => {
@@ -446,9 +589,11 @@ export function PadLivePanel({
     const nextFacing = facingMode === "environment" ? "user" : "environment";
     setFacingMode(nextFacing);
     try {
-      await startCameraTrack(nextFacing, client);
+      await startCameraTrack(nextFacing, client, callGenRef.current);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "切换摄像头失败");
+      if (mountedRef.current) {
+        setErrorBanner(err instanceof Error ? err.message : "切换摄像头失败");
+      }
     }
   }, [facingMode, startCameraTrack, videoMode]);
 
@@ -491,22 +636,35 @@ export function PadLivePanel({
             </div>
           </div>
 
-          {isRunning && (
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold ${
-                videoMode === "camera"
-                  ? "border-rose-400/40 bg-rose-500/20 text-rose-200"
-                  : "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
-              }`}
-            >
+          <div className="flex items-center gap-2">
+            {!isRunning && (
+              <button
+                type="button"
+                disabled={statusLoading}
+                onClick={() => void refreshLiveStatus()}
+                className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-[#b6cabf] hover:bg-white/10 cursor-pointer"
+              >
+                <RefreshCw className={`h-3 w-3 ${statusLoading ? "animate-spin" : ""}`} />
+                刷新状态
+              </button>
+            )}
+            {isRunning && (
               <span
-                className={`h-2 w-2 rounded-full animate-pulse ${
-                  videoMode === "camera" ? "bg-rose-400" : "bg-emerald-400"
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold ${
+                  videoMode === "camera"
+                    ? "border-rose-400/40 bg-rose-500/20 text-rose-200"
+                    : "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
                 }`}
-              />
-              {videoMode === "camera" ? "LIVE 看题中" : "LIVE 通话中"} · {formatTimer(elapsedSec)}
-            </span>
-          )}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full animate-pulse ${
+                    videoMode === "camera" ? "bg-rose-400" : "bg-emerald-400"
+                  }`}
+                />
+                {videoMode === "camera" ? "LIVE 看题中" : "LIVE 通话中"} · {formatTimer(elapsedSec)}
+              </span>
+            )}
+          </div>
         </div>
 
         {muted && (
@@ -622,10 +780,10 @@ export function PadLivePanel({
                   <button
                     type="button"
                     onClick={() => {
-                      stopCameraResources();
+                      stopCameraResources({ keepVisionPaused: false });
                       setVideoMode("none");
                       clientRef.current?.setVideoState(false, "none");
-                      onLiveSessionActiveChange?.({ active: true, videoActive: false });
+                      onLiveSessionActiveChangeRef.current?.({ active: true, videoActive: false });
                     }}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-[#d7e8dc] hover:bg-white/10 cursor-pointer"
                   >
