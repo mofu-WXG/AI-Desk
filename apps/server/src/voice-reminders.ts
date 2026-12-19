@@ -51,10 +51,10 @@ type LocalReminderCommand = {
   args: Record<string, unknown>;
 };
 
-const relativeTimeCore = "(?:半(?:\\s*个)?|[0-9零〇一二两三四五六七八九十百]+(?:\\s*个)?半?)\\s*(?:秒钟?|分钟?|小时|钟头|天)\\s*(?:以)?后";
+const relativeTimeCore = "(?:半(?:\\s*个)?|(?:[0-9]+(?:\\.[0-9]+)?|[零〇一二两三四五六七八九十百]+)(?:\\s*个)?半?)\\s*(?:秒钟?|分钟?|小时|钟头|天)\\s*(?:以)?后";
 const absoluteTimeCore = "(?:(?:后天|明天|今天|明|今)\\s*)?(?:(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|早|晚)\\s*)?[0-9零〇一二两三四五六七八九十]+\\s*(?:[点时]\\s*(?:半|[0-9零〇一二两三四五六七八九十]+\\s*分?)?|[:：]\\s*[0-9]{2})";
 const timePhraseCore = `(?:${relativeTimeCore}|${absoluteTimeCore})`;
-const relativeTime = /^(半(?:\s*个)?|[0-9零〇一二两三四五六七八九十百]+(?:\s*个)?半?)\s*(秒钟?|分钟?|小时|钟头|天)\s*(?:以)?后[\s，,]*(.+)$/;
+const relativeTime = /^(半(?:\s*个)?|(?:[0-9]+(?:\.[0-9]+)?|[零〇一二两三四五六七八九十百]+)(?:\s*个)?半?)\s*(秒钟?|分钟?|小时|钟头|天)\s*(?:以)?后[\s，,]*(.+)$/;
 const absoluteTime = /^(?:(后天|明天|今天|明|今)\s*)?(?:(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|早|晚)\s*)?([0-9零〇一二两三四五六七八九十]+)\s*(?:[点时]\s*(?:(半)|([0-9零〇一二两三四五六七八九十]+)\s*分?)?|[:：]\s*([0-9]{2}))[\s，,]*(.+)$/;
 const unitSeconds: Readonly<Record<string, number>> = {
   秒: 1, 秒钟: 1, 分: 60, 分钟: 60, 小时: 3_600, 钟头: 3_600, 天: 86_400,
@@ -131,7 +131,7 @@ const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|
 const scheduledHomeIntentTerms = /灯|空调|窗帘|亮度|温度|制冷|制热|除湿|送风|开合|工作场景|睡眠场景|工作模式|睡眠模式/u;
 const embeddedTimeCue = new RegExp(`(?:${timePhraseCore}|定时(?:打开|开启|关闭|关掉|关上|拉|切|调|设|控制|执行|切换|启动))`, "u");
 const bareTimePrefix = new RegExp(`^(?:在)?${timePhraseCore}$`, "u");
-const bareTimeExecutionSuffix = new RegExp(`^(?:在)?${timePhraseCore}\\s*(?:再|去)?(?:执行|操作|控制|开启|打开|关闭|启动|生效|开始|做|处理)?$`, "u");
+const bareTimeExecutionSuffix = new RegExp(`^(?:在)?${timePhraseCore}[\\s，,]*(?:再|去)?(?:执行|操作|控制|开启|打开|关闭|启动|生效|开始|做|处理)?$`, "u");
 const immediateCue = /现在|立刻|马上|立即/u;
 
 export function parseLocalReminder(text: string, nowMs: number): LocalReminderCommand | undefined {
@@ -332,7 +332,7 @@ function matchesSpokenCommand(
     : command.action === "turn_off" || command.action === "close";
 }
 
-function scheduledActionMatchRank(
+function scheduledActionIdentityRank(
   record: VoiceReminderRecord,
   query: string,
   nowMs: number,
@@ -363,17 +363,6 @@ function scheduledActionMatchRank(
     const key = actionQueryKey(trimmed);
     return Boolean(key) && actionQueryKey(record.label) === key ? 3 : 0;
   }
-  const { fireAt, delaySeconds } = timed.timing;
-  if (fireAt) {
-    if (timed.day ? fireAt.slice(0, 16) !== record.fireAt.slice(0, 16)
-      : fireAt.slice(11, 16) !== record.fireAt.slice(11, 16)) return 0;
-  } else if (delaySeconds !== undefined && Number.isFinite(delaySeconds)) {
-    const recordFireMs = Date.parse(record.fireAt);
-    const expectedFireMs = nowMs + delaySeconds * 1_000;
-    if (!Number.isFinite(recordFireMs) || Math.abs(recordFireMs - expectedFireMs) > 120_000) return 0;
-  } else {
-    return 0;
-  }
 
   if (action?.type === "smart_home_scene") {
     const scene = matchSpokenHomeScene(timed.actionText.replace(/模式$/u, "场景"));
@@ -386,13 +375,30 @@ function scheduledActionMatchRank(
   return controlTargetMatchRank(record, target.target, devices);
 }
 
+function matchesScheduledActionTiming(record: VoiceReminderRecord, query: string, nowMs: number): boolean {
+  const timed = parseTimePrefix(query, nowMs);
+  if (!timed) return true;
+  const { fireAt, delaySeconds } = timed.timing;
+  if (fireAt) {
+    return timed.day ? fireAt.slice(0, 16) === record.fireAt.slice(0, 16)
+      : fireAt.slice(11, 16) === record.fireAt.slice(11, 16);
+  }
+  if (delaySeconds !== undefined && Number.isFinite(delaySeconds)) {
+    const recordFireMs = Date.parse(record.fireAt);
+    const expectedFireMs = nowMs + delaySeconds * 1_000;
+    return Number.isFinite(recordFireMs) && Math.abs(recordFireMs - expectedFireMs) <= 120_000;
+  }
+  return false;
+}
+
 export function matchesScheduledActionQuery(
   record: VoiceReminderRecord,
   query: string,
   nowMs: number,
   devices?: readonly SmartHomeDevice[],
 ): boolean {
-  return scheduledActionMatchRank(record, query, nowMs, devices) > 0;
+  return scheduledActionIdentityRank(record, query, nowMs, devices) > 0
+    && matchesScheduledActionTiming(record, query, nowMs);
 }
 
 export function selectScheduledActionCancelTargets(
@@ -401,12 +407,17 @@ export function selectScheduledActionCancelTargets(
   nowMs: number,
   devices?: readonly SmartHomeDevice[],
 ): VoiceReminderRecord[] {
+  // Resolve device/target specificity FIRST across all active candidates, then apply time filtering
+  // so a time mismatch on the exact device never falls back to a different device in the same room.
   const scored = candidates
-    .map((record) => ({ record, rank: scheduledActionMatchRank(record, query, nowMs, devices) }))
+    .map((record) => ({ record, rank: scheduledActionIdentityRank(record, query, nowMs, devices) }))
     .filter(({ rank }) => rank > 0);
   if (!scored.length) return [];
   const maxRank = Math.max(...scored.map(({ rank }) => rank));
-  const matched = scored.filter(({ rank }) => rank === maxRank).map(({ record }) => record);
+  const matched = scored
+    .filter(({ rank }) => rank === maxRank)
+    .map(({ record }) => record)
+    .filter((record) => matchesScheduledActionTiming(record, query, nowMs));
   const delaySeconds = parseTimePrefix(query, nowMs)?.timing.delaySeconds;
   if (matched.length <= 1 || delaySeconds === undefined || !Number.isFinite(delaySeconds)) return matched;
   const expectedFireMs = nowMs + delaySeconds * 1_000;

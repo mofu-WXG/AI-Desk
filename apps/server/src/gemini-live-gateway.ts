@@ -136,6 +136,8 @@ interface Session {
   userChunkWhileAssistantActive: boolean;
   pendingAudioTurn: boolean;
   transcriptFromText: boolean;
+  userTranscriptFinished: boolean;
+  userTranscriptRedacted: boolean;
   userTranscriptWaiters: Set<() => void>;
 }
 
@@ -476,6 +478,8 @@ export class GeminiLiveGateway {
       userChunkWhileAssistantActive: false,
       pendingAudioTurn: false,
       transcriptFromText: false,
+      userTranscriptFinished: false,
+      userTranscriptRedacted: false,
       userTranscriptWaiters: new Set(),
     };
     this.#sessions.set(id, session);
@@ -660,6 +664,8 @@ export class GeminiLiveGateway {
         session.transcriptAt.user = time;
         session.transcriptFromText = true;
         session.pendingAudioTurn = false;
+        session.userTranscriptFinished = true;
+        session.userTranscriptRedacted = false;
         this.#notifyUserTranscriptWaiters(session);
         this.#sendRealtime(session, { text });
         break;
@@ -672,7 +678,11 @@ export class GeminiLiveGateway {
         this.#rollMediaDate(session, time);
         if (meaningfulAudio(bytes)) {
           this.#activity(session);
-          session.pendingAudioTurn = true;
+          if (!session.pendingAudioTurn) {
+            session.pendingAudioTurn = true;
+            session.userTranscriptFinished = false;
+            session.userTranscriptRedacted = false;
+          }
           if (session.transcriptFromText) {
             session.transcriptRaw.user = "";
             session.transcriptFromText = false;
@@ -774,7 +784,13 @@ export class GeminiLiveGateway {
       this.#sendClient(session, { kind: "interrupted" });
     }
     for (const [field, role] of [["inputTranscription", "user"], ["outputTranscription", "assistant"]] as const) {
-      const raw = object(content[field])?.text;
+      const entry = object(content[field]);
+      const raw = entry?.text;
+      const finishedFlag = role === "user" && entry?.finished === true;
+      if (finishedFlag) {
+        session.userTranscriptFinished = true;
+        this.#notifyUserTranscriptWaiters(session);
+      }
       if (typeof raw !== "string" || !raw.length) continue;
       if (role === "assistant") {
         session.assistantSpokeThisTurn = true;
@@ -792,6 +808,7 @@ export class GeminiLiveGateway {
       const combinedSafe = singleSafe === "[已脱敏]" ? "[已脱敏]" : safeText(fullCombined, secrets, 500);
       if (combinedSafe === "[已脱敏]") {
         session.transcriptRaw[role] = "";
+        if (role === "user") session.userTranscriptRedacted = true;
       } else {
         session.transcriptRaw[role] = fullCombined.slice(-500);
       }
@@ -829,9 +846,8 @@ export class GeminiLiveGateway {
         session.transcriptTurnSeq.user++;
         session.transcriptFromText = false;
         session.pendingAudioTurn = false;
-        this.#notifyUserTranscriptWaiters(session);
-      } else if (!session.firstToolTurnPending && session.pendingToolCalls.size === 0 && session.transcriptRaw.user) {
-        session.pendingAudioTurn = false;
+        session.userTranscriptFinished = false;
+        session.userTranscriptRedacted = false;
         this.#notifyUserTranscriptWaiters(session);
       }
       session.assistantSpokeThisTurn = false;
@@ -957,14 +973,14 @@ export class GeminiLiveGateway {
         if (unsafe || invalid) return { ok: false, reason: unsafe ? "sensitive_input_rejected" : "invalid_tool_args" };
         let userTranscript = session.transcriptRaw.user;
         if (name === "control_smart_home" || name === "run_home_scene") {
-          const awaited = await this.#waitForSettledUserTranscript(session, controller.signal, 1_200, 200);
+          const awaited = await this.#waitForSettledUserTranscript(session, controller.signal, 1_500, 500);
           if (controller.signal.aborted) return { ok: false, reason: "tool_cancelled" };
           if (!awaited.settled) {
             return {
               ok: false,
               outcome: "rejected",
               reason: "live_transcript_pending",
-              summary: "语音转写尚未到达，暂未执行家居控制，请稍等或再说一遍",
+              summary: "语音转写尚未到达或未稳定，暂未执行家居控制，请稍等或再说一遍",
             };
           }
           userTranscript = awaited.transcript;
@@ -1073,6 +1089,13 @@ export class GeminiLiveGateway {
     if (!session.pendingAudioTurn || signal.aborted) {
       return Promise.resolve({ settled: true, transcript: session.transcriptRaw.user });
     }
+    if (session.userTranscriptRedacted) {
+      return Promise.resolve({ settled: false, transcript: "" });
+    }
+    if (session.userTranscriptFinished && session.transcriptRaw.user) {
+      return Promise.resolve({ settled: true, transcript: session.transcriptRaw.user });
+    }
+    const trailingContinuation = /[，,、；;：:]\s*$/u;
     return new Promise((resolve) => {
       let settleTimer: NodeJS.Timeout | undefined;
       const finish = (settled: boolean) => {
@@ -1080,20 +1103,30 @@ export class GeminiLiveGateway {
         if (settleTimer) clearTimeout(settleTimer);
         signal.removeEventListener("abort", onAbort);
         session.userTranscriptWaiters.delete(onUpdate);
-        resolve({ settled, transcript: session.transcriptRaw.user });
+        const transcript = session.transcriptRaw.user;
+        const ok = settled && Boolean(transcript) && !session.userTranscriptRedacted;
+        resolve({ settled: ok, transcript: ok ? transcript : "" });
       };
       const onAbort = () => finish(false);
       const scheduleSettle = () => {
         if (settleTimer) clearTimeout(settleTimer);
+        const current = session.transcriptRaw.user;
+        if (!current || session.userTranscriptRedacted || trailingContinuation.test(current)) return;
         settleTimer = setTimeout(() => finish(true), settleMs).unref();
       };
       const onUpdate = () => {
         if (!this.#sessions.has(session.summary.id) || signal.aborted) return finish(false);
+        if (session.userTranscriptRedacted) return finish(false);
         const current = session.transcriptRaw.user;
+        if (session.userTranscriptFinished && current) return finish(true);
         if (!session.pendingAudioTurn) return finish(Boolean(current));
         if (current) scheduleSettle();
+        else if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = undefined;
+        }
       };
-      // Fail closed if transcription never arrives or keeps streaming past maxWaitMs without settling.
+      // Fail closed if transcription never arrives, is redacted, ends mid-clause, or keeps streaming past maxWaitMs.
       const hardTimer = setTimeout(() => finish(false), maxWaitMs).unref();
       signal.addEventListener("abort", onAbort, { once: true });
       session.userTranscriptWaiters.add(onUpdate);

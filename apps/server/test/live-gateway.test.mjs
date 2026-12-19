@@ -795,68 +795,70 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
   assert.equal(blockedTextTurn.reason, "scheduled_action_must_use_set_reminder");
   assert.equal(ha.posts().length, 0);
 
-  // P0-1: Gemini Live handles 3-chunk inputTranscription (20ms + 150ms + 270ms) without firing HA early
+  // P0-1: Gemini Live handles 300ms gap after trailing comma (20ms "打开书桌灯，" + 320ms "十分钟后执行") without firing HA early
   const speechPcm = Buffer.alloc(640);
   for (let i = 0; i < speechPcm.length; i += 2) speechPcm.writeInt16LE(1200, i);
   push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
   await next(upstream.messages, (m) => m.realtimeInput?.audio);
   call(upstream.socket, "rogue-chunked-race", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
   setTimeout(() => {
-    push(upstream.socket, { serverContent: { inputTranscription: { text: "打开" } } });
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "打开书桌灯，" } } });
   }, 20);
   setTimeout(() => {
-    push(upstream.socket, { serverContent: { inputTranscription: { text: "书桌灯，" } } });
-  }, 150);
-  setTimeout(() => {
     push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后执行" } } });
-  }, 270);
+  }, 320);
   const blockedChunked = (await next(upstream.messages, (message) =>
     message.toolResponse?.functionResponses[0]?.id === "rogue-chunked-race")).toolResponse.functionResponses[0].response;
   assert.equal(blockedChunked.ok, false);
   assert.equal(blockedChunked.reason, "scheduled_action_must_use_set_reminder");
   assert.equal(ha.posts().length, 0);
 
-  // Reset turn, verify "明天八时，打开书桌灯" is blocked while "现在打开书桌灯，十分钟后，提醒我喝水" is allowed
+  // Reset turn, verify "书桌灯打开，1.5小时后执行" and "十分钟后，执行" are blocked
   push(upstream.socket, { serverContent: { turnComplete: true } });
   push(upstream.socket, { serverContent: { outputTranscription: { text: "好的" }, turnComplete: true } });
   await next(messages, (m) => m.kind === "turn_complete");
-  push(socket, { kind: "text_turn", text: "明天八时，打开书桌灯" });
-  await next(upstream.messages, (m) => m.realtimeInput?.text === "明天八时，打开书桌灯");
-  call(upstream.socket, "rogue-8shi", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
-  const blocked8Shi = (await next(upstream.messages, (message) =>
-    message.toolResponse?.functionResponses[0]?.id === "rogue-8shi")).toolResponse.functionResponses[0].response;
-  assert.equal(blocked8Shi.ok, false);
-  assert.equal(blocked8Shi.reason, "scheduled_action_must_use_set_reminder");
+  for (const [id, text] of [["rogue-1p5h", "书桌灯打开，1.5小时后执行"], ["rogue-comma-exec", "十分钟后，执行"]]) {
+    push(socket, { kind: "text_turn", text });
+    await next(upstream.messages, (m) => m.realtimeInput?.text === text);
+    call(upstream.socket, id, "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+    const resp = (await next(upstream.messages, (message) =>
+      message.toolResponse?.functionResponses[0]?.id === id)).toolResponse.functionResponses[0].response;
+    assert.equal(resp.ok, false, text);
+    assert.equal(resp.reason, "scheduled_action_must_use_set_reminder", text);
+  }
   assert.equal(ha.posts().length, 0);
 
-  // Reset turn, then test late full transcription arriving at 450ms
+  // Reset turn, verify redacted continuation chunk fails closed (live_transcript_pending) instead of settling true
   push(upstream.socket, { serverContent: { turnComplete: true } });
   push(upstream.socket, { serverContent: { outputTranscription: { text: "收到" }, turnComplete: true } });
   await until(() => messages.filter((m) => m.kind === "turn_complete").length >= 2);
-  const audioCountBefore = upstream.messages.filter((m) => m.realtimeInput?.audio).length;
+  const audioBeforeRedacted = upstream.messages.filter((m) => m.realtimeInput?.audio).length;
   push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
-  await until(() => upstream.messages.filter((m) => m.realtimeInput?.audio).length > audioCountBefore);
-  call(upstream.socket, "rogue-late-450ms", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  await until(() => upstream.messages.filter((m) => m.realtimeInput?.audio).length > audioBeforeRedacted);
+  call(upstream.socket, "rogue-redacted-chunk", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
   setTimeout(() => {
-    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后打开书桌灯" } } });
-  }, 450);
-  const blockedLate = (await next(upstream.messages, (message) =>
-    message.toolResponse?.functionResponses[0]?.id === "rogue-late-450ms")).toolResponse.functionResponses[0].response;
-  assert.equal(blockedLate.ok, false);
-  assert.equal(blockedLate.reason, "scheduled_action_must_use_set_reminder");
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "打开书桌灯" } } });
+  }, 20);
+  setTimeout(() => {
+    push(upstream.socket, { serverContent: { inputTranscription: { text: " sk-secret1234567890" } } });
+  }, 120);
+  const blockedRedacted = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "rogue-redacted-chunk")).toolResponse.functionResponses[0].response;
+  assert.equal(blockedRedacted.ok, false);
+  assert.equal(blockedRedacted.reason, "live_transcript_pending");
   assert.equal(ha.posts().length, 0);
 
-  // Reset turn, then test fail-closed when audio is sent + early turnComplete with no transcription
+  // Reset turn, then test pre-tool turnComplete with unfinished half-sentence fails closed
   push(upstream.socket, { serverContent: { turnComplete: true } });
   push(upstream.socket, { serverContent: { outputTranscription: { text: "明白了" }, turnComplete: true } });
   await until(() => messages.filter((m) => m.kind === "turn_complete").length >= 3);
   const audioCountBefore2 = upstream.messages.filter((m) => m.realtimeInput?.audio).length;
   push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
   await until(() => upstream.messages.filter((m) => m.realtimeInput?.audio).length > audioCountBefore2);
-  push(upstream.socket, { serverContent: { turnComplete: true } });
-  call(upstream.socket, "rogue-no-transcript", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "打开书桌灯，" }, turnComplete: true } });
+  call(upstream.socket, "rogue-half-turncomplete", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
   const failClosed = (await next(upstream.messages, (message) =>
-    message.toolResponse?.functionResponses[0]?.id === "rogue-no-transcript")).toolResponse.functionResponses[0].response;
+    message.toolResponse?.functionResponses[0]?.id === "rogue-half-turncomplete")).toolResponse.functionResponses[0].response;
   assert.equal(failClosed.ok, false);
   assert.equal(failClosed.reason, "live_transcript_pending");
   assert.equal(ha.posts().length, 0);

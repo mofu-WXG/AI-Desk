@@ -5,7 +5,7 @@ import test from "node:test";
 import { emptyVoiceSnapshot, redactReminderUtterance, safeVoiceSnapshot } from "../dist/safe-data.js";
 import { DeskStore } from "../dist/store.js";
 import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
-import { isTimedSmartHomeControlIntent, parseScheduledHomeAction } from "../dist/voice-reminders.js";
+import { isBareTimeUtterance, isTimedSmartHomeControlIntent, parseScheduledHomeAction } from "../dist/voice-reminders.js";
 import { dateAt, json, setup, until } from "./support.mjs";
 
 const start = Date.parse("2026-12-03T00:00:00Z");
@@ -302,6 +302,8 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   equal(isTimedSmartHomeControlIntent("十分钟后，打开书房台灯", devices, start), true);
   equal(isTimedSmartHomeControlIntent("十分钟后，执行睡眠场景", devices, start), true);
   equal(isTimedSmartHomeControlIntent("明天八时，打开书房台灯", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("书桌灯打开，1.5小时后执行", devices, start), true);
+  equal(isBareTimeUtterance("十分钟后，执行"), true);
   equal(isTimedSmartHomeControlIntent("十分钟后，提醒我喝水", devices, start), false);
   equal(isTimedSmartHomeControlIntent("现在打开书房灯，十分钟后提醒我喝水", devices, start), false);
   equal(isTimedSmartHomeControlIntent("现在打开书桌灯，十分钟后，提醒我喝水", devices, start), false);
@@ -510,6 +512,18 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   equal(afterUntimedRoom.find((r) => r.id === mainStudyExact2.id).status, "cancelled");
   equal(afterUntimedRoom.find((r) => r.id === deskLampRow.id).status, "scheduled");
   await app.inject({ method: "DELETE", url: `${path}/${deskLampRow.id}?mode=cancel`, headers });
+
+  // Exact device mismatch on time (+20m 书房灯 vs +10m 书房台灯) must NOT fall back to 书房台灯!
+  now += 10_001;
+  const mainStudyLater = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 1_200 }))).json().record;
+  const deskLampSoon = (await post(app, body(control({ entityId: deskLamp.entityId, action: "turn_on" }), { label: "打开书房台灯", delaySeconds: 600 }))).json().record;
+  const noFallbackCancel = await speak("取消十分钟后打开书房的灯");
+  match(noFallbackCancel.replyText, /没有找到符合条件/);
+  const afterNoFallback = await records(app);
+  equal(afterNoFallback.find((r) => r.id === mainStudyLater.id).status, "scheduled");
+  equal(afterNoFallback.find((r) => r.id === deskLampSoon.id).status, "scheduled");
+  await app.inject({ method: "DELETE", url: `${path}/${mainStudyLater.id}?mode=cancel`, headers });
+  await app.inject({ method: "DELETE", url: `${path}/${deskLampSoon.id}?mode=cancel`, headers });
 
   // Alias match preserved: create with "十分钟后打开台灯" (saved as 书房台灯), cancel with "取消十分钟后打开台灯"
   now += 10_001;
