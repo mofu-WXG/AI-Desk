@@ -710,6 +710,24 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   assert.equal(bargePart2.event.turnSeq, bargePart1.event.turnSeq);
   push(upstream.socket, { serverContent: { turnComplete: true } });
 
+  // P2 R8: Late-arriving tail of previous user turn during non-interrupted audio still advances turnSeq on turnComplete
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "上一" } } });
+  const prevHead = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "上一");
+  push(upstream.socket, {
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.alloc(64).toString("base64") } }] },
+    },
+  });
+  await next(native.messages, (m) => m.kind === "audio_pcm24");
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "题" } } });
+  const prevTail = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "题");
+  assert.equal(prevTail.event.turnSeq, prevHead.event.turnSeq);
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  await next(native.messages, (m) => m.kind === "turn_complete");
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "下一题" } } });
+  const nextTurnUser = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "下一题");
+  assert.notEqual(nextTurnUser.event.turnSeq, prevHead.event.turnSeq);
+
   // P1 R6: Non-object args (e.g. array) on end_live_session are rejected with invalid_tool_args without closing the session
   push(upstream.socket, { toolCall: { functionCalls: [{ id: "exit-bad", name: "end_live_session", args: ["extra"] }] } });
   const badExitResp = await next(upstream.messages, (m) => m.toolResponse?.functionResponses?.[0]?.id === "exit-bad");

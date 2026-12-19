@@ -800,7 +800,7 @@ export class GeminiLiveGateway {
     if (content.turnComplete === true) {
       session.transcriptRaw.assistant = "";
       session.transcriptTurnSeq.assistant++;
-      if (session.assistantSpokeThisTurn && !session.userChunkWhileAssistantActive) {
+      if (session.assistantSpokeThisTurn) {
         session.transcriptRaw.user = "";
         session.transcriptTurnSeq.user++;
       }
