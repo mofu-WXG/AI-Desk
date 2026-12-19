@@ -61,6 +61,29 @@ func runGeminiLiveTests() throws {
         expect(GeminiLivePcm24Decoder.decode(invalid).isEmpty, "Live playback discards malformed PCM")
     }
 
+    var queue = GeminiLivePlaybackQueue()
+    expect(!queue.enqueue(sampleCount: 2_400) && !queue.isPlaying, "Jitter buffer holds first 100 ms chunk until 200 ms pre-buffer is met")
+    expect(queue.enqueue(sampleCount: 2_400) && queue.isPlaying, "Jitter buffer starts playback once 200 ms (4,800 samples) is queued")
+    expect(!queue.enqueue(sampleCount: 2_400), "Additional chunks while playing do not re-trigger play")
+    let gen0 = queue.generation
+    expect(!queue.bufferPlayed(sampleCount: 2_400, generation: gen0) && queue.isPlaying, "Draining first chunk keeps playing")
+    expect(!queue.bufferPlayed(sampleCount: 2_400, generation: gen0) && queue.isPlaying, "Draining second chunk keeps playing")
+    expect(queue.bufferPlayed(sampleCount: 2_400, generation: gen0) && !queue.isPlaying && queue.underrunCount == 1 && queue.needsRebuffer,
+           "Draining before turnComplete pauses playback and counts underrun")
+    expect(!queue.enqueue(sampleCount: 1_440) && !queue.isPlaying, "Post-underrun re-buffer waits for 120 ms")
+    expect(queue.enqueue(sampleCount: 1_440) && queue.isPlaying && !queue.needsRebuffer, "Post-underrun resumes once 120 ms (2,880 samples) is buffered")
+    expect(!queue.flushPending(markTurnComplete: true), "turnComplete while already playing only marks turnComplete")
+    _ = queue.bufferPlayed(sampleCount: 1_440, generation: gen0)
+    expect(queue.bufferPlayed(sampleCount: 1_440, generation: gen0) && !queue.isPlaying && queue.underrunCount == 1,
+           "Draining after turnComplete pauses cleanly without counting an underrun")
+    // Short utterance (<200ms) flushed by turnComplete
+    expect(!queue.enqueue(sampleCount: 1_200) && !queue.isPlaying, "Short utterance waits while priming")
+    expect(queue.flushPending(markTurnComplete: true) && queue.isPlaying, "turnComplete flushes short utterance immediately")
+    let gen1 = queue.resetForInterrupt()
+    expect(gen1 == gen0 + 1 && !queue.isPlaying && queue.queuedBuffers == 0 && queue.interruptCount == 1,
+           "Interrupt flushes playback queue and advances generation")
+    expect(!queue.bufferPlayed(sampleCount: 1_200, generation: gen0), "Stale playback completion from prior generation is ignored")
+
     let uuid = UUID(uuidString: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")!
     let id = uuid.uuidString.lowercased()
     let origin = LoopbackOrigin.target(from: "http://127.0.0.1:4170/desk")!.origin

@@ -89,6 +89,7 @@ final class GeminiLiveAudioClient {
         let engine: AVAudioEngine
         let player: AVAudioPlayerNode
         let format: AVAudioFormat
+        let voiceProcessingEnabled: Bool
         let gate: GeminiLivePlaybackGate?
         let observer: any NSObjectProtocol
     }
@@ -105,15 +106,19 @@ final class GeminiLiveAudioClient {
     private var receive: Task<Void, Never>?
     private var uplink: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
+    private var primeTimer: Task<Void, Never>?
     private var socket: URLSessionWebSocketTask?
     private var reservation: Reservation?
     private var cleanup: Cleanup?
     private var graph: AudioGraph?
+    private var playback = GeminiLivePlaybackQueue()
+    private var lastVoiceProcessingEnabled = false
     private var captureOutput: AsyncStream<Data>.Continuation?
     private var wakeWords = VoiceWakeMatcher.defaultWakeWords
 
     var onBeforeStartAudio: (@MainActor () async -> Void)?
     var onSessionEnded: ((End) -> Void)?
+    var onDiagnostics: ((GeminiLiveDiagnostics, End) -> Void)?
 
     init(origin: LoopbackOrigin, tokenURL: URL = VoiceBridgeToken.defaultURL) {
         self.origin = origin
@@ -133,6 +138,10 @@ final class GeminiLiveAudioClient {
     func start(wakeWords: [String]) {
         guard let id = state.start() else { return }
         self.wakeWords = wakeWords
+        primeTimer?.cancel()
+        primeTimer = nil
+        playback.resetSession()
+        lastVoiceProcessingEnabled = false
         startup = Task { [weak self] in await self?.connect(id) }
     }
 
@@ -220,10 +229,12 @@ final class GeminiLiveAudioClient {
                     if state.phase == .active(id) { play(audio.dataBase64) }
                 case .interrupted:
                     interruptPlayback()
+                case .turnComplete:
+                    flushPlayback(markTurnComplete: true)
                 case .closed(let closed): stop(.server(closed.reason), serverClosed: true)
                 case .error(let error):
                     if error.fatal == true { stop(.server(error.code)) }
-                case .transcript, .turnComplete, .toolStatus, .usage, .warning, .pong: break
+                case .transcript, .toolStatus, .usage, .warning, .pong: break
                 }
             } catch {
                 if state.isRunning(id) { stop(.disconnected) }
@@ -246,7 +257,7 @@ final class GeminiLiveAudioClient {
             return false
         }
         captureOutput = output
-        graph.player.play()
+        lastVoiceProcessingEnabled = graph.voiceProcessingEnabled
         uplink = Task { [weak self] in
             for await frame in frames {
                 guard let self, self.state.phase == .active(id) else { return }
@@ -302,7 +313,10 @@ final class GeminiLiveAudioClient {
                 self.stop(.microphoneUnavailable)
             }
         }
-        return AudioGraph(engine: engine, player: player, format: format, gate: gate, observer: observer)
+        return AudioGraph(
+            engine: engine, player: player, format: format,
+            voiceProcessingEnabled: voiceProcessing, gate: gate, observer: observer
+        )
     }
 
     private nonisolated static func installTap(input: AVAudioInputNode, capture: GeminiLiveCapture) {
@@ -319,19 +333,52 @@ final class GeminiLiveAudioClient {
               let channel = buffer.floatChannelData?.pointee else { return }
         buffer.frameLength = AVAudioFrameCount(samples.count)
         samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: $0.count) }
-        let generation = state.playbackGeneration
+        let sampleCount = samples.count
+        let stateGeneration = state.playbackGeneration
+        let queueGeneration = playback.generation
         let gate = graph.gate
         gate?.scheduled()
-        graph.player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { @Sendable _ in
-            gate?.played(generation: generation)
+        graph.player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { @Sendable [weak self] _ in
+            gate?.played(generation: stateGeneration)
+            Task { @MainActor [weak self] in
+                self?.handlePlaybackBufferCompleted(sampleCount: sampleCount, generation: queueGeneration)
+            }
+        }
+        if playback.enqueue(sampleCount: sampleCount) {
+            primeTimer?.cancel()
+            primeTimer = nil
+            graph.player.play()
+        } else if !playback.isPlaying, primeTimer == nil {
+            primeTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(GeminiLivePlaybackQueue.primeTimeoutMilliseconds)) } catch { return }
+                self?.flushPlayback(markTurnComplete: false)
+            }
+        }
+    }
+
+    private func flushPlayback(markTurnComplete: Bool) {
+        primeTimer?.cancel()
+        primeTimer = nil
+        if playback.flushPending(markTurnComplete: markTurnComplete) {
+            graph?.player.play()
+        }
+    }
+
+    private func handlePlaybackBufferCompleted(sampleCount: Int, generation: UInt64) {
+        if playback.bufferPlayed(sampleCount: sampleCount, generation: generation) {
+            primeTimer?.cancel()
+            primeTimer = nil
+            graph?.player.pause()
         }
     }
 
     private func interruptPlayback() {
+        primeTimer?.cancel()
+        primeTimer = nil
         graph?.player.stop()
         let generation = state.interruptPlayback()
+        playback.resetForInterrupt()
         graph?.gate?.reset(generation: generation)
-        graph?.player.play()
     }
 
     private func send(_ message: GeminiLiveWireCodec.ClientMessage, socket: URLSessionWebSocketTask, attempt id: UUID) async {
@@ -345,6 +392,8 @@ final class GeminiLiveAudioClient {
 
     func stop(_ end: End, serverClosed: Bool = false) {
         guard let id = state.stop() else { return }
+        primeTimer?.cancel()
+        primeTimer = nil
         startup?.cancel()
         startup = nil
         captureOutput?.finish()
@@ -405,6 +454,15 @@ final class GeminiLiveAudioClient {
     private func finish(id: UUID, end: End) {
         guard state.finish(id) else { return }
         cleanup = nil
+        primeTimer?.cancel()
+        primeTimer = nil
+        let diagnostics = GeminiLiveDiagnostics(
+            voiceProcessingEnabled: lastVoiceProcessingEnabled,
+            chunksReceived: playback.chunksReceived,
+            underrunCount: playback.underrunCount,
+            interruptCount: playback.interruptCount
+        )
+        playback.resetSession()
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
         receive?.cancel()
@@ -413,6 +471,7 @@ final class GeminiLiveAudioClient {
         uplink = nil
         heartbeat?.cancel()
         heartbeat = nil
+        onDiagnostics?(diagnostics, end)
         onSessionEnded?(end)
     }
 

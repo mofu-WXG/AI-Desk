@@ -508,6 +508,15 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             guard let self, !self.isShutDown, !self.isSleeping else { return }
             await self.speakLiveCue(GeminiLiveStateMachine.enteredAnnouncement, tailMilliseconds: 180)
         }
+        liveAudio.onDiagnostics = { [weak self] diag, end in
+            self?.diagLogger.log(event: "live_session_end", fields: [
+                "vpEnabled": diag.voiceProcessingEnabled,
+                "chunks": diag.chunksReceived,
+                "underruns": diag.underrunCount,
+                "interrupts": diag.interruptCount,
+                "closeReason": end.closeReason.rawValue,
+            ])
+        }
         liveAudio.onSessionEnded = { [weak self] end in self?.finishLive(end) }
     }
 

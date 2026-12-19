@@ -106,6 +106,103 @@ enum GeminiLivePcm24Decoder {
     }
 }
 
+struct GeminiLiveDiagnostics: Equatable, Sendable {
+    let voiceProcessingEnabled: Bool
+    let chunksReceived: Int
+    let underrunCount: Int
+    let interruptCount: Int
+}
+
+/// Manages a jitter pre-buffer for streamed 24 kHz PCM playback on `AVAudioPlayerNode`
+/// so WAN WebSocket arrival jitter does not cause micro-stutters between chunks.
+struct GeminiLivePlaybackQueue {
+    /// 200 ms @ 24 kHz absorbed before starting each assistant turn.
+    static let initialPrebufferSamples = 4_800
+    /// 120 ms @ 24 kHz absorbed after an unexpected mid-turn underrun.
+    static let rebufferSamples = 2_880
+    /// Upper bound before forcing playback of a short trailing/single-chunk turn.
+    static let primeTimeoutMilliseconds = 260
+
+    private(set) var isPlaying = false
+    private(set) var queuedBuffers = 0
+    private(set) var queuedSamples = 0
+    private(set) var needsRebuffer = false
+    private(set) var turnComplete = false
+    private(set) var generation: UInt64 = 0
+    private(set) var chunksReceived = 0
+    private(set) var underrunCount = 0
+    private(set) var interruptCount = 0
+
+    /// Returns `true` when enough audio is buffered to start/resume playback immediately.
+    mutating func enqueue(sampleCount: Int) -> Bool {
+        guard sampleCount > 0 else { return false }
+        turnComplete = false
+        chunksReceived += 1
+        queuedBuffers += 1
+        queuedSamples += sampleCount
+        if isPlaying { return false }
+        let threshold = needsRebuffer ? Self.rebufferSamples : Self.initialPrebufferSamples
+        if queuedSamples >= threshold {
+            isPlaying = true
+            needsRebuffer = false
+            return true
+        }
+        return false
+    }
+
+    /// Forces playback start for short utterances (< 200 ms) when `turn_complete` or prime timeout fires.
+    mutating func flushPending(markTurnComplete: Bool = false) -> Bool {
+        if markTurnComplete { turnComplete = true }
+        guard !isPlaying, queuedBuffers > 0 else { return false }
+        isPlaying = true
+        needsRebuffer = false
+        return true
+    }
+
+    /// Returns `true` when the queue drained to zero and caller should pause playback until re-primed.
+    mutating func bufferPlayed(sampleCount: Int, generation: UInt64) -> Bool {
+        guard generation == self.generation else { return false }
+        queuedBuffers = max(0, queuedBuffers - 1)
+        queuedSamples = max(0, queuedSamples - sampleCount)
+        if queuedBuffers == 0, isPlaying {
+            isPlaying = false
+            if !turnComplete {
+                underrunCount += 1
+                needsRebuffer = true
+            } else {
+                needsRebuffer = false
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Flushes playback state on barge-in interruption and advances generation to discard stale callbacks.
+    @discardableResult
+    mutating func resetForInterrupt() -> UInt64 {
+        interruptCount += 1
+        generation &+= 1
+        isPlaying = false
+        queuedBuffers = 0
+        queuedSamples = 0
+        needsRebuffer = false
+        turnComplete = false
+        return generation
+    }
+
+    mutating func resetSession() {
+        generation &+= 1
+        isPlaying = false
+        queuedBuffers = 0
+        queuedSamples = 0
+        needsRebuffer = false
+        turnComplete = false
+        chunksReceived = 0
+        underrunCount = 0
+        interruptCount = 0
+    }
+}
+
 enum GeminiLiveStateMachine {
     static let enteredAnnouncement = "已进入实时对话"
 
