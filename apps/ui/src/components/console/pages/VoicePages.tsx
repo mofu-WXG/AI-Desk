@@ -1,5 +1,6 @@
 import { AlertTriangle, Bell, KeyRound, MessageSquare, Mic, RefreshCw, Sparkles } from "lucide-react";
 
+import { ConsoleLiveSection } from "../../ConsoleLiveSection";
 import { ConsoleMemos } from "../../ConsoleMemos";
 import { ConsoleVoiceSection } from "../../ConsoleVoiceSection";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
@@ -44,6 +45,23 @@ export function VoiceDialoguePage({ stream, shared }: VoicePageProps) {
           {voiceTtsVoiceLabel(state.snapshot?.voice?.ttsVoice)}
         </p>
       </section>
+    </div>
+  );
+}
+
+/**
+ * voice/live —— Gemini Live 实时多模态：桌面单窗看屏排障、活跃会话强断与每日额度账本。
+ */
+export function VoiceLivePage({ stream, shared }: VoicePageProps) {
+  const { state, refreshSnapshot } = stream;
+  return (
+    <div className="space-y-5">
+      <ConsoleLiveSection
+        sectionMode="all"
+        liveStatus={state.snapshot?.live ?? null}
+        adminToken={shared.adminToken}
+        onRefresh={refreshSnapshot}
+      />
     </div>
   );
 }

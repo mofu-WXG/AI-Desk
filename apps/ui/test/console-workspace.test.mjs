@@ -41,6 +41,7 @@ const PAGE_IDS = [
   "dev/usage",
   "dev/timeline",
   "voice/dialogue",
+  "voice/live",
   "voice/reminders",
   "voice/memory-memo",
   "voice/desk-prefs",
@@ -307,7 +308,7 @@ test("isConsoleNavGroupId guards all six group ids and rejects unknown ids", () 
     (sum, group) => sum + (group.children?.length ?? 0),
     0,
   );
-  assert.equal(subpageCount, 15);
+  assert.equal(subpageCount, 16);
   assert.equal(isConsoleNavGroupId("dev/runs"), false);
   assert.equal(isConsoleNavGroupId("unknown"), false);
   assert.equal(isConsoleNavGroupId(""), false);

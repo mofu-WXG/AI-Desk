@@ -9,6 +9,7 @@ import {
   Folder,
   Mic,
   MicOff,
+  Radio,
   SlidersHorizontal,
   Sparkles,
   Volume2,
@@ -437,6 +438,23 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
 
   const voiceCapsule = resolveDeskVoiceCapsule(snapshot?.voice, connected);
   const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
+  const activeLiveSession = connected ? (snapshot?.live?.activeSessions[0] ?? null) : null;
+  const activeLiveHasVideo = Boolean(
+    activeLiveSession && (activeLiveSession.videoActive || activeLiveSession.videoMode !== "none"),
+  );
+  const activeLiveElapsedSec = activeLiveSession
+    ? Math.max(
+        activeLiveSession.audioSeconds,
+        Math.floor((nowMs - Date.parse(activeLiveSession.startedAt)) / 1000),
+      )
+    : 0;
+  const activeLiveLabel = activeLiveSession
+    ? activeLiveSession.videoMode === "screen" && activeLiveHasVideo
+      ? `LIVE 看屏中 · ${formatDuration(activeLiveElapsedSec)}`
+      : activeLiveHasVideo
+        ? `LIVE 视频中 · ${formatDuration(activeLiveElapsedSec)}`
+        : `LIVE 通话中 · ${formatDuration(activeLiveElapsedSec)}`
+    : null;
   const VoiceCapsuleIcon = voiceCapsule.tone === "speaking" ? Volume2
     : voiceCapsule.tone === "thinking" ? Sparkles : voiceCapsule.micActive ? Mic : MicOff;
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
@@ -518,6 +536,25 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
               <VoiceCapsuleIcon aria-hidden="true" className={`w-[1.5cqw] h-[1.5cqw] shrink-0 ${voiceCapsuleStyle.icon}`} />
               <span>{voiceCapsule.label}</span>
             </span>
+            {activeLiveLabel && (
+              <span
+                aria-label="Gemini Live 实时会话状态"
+                data-live-video={activeLiveHasVideo ? "true" : "false"}
+                className={`inline-flex items-center gap-[0.55cqw] rounded-[0.65cqw] border px-[0.9cqw] py-[0.35cqw] text-[1.6cqw] tracking-[0.02em] font-semibold whitespace-nowrap shrink-0 ${
+                  activeLiveHasVideo
+                    ? "border-[#e66c73] bg-[#3b151a] text-[#ffd6d9]"
+                    : "border-[#4eb99d] bg-[#142f2a] text-[#bff7e8]"
+                }`}
+              >
+                <i
+                  className={`inline-block w-[0.75cqw] h-[0.75cqw] rounded-full shrink-0 animate-pulse ${
+                    activeLiveHasVideo ? "bg-[#ff6b72]" : "bg-[#5ef0c7]"
+                  }`}
+                />
+                <Radio aria-hidden="true" className="w-[1.5cqw] h-[1.5cqw] shrink-0" />
+                <span>{activeLiveLabel}</span>
+              </span>
+            )}
             {nextReminder && (
               <span
                 title={`${formatReminderTime(nextReminder.fireAt, true)} ${nextReminder.label}`}

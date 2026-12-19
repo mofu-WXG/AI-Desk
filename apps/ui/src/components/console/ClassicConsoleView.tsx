@@ -23,6 +23,7 @@ import { ConsoleMemos } from "../ConsoleMemos";
 import { ConsoleNotificationReview } from "../ConsoleNotificationReview";
 import { ConsoleSmartHomeSection } from "../ConsoleSmartHomeSection";
 import { ConsoleVisionSection } from "../ConsoleVisionSection";
+import { ConsoleLiveSection } from "../ConsoleLiveSection";
 import { ConsoleVoiceSection } from "../ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../ModelBrandIcon";
 import { LanCredentialsPanel } from "./LanCredentialsPanel";
@@ -791,6 +792,14 @@ export function ClassicConsoleView({
           adminToken={adminToken}
           nowMs={nowMs}
           onTurnComplete={refreshSnapshot}
+        />
+
+        {/* Gemini Live Realtime Multimodal Hub (V1.5) */}
+        <ConsoleLiveSection
+          sectionMode="all"
+          liveStatus={snapshot?.live ?? null}
+          adminToken={adminToken}
+          onRefresh={refreshSnapshot}
         />
 
         <ConsoleMemos key={adminToken} adminToken={adminToken.trim()} />

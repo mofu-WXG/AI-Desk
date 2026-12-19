@@ -4,11 +4,13 @@ import type {
   DeskSnapshotResponse,
   DeskVisualState,
   HostMetricsSnapshot,
+  LiveStreamEvent,
   PadLeaseSnapshot,
   PadSpeechEvent,
   RunState,
   StoredEvent,
   StreamServerMessage,
+  TerminalId,
   TerminalsOverview,
   TerminalEvictedEvent,
   TerminalReminderEvent,
@@ -48,6 +50,8 @@ export interface DeskClientState {
   terminalEviction: TerminalEvictedEvent | null;
   /** Last terminal reminder (ring/ack) for the console toasts. */
   terminalReminder: TerminalReminderEvent | null;
+  /** Last targeted Gemini Live stream event (transcript/tool/warning/closed). */
+  latestLiveEvent: { terminalId: TerminalId; liveSessionId: string; event: LiveStreamEvent } | null;
   events: StoredEvent[];
   timelineLimit: number;
   timelineFloorReached: boolean;
@@ -84,6 +88,7 @@ export function createInitialDeskClientState(): DeskClientState {
     remoteVisions: {},
     terminalEviction: null,
     terminalReminder: null,
+    latestLiveEvent: null,
     events: [],
     timelineLimit: DEFAULT_TIMELINE_LIMIT,
     timelineFloorReached: false,
@@ -626,6 +631,16 @@ export function applyStreamMessage(
     if (message.kind === "terminal_reminder") {
       return { ...state, terminalReminder: message.event };
     }
+    if (message.kind === "live_event") {
+      return {
+        ...state,
+        latestLiveEvent: {
+          terminalId: message.terminalId,
+          liveSessionId: message.liveSessionId,
+          event: message.event,
+        },
+      };
+    }
     return state;
   }
 
@@ -753,6 +768,27 @@ export function applyStreamMessage(
 
   if (message.kind === "terminals") {
     return { ...state, terminals: message.terminals };
+  }
+
+  if (message.kind === "live_status") {
+    return {
+      ...state,
+      snapshot: {
+        ...state.snapshot,
+        live: message.live,
+      },
+    };
+  }
+
+  if (message.kind === "live_event") {
+    return {
+      ...state,
+      latestLiveEvent: {
+        terminalId: message.terminalId,
+        liveSessionId: message.liveSessionId,
+        event: message.event,
+      },
+    };
   }
 
   if (message.kind === "terminal_vision") {

@@ -23,6 +23,7 @@ import {
 import {
   VoiceDeskPrefsPage,
   VoiceDialoguePage,
+  VoiceLivePage,
   VoiceMemoryMemoPage,
   VoiceRemindersPage,
 } from "../components/console/pages/VoicePages";
@@ -690,6 +691,8 @@ function ConsoleDashboard({
         return <DevTimelinePage stream={stream} />;
       case "voice/dialogue":
         return <VoiceDialoguePage stream={stream} shared={shared} />;
+      case "voice/live":
+        return <VoiceLivePage stream={stream} shared={shared} />;
       case "voice/reminders":
         return <VoiceRemindersPage stream={stream} shared={shared} />;
       case "voice/memory-memo":

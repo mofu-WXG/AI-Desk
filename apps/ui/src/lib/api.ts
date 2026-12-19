@@ -12,6 +12,8 @@ import type {
   HomeActionResponse,
   HomeSceneId,
   HomeSceneResult,
+  LiveStatusSnapshot,
+  LiveStreamEvent,
   NotifyTestResponse,
   PadLeaseActionRequest,
   PadLeaseSnapshot,
@@ -104,6 +106,7 @@ import {
   parseVoiceTurnPresentation,
   parseHomeInventoryDevices,
 } from "./desk-preferences.js";
+import { isLiveStatusSnapshot } from "./live-api.js";
 
 export interface ApiErrorResult {
   ok: false;
@@ -222,6 +225,11 @@ export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotRespo
     const terminals = parseTerminalsOverview(snapshot.terminals);
     if (terminals) snapshot.terminals = terminals;
     else delete snapshot.terminals;
+  }
+  if (snapshot.live !== undefined) {
+    if (!isLiveStatusSnapshot(snapshot.live)) {
+      delete snapshot.live;
+    }
   }
   return snapshot;
 }
@@ -2575,6 +2583,8 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "terminal_vision" ||
       kind === "terminal_evicted" ||
       kind === "terminal_reminder" ||
+      kind === "live_status" ||
+      kind === "live_event" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
@@ -2636,6 +2646,29 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
         const event =
           "event" in parsed && isTerminalReminderEvent(parsed.event) ? parsed.event : null;
         return event ? { kind, event } : null;
+      }
+      if (kind === "live_status") {
+        const live = "live" in parsed && isLiveStatusSnapshot(parsed.live) ? parsed.live : null;
+        return live ? { kind, live } : null;
+      }
+      if (kind === "live_event") {
+        const obj = parsed as Record<string, unknown>;
+        if (
+          typeof obj.terminalId === "string" &&
+          typeof obj.liveSessionId === "string" &&
+          typeof obj.event === "object" &&
+          obj.event !== null &&
+          typeof (obj.event as Record<string, unknown>).kind === "string" &&
+          typeof (obj.event as Record<string, unknown>).at === "string"
+        ) {
+          return {
+            kind,
+            terminalId: obj.terminalId as TerminalId,
+            liveSessionId: obj.liveSessionId,
+            event: obj.event as LiveStreamEvent,
+          };
+        }
+        return null;
       }
       return parsed as StreamServerMessage;
     }
