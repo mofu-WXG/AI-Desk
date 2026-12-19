@@ -785,14 +785,29 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
   assert.equal(rejected.ok, false);
   assert.equal(rejected.reason, "invalid_reminder_action");
 
-  // P0-1: Gemini Live blocks immediate control_smart_home when current user transcript is a timed smart-home request
-  push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后把书桌灯调到 50%" } } });
-  await next(messages, (m) => m.kind === "transcript" && m.role === "user");
-  call(upstream.socket, "rogue-immediate", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
-  const blockedLive = (await next(upstream.messages, (message) =>
-    message.toolResponse?.functionResponses[0]?.id === "rogue-immediate")).toolResponse.functionResponses[0].response;
-  assert.equal(blockedLive.ok, false);
-  assert.equal(blockedLive.reason, "scheduled_action_must_use_set_reminder");
+  // P0-1: Gemini Live blocks immediate control_smart_home on text_turn even before any inputTranscription arrives
+  push(socket, { kind: "text_turn", text: "十分钟后打开书桌灯" });
+  await next(upstream.messages, (m) => m.realtimeInput?.text === "十分钟后打开书桌灯");
+  call(upstream.socket, "rogue-text-turn", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  const blockedTextTurn = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "rogue-text-turn")).toolResponse.functionResponses[0].response;
+  assert.equal(blockedTextTurn.ok, false);
+  assert.equal(blockedTextTurn.reason, "scheduled_action_must_use_set_reminder");
+  assert.equal(ha.posts().length, 0);
+
+  // P0-1: Gemini Live delays control_smart_home briefly for pending audio turn so late inputTranscription still blocks it
+  const speechPcm = Buffer.alloc(640);
+  for (let i = 0; i < speechPcm.length; i += 2) speechPcm.writeInt16LE(1200, i);
+  push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
+  await next(upstream.messages, (m) => m.realtimeInput?.audio);
+  call(upstream.socket, "rogue-audio-race", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  setTimeout(() => {
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后把书桌灯调到 50%" } } });
+  }, 20);
+  const blockedAudioRace = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "rogue-audio-race")).toolResponse.functionResponses[0].response;
+  assert.equal(blockedAudioRace.ok, false);
+  assert.equal(blockedAudioRace.reason, "scheduled_action_must_use_set_reminder");
   assert.equal(ha.posts().length, 0);
 
   const closed = once(upstream.socket, "close");

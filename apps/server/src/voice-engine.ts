@@ -1458,11 +1458,11 @@ export class VoiceEngine {
       if (homeResults.length || visionResults.length) {
         const explicitHomeQuery = isHomeInventoryRead(userText)
           || /查询|查一下|查看|看看|有哪些|有什么|多少|状态|列表|清单|目录|可控|白名单/u.test(userText);
-        const omitHomeLookup = !homeControls.length && !visionResults.length
-          && homeTurn.scheduledActionCalled === true && !explicitHomeQuery;
-        const homeFacts = homeControls.length
-          ? (homeTurn.blockImmediateHomeControl && recoveredScheduledAction ? [] : homeControls)
-          : omitHomeLookup ? [] : homeResults;
+        const keepHomeQuery = explicitHomeQuery || !homeTurn.scheduledActionCalled || visionResults.length > 0;
+        const effectiveControls = homeTurn.blockImmediateHomeControl && recoveredScheduledAction ? [] : homeControls;
+        const homeFacts = effectiveControls.length
+          ? [...(explicitHomeQuery ? homeResults : []), ...effectiveControls]
+          : keepHomeQuery ? homeResults : [];
         const facts = [...homeFacts, ...visionResults, ...reminderSets];
         replyText = [...new Set(facts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
       } else if (isHomeInventoryRead(userText) && !toolCalls.length) {

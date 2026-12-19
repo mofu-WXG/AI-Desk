@@ -134,6 +134,9 @@ interface Session {
   transcriptTurnSeq: Record<"user" | "assistant", number>;
   assistantSpokeThisTurn: boolean;
   userChunkWhileAssistantActive: boolean;
+  pendingAudioTurn: boolean;
+  transcriptFromText: boolean;
+  userTranscriptWaiters: Set<() => void>;
 }
 
 function object(value: unknown): JsonObject | undefined {
@@ -471,6 +474,9 @@ export class GeminiLiveGateway {
       transcriptTurnSeq: { user: 1, assistant: 1 },
       assistantSpokeThisTurn: false,
       userChunkWhileAssistantActive: false,
+      pendingAudioTurn: false,
+      transcriptFromText: false,
+      userTranscriptWaiters: new Set(),
     };
     this.#sessions.set(id, session);
     this.events.emit("status");
@@ -650,6 +656,11 @@ export class GeminiLiveGateway {
         const text = safeText(message.text, this.#secrets(session), 2_000);
         if (!text || text === "[已脱敏]") return this.#clientError(session, "invalid_text_turn");
         this.#activity(session);
+        session.transcriptRaw.user = text.slice(-500);
+        session.transcriptAt.user = time;
+        session.transcriptFromText = true;
+        session.pendingAudioTurn = false;
+        this.#resolveUserTranscriptWaiters(session);
         this.#sendRealtime(session, { text });
         break;
       }
@@ -659,7 +670,14 @@ export class GeminiLiveGateway {
           return this.#clientError(session, "invalid_audio_frame");
         }
         this.#rollMediaDate(session, time);
-        if (meaningfulAudio(bytes)) this.#activity(session);
+        if (meaningfulAudio(bytes)) {
+          this.#activity(session);
+          session.pendingAudioTurn = true;
+          if (session.transcriptFromText) {
+            session.transcriptRaw.user = "";
+            session.transcriptFromText = false;
+          }
+        }
         if (this.#sendRealtime(session, { audio: { mimeType: "audio/pcm;rate=16000", data: message.dataBase64 } })) {
           const seconds = bytes.length / 32_000;
           session.summary.audioSeconds += seconds;
@@ -764,7 +782,9 @@ export class GeminiLiveGateway {
         session.userChunkWhileAssistantActive = true;
       }
       const nowMs = this.options.now();
-      const prevRaw = nowMs - session.transcriptAt[role] <= 5_000 ? session.transcriptRaw[role] : "";
+      const prevRaw = role === "user" && session.transcriptFromText
+        ? ""
+        : nowMs - session.transcriptAt[role] <= 5_000 ? session.transcriptRaw[role] : "";
       const secrets = this.#secrets(session);
       const singleSafe = safeText(raw, secrets, 500);
       // Scan the full un-truncated concatenation so a long second chunk cannot slice off a sensitive prefix.
@@ -776,6 +796,11 @@ export class GeminiLiveGateway {
         session.transcriptRaw[role] = fullCombined.slice(-500);
       }
       session.transcriptAt[role] = nowMs;
+      if (role === "user") {
+        session.pendingAudioTurn = false;
+        session.transcriptFromText = false;
+        this.#resolveUserTranscriptWaiters(session);
+      }
       const text = combinedSafe === "[已脱敏]" ? "[已脱敏]" : singleSafe;
       if (text) {
         this.#activity(session);
@@ -803,7 +828,10 @@ export class GeminiLiveGateway {
       if (session.assistantSpokeThisTurn) {
         session.transcriptRaw.user = "";
         session.transcriptTurnSeq.user++;
+        session.transcriptFromText = false;
       }
+      session.pendingAudioTurn = false;
+      this.#resolveUserTranscriptWaiters(session);
       session.assistantSpokeThisTurn = false;
       session.userChunkWhileAssistantActive = false;
       if (session.firstToolTurnPending) {
@@ -922,9 +950,14 @@ export class GeminiLiveGateway {
       });
       const unsafe = Object.values(args).some((value) => typeof value === "string"
         && safeText(value, secrets, 4_000) === "[已脱敏]");
-      void Promise.resolve().then(() => {
+      void Promise.resolve().then(async () => {
         if (controller.signal.aborted) return { ok: false, reason: "tool_cancelled" };
         if (unsafe || invalid) return { ok: false, reason: unsafe ? "sensitive_input_rejected" : "invalid_tool_args" };
+        if ((name === "control_smart_home" || name === "run_home_scene")
+          && !session.transcriptRaw.user && session.pendingAudioTurn) {
+          await this.#waitForUserTranscript(session, controller.signal, 350);
+          if (controller.signal.aborted) return { ok: false, reason: "tool_cancelled" };
+        }
         return this.options.executeTool(name, args, {
           terminalId: session.summary.terminalId,
           signal: controller.signal,
@@ -1015,9 +1048,32 @@ export class GeminiLiveGateway {
     this.#finish(session, reason, true);
   }
 
+  #resolveUserTranscriptWaiters(session: Session) {
+    if (!session.userTranscriptWaiters.size) return;
+    const waiters = [...session.userTranscriptWaiters];
+    session.userTranscriptWaiters.clear();
+    for (const resolve of waiters) resolve();
+  }
+
+  #waitForUserTranscript(session: Session, signal: AbortSignal, timeoutMs: number): Promise<void> {
+    if (session.transcriptRaw.user || !session.pendingAudioTurn || signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        session.userTranscriptWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs).unref();
+      signal.addEventListener("abort", done, { once: true });
+      session.userTranscriptWaiters.add(done);
+    });
+  }
+
   #finish(session: Session, reason: string, failed = false) {
     const { summary, client, upstream } = session;
     if (!this.#sessions.delete(summary.id)) return;
+    this.#resolveUserTranscriptWaiters(session);
     clearInterval(session.timer);
     for (const call of session.pendingToolCalls.values()) {
       clearTimeout(call.timeout);

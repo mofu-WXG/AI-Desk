@@ -124,9 +124,12 @@ const cancelAllReminders = new RegExp(
   `^(?:取消|删除|删掉|关掉)(?:全部|所有)(?:的)?(?:(${reminderTopic})(?:[、/和](${reminderTopic}))?)$`, "u",
 );
 const cancelReminder = new RegExp(`^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(${reminderTopic})$`, "u");
-const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|拉上|调到|调成|调高|调低|调亮|调暗|调大|调小|升高|降低|加亮|减暗|设为|设到|设成|执行|启动|切换|解锁|锁上|关机|开机|定时|[开关]/u;
+const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|拉上|拉到|拉成|切到|切成|换到|换成|调到|调成|调至|调高|调低|调亮|调暗|调大|调小|升高|降低|升到|降到|加亮|减暗|开到|关到|设为|设到|设成|设至|执行|启动|切换|解锁|锁上|关机|开机|定时|[开关]/u;
 const scheduledHomeIntentTerms = /灯|空调|窗帘|亮度|温度|制冷|制热|除湿|送风|开合|工作场景|睡眠场景|工作模式|睡眠模式/u;
-const embeddedTimeCue = /(?:(?:[0-9.零〇一二两三四五六七八九十百半]+个?(?:秒钟?|分钟?|小时|钟头|天))以?后|(?:(?:今天|今晚|今早|明天|明早|明晚|后天)\s*)?(?:(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚)\s*)?(?:[0-9零〇一二两三四五六七八九十]{1,3})(?:点半|点(?:[0-9零〇一二两三四五六七八九十]{1,3}分?)?|[:：][0-5]\d)|定时(?:打开|开启|关闭|关掉|关上|调|设|控制|执行|切换|启动))/u;
+const timePhraseCore = "(?:(?:[0-9.零〇一二两三四五六七八九十百半]+\\s*个?\\s*(?:秒钟?|分钟?|小时|钟头|天))\\s*以?\\s*后|(?:(?:今天|今晚|今早|明天|明早|明晚|后天)\\s*)?(?:(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚)\\s*)?(?:[0-9零〇一二两三四五六七八九十]{1,3})\\s*(?:点半|点(?:\\s*[0-9零〇一二两三四五六七八九十]{1,3}\\s*分?)?|[:：][0-5]\\d))";
+const embeddedTimeCue = new RegExp(`(?:${timePhraseCore}|定时(?:打开|开启|关闭|关掉|关上|拉|切|调|设|控制|执行|切换|启动))`, "u");
+const bareTimeExecutionSuffix = new RegExp(`^(?:在)?${timePhraseCore}\\s*(?:再|去)?(?:执行|操作|控制|开启|打开|关闭|启动|生效|开始|做|处理)?$`, "u");
+const immediateCue = /现在|立刻|马上|立即/u;
 
 export function parseLocalReminder(text: string, nowMs: number): LocalReminderCommand | undefined {
   const command = normalizeReminderCommand(text);
@@ -217,21 +220,42 @@ export function parseScheduledHomeAction(text: string, devices: readonly SmartHo
   return { ...timing, label, action: { type: "smart_home_control", request: { entityId, ...action }, deviceName } };
 }
 
-export function isTimedSmartHomeControlIntent(text: string, devices: readonly SmartHomeDevice[], nowMs: number): boolean {
-  const command = normalizeReminderCommand(text);
-  const prefixed = parseTimePrefix(command, nowMs);
-  const body = prefixed ? prefixed.actionText : embeddedTimeCue.test(command) ? command : "";
-  if (!body || !scheduledControlTerms.test(body)) return false;
-  if (isForbiddenHomeDevice(undefined, body)
-    || /电脑|计算机|关机|开机|门锁|(?:^|\W)(?:pc|windows)(?:$|\W)/iu.test(body)) return true;
-  if (matchSpokenHomeScene(body.replace(/模式$/u, "场景"))) return true;
-  if (scheduledHomeIntentTerms.test(body)) return true;
-  const key = canonicalTargetKey(body);
+function hasSmartHomeControlSubject(text: string, devices: readonly SmartHomeDevice[]): boolean {
+  if (!scheduledControlTerms.test(text)) return false;
+  if (isForbiddenHomeDevice(undefined, text)
+    || /电脑|计算机|关机|开机|门锁|(?:^|\W)(?:pc|windows)(?:$|\W)/iu.test(text)) return true;
+  if (matchSpokenHomeScene(text.replace(/模式$/u, "场景"))) return true;
+  if (scheduledHomeIntentTerms.test(text)) return true;
+  const key = canonicalTargetKey(text);
   return devices.some(({ alias, room }) => {
     const name = canonicalTargetKey(alias);
     const area = canonicalTargetKey(room);
     return Boolean(name) && (key.includes(name) || key.includes(area + name));
   });
+}
+
+export function isTimedSmartHomeControlIntent(text: string, devices: readonly SmartHomeDevice[], nowMs: number): boolean {
+  const command = normalizeReminderCommand(text);
+  const clauses = command
+    .split(/[，,；;。！!？?]+/u)
+    .map((part) => part.trim().replace(/^(?:顺便|然后|并且|而且|再|并|另外)\s*/u, ""))
+    .filter(Boolean);
+  for (let i = 0; i < clauses.length; i++) {
+    const clause = clauses[i]!;
+    const prefixed = parseTimePrefix(clause, nowMs);
+    if (prefixed) {
+      if (parseReminderAction(prefixed.actionText)) continue;
+      if (hasSmartHomeControlSubject(prefixed.actionText, devices)) return true;
+    } else if (embeddedTimeCue.test(clause) && !/闹钟|提醒|叫我/u.test(clause)) {
+      if (hasSmartHomeControlSubject(clause, devices)) return true;
+    }
+    const nextClause = clauses[i + 1];
+    if (nextClause && !immediateCue.test(clause) && !/闹钟|提醒|叫我/u.test(clause)
+      && hasSmartHomeControlSubject(clause, devices) && bareTimeExecutionSuffix.test(nextClause)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function matchesScheduledActionQuery(record: VoiceReminderRecord, query: string, nowMs: number): boolean {
@@ -259,7 +283,11 @@ export function matchesScheduledActionQuery(record: VoiceReminderRecord, query: 
   }
   const command = action.request;
   const name = action.deviceName ?? record.label;
-  if (!canonicalTargetKey(name).includes(canonicalTargetKey(target.target))) return false;
+  const wanted = canonicalTargetKey(target.target);
+  const actual = canonicalTargetKey(name);
+  const domain = command.entityId.split(".")[0] as keyof typeof categoryNames;
+  const categoryWord = categoryNames[domain];
+  if (!wanted || (actual !== wanted && wanted !== categoryWord)) return false;
   if ("temperature" in target) return command.action === "set_temperature" && command.temperature === target.temperature;
   return target.on ? command.action === "turn_on" || command.action === "open"
     : command.action === "turn_off" || command.action === "close";

@@ -54,6 +54,10 @@ function fakeHome(executeAction, getNow = () => start) {
       current = current.filter((d) => d.entityId !== entityId);
       update(getSnapshot());
     },
+    add(entry) {
+      current = [...current, entry];
+      update?.(getSnapshot());
+    },
     refresh() {
       update?.(getSnapshot());
     },
@@ -286,12 +290,16 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   equal(redactReminderUtterance("十分钟后打开 /Users/test/secret"), "[已脱敏]");
   equal(redactReminderUtterance("十点半关闭客厅空调 /Users/test/secret"), "[已脱敏]");
   equal(redactReminderUtterance("十分钟以后把书房灯调到 50%，密码是 SYNTHETIC_VALUE"), "[已脱敏]");
+  equal(redactReminderUtterance("十分钟 以后把书房灯调到 50%，密码是 SYNTHETIC_VALUE"), "[已脱敏]");
   equal(redactReminderUtterance("一天后打开书房灯，密码是 SYNTHETIC_VALUE"), "[已脱敏]");
 
-  // P0-1: distinguish timed smart-home intent (prefix & embedded/adjust) vs non-device timed phrases
+  // P0-1: distinguish timed smart-home intent (prefix & embedded/adjust & clauses) vs immediate/non-device phrases
   equal(isTimedSmartHomeControlIntent("十分钟后把书房灯调到 50%", devices, start), true);
   equal(isTimedSmartHomeControlIntent("十分钟后调高书房灯亮度", devices, start), true);
   equal(isTimedSmartHomeControlIntent("把书房灯调到 50%，十分钟后执行", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("十分钟后把卧室窗帘拉到一半", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("十分钟后把客厅空调切到制冷", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("现在打开书房灯，十分钟后提醒我喝水", devices, start), false);
   equal(isTimedSmartHomeControlIntent("十分钟后开会", devices, start), false);
   equal(isTimedSmartHomeControlIntent("关闭客厅空调", devices, start), false);
 
@@ -372,6 +380,7 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
                 content: null,
                 tool_calls: [
                   { id: "tc-a1", type: "function", function: { name: "get_smart_home_status", arguments: JSON.stringify({ scope: "controllable" }) } },
+                  { id: "tc-a-blocked", type: "function", function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: lamp.entityId, action: "turn_on" }) } },
                   { id: "tc-a2", type: "function", function: { name: "set_reminder", arguments: JSON.stringify({
                     kind: "action", label: "打开书房灯", delaySeconds: 600,
                     action: { type: "smart_home_control", entityId: lamp.entityId, action: "turn_on" },
@@ -453,6 +462,20 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   equal(afterDisambig.find((r) => r.id === early.id).status, "scheduled");
   // Clean up early before equidistant test
   await app.inject({ method: "DELETE", url: `${path}/${early.id}?mode=cancel`, headers });
+
+  // Similar device names: "小书房灯" (closer in time) must NOT be cancelled by "取消十分钟后打开书房的灯"
+  now += 10_001;
+  const smallLamp = device("light.small_study", "小书房灯", "小书房");
+  home.add(smallLamp);
+  const mainStudy = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 590 }))).json().record;
+  const smallStudyRow = (await post(app, body(control({ entityId: smallLamp.entityId, action: "turn_on" }), { label: "打开小书房灯", delaySeconds: 600 }))).json().record;
+  const exactIdentityCancel = await speak("取消十分钟后打开书房的灯");
+  match(exactIdentityCancel.replyText, /已取消 1 条/);
+  const afterIdentity = await records(app);
+  equal(afterIdentity.find((r) => r.id === mainStudy.id).status, "cancelled");
+  equal(afterIdentity.find((r) => r.id === smallStudyRow.id).status, "scheduled");
+  await app.inject({ method: "DELETE", url: `${path}/${smallStudyRow.id}?mode=cancel`, headers });
+  home.remove(smallLamp.entityId);
 
   // Equidistant actions (+550s and +650s): singular relative cancel refuses to delete both
   now += 10_001;
