@@ -50,12 +50,14 @@ import {
   formatLiveUsd,
   liveProfileLabel,
   updateLiveSettings,
+  type FetchLiveStatusResult,
 } from "../lib/live-api";
 
 export interface ConsoleLiveSectionProps {
   liveStatus: LiveStatusSnapshot | null;
   adminToken: string;
   onLiveStatusSync?: (live: LiveStatusSnapshot) => void;
+  onRefreshLiveStatus?: (adminToken: string, signal?: AbortSignal) => Promise<FetchLiveStatusResult>;
   onRefresh?: () => void;
   sectionMode?: "all" | "copilot" | "settings";
 }
@@ -448,6 +450,7 @@ export function ConsoleLiveSection({
   liveStatus: propLiveStatus,
   adminToken,
   onLiveStatusSync,
+  onRefreshLiveStatus,
   onRefresh,
   sectionMode = "all",
 }: ConsoleLiveSectionProps) {
@@ -455,7 +458,21 @@ export function ConsoleLiveSection({
   const liveStatus = propLiveStatus;
   const onLiveStatusSyncRef = useRef(onLiveStatusSync);
   onLiveStatusSyncRef.current = onLiveStatusSync;
+  const onRefreshLiveStatusRef = useRef(onRefreshLiveStatus);
+  onRefreshLiveStatusRef.current = onRefreshLiveStatus;
   const statusAbortRef = useRef<AbortController | null>(null);
+
+  const runLiveStatusFetch = useCallback(async (token: string, signal: AbortSignal) => {
+    const bound = onRefreshLiveStatusRef.current;
+    if (bound) {
+      return bound(token, signal);
+    }
+    const res = await fetchLiveStatus(token, signal);
+    if (!signal.aborted && res.ok && res.status) {
+      onLiveStatusSyncRef.current?.(res.status);
+    }
+    return res;
+  }, []);
 
   const handleRefreshLiveStatus = useCallback(async () => {
     statusAbortRef.current?.abort();
@@ -463,33 +480,30 @@ export function ConsoleLiveSection({
     statusAbortRef.current = ac;
     setRefreshingLive(true);
     try {
-      const res = await fetchLiveStatus(adminToken.trim(), ac.signal);
-      if (!ac.signal.aborted && res.ok && res.status) {
-        onLiveStatusSyncRef.current?.(res.status);
-      }
+      await runLiveStatusFetch(adminToken.trim(), ac.signal);
     } finally {
       if (statusAbortRef.current === ac) {
         statusAbortRef.current = null;
         setRefreshingLive(false);
       }
-      onRefresh?.();
+      if (!ac.signal.aborted && !disposedRef.current) {
+        onRefresh?.();
+      }
     }
-  }, [adminToken, onRefresh]);
+  }, [adminToken, onRefresh, runLiveStatusFetch]);
 
   useEffect(() => {
     statusAbortRef.current?.abort();
     const ac = new AbortController();
     statusAbortRef.current = ac;
-    void fetchLiveStatus(adminToken.trim(), ac.signal).then((res) => {
-      if (!ac.signal.aborted && res.ok && res.status) {
-        onLiveStatusSyncRef.current?.(res.status);
-      }
+    void runLiveStatusFetch(adminToken.trim(), ac.signal).finally(() => {
+      if (statusAbortRef.current === ac) statusAbortRef.current = null;
     });
     return () => {
-      ac.abort();
-      if (statusAbortRef.current === ac) statusAbortRef.current = null;
+      statusAbortRef.current?.abort();
+      statusAbortRef.current = null;
     };
-  }, [adminToken]);
+  }, [adminToken, runLiveStatusFetch]);
 
   const [draft, setDraft] = useState<SettingsDraft>(() =>
     toSettingsDraft(liveStatus?.settings ?? DEFAULT_LIVE_SETTINGS),

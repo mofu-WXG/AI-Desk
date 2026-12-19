@@ -98,7 +98,7 @@ export function pickFresherLiveStatus(
     if (prev.statusEpoch !== incoming.statusEpoch) {
       return options.allowEpochSwitch ? incoming : prev;
     }
-    return incoming.statusVersion! < prev.statusVersion! ? prev : incoming;
+    return incoming.statusVersion! <= prev.statusVersion! ? prev : incoming;
   }
   return incoming;
 }

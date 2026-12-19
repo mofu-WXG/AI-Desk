@@ -2454,6 +2454,9 @@ test("pickFresherLiveStatus and terminalOnly stream ignore stale live_status sna
 
   assert.equal(pickFresherLiveStatus(fresherHttp, staleWs), fresherHttp);
   assert.equal(pickFresherLiveStatus(fresherHttp, newerWs), newerWs);
+  // Same epoch & equal statusVersion must NOT overwrite the already-accepted snapshot
+  const duplicateV3 = { ...fresherHttp, enabled: false };
+  assert.equal(pickFresherLiveStatus(fresherHttp, duplicateV3), fresherHttp);
   // WS / reconnect switches epoch cleanly with allowEpochSwitch: true (even on DB wipe / frozen clock)
   assert.equal(pickFresherLiveStatus(newerWs, restartedServer, { allowEpochSwitch: true }), restartedServer);
   // StrictMode replay & pure idempotency

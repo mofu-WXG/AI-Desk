@@ -35,6 +35,7 @@ import {
   formatLiveTokens,
   formatLiveUsd,
   liveProfileLabel,
+  type FetchLiveStatusResult,
 } from "../lib/live-api";
 
 export interface PadLivePanelProps {
@@ -56,6 +57,8 @@ export interface PadLivePanelProps {
   onLiveSessionActiveChange?: (info: { active: boolean; videoActive: boolean }) => void;
   /** Syncs HTTP-fetched LiveStatusSnapshot into the shared useDeskStream store. */
   onLiveStatusSync?: (live: LiveStatusSnapshot) => void;
+  /** Performs a connection-generation-bound HTTP /api/v1/live/status refresh via useDeskStream. */
+  onRefreshLiveStatus?: (adminToken: string, signal?: AbortSignal) => Promise<FetchLiveStatusResult>;
   onRefresh?: () => void;
 }
 
@@ -150,6 +153,7 @@ export function PadLivePanel({
   onLiveCameraActiveChange,
   onLiveSessionActiveChange,
   onLiveStatusSync,
+  onRefreshLiveStatus,
   onRefresh,
 }: PadLivePanelProps) {
   const [statusLoading, setStatusLoading] = useState(false);
@@ -178,6 +182,7 @@ export function PadLivePanel({
   const onLiveCameraActiveChangeRef = useRef(onLiveCameraActiveChange);
   const onLiveSessionActiveChangeRef = useRef(onLiveSessionActiveChange);
   const onLiveStatusSyncRef = useRef(onLiveStatusSync);
+  const onRefreshLiveStatusRef = useRef(onRefreshLiveStatus);
   const onRefreshRef = useRef(onRefresh);
   const statusAbortRef = useRef<AbortController | null>(null);
   adminTokenRef.current = adminToken;
@@ -186,6 +191,7 @@ export function PadLivePanel({
   onLiveCameraActiveChangeRef.current = onLiveCameraActiveChange;
   onLiveSessionActiveChangeRef.current = onLiveSessionActiveChange;
   onLiveStatusSyncRef.current = onLiveStatusSync;
+  onRefreshLiveStatusRef.current = onRefreshLiveStatus;
   onRefreshRef.current = onRefresh;
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
@@ -212,9 +218,14 @@ export function PadLivePanel({
     statusAbortRef.current = ac;
     setStatusLoading(true);
     try {
-      const res = await fetchLiveStatus(adminTokenRef.current.trim(), ac.signal);
-      if (mountedRef.current && !ac.signal.aborted && res.ok && res.status) {
-        onLiveStatusSyncRef.current?.(res.status);
+      const bound = onRefreshLiveStatusRef.current;
+      if (bound) {
+        await bound(adminTokenRef.current.trim(), ac.signal);
+      } else {
+        const res = await fetchLiveStatus(adminTokenRef.current.trim(), ac.signal);
+        if (mountedRef.current && !ac.signal.aborted && res.ok && res.status) {
+          onLiveStatusSyncRef.current?.(res.status);
+        }
       }
     } finally {
       if (mountedRef.current && statusAbortRef.current === ac) {

@@ -8,6 +8,7 @@ import {
   isLanSessionExpiredError,
   parseStreamMessage,
 } from "./api";
+import { fetchLiveStatus, type FetchLiveStatusResult } from "./live-api";
 import {
   applyConnectionState,
   applyDeskSnapshot,
@@ -405,10 +406,34 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
   }, []);
 
   const syncLiveStatus = useCallback((live: LiveStatusSnapshot) => {
-    setState((prev) =>
-      applyLiveStatus(prev, live, { allowEpochSwitch: prev.connectionStatus !== "live" }),
-    );
+    setState((prev) => applyLiveStatus(prev, live, { allowEpochSwitch: false }));
   }, []);
+
+  /**
+   * Authoritative HTTP /api/v1/live/status fetch bound to the connection generation at request start.
+   * Any response from a superseded connection generation is dropped, and offline epoch switching
+   * requires the connection to have been disconnected both when the request started and when it settled.
+   */
+  const refreshLiveStatus = useCallback(
+    async (adminToken: string, signal?: AbortSignal): Promise<FetchLiveStatusResult> => {
+      const reqGeneration = generationRef.current;
+      const reqConnected = stateRef.current.connectionStatus === "live";
+      const res = await fetchLiveStatus(adminToken, signal);
+      if (!mountedRef.current || signal?.aborted || reqGeneration !== generationRef.current) {
+        return res;
+      }
+      if (res.ok && res.status) {
+        const nextLive = res.status;
+        setState((prev) =>
+          applyLiveStatus(prev, nextLive, {
+            allowEpochSwitch: !reqConnected && prev.connectionStatus !== "live",
+          }),
+        );
+      }
+      return res;
+    },
+    [],
+  );
 
   const controlDeskDetail = useCallback((turnId: string, command: "pause" | "resume" | "back") => {
     setState((current) => {
@@ -526,6 +551,7 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     initialTimelineError,
     refreshSnapshot,
     syncLiveStatus,
+    refreshLiveStatus,
     controlDeskDetail,
     retryInitialTimeline,
     loadOlderEvents,
