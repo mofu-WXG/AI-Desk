@@ -24,6 +24,8 @@
     "src/lib/vision-desk.ts",
     "src/lib/pad-audio.ts",
     "src/lib/pad-vision.ts",
-    "src/lib/quota-groups.ts"
+    "src/lib/quota-groups.ts",
+    "src/lib/live-api.ts",
+    "src/lib/gemini-live-client.ts"
   ]
 }

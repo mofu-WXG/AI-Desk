@@ -217,6 +217,11 @@ else
       warn "Keychain 项 com.ai-desk.feishu/$account 未配置（手机推送不可用）"
     fi
   done
+  if security find-generic-password -s com.ai-desk.gemini-live -a api-key >/dev/null 2>&1; then
+    pass "Keychain 项 com.ai-desk.gemini-live/api-key 已配置（内容不读取）"
+  else
+    warn "Keychain 项 com.ai-desk.gemini-live/api-key 未配置（Gemini Live 实时多模态未启用）"
+  fi
 fi
 
 # 5. 本地健康接口与监听地址
@@ -255,7 +260,7 @@ if [[ "$SKIP_HTTP" -eq 0 ]]; then
           if (j.schemaVersion !== 1 || typeof j.status !== "string" || !statuses.has(j.status)) process.exit(1);
           if ("checkedAt" in j && (typeof j.checkedAt !== "string" || !isoLike.test(j.checkedAt))) process.exit(2);
           const c = j.components;
-          if (!checkKeys(c, new Set(["overall", "server", "storage", "watcher", "notifier", "home", "sourceApp", "voice", "vision"]))) process.exit(2);
+          if (!checkKeys(c, new Set(["overall", "server", "storage", "watcher", "notifier", "home", "sourceApp", "voice", "vision", "live"]))) process.exit(2);
           if ("overall" in c && (typeof c.overall !== "string" || !statuses.has(c.overall))) process.exit(1);
           for (const k of ["server", "storage", "watcher"]) {
             const rc = checkComponent(c[k]);
@@ -277,6 +282,10 @@ if [[ "$SKIP_HTTP" -eq 0 ]]; then
             const rc = checkComponent(c.vision);
             if (rc !== 0) process.exit(rc);
           }
+          if ("live" in c) {
+            const rc = checkComponent(c.live);
+            if (rc !== 0) process.exit(rc);
+          }
           if ("notifier" in c) {
             const rc = checkComponent(c.notifier, ["channel", "pendingCount", "uncertainCount"]);
             if (rc !== 0) process.exit(rc);
@@ -291,7 +300,7 @@ if [[ "$SKIP_HTTP" -eq 0 ]]; then
 
       if [[ "$validate_code" -eq 0 ]]; then
         pass "健康接口返回预期 JSON（schema、枚举与脱敏字段白名单通过）"
-        if printf '%s' "$body" | grep -Eqi 'webhook|signing|secret|token|bearer |"/Users/|/Users/[^"]*'; then
+        if printf '%s' "$body" | grep -Eqi 'webhook|signing|secret|token|bearer |AIzaSy|api[-_]?key|"/Users/|/Users/[^"]*'; then
           fail "健康接口响应疑似包含敏感字段（脱敏红线）"
         else
           pass "健康接口响应未发现敏感字段"

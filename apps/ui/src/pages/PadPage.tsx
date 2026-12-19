@@ -29,6 +29,7 @@ import {
   Monitor,
   Pause,
   Play,
+  Radio,
   RefreshCw,
   RotateCw,
   Smartphone,
@@ -98,12 +99,13 @@ import {
 } from "../lib/pad-vision";
 import { useDeskStream } from "../lib/useDeskStream";
 import { voiceToolLabel } from "../lib/voice";
+import { PadLivePanel } from "../components/PadLivePanel";
 
 interface PadPageProps {
   onNavigate: (path: string) => void;
 }
 
-type PadTab = "vision" | "voice";
+type PadTab = "vision" | "voice" | "live";
 type PadVoiceStatus = "idle" | "listening" | "uploading" | "speaking";
 
 interface PadLocalTurn {
@@ -409,6 +411,15 @@ function PadTerminalWorkspace({
 
   const [activated, setActivated] = useState(false);
   const [activeTab, setActiveTab] = useState<PadTab>("vision");
+  const [liveSessionBadge, setLiveSessionBadge] = useState<{ active: boolean; videoActive: boolean }>({
+    active: false,
+    videoActive: false,
+  });
+  const liveCameraActiveRef = useRef(false);
+  const livePausedVisionLeaseRef = useRef<string | null>(null);
+  const livePausedVisionVersionRef = useRef<number | null>(null);
+  const livePausedVisionUntilRef = useRef<string | null>(null);
+  const liveVisionHandoffChainRef = useRef<Promise<void>>(Promise.resolve());
   const [muted, setMuted] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [wakeLockSupported, setWakeLockSupported] = useState(true);
@@ -641,7 +652,7 @@ function PadTerminalWorkspace({
     onLanSessionExpired();
   }, [clearLocalSessionState, onLanSessionExpired]);
 
-  const { state, nowMs, refreshSnapshot } = useDeskStream({
+  const { state, nowMs, refreshSnapshot, syncLiveStatus, refreshLiveStatus } = useDeskStream({
     terminalOnly: true,
     terminalId: myLeaseId ? terminalId : undefined,
     leaseId: myLeaseId ?? undefined,
@@ -677,6 +688,8 @@ function PadTerminalWorkspace({
   const visionMode = ownVision?.mode ?? serverSession?.visionMode ?? "off";
   const visionModeRef = useRef(visionMode);
   visionModeRef.current = visionMode;
+  const ownVisionPauseUntilRef = useRef<string | null>(ownVision?.pauseUntil ?? null);
+  ownVisionPauseUntilRef.current = ownVision?.pauseUntil ?? null;
   const visionRuntimeState = ownVision?.runtimeState ?? serverSession?.visionRuntimeState ?? "off";
   const isLiveVisionSession = Boolean(
     holdsActiveSession &&
@@ -693,6 +706,10 @@ function PadTerminalWorkspace({
   recommendedIntervalRef.current = serverSession?.recommendedIntervalMs;
 
   const ensureCameraStreaming = useCallback(async () => {
+    if (liveCameraActiveRef.current || (typeof document !== "undefined" && document.hidden)) {
+      stopCameraTracks();
+      return;
+    }
     const leaseId = myLeaseIdRef.current;
     if (!leaseId) return;
     const interval = resolvePadFrameIntervalMs(visionRuntimeState, serverSession?.recommendedIntervalMs);
@@ -703,7 +720,13 @@ function PadTerminalWorkspace({
     if (!streamerRef.current) {
       streamerRef.current = new PadCameraStreamer({
         getIntervalMs: () => {
-          if (!myLeaseIdRef.current) return null;
+          if (
+            !myLeaseIdRef.current ||
+            liveCameraActiveRef.current ||
+            (typeof document !== "undefined" && document.hidden)
+          ) {
+            return null;
+          }
           return resolvePadFrameIntervalMs(
             runtimeStateRef.current as Parameters<typeof resolvePadFrameIntervalMs>[0],
             recommendedIntervalRef.current,
@@ -1696,6 +1719,27 @@ function PadTerminalWorkspace({
             <Mic className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
             语音中控
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("live")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 sm:px-4 py-1.5 sm:py-2 text-xs font-semibold transition cursor-pointer ${
+              activeTab === "live"
+                ? "bg-[#a9df8d] text-[#13231b]"
+                : liveSessionBadge.active
+                  ? "text-rose-200 hover:text-white"
+                  : "text-[#b6cabf] hover:text-white"
+            }`}
+          >
+            <Radio className={`h-3.5 w-3.5 sm:h-4 sm:w-4 ${liveSessionBadge.active ? "animate-pulse" : ""}`} />
+            实时 Live
+            {liveSessionBadge.active && (
+              <span
+                className={`h-1.5 w-1.5 rounded-full animate-pulse ${
+                  liveSessionBadge.videoActive ? "bg-rose-400" : "bg-emerald-400"
+                }`}
+              />
+            )}
+          </button>
         </div>
 
         {/* Mute & Refresh */}
@@ -1885,7 +1929,72 @@ function PadTerminalWorkspace({
 
       {/* Main Content */}
       <main className="flex-1 px-3 sm:px-4 py-4 max-w-5xl w-full mx-auto flex flex-col gap-4">
-        {activeTab === "vision" ? (
+        {activeTab === "live" ? (
+          <PadLivePanel
+            terminalId={terminalId}
+            adminToken={adminToken}
+            liveStatus={state.liveStatus ?? state.snapshot?.live ?? null}
+            muted={muted}
+            onLiveStatusSync={syncLiveStatus}
+            onRefreshLiveStatus={refreshLiveStatus}
+            ensureTerminalSession={async () => {
+              if (myLeaseIdRef.current && holdsActiveSessionRef.current) {
+                return terminalIdRef.current;
+              }
+              await handleClaimSession("off");
+              return myLeaseIdRef.current ? terminalIdRef.current : null;
+            }}
+            onLiveSessionActiveChange={setLiveSessionBadge}
+            onLiveCameraActiveChange={(active) => {
+              // Serialize pause/resume handoffs on the same lease, preserve independent user pauses, and never restart camera when hidden (P1-2).
+              liveVisionHandoffChainRef.current = liveVisionHandoffChainRef.current.then(async () => {
+                liveCameraActiveRef.current = active;
+                const currentLease = myLeaseIdRef.current;
+                const currentTid = terminalIdRef.current;
+                if (active) {
+                  stopCameraTracks();
+                  if (currentLease && visionModeRef.current !== "off") {
+                    const paused = await pauseVision(
+                      { terminalId: currentTid, minutes: 15, source: "pad", ifNotPaused: true },
+                      adminTokenRef.current,
+                      currentLease,
+                    );
+                    if (paused.ok && paused.pauseApplied === true) {
+                      livePausedVisionLeaseRef.current = currentLease;
+                      livePausedVisionVersionRef.current = paused.snapshot.pauseVersion ?? null;
+                      livePausedVisionUntilRef.current = paused.snapshot.pauseUntil ?? null;
+                    }
+                  }
+                } else {
+                  const pausedLease = livePausedVisionLeaseRef.current;
+                  const expectedVersion = livePausedVisionVersionRef.current;
+                  const expectedUntil = livePausedVisionUntilRef.current;
+                  livePausedVisionLeaseRef.current = null;
+                  livePausedVisionVersionRef.current = null;
+                  livePausedVisionUntilRef.current = null;
+                  if (pausedLease !== null && pausedLease === currentLease && currentLease) {
+                    const resumed = await resumeVision(
+                      adminTokenRef.current,
+                      currentTid,
+                      currentLease,
+                      {
+                        expectedPauseVersion: expectedVersion,
+                        expectedPauseUntil: expectedUntil,
+                      },
+                    );
+                    if (resumed.ok && resumed.snapshot.runtimeState !== "paused") {
+                      await ensureCameraStreaming();
+                    }
+                  } else {
+                    await ensureCameraStreaming();
+                  }
+                }
+              });
+              return liveVisionHandoffChainRef.current;
+            }}
+            onRefresh={refreshSnapshot}
+          />
+        ) : activeTab === "vision" ? (
           <section className="flex-1 flex flex-col gap-4">
             {/* Hero Posture & Study Card (Strictly isolated to this terminal) */}
             <div className="rounded-3xl border border-white/10 bg-[#192822] p-5 sm:p-7 shadow-xl flex flex-col justify-between gap-5">

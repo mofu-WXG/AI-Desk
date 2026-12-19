@@ -12,6 +12,8 @@ import type {
   HomeActionResponse,
   HomeSceneId,
   HomeSceneResult,
+  LiveStatusSnapshot,
+  LiveStreamEvent,
   NotifyTestResponse,
   PadLeaseActionRequest,
   PadLeaseSnapshot,
@@ -41,6 +43,7 @@ import type {
   VoiceMemoryCreateRequest,
   VoiceMemoryRecord,
   VoicePermissionState,
+  VoiceReminderAction,
   VoiceReminderCreateRequest,
   VoiceReminderListResponse,
   VoiceReminderMutationResponse,
@@ -104,6 +107,7 @@ import {
   parseVoiceTurnPresentation,
   parseHomeInventoryDevices,
 } from "./desk-preferences.js";
+import { isLiveStatusSnapshot } from "./live-api.js";
 
 export interface ApiErrorResult {
   ok: false;
@@ -222,6 +226,11 @@ export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotRespo
     const terminals = parseTerminalsOverview(snapshot.terminals);
     if (terminals) snapshot.terminals = terminals;
     else delete snapshot.terminals;
+  }
+  if (snapshot.live !== undefined) {
+    if (!isLiveStatusSnapshot(snapshot.live)) {
+      delete snapshot.live;
+    }
   }
   return snapshot;
 }
@@ -741,6 +750,9 @@ const VALID_VOICE_MEMORY_SOURCES = new Set<VoiceMemoryRecord["source"]>(["voice"
 const VALID_VOICE_REMINDER_STATUSES = new Set<VoiceReminderStatus>([
   "scheduled",
   "ringing",
+  "executing",
+  "executed",
+  "failed",
   "acknowledged",
   "expired",
   "cancelled",
@@ -788,12 +800,52 @@ function isReminderTimestamp(value: unknown): value is string {
   return new Date(`${day}T00:00:00Z`).toISOString().startsWith(day);
 }
 
+const VALID_VOICE_REMINDER_HVAC_MODES = new Set(["off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"]);
+
+export function isVoiceReminderAction(value: unknown): value is VoiceReminderAction {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (obj.type === "smart_home_scene") {
+    return obj.scene === "work" || obj.scene === "sleep";
+  }
+  if (obj.type === "smart_home_control") {
+    if (obj.deviceName !== undefined && typeof obj.deviceName !== "string") return false;
+    if (typeof obj.request !== "object" || obj.request === null || Array.isArray(obj.request)) return false;
+    const req = obj.request as Record<string, unknown>;
+    if (typeof req.entityId !== "string" || !/^(?:light|climate|cover)\.[a-z0-9_]+$/i.test(req.entityId)) {
+      return false;
+    }
+    switch (req.action) {
+      case "turn_on":
+      case "turn_off":
+      case "open":
+      case "close":
+      case "stop":
+        return true;
+      case "set_brightness":
+        return typeof req.brightnessPercent === "number" && Number.isSafeInteger(req.brightnessPercent)
+          && req.brightnessPercent >= 0 && req.brightnessPercent <= 100;
+      case "set_temperature":
+        return typeof req.temperature === "number" && Number.isFinite(req.temperature)
+          && req.temperature >= 10 && req.temperature <= 35;
+      case "set_hvac_mode":
+        return typeof req.hvacMode === "string" && VALID_VOICE_REMINDER_HVAC_MODES.has(req.hvacMode);
+      case "set_position":
+        return typeof req.positionPercent === "number" && Number.isSafeInteger(req.positionPercent)
+          && req.positionPercent >= 0 && req.positionPercent <= 100;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSummary {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
   return (
     typeof obj.id === "string" && obj.id.trim().length > 0 &&
-    (obj.kind === "alarm" || obj.kind === "reminder") &&
+    (obj.kind === "alarm" || obj.kind === "reminder" || obj.kind === "action") &&
     typeof obj.label === "string" && obj.label.trim().length > 0 &&
     isReminderTimestamp(obj.fireAt) &&
     typeof obj.status === "string" &&
@@ -802,6 +854,7 @@ export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSu
     isIntegerInRange(obj.maxRepeats, 1, 20) &&
     isIntegerInRange(obj.ringCount, 0, obj.maxRepeats) &&
     (obj.nextRingAt === null || isReminderTimestamp(obj.nextRingAt)) &&
+    (obj.action === undefined || obj.action === null || isVoiceReminderAction(obj.action)) &&
     (obj.status !== "ringing" || obj.ringCount > 0) &&
     (obj.status !== "scheduled" || obj.ringCount === 0)
   );
@@ -814,6 +867,7 @@ export function isVoiceReminderRecord(value: unknown): value is VoiceReminderRec
     (record.lastRingAt === null || isReminderTimestamp(record.lastRingAt)) &&
     (record.acknowledgedAt === null || isReminderTimestamp(record.acknowledgedAt)) &&
     isStringOrNull(record.ackReason) &&
+    (record.executionSummary === undefined || isStringOrNull(record.executionSummary)) &&
     (record.source === "voice" || record.source === "console") &&
     isReminderTimestamp(record.createdAt) &&
     isReminderTimestamp(record.updatedAt)
@@ -1068,6 +1122,40 @@ function voiceReminderMutationError(res: Response, reason?: string): VoiceRemind
   if (reason === "sensitive_reminder_rejected") {
     return { ok: false, reason, message: "提醒标题包含疑似密钥或本地路径，已被安全策略拦截" };
   }
+  if (reason === "entity_not_allowed") {
+    return { ok: false, reason, message: "目标设备不在智能家居白名单内，或属于受限安全级别设备" };
+  }
+  if (reason === "forbidden_l4_device") {
+    return { ok: false, reason, message: "高风险设备（L3/L4）禁止设为定时自动执行" };
+  }
+  if (reason === "scene_unconfigured") {
+    return { ok: false, reason, message: "所选家居场景尚未配置，请先在智能家居设置中配置" };
+  }
+  if (reason === "temperature_out_of_range") {
+    return { ok: false, reason, message: "目标温度超出设备允许范围，请调整后重试" };
+  }
+  if (reason === "hvac_mode_unsupported") {
+    return { ok: false, reason, message: "该空调不支持所选运行模式" };
+  }
+  if (reason === "capability_unsupported" || reason === "action_not_supported"
+    || reason === "brightness_not_supported" || reason === "position_not_supported") {
+    return { ok: false, reason, message: "该设备不支持此控制动作或调节能力" };
+  }
+  if (reason === "brightness_out_of_range" || reason === "position_out_of_range") {
+    return { ok: false, reason, message: "亮度或窗帘开合度须为 0 到 100 的整数" };
+  }
+  if (reason === "reminder_executing") {
+    return { ok: false, reason, message: "该定时任务正在执行中，暂时无法取消或删除" };
+  }
+  if (reason === "reminder_already_finished") {
+    return { ok: false, reason, message: "该定时任务已结束，无需取消，已刷新最新记录" };
+  }
+  if (reason === "reminder_still_active") {
+    return { ok: false, reason, message: "该任务仍在生效中，请先取消后再删除" };
+  }
+  if (reason === "invalid_reminder_action") {
+    return { ok: false, reason, message: "定时执行的设备动作或参数不合法，请重新选择" };
+  }
   const retryAfterSec = parseRetryAfterSeconds(res);
   let message = "提醒操作失败，请稍后重试";
   switch (res.status) {
@@ -1201,10 +1289,12 @@ export async function deleteVoiceReminder(
   adminToken: string,
   id: string,
   signal?: AbortSignal,
+  mode?: "cancel" | "delete",
 ): Promise<VoiceReminderMutationResult> {
   const path = voiceReminderPath(id);
   if (!path) return invalidReminderId;
-  return mutateVoiceReminder(adminToken, path, "DELETE", undefined, signal);
+  const query = mode ? `?mode=${mode}` : "";
+  return mutateVoiceReminder(adminToken, `${path}${query}`, "DELETE", undefined, signal);
 }
 
 function fallbackVoiceTurnMessage(status: number, retryAfterSec?: number): string {
@@ -2203,6 +2293,7 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     (value.signRecording === undefined || value.signRecording === null || isVisionSignRecordingProgress(value.signRecording)) &&
     isStringOrNull(value.pauseUntil) &&
     (value.pauseUntil === null || isParseableTimestamp(value.pauseUntil)) &&
+    (value.pauseVersion === undefined || (typeof value.pauseVersion === "number" && Number.isInteger(value.pauseVersion) && value.pauseVersion >= 1)) &&
     isVisionSettings(value.settings) &&
     isModeKeyedRecord(value.todayStats, isVisionDailySummary) &&
     isStringOrNull(value.lastUpdatedAt) &&
@@ -2255,6 +2346,7 @@ export type VisionWriteResult =
       snapshot: VisionSnapshot;
       command?: VisionCommandEvent;
       message?: string;
+      pauseApplied?: boolean;
     }
   | {
       ok: false;
@@ -2340,6 +2432,7 @@ async function postVision(
       snapshot,
       ...(command ? { command } : {}),
       ...(rawMessage ? { message: rawMessage } : {}),
+      ...(typeof body.pauseApplied === "boolean" ? { pauseApplied: body.pauseApplied } : {}),
     };
   }
 
@@ -2384,10 +2477,19 @@ export function resumeVision(
   adminToken: string,
   terminalId?: TerminalId,
   leaseId?: string,
+  options?: { expectedPauseVersion?: number | null; expectedPauseUntil?: string | null },
 ): Promise<VisionWriteResult> {
+  const payload: Record<string, unknown> = {};
+  if (terminalId) payload.terminalId = terminalId;
+  if (typeof options?.expectedPauseVersion === "number" && Number.isInteger(options.expectedPauseVersion) && options.expectedPauseVersion >= 1) {
+    payload.expectedPauseVersion = options.expectedPauseVersion;
+  }
+  if (typeof options?.expectedPauseUntil === "string" && options.expectedPauseUntil.trim()) {
+    payload.expectedPauseUntil = options.expectedPauseUntil;
+  }
   return postVision(
     "/api/v1/vision/resume",
-    terminalId ? { terminalId } : {},
+    payload,
     adminToken,
     "POST",
     leaseId,
@@ -2575,6 +2677,8 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "terminal_vision" ||
       kind === "terminal_evicted" ||
       kind === "terminal_reminder" ||
+      kind === "live_status" ||
+      kind === "live_event" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
@@ -2636,6 +2740,29 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
         const event =
           "event" in parsed && isTerminalReminderEvent(parsed.event) ? parsed.event : null;
         return event ? { kind, event } : null;
+      }
+      if (kind === "live_status") {
+        const live = "live" in parsed && isLiveStatusSnapshot(parsed.live) ? parsed.live : null;
+        return live ? { kind, live } : null;
+      }
+      if (kind === "live_event") {
+        const obj = parsed as Record<string, unknown>;
+        if (
+          typeof obj.terminalId === "string" &&
+          typeof obj.liveSessionId === "string" &&
+          typeof obj.event === "object" &&
+          obj.event !== null &&
+          typeof (obj.event as Record<string, unknown>).kind === "string" &&
+          typeof (obj.event as Record<string, unknown>).at === "string"
+        ) {
+          return {
+            kind,
+            terminalId: obj.terminalId as TerminalId,
+            liveSessionId: obj.liveSessionId,
+            event: obj.event as LiveStreamEvent,
+          };
+        }
+        return null;
       }
       return parsed as StreamServerMessage;
     }

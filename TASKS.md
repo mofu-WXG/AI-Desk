@@ -334,3 +334,49 @@
 | `QUOTA-05` | Wave 3 | 独立只读审查（Codex 6.2 Sol 遇容量上限，由 Antigravity 审查 Local 产出 + Claude Opus 5.5 独立只读全量终审：0 P0、4 P1 与核心 P2 全量修复并补齐回归单测） | Antigravity · Claude Opus 5.5（只读） | 已完成 ✅（0 P0，4/4 P1 闭环） |
 | `QUOTA-06` | Wave 4 | 全仓门禁（typecheck / build / test）、本机实测 `agy` 在线入流、PR 合入、服务热重启与 ROI 复盘 | 主控 | 已完成 ✅ |
 
+---
+
+### V1.5 · Gemini Live 全双工实时多模态网关（`LIVE` · 两阶段演进 · 2026-12-19 线协议已实测锁定）
+
+> 详细设计：[docs/ai-desk-v1.5/gemini-live-design.md](docs/ai-desk-v1.5/gemini-live-design.md) · 契约：[SPEC.md §15](SPEC.md#15-v15--gemini-live-全双工实时多模态网关契约phase-1-线协议已锁定) · Step 0 探针证据：[docs/evidence/v1.5-live-probe.md](docs/evidence/v1.5-live-probe.md)。  
+> 实施路线（利用 Google 每月赠送 Gemini API 额度）：**Step 0 模型枚举与 `BidiGenerateContent` WSS 线协议探针（已通过 ✅，锁定默认 `models/gemini-4-live`）→ Phase 1（统一 `GeminiLiveGateway` 服务端 WSS 代理 + `/pad` 移动全双工语音/看题伴学 + `/console` 桌面单窗看屏排障副驾驶，Swift 零改动）→ Phase 2（待 `P0-AEC` Apple `VoiceProcessingIO` 实测与 `VOICE-MIC` 就绪后，扩展 Mac mini 原生 Swift `URLSessionWebSocketTask` 零依赖桌面双轨语音）**。  
+> 安全与额度铁律：Gemini API Key 仅存 macOS Keychain（`com.ai-desk.gemini-live`）经 `x-goog-api-key` 头出站；客户端 WS 断开即刻关闭上游 WSS 零假死漏耗；服务端原位拦截 `toolCall`/`toolCallCancellation` 复用 `VoiceEngine` L0～L2 白名单与脱敏防线；静默 60s / 单次 10min / 日 Token 与美元上限 / 并发上限 1 硬熔断；日常护姿保持 100% Apple `Vision` 本地零上传，云端视频帧严格显式 Opt-in。
+
+#### Phase 1（`LIVE-00` ～ `LIVE-08` · 统一 WSS 代理底座 + `/pad` + `/console` 看屏，Swift 零改动）
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `LIVE-00` | Wave 0 | 完成 Gemini Live 设计文档 [gemini-live-design.md](docs/ai-desk-v1.5/gemini-live-design.md)、[SPEC.md §15](SPEC.md#15-v15--gemini-live-全双工实时多模态网关契约phase-1-线协议已锁定) 与本排期；补齐 `@ai-desk/shared` 共享类型 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅（`3d63e4e`、`8ff9bc0`） |
+| `LIVE-01` | Step 0 探针 | 录入 Gemini API Key 至 `com.ai-desk.gemini-live` Keychain，实机执行 `P0-MODEL`（枚举账号可用 `bidiGenerateContent` 模型）、`P0-WIRE`（`setupComplete` / `toolCall` / `usageMetadata` / 24kHz PCM 音频与中文字幕）、`P0-PAD`（随 Phase 1 `/pad` 真机验收），落盘 [v1.5-live-probe.md](docs/evidence/v1.5-live-probe.md) 并锁定 `SPEC.md §15` | 主控 + 项目负责人（Key 与真机） | `P0-MODEL` + `P0-WIRE` 已通过 ✅（`b32f05f`，锁定 `models/gemini-4-live`，首音频 `538ms`） |
+| `LIVE-02` | Wave 1 | `apps/server` 凭据与账本切片：`live-keychain.ts`、`live-keychain-cli.ts`（`security -i` stdin + 纯 Node raw-mode 无回显）与单测 | DeepSeek Flash（模式 B 首发）+ Qwen4-35B-A3B 128K（模式 A 校验对齐修复 `1f60623`） | 已完成 ✅（`653d5ab`、`1f60623`、`acc45e0`） |
+| `LIVE-03` | Wave 1 | `apps/server` 核心网关：`gemini-live-gateway.ts`（`BidiGenerateContent` 出站 WSS 代理、原位 `toolCall`/`toolCallCancellation` 接 `VoiceEngine`、`contextWindowCompression`、`usageMetadata` 实时记账、并发/静默/时长/日额度熔断、`/api/v1/live/*` 与 `WS /api/v1/live/ws`、`lan-gateway.ts` `256 KiB` 帧放行）+ SQLite 3 表迁移 + Mock WSS 全套单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 已完成 ✅（`3c831ff`、`e15c8b4` 实机 `models/gemini-4-live` 端到端冒烟通过） |
+| `LIVE-04` | Wave 2 | `apps/ui/src/lib`：新增 `gemini-live-client.ts` 与 `AudioWorklet` PCM 处理器（16kHz 连续重采样 50ms 分帧 / 24kHz 播放 / `interrupted` 毫秒清缓冲 / `AbortSignal` 止损 / 1fps JPEG 抽帧与静止降频 / `visibilitychange` 止损断连）+ `live-api.ts` 客户端与单测 | DeepSeek Flash（首发）+ 主控收口 | 已完成 ✅（`d5d63bc`、`cf74979`、`acc45e0`） |
+| `LIVE-05` | Wave 2 | `apps/ui` 核心视觉与交互：`/pad` 全双工语音与 `homework_tutor` 1fps 看题（含服务端原子 `ifNotPaused`/`expectedPauseVersion` 本地护姿暂停/恢复协同）、`/console` 单窗看屏排障副驾驶与 `displaySurface === "window"` 强校验、`/desk` 5 英寸副屏醒目红色「LIVE 中」状态胶囊 | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅（`9258099`、`cf74979`、`41691d9`、`6d0515a`） |
+| `LIVE-06` | Wave 2 | `apps/ui` 控制台管理页：`ConsoleLiveSection.tsx`（开关、模型/音色、日 Token/费用上限、活跃会话强制挂断与每日额度账本明细）+ 单一 `useDeskStream` 状态源与前端单测 | DeepSeek Flash（首发）+ 主控收口 | 已完成 ✅（`65f05fe`、`03521f6`、`e2e330c`、`671a6a9`） |
+| `LIVE-07` | Wave 3 | 全分支集成 + 异厂交叉只读终审（Codex 6.2 Sol 审全量网关/前端/安全/并发竞态并完成多轮闭环复审，全仓 6 workspace 门禁通过） | Codex 6.2 Sol（只读复审）⇄ Antigravity / Qwen4 128K | **APPROVE 已签收 ✅**（最终签收提交 `671a6a9`，0 P0 / 0 P1 / 0 P2） |
+| `LIVE-08` | Wave 4 | `self-check.sh` 扩展 Keychain/健康白名单/脱敏检查、PR 合入、Mac mini 热部署与实机 `L01～L07` 验收留证（`docs/evidence/v1.5-live-acceptance.md`） | 主控 + 项目负责人（真机） | 已完成生产热部署 ✅（`5e68e98`，`self-check` 13/13 PASS，已通过 `models/gemini-4-live` 真机通话） |
+
+#### Phase 2（`LIVE-09` ～ `LIVE-12` · 原生 Swift 桌面双轨全双工语音 · 已签收待实机 `L08`）
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `LIVE-09` | Phase 2-W0 | 实测 `P0-AEC`（`UGREEN CM769` + `Mac mini 扬声器` 开启 Apple `VoiceProcessingIO` 初始化顺序与声道行为），锁定桌面双轨策略并修订 `SPEC.md §15.5` | 主控 | 已完成 ✅（`c1d8825`，锁定先连 `player->mixer` 再开 `VoiceProcessingIO` + `format: nil` 动态混音降采样与标准引擎回退） |
+| `LIVE-10` | Phase 2-W1 | `apps/desk-shell`（Swift 6）：新增零第三方依赖 `GeminiLiveLogic.swift` + `GeminiLiveAudioClient.swift`（`URLSessionWebSocketTask` + `AVAudioEngine` VoiceProcessingIO 16kHz/24kHz PCM + 打断清缓冲）、口令/`⌘⇧L`/菜单栏与 `VoiceController` 麦权交接（退出 250ms 恢复）+ `VoiceEngine` 误路由防护 + `end_live_session` 确定性语音挂断工具 + Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree）+ 主控收口 | 已完成 ✅（`811649e`、`27e8204`，Swift 6 1,697 项检查通过） |
+| `LIVE-11` | Phase 2-W1 | `apps/ui`：`/desk` 主机 Live 角色流式字幕、并发工具徽章（不透明 `callId`）、轮次号隔离（`turnSeq`）与今日赠送额度胶囊及单元测试 | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅（`e9d02c9`、`89ce5ac`、`98fb8a0`，UI 148/148 通过） |
+| `LIVE-12` | Phase 2-W2 | 异厂交叉只读终审（Codex 6.2 Sol R1～R9 闭环签收 `APPROVE`）、持久化代码签名打包发布与实机 `L08` 验收 | Codex 6.2 Sol（只读复审）⇄ Antigravity + 项目负责人 | **APPROVE 已签收 ✅**（最终签收提交 `356362f`，0 P0 / 0 P1 / 0 P2；已完成持久化签名打包与 Mac mini 热部署，待真机 `L08` 体验） |
+
+---
+
+### V1.5 增强 · 定时任务双分类：提醒类与智能设备定时执行（`SCHED-ACTION` · 2026-12-20）
+
+> 契约：[SPEC.md §16](SPEC.md#16-定时任务扩展提醒类与智能设备执行类sched-action)。目标：将定时提醒扩展为「提醒/闹钟」与「智能设备定时执行（L1 灯光 / L2 空调与窗帘 / `work`·`sleep` 场景）」两类任务，打通离线小桌、Gemini Live 与 `/console#/voice/reminders`，严格禁止 L3/L4、创建与执行双重校验、仅回读 `confirmed` 写为 `executed`、5 分钟离线宽限不补执行、重启中断不重试。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `SCHED-00` | Wave 0 | 锁定 [SPEC.md §16](SPEC.md#16-定时任务扩展提醒类与智能设备执行类sched-action)、`@ai-desk/shared` `VoiceReminderAction` 类型与 Swift `VoiceReminderKind.action` 前向兼容 | Antigravity · Gemini 4 Neon（主控） | 已完成 ✅（`06473d8`） |
+| `SCHED-01` | Wave 1 | `apps/server`：SQLite `action_json`/`execution_summary` 迁移与崩溃恢复、单飞到期执行器与双重白名单校验、离线中文确定性定时控制/查询/取消解析、Gemini Live 工具链与防立即下发守卫 | Codex 6.2 Sol（Cloud，独立 worktree）+ 主控收口 | 已完成 ✅（`379448b`、`9d3fe2f`，服务端 274/274 通过） |
+| `SCHED-02` | Wave 1 | `apps/ui`：`/console#/voice/reminders` 三类任务创建器（白名单设备/能力联动 + 场景选择器 + 自动标题 + 显式取消/删除 409 冲突保护与 `executionSummary` 展示） | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅（`2dc8538`、`7895615`，前端 149/149 通过） |
+| `SCHED-03` | Wave 2 | 异厂交叉只读终审（Codex 6.2 Sol R1～R6 + R7 边界捕获 → Codex 配额上限后由 Anthropic Claude Sonnet 5.5 R8 接力终审 `APPROVE`）、全仓验证与 Mac mini 热部署 | Codex 6.2 Sol + Claude Sonnet 5.5（异厂只读） | **APPROVE 已签收 ✅**（最终签收提交 `9d3fe2f`，0 P0 / 0 P1 / 0 P2） |
+
+
+

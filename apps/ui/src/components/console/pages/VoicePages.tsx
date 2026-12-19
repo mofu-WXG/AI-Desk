@@ -1,5 +1,6 @@
 import { AlertTriangle, Bell, KeyRound, MessageSquare, Mic, RefreshCw, Sparkles } from "lucide-react";
 
+import { ConsoleLiveSection } from "../../ConsoleLiveSection";
 import { ConsoleMemos } from "../../ConsoleMemos";
 import { ConsoleVoiceSection } from "../../ConsoleVoiceSection";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
@@ -49,6 +50,25 @@ export function VoiceDialoguePage({ stream, shared }: VoicePageProps) {
 }
 
 /**
+ * voice/live —— Gemini Live 实时多模态：桌面单窗看屏排障、活跃会话强断与每日额度账本。
+ */
+export function VoiceLivePage({ stream, shared }: VoicePageProps) {
+  const { state, refreshSnapshot, syncLiveStatus, refreshLiveStatus } = stream;
+  return (
+    <div className="space-y-5">
+      <ConsoleLiveSection
+        sectionMode="all"
+        liveStatus={state.liveStatus ?? state.snapshot?.live ?? null}
+        adminToken={shared.adminToken}
+        onLiveStatusSync={syncLiveStatus}
+        onRefreshLiveStatus={refreshLiveStatus}
+        onRefresh={refreshSnapshot}
+      />
+    </div>
+  );
+}
+
+/**
  * voice/reminders —— 闹钟与提醒：响铃状态、闹钟与提醒列表。
  */
 export function VoiceRemindersPage({ stream, shared }: VoicePageProps) {
@@ -60,6 +80,7 @@ export function VoiceRemindersPage({ stream, shared }: VoicePageProps) {
       <ConsoleVoiceSection
         sectionMode="reminders"
         voice={voice}
+        home={state.snapshot?.home}
         adminToken={shared.adminToken}
         nowMs={nowMs}
         onTurnComplete={refreshSnapshot}

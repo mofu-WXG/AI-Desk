@@ -636,7 +636,7 @@ test("模板与脚本静态检查：无管理令牌明文、find-generic-passwor
     for (const line of raw.split("\n")) {
       if (!line.includes("find-generic-password")) continue;
       assert.doesNotMatch(line, /(^|\s)-w(\s|$)/, `find-generic-password 禁止 -w: ${line}`);
-      assert.match(line, /-s com\.ai-desk\.feishu/, `必须显式指定 service: ${line}`);
+      assert.match(line, /-s com\.ai-desk\.(feishu|gemini-live)/, `必须显式指定 service: ${line}`);
       assert.match(line, />\/dev\/null/, `必须丢弃凭据输出: ${line}`);
     }
   }

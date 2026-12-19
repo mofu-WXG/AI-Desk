@@ -1,4 +1,4 @@
-import type { PadSpeechEvent, TerminalEvictedEvent, TerminalReminderEvent } from "@ai-desk/shared";
+import type { LiveStatusSnapshot, PadSpeechEvent, TerminalEvictedEvent, TerminalReminderEvent } from "@ai-desk/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   buildStreamUrl,
@@ -8,10 +8,12 @@ import {
   isLanSessionExpiredError,
   parseStreamMessage,
 } from "./api";
+import { fetchLiveStatus, type FetchLiveStatusResult } from "./live-api";
 import {
   applyConnectionState,
   applyDeskSnapshot,
   applyEventsPage,
+  applyLiveStatus,
   applyStreamMessage,
   createInitialDeskClientState,
   expireDeskBubble,
@@ -249,7 +251,12 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
         const snapshot = await fetchDesk(ac.signal);
         if (generation !== generationRef.current) return;
 
-        setState((prev) => applyDeskSnapshot(prev, snapshot, Date.now(), { allowSeqReset }));
+        setState((prev) =>
+          applyDeskSnapshot(prev, snapshot, Date.now(), {
+            allowSeqReset,
+            allowLiveEpochSwitch: true,
+          }),
+        );
 
         if (loadInitialTimeline) {
           try {
@@ -398,6 +405,39 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     }
   }, []);
 
+  const syncLiveStatus = useCallback((live: LiveStatusSnapshot) => {
+    setState((prev) => applyLiveStatus(prev, live, { allowEpochSwitch: false }));
+  }, []);
+
+  /**
+   * Authoritative HTTP /api/v1/live/status fetch bound to the connection generation at request start.
+   * Any response from a superseded connection generation is dropped, and offline epoch switching
+   * requires the connection to have been disconnected both when the request started and when it settled.
+   */
+  const refreshLiveStatus = useCallback(
+    async (adminToken: string, signal?: AbortSignal): Promise<FetchLiveStatusResult> => {
+      const reqGeneration = generationRef.current;
+      const reqConnected = stateRef.current.connectionStatus === "live";
+      const reqEpoch = stateRef.current.liveStatus?.statusEpoch ?? null;
+      const res = await fetchLiveStatus(adminToken, signal);
+      if (!mountedRef.current || signal?.aborted || reqGeneration !== generationRef.current) {
+        return res;
+      }
+      if (res.ok && res.status) {
+        const nextLive = res.status;
+        setState((prev) => {
+          const currentEpoch = prev.liveStatus?.statusEpoch ?? null;
+          return applyLiveStatus(prev, nextLive, {
+            allowEpochSwitch:
+              !reqConnected && prev.connectionStatus !== "live" && currentEpoch === reqEpoch,
+          });
+        });
+      }
+      return res;
+    },
+    [],
+  );
+
   const controlDeskDetail = useCallback((turnId: string, command: "pause" | "resume" | "back") => {
     setState((current) => {
       const detail = current.deskVoice.detail;
@@ -513,6 +553,8 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     nowMs,
     initialTimelineError,
     refreshSnapshot,
+    syncLiveStatus,
+    refreshLiveStatus,
     controlDeskDetail,
     retryInitialTimeline,
     loadOlderEvents,

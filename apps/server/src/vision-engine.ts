@@ -564,6 +564,7 @@ export class VisionEngine {
   #cameraActive = true;
   readonly terminalId: TerminalId;
   #pauseUntil: string | null = null;
+  #pauseVersion = 0;
   #pauseEpoch: number | undefined;
   #pauseSeq = 0;
   #settings: VisionSettings = copySettings(DEFAULT_VISION_SETTINGS);
@@ -659,6 +660,7 @@ export class VisionEngine {
       customSigns: this.#signsCopy(),
       signRecording: this.#signRecording ? { ...this.#signRecording } : null,
       pauseUntil: this.#pauseUntil,
+      ...(this.#pauseVersion > 0 ? { pauseVersion: this.#pauseVersion } : {}),
       settings: copySettings(this.#settings),
       todayStats: {
         ...(this.#today.computer ? { computer: { ...this.#today.computer } } : {}),
@@ -898,17 +900,42 @@ export class VisionEngine {
   pause(body: unknown): VisionActionResponse {
     const row = asRecord(body);
     if (!row || !intIn(row.minutes, 1, 60)) return this.#fail("invalid_pause_minutes", "暂停时长需要在 1 到 60 分钟");
+    if (row.ifNotPaused !== undefined && typeof row.ifNotPaused !== "boolean") {
+      return this.#fail("invalid_pause_minutes", "暂停条件参数非法");
+    }
     if (this.#mode === "off") return this.#fail("vision_off", "视觉感知未开启");
+    if (row.ifNotPaused === true && (this.#runtime === "paused" || this.#serverPauseActive(Math.trunc(this.#now())))) {
+      return { ...this.#ok(undefined, "视觉感知已处于暂停状态，已保留原有暂停"), pauseApplied: false };
+    }
     const command = this.#applyPause(row.minutes);
     this.#touch();
     this.#publish();
-    return this.#ok(command, `已暂停视觉感知 ${row.minutes} 分钟`);
+    return { ...this.#ok(command, `已暂停视觉感知 ${row.minutes} 分钟`), pauseApplied: true };
   }
 
-  resume(): VisionActionResponse {
+  resume(body?: unknown): VisionActionResponse {
     if (this.#mode === "off") return this.#fail("vision_off", "视觉感知未开启");
     if (this.#runtime !== "paused" && !this.#pauseUntil) {
       return this.#ok(undefined, "当前没有暂停的视觉感知");
+    }
+    const row = asRecord(body);
+    if (row) {
+      if (row.expectedPauseVersion !== undefined) {
+        if (typeof row.expectedPauseVersion !== "number" || !Number.isInteger(row.expectedPauseVersion) || row.expectedPauseVersion < 1) {
+          return this.#fail("invalid_pause_expectation", "暂停版本参数非法");
+        }
+        if (this.#pauseVersion !== row.expectedPauseVersion) {
+          return this.#ok(undefined, "当前暂停已变更，已保留最新暂停状态");
+        }
+      }
+      if (row.expectedPauseUntil !== undefined) {
+        if (typeof row.expectedPauseUntil !== "string" || !row.expectedPauseUntil.trim()) {
+          return this.#fail("invalid_pause_expectation", "暂停截止时间参数非法");
+        }
+        if (this.#pauseUntil !== row.expectedPauseUntil) {
+          return this.#ok(undefined, "当前暂停已变更，已保留最新暂停状态");
+        }
+      }
     }
     this.#pauseUntil = null;
     this.#pauseEpoch = undefined;
@@ -1861,6 +1888,7 @@ export class VisionEngine {
   #applyPause(minutes: number): VisionCommandEvent {
     const until = Math.trunc(this.#now()) + minutes * 60_000;
     this.#pauseUntil = new Date(until).toISOString();
+    this.#pauseVersion += 1;
     this.#pauseEpoch = this.#lastCaptureEpoch;
     this.#pauseSeq = this.#lastReportSeq;
     this.#runtime = "paused";

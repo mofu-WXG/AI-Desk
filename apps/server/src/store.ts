@@ -5,12 +5,12 @@ import { basename, dirname, resolve } from "node:path";
 import { cleanPublicModelToken, defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
 import {
-  HOST_TERMINAL_ID, isTerminalId, cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, opaqueId,
+  DEFAULT_LIVE_SETTINGS, LIVE_SETTINGS_BOUNDS, HOST_TERMINAL_ID, isTerminalId, cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, opaqueId,
   runKey, safeSummary, schemaVersion, source, VISION_CUSTOM_SIGN_LIMITS,
 } from "@ai-desk/shared";
 import type {
-  TerminalDeviceKind, TerminalId, TerminalReminderEvent, ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  FailureClass, HomeActionOutcome, RunIdentity, RunState, StoredEvent, TaskNotifyKind, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
+  LiveDailyUsage, LiveSessionRecord, LiveSettings, LiveSettingsUpdateRequest, TerminalDeviceKind, TerminalId, TerminalReminderEvent, ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
+  FailureClass, HomeActionOutcome, RunIdentity, RunState, SmartHomeDevice, StoredEvent, TaskNotifyKind, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
   VisionCustomSignPhrase, VisionDailySummary, VisionSensorSource, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
@@ -19,11 +19,11 @@ import { buildFeishuTaskCard, safeCardText, safeFeishuPlan } from "./feishu-card
 import type { FeishuMessage, FeishuPreRequestFailure } from "./feishu.js";
 import { FeishuQueryInbox } from "./feishu-query/inbox.js";
 import type { LanSessionRecord, LanSessionStore } from "./lan-auth.js";
-import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionHeadForward, visionSeatZone, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
+import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveReminderContent, isSensitiveVoiceContent, isTimestamp, safeObservation, safeVisionSummary, safeVoiceReminderAction, safeVoiceTurn, sanitizeVisionCustomSignCreate, sanitizeVisionCustomSignUpdate, sanitizeVisionGestureEvent, visionHeadForward, visionSeatZone, visionSettingsFromUnknown, visionSignText, visionTemplateVector } from "./safe-data.js";
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { deskRoleVoice, mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
-import { parseReminderFireAt } from "./voice-reminders.js";
+import { parseReminderFireAt, selectScheduledActionCancelTargets } from "./voice-reminders.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
 import { initialWeatherLocation, parseWeatherLocation } from "./voice-weather.js";
 import type { WeatherLocation } from "./voice-weather.js";
@@ -54,6 +54,70 @@ const supersedingTerminalDelivery = `EXISTS (
         ))
     ))
 )`;
+const liveSchema = `
+  CREATE TABLE IF NOT EXISTS live_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL, model TEXT NOT NULL, voice_name TEXT NOT NULL,
+    vad_sensitivity TEXT NOT NULL, max_session_seconds INTEGER NOT NULL,
+    idle_timeout_seconds INTEGER NOT NULL, daily_budget_usd REAL NOT NULL,
+    daily_max_tokens INTEGER, max_concurrent_sessions INTEGER NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS live_sessions (
+    id TEXT PRIMARY KEY, terminal_id TEXT NOT NULL, profile TEXT NOT NULL, model TEXT NOT NULL,
+    state TEXT NOT NULL, video_used INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL,
+    ended_at TEXT, end_reason TEXT, audio_seconds REAL NOT NULL DEFAULT 0,
+    video_frames INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0, tool_call_count INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS live_sessions_started_at ON live_sessions (started_at);
+  CREATE TABLE IF NOT EXISTS live_usage_ledger (
+    date_shanghai TEXT PRIMARY KEY, session_count INTEGER NOT NULL DEFAULT 0,
+    audio_seconds REAL NOT NULL DEFAULT 0, video_frames INTEGER NOT NULL DEFAULT 0,
+    input_audio_tokens INTEGER NOT NULL DEFAULT 0, input_video_tokens INTEGER NOT NULL DEFAULT 0,
+    input_text_tokens INTEGER NOT NULL DEFAULT 0, output_audio_tokens INTEGER NOT NULL DEFAULT 0,
+    output_text_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+  );
+`;
+
+const liveSettingsColumns = `enabled, model, voice_name AS voiceName, vad_sensitivity AS vadSensitivity,
+  max_session_seconds AS maxSessionSeconds, idle_timeout_seconds AS idleTimeoutSeconds,
+  daily_budget_usd AS dailyBudgetUsd, daily_max_tokens AS dailyMaxTokens,
+  max_concurrent_sessions AS maxConcurrentSessions, updated_at AS updatedAt`;
+const liveSessionColumns = `id, terminal_id AS terminalId, profile, model, state, video_used AS videoUsed,
+  started_at AS startedAt, ended_at AS endedAt, end_reason AS endReason,
+  audio_seconds AS audioSeconds, video_frames AS videoFrames, input_tokens AS inputTokens,
+  output_tokens AS outputTokens, total_tokens AS totalTokens, estimated_cost_usd AS estimatedCostUsd,
+  tool_call_count AS toolCallCount`;
+const liveUsageColumns = {
+  sessionCount: "session_count", audioSeconds: "audio_seconds", videoFrames: "video_frames",
+  inputAudioTokens: "input_audio_tokens", inputVideoTokens: "input_video_tokens",
+  inputTextTokens: "input_text_tokens", outputAudioTokens: "output_audio_tokens",
+  outputTextTokens: "output_text_tokens", totalTokens: "total_tokens", estimatedCostUsd: "estimated_cost_usd",
+} as const;
+
+type LiveUsageCounters = Pick<LiveDailyUsage, keyof typeof liveUsageColumns>;
+export type LiveUsageDelta = Partial<LiveUsageCounters & Pick<LiveSessionRecord, "inputTokens" | "outputTokens" | "toolCallCount">>;
+
+const liveUsageEntries = Object.entries(liveUsageColumns);
+const emptyLiveUsageCounters: LiveUsageCounters = {
+  sessionCount: 0, audioSeconds: 0, videoFrames: 0, inputAudioTokens: 0, inputVideoTokens: 0,
+  inputTextTokens: 0, outputAudioTokens: 0, outputTextTokens: 0, totalTokens: 0, estimatedCostUsd: 0,
+};
+const shanghaiCalendar = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai",
+  year: "numeric", month: "2-digit", day: "2-digit" });
+const liveDayMs = 86_400_000;
+
+export function liveShanghaiDate(time: number): string {
+  return shanghaiCalendar.format(time);
+}
+
+function clampLiveSetting(key: keyof typeof LIVE_SETTINGS_BOUNDS, value: number): number {
+  const { min, max } = LIVE_SETTINGS_BOUNDS[key];
+  return Math.max(min, Math.min(max, key === "dailyBudgetUsd" ? value : Math.trunc(value)));
+}
+
 const outboxTableSchema = `
   CREATE TABLE IF NOT EXISTS outbox (
     event_key TEXT NOT NULL REFERENCES events (event_key) ON DELETE CASCADE, channel TEXT NOT NULL,
@@ -291,17 +355,31 @@ const maxVoiceMemoryLength = 240;
 const voiceMemoryColumns = `id, category, content, source, created_at AS createdAt, updated_at AS updatedAt`;
 
 const maxActiveReminders = 50;
-const reminderActiveStatuses = "('scheduled', 'ringing')";
+const reminderCancellableStatuses = "('scheduled', 'ringing')";
+const reminderActiveStatuses = "('scheduled', 'ringing', 'executing')";
 const voiceReminderColumns = `id, kind, label, fire_at AS fireAt, status,
   repeat_interval_sec AS repeatIntervalSec, max_repeats AS maxRepeats, ring_count AS ringCount,
   next_ring_at AS nextRingAt, last_ring_at AS lastRingAt, acknowledged_at AS acknowledgedAt,
   ack_reason AS ackReason, source, created_at AS createdAt, updated_at AS updatedAt,
-  COALESCE(origin_terminal_id, 'host') AS originTerminalId`;
+  COALESCE(origin_terminal_id, 'host') AS originTerminalId,
+  action_json AS actionJson, execution_summary AS executionSummary`;
+
+type VoiceReminderRow = Omit<VoiceReminderRecord, "action"> & { actionJson: string | null };
+
+function readVoiceReminder({ actionJson, executionSummary, ...record }: VoiceReminderRow): VoiceReminderRecord {
+  if (record.kind !== "action") return record;
+  try {
+    return { ...record, executionSummary, action: safeVoiceReminderAction(actionJson === null ? null : JSON.parse(actionJson)) };
+  } catch {
+    return { ...record, executionSummary, action: null };
+  }
+}
 
 function reminderSummary(record: VoiceReminderRecord | undefined): VoiceReminderSummary | null {
   if (!record) return null;
   const { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, originTerminalId } = record;
-  return { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, originTerminalId };
+  return { id, kind, label, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt, originTerminalId,
+    ...(record.kind === "action" && { action: record.action ?? null }) };
 }
 
 function safeReminderReason(reason: string, fallback: string): string {
@@ -325,7 +403,7 @@ export type AddVoiceMemoryResult =
 
 type CreateVoiceReminderResult =
   | { ok: true; record: VoiceReminderRecord }
-  | { ok: false; reason: "invalid_reminder" | "sensitive_reminder_rejected" | "reminder_limit_reached" };
+  | { ok: false; reason: "invalid_reminder" | "invalid_reminder_action" | "sensitive_reminder_rejected" | "reminder_limit_reached" };
 
 export interface NotifierStoreStatus {
   pendingCount: number;
@@ -650,7 +728,14 @@ export class DeskStore {
       this.#db.pragma("synchronous = FULL");
       this.#db.pragma("foreign_keys = ON");
       this.#db.exec(schema);
+      this.#db.exec(liveSchema);
       this.#migrateColumns();
+      this.#db.prepare(`
+        UPDATE voice_reminders
+        SET status = 'failed', ack_reason = 'interrupted_restart', acknowledged_at = @at, updated_at = @at,
+          execution_summary = '服务重启中断，未自动重试'
+        WHERE status = 'executing'
+      `).run({ at: new Date(this.#now()).toISOString() });
       this.#markHealthy();
     } catch (error) {
       this.#closed = true;
@@ -667,6 +752,100 @@ export class DeskStore {
     if (this.#closed) return;
     this.#closed = true;
     this.#db.close();
+  }
+
+  readLiveSettings(): LiveSettings {
+    const saved = this.#db.prepare(`SELECT ${liveSettingsColumns} FROM live_settings WHERE id = 1`)
+      .get() as (Omit<LiveSettings, "enabled"> & { enabled: number }) | undefined;
+    return saved ? { ...saved, enabled: Boolean(saved.enabled) } : { ...DEFAULT_LIVE_SETTINGS };
+  }
+
+  writeLiveSettings(patch: LiveSettingsUpdateRequest): LiveSettings {
+    return this.#db.transaction(() => {
+      const settings = { ...this.readLiveSettings(), ...patch, updatedAt: new Date(this.#now()).toISOString() };
+      for (const key of Object.keys(LIVE_SETTINGS_BOUNDS) as (keyof typeof LIVE_SETTINGS_BOUNDS)[]) {
+        const value = settings[key];
+        if (value !== null) settings[key] = clampLiveSetting(key, value);
+      }
+      this.#db.prepare(`INSERT OR REPLACE INTO live_settings VALUES (1, @enabled, @model, @voiceName,
+        @vadSensitivity, @maxSessionSeconds, @idleTimeoutSeconds, @dailyBudgetUsd, @dailyMaxTokens,
+        @maxConcurrentSessions, @updatedAt)`).run({ ...settings, enabled: Number(settings.enabled) });
+      return settings;
+    }).immediate();
+  }
+
+  maintainLiveHistory(time: number, recover = false): void {
+    this.#db.transaction(() => {
+      if (recover) this.#db.prepare(`UPDATE live_sessions SET state = 'failed', ended_at = ?, end_reason = 'process_interrupted'
+        WHERE ended_at IS NULL`).run(new Date(time).toISOString());
+      this.#db.prepare("DELETE FROM live_sessions WHERE started_at < ? AND ended_at IS NOT NULL")
+        .run(new Date(time - 30 * liveDayMs).toISOString());
+      this.#db.prepare("DELETE FROM live_usage_ledger WHERE date_shanghai < ?")
+        .run(liveShanghaiDate(time - 89 * liveDayMs));
+    }).immediate();
+  }
+
+  openLiveSession(session: Pick<LiveSessionRecord, "id" | "terminalId" | "profile" | "model" | "startedAt">): void {
+    this.#db.prepare(`INSERT INTO live_sessions (id, terminal_id, profile, model, state, started_at)
+      VALUES (@id, @terminalId, @profile, @model, 'pending', @startedAt)`).run(session);
+  }
+
+  activateLiveSession(id: string, time: number): void {
+    this.#db.transaction(() => {
+      const result = this.#db.prepare(`UPDATE live_sessions SET state = 'active'
+        WHERE id = ? AND state = 'pending'`).run(id);
+      if (result.changes !== 1) throw new Error("live_session_inactive");
+      this.#incrementLiveDailyUsage(time, { sessionCount: 1 });
+    }).immediate();
+  }
+
+  recordLiveUsage(id: string, time: number, delta: LiveUsageDelta): void {
+    this.#db.transaction(() => {
+      const { audioSeconds = 0, videoFrames = 0, inputTokens = 0, outputTokens = 0, totalTokens = 0,
+        estimatedCostUsd = 0, toolCallCount = 0 } = delta;
+      const result = this.#db.prepare(`UPDATE live_sessions SET
+        audio_seconds = audio_seconds + @audioSeconds, video_frames = video_frames + @videoFrames,
+        video_used = MAX(video_used, @videoUsed), input_tokens = input_tokens + @inputTokens,
+        output_tokens = output_tokens + @outputTokens, total_tokens = total_tokens + @totalTokens,
+        estimated_cost_usd = estimated_cost_usd + @estimatedCostUsd, tool_call_count = tool_call_count + @toolCallCount
+        WHERE id = @id AND state = 'active'`).run({ id, audioSeconds, videoFrames, videoUsed: Number(videoFrames > 0),
+        inputTokens, outputTokens, totalTokens, estimatedCostUsd, toolCallCount });
+      if (result.changes !== 1) throw new Error("live_session_inactive");
+      if (!toolCallCount) this.#incrementLiveDailyUsage(time, delta);
+    }).immediate();
+  }
+
+  #incrementLiveDailyUsage(time: number, delta: LiveUsageDelta): void {
+    this.#db.prepare(`INSERT INTO live_usage_ledger
+      (date_shanghai, updated_at, ${liveUsageEntries.map(([, column]) => column).join(", ")})
+      VALUES (@date, @updatedAt, ${liveUsageEntries.map(([key]) => `@${key}`).join(", ")})
+      ON CONFLICT(date_shanghai) DO UPDATE SET updated_at = excluded.updated_at,
+      ${liveUsageEntries.map(([, column]) => `${column} = ${column} + excluded.${column}`).join(", ")}`)
+      .run({ ...emptyLiveUsageCounters, ...delta, date: liveShanghaiDate(time), updatedAt: new Date(time).toISOString() });
+  }
+
+  closeLiveSession(id: string, time: number, state: "closed" | "failed", reason: string): void {
+    this.#db.prepare(`UPDATE live_sessions SET state = ?, ended_at = ?, end_reason = ?
+      WHERE id = ? AND ended_at IS NULL`).run(state, new Date(time).toISOString(), reason, id);
+  }
+
+  readLiveDailyUsage(time: number): LiveDailyUsage {
+    const date = liveShanghaiDate(time);
+    return this.#db.prepare(`SELECT date_shanghai AS date, updated_at AS updatedAt,
+      ${liveUsageEntries.map(([key, column]) => `${column} AS ${key}`).join(", ")}
+      FROM live_usage_ledger WHERE date_shanghai = ?`).get(date) as LiveDailyUsage | undefined
+      ?? { ...emptyLiveUsageCounters, date, updatedAt: null };
+  }
+
+  readLiveHistory(time: number): { recentSessions: LiveSessionRecord[]; recentDays: LiveDailyUsage[] } {
+    const rows = this.#db.prepare(`SELECT ${liveSessionColumns} FROM live_sessions
+      WHERE started_at >= ? AND ended_at IS NOT NULL ORDER BY started_at DESC LIMIT 20`)
+      .all(new Date(time - 30 * liveDayMs).toISOString()) as (Omit<LiveSessionRecord, "videoUsed"> & { videoUsed: number })[];
+    const recentDays = this.#db.prepare(`SELECT date_shanghai AS date, updated_at AS updatedAt,
+      ${liveUsageEntries.map(([key, column]) => `${column} AS ${key}`).join(", ")}
+      FROM live_usage_ledger WHERE date_shanghai >= ? ORDER BY date_shanghai DESC LIMIT 7`)
+      .all(liveShanghaiDate(time - 89 * liveDayMs)) as LiveDailyUsage[];
+    return { recentSessions: rows.map((row) => ({ ...row, videoUsed: Boolean(row.videoUsed) })), recentDays };
   }
 
   openFeishuQueryInbox(): FeishuQueryInbox {
@@ -1816,12 +1995,15 @@ export class DeskStore {
     if (!isTerminalId(originTerminalId)) return { ok: false, reason: "invalid_reminder" };
     const nowMs = this.#now();
     const kind = body.kind === undefined ? "reminder" : body.kind;
+    const action = kind === "action" ? safeVoiceReminderAction(body.action, sensitiveValues) : null;
+    if (kind === "action" && !action) return { ok: false, reason: "invalid_reminder_action" };
+    if (kind !== "action" && Object.hasOwn(body, "action")) return { ok: false, reason: "invalid_reminder" };
     const reminderSource = body.source === undefined ? "console" : body.source;
     const fireAt = parseReminderFireAt(body.fireAt, body.delaySeconds, nowMs);
     const repeatIntervalSec = reminderInteger(body.repeatIntervalSec, 15, 5, 120);
     const maxRepeats = reminderInteger(body.maxRepeats, 10, 1, 20);
     const label = cleanDisplayText(body.label, Infinity);
-    if ((kind !== "alarm" && kind !== "reminder") || (reminderSource !== "voice" && reminderSource !== "console")
+    if ((kind !== "alarm" && kind !== "reminder" && kind !== "action") || (reminderSource !== "voice" && reminderSource !== "console")
       || !fireAt || !Number.isFinite(repeatIntervalSec) || !Number.isFinite(maxRepeats) || !label) {
       return { ok: false, reason: "invalid_reminder" };
     }
@@ -1842,13 +2024,14 @@ export class DeskStore {
         id: randomUUID(), kind, label, fireAt, status: "scheduled", repeatIntervalSec, maxRepeats, ringCount: 0,
         nextRingAt: null, lastRingAt: null, acknowledgedAt: null, ackReason: null,
         source: sourceOverride ?? reminderSource, originTerminalId, createdAt: nowIso, updatedAt: nowIso,
+        ...(action && { action, executionSummary: null }),
       };
       this.#db.prepare(`
         INSERT INTO voice_reminders (id, kind, label, fire_at, status, repeat_interval_sec, max_repeats, ring_count,
-          next_ring_at, last_ring_at, acknowledged_at, ack_reason, source, created_at, updated_at, origin_terminal_id)
+          next_ring_at, last_ring_at, acknowledged_at, ack_reason, source, created_at, updated_at, origin_terminal_id, action_json)
         VALUES (@id, @kind, @label, @fireAt, @status, @repeatIntervalSec, @maxRepeats, @ringCount,
-          @nextRingAt, @lastRingAt, @acknowledgedAt, @ackReason, @source, @createdAt, @updatedAt, @originTerminalId)
-      `).run(record);
+          @nextRingAt, @lastRingAt, @acknowledgedAt, @ackReason, @source, @createdAt, @updatedAt, @originTerminalId, @actionJson)
+      `).run({ ...record, actionJson: action && JSON.stringify(action) });
       return { ok: true, record };
     });
   }
@@ -1857,17 +2040,17 @@ export class DeskStore {
     activeOnly?: boolean; historyLimit?: number; terminalId?: TerminalId;
   } = {}): VoiceReminderRecord[] {
     return this.#access(() => this.#db.transaction(() => {
-      const active = this.#db.prepare<[TerminalId | null, TerminalId | null], VoiceReminderRecord>(`
+      const active = this.#db.prepare<[TerminalId | null, TerminalId | null], VoiceReminderRow>(`
         SELECT ${voiceReminderColumns} FROM voice_reminders WHERE status IN ${reminderActiveStatuses}
           AND (? IS NULL OR COALESCE(origin_terminal_id, 'host') = ?)
         ORDER BY CASE status WHEN 'ringing' THEN 0 ELSE 1 END, fire_at ASC, rowid ASC
-      `).all(terminalId ?? null, terminalId ?? null);
+      `).all(terminalId ?? null, terminalId ?? null).map(readVoiceReminder);
       if (activeOnly || historyLimit === 0) return active;
-      const history = this.#db.prepare<[TerminalId | null, TerminalId | null, number], VoiceReminderRecord>(`
+      const history = this.#db.prepare<[TerminalId | null, TerminalId | null, number], VoiceReminderRow>(`
         SELECT ${voiceReminderColumns} FROM voice_reminders WHERE status NOT IN ${reminderActiveStatuses}
           AND (? IS NULL OR COALESCE(origin_terminal_id, 'host') = ?)
         ORDER BY updated_at DESC, rowid DESC LIMIT ?
-      `).all(terminalId ?? null, terminalId ?? null, Number.isSafeInteger(historyLimit) && historyLimit >= 0 ? historyLimit : 20);
+      `).all(terminalId ?? null, terminalId ?? null, Number.isSafeInteger(historyLimit) && historyLimit >= 0 ? historyLimit : 20).map(readVoiceReminder);
       return [...active, ...history];
     }).deferred());
   }
@@ -1876,28 +2059,46 @@ export class DeskStore {
     return this.#access(() => this.#voiceReminderById(id));
   }
 
-  tickVoiceReminders(nowMs: number, { missedGraceMs = 10 * 60 * 1_000 } = {}) {
+  tickVoiceReminders(nowMs: number, {
+    missedGraceMs = 10 * 60 * 1_000, actionMissedGraceMs = 5 * 60 * 1_000, maxDueActions = Infinity,
+  } = {}) {
     const nowIso = new Date(nowMs).toISOString();
     const result = this.#write(() => {
-      const due = this.#db.prepare<[{ now: string }], VoiceReminderRecord>(`
+      const due = this.#db.prepare<[{ now: string }], VoiceReminderRow>(`
         SELECT ${voiceReminderColumns} FROM voice_reminders
         WHERE (status = 'scheduled' AND fire_at <= @now) OR (status = 'ringing' AND next_ring_at <= @now)
         ORDER BY fire_at ASC, rowid ASC
-      `).all({ now: nowIso });
+      `).all({ now: nowIso }).map(readVoiceReminder);
       const newlyRinging: VoiceReminderRecord[] = [];
       const repeated: VoiceReminderRecord[] = [];
       const expired: VoiceReminderRecord[] = [];
-      if (!due.length) return { changed: false, newlyRinging, repeated, expired };
+      const dueActions: VoiceReminderRecord[] = [];
+      if (!due.length) return { changed: false, newlyRinging, repeated, expired, dueActions };
 
       const update = this.#db.prepare(`
         UPDATE voice_reminders SET status = @status, ring_count = @ringCount, last_ring_at = @lastRingAt,
-          next_ring_at = @nextRingAt, ack_reason = @ackReason, updated_at = @updatedAt WHERE id = @id
+          next_ring_at = @nextRingAt, ack_reason = @ackReason, execution_summary = @executionSummary, updated_at = @updatedAt WHERE id = @id
       `);
       for (const record of due) {
         const scheduled = record.status === "scheduled";
+        record.updatedAt = nowIso;
+        if (record.kind === "action") {
+          if (nowMs - Date.parse(record.fireAt) > actionMissedGraceMs) {
+            record.status = "expired";
+            record.ackReason = "missed_offline";
+            record.executionSummary = "已错过执行时间超过 5 分钟，未补执行";
+            expired.push(record);
+          } else {
+            if (dueActions.length >= maxDueActions) continue;
+            record.status = "executing";
+            record.lastRingAt = nowIso;
+            dueActions.push(record);
+          }
+          update.run(record);
+          continue;
+        }
         const dueAt = scheduled ? record.fireAt : record.nextRingAt!;
         const missed = nowMs - Date.parse(dueAt) > missedGraceMs;
-        record.updatedAt = nowIso;
         if (missed || (!scheduled && record.ringCount >= record.maxRepeats)) {
           record.status = "expired";
           record.ackReason = missed ? "missed_offline" : "max_repeats_reached";
@@ -1910,77 +2111,119 @@ export class DeskStore {
           record.nextRingAt = new Date(nowMs + record.repeatIntervalSec * 1_000).toISOString();
           (scheduled ? newlyRinging : repeated).push(record);
         }
-        update.run(record);
+        update.run({ ...record, executionSummary: null });
       }
-      return { changed: true, newlyRinging, repeated, expired };
+      const changed = newlyRinging.length + repeated.length + expired.length + dueActions.length > 0;
+      return { changed, newlyRinging, repeated, expired, dueActions };
     });
     this.#emitReminderEvents("ring", [...result.newlyRinging, ...result.repeated]);
-    this.#emitReminderEvents("ack", result.expired.filter(({ lastRingAt }) => lastRingAt !== null));
+    this.#emitReminderEvents("ack", result.expired.filter(({ kind, lastRingAt }) => kind !== "action" && lastRingAt !== null));
     return result;
+  }
+
+  completeVoiceReminderAction(
+    id: string, { ok, reason, summary }: { ok: boolean; reason?: string; summary: string }, nowMs = this.#now(),
+  ): VoiceReminderRecord | undefined {
+    const cleaned = cleanDisplayText(summary, 240);
+    const status = ok ? "executed" : "failed";
+    const params = { id, status, at: new Date(nowMs).toISOString(), reason: safeReminderReason(reason ?? status, status),
+      summary: cleaned && !isSensitiveReminderContent(summary) && !isSensitiveReminderContent(cleaned)
+        ? cleaned : ok ? "定时任务已执行" : "定时任务执行失败",
+    };
+    const row = this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRow>(`
+      UPDATE voice_reminders SET status = @status, execution_summary = @summary, ack_reason = @reason,
+        acknowledged_at = @at, updated_at = @at
+      WHERE id = @id AND kind = 'action' AND status = 'executing'
+      RETURNING ${voiceReminderColumns}
+    `).get(params));
+    return row && readVoiceReminder(row);
   }
 
   acknowledgeVoiceReminder(id: string, reason: string, nowMs = this.#now()): VoiceReminderRecord | undefined {
     const params = { id, at: new Date(nowMs).toISOString(), reason: safeReminderReason(reason, "console_ack") };
-    const changed = this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRecord>(`
+    const changed = this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRow>(`
       UPDATE voice_reminders
       SET status = 'acknowledged', acknowledged_at = @at, ack_reason = @reason, next_ring_at = NULL, updated_at = @at
       WHERE id = @id AND status = 'ringing' RETURNING ${voiceReminderColumns}
     `).get(params));
-    if (changed) this.#emitReminderEvents("ack", [changed]);
-    return changed ?? this.getVoiceReminderById(id);
+    if (changed) this.#emitReminderEvents("ack", [readVoiceReminder(changed)]);
+    return changed ? readVoiceReminder(changed) : this.getVoiceReminderById(id);
   }
 
   acknowledgeAllRingingReminders(reason: string, nowMs = this.#now(), terminalId?: TerminalId): VoiceReminderRecord[] {
     const params = { at: new Date(nowMs).toISOString(), reason: safeReminderReason(reason, "console_ack"), terminalId: terminalId ?? null };
-    const changed = this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRecord>(`
+    const changed = this.#write(() => this.#db.prepare<[typeof params], VoiceReminderRow>(`
       UPDATE voice_reminders
       SET status = 'acknowledged', acknowledged_at = @at, ack_reason = @reason, next_ring_at = NULL, updated_at = @at
       WHERE status = 'ringing' AND (@terminalId IS NULL OR COALESCE(origin_terminal_id, 'host') = @terminalId)
       RETURNING ${voiceReminderColumns}
     `).all(params));
-    this.#emitReminderEvents("ack", changed);
-    return changed;
+    const records = changed.map(readVoiceReminder);
+    this.#emitReminderEvents("ack", records);
+    return records;
   }
 
   cancelActiveVoiceReminders(
-    filter: { id: string } | { query: string } | { all: true; kind?: VoiceReminderRecord["kind"] },
+    filter: { id: string } | ({ query: string } | { all: true }) & { kind?: VoiceReminderRecord["kind"]; kinds?: readonly VoiceReminderRecord["kind"][] },
     terminalId?: TerminalId,
+    devices?: readonly SmartHomeDevice[],
   ): number {
     const cancelled = this.#write(() => {
       const active = this.listVoiceReminders({ activeOnly: true, terminalId });
-      const at = new Date(this.#now()).toISOString();
-      const cancel = this.#db.prepare<[string, string], VoiceReminderRecord>(`
+      const nowMs = this.#now();
+      const at = new Date(nowMs).toISOString();
+      const cancel = this.#db.prepare<[string, string], VoiceReminderRow>(`
         UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = 'voice_cancel', updated_at = ?
-        WHERE id = ? RETURNING ${voiceReminderColumns}
+        WHERE id = ? AND status IN ${reminderCancellableStatuses} RETURNING ${voiceReminderColumns}
       `);
       const query = "query" in filter ? filter.query.toLowerCase() : undefined;
+      const scoped = active.filter((record) => {
+        if ("id" in filter && record.id !== filter.id) return false;
+        if ("kind" in filter && filter.kind !== undefined && record.kind !== filter.kind) return false;
+        if ("kinds" in filter && filter.kinds && !filter.kinds.includes(record.kind)) return false;
+        return true;
+      });
+      const targets = query === undefined
+        ? scoped
+        : !query ? [] : [
+          ...scoped.filter((record) => record.kind !== "action" && record.label.toLowerCase().includes(query)),
+          ...selectScheduledActionCancelTargets(scoped.filter((record) => record.kind === "action"), query, nowMs, devices),
+        ];
       const records: VoiceReminderRecord[] = [];
-      for (const record of active) {
-        if ("id" in filter && record.id !== filter.id) continue;
-        if (query !== undefined && (!query || !record.label.toLowerCase().includes(query))) continue;
-        if ("all" in filter && filter.kind !== undefined && record.kind !== filter.kind) continue;
+      for (const record of targets) {
         const changed = cancel.get(at, record.id);
-        if (changed) records.push(changed);
+        if (changed) records.push(readVoiceReminder(changed));
       }
       return records;
     });
-    this.#emitReminderEvents("ack", cancelled.filter(({ lastRingAt }) => lastRingAt !== null));
+    this.#emitReminderEvents("ack", cancelled.filter(({ kind, lastRingAt }) => kind !== "action" && lastRingAt !== null));
     return cancelled.length;
   }
 
   deleteOrCancelVoiceReminder(
-    id: string, reason = "cancelled", nowMs = this.#now(),
-  ): VoiceReminderRecord | { deleted: true; id: string } | undefined {
+    id: string,
+    reason = "cancelled",
+    nowMs = this.#now(),
+    mode?: "cancel" | "delete",
+  ): VoiceReminderRecord | { deleted: true; id: string } | { conflict: true; id: string; status: VoiceReminderRecord["status"] } | undefined {
     const at = new Date(nowMs).toISOString();
     const result = this.#write(() => {
-      const cancelled = this.#db.prepare<[string, string, string], VoiceReminderRecord>(`
-        UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = ?, updated_at = ?
-        WHERE id = ? AND status IN ${reminderActiveStatuses} RETURNING ${voiceReminderColumns}
-      `).get(safeReminderReason(reason, "cancelled"), at, id);
-      if (cancelled) return cancelled;
-      if (this.#db.prepare("DELETE FROM voice_reminders WHERE id = ?").run(id).changes) return { deleted: true as const, id };
+      if (mode !== "delete") {
+        const cancelled = this.#db.prepare<[string, string, string], VoiceReminderRow>(`
+          UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = ?, updated_at = ?
+          WHERE id = ? AND status IN ${reminderCancellableStatuses} RETURNING ${voiceReminderColumns}
+        `).get(safeReminderReason(reason, "cancelled"), at, id);
+        if (cancelled) return readVoiceReminder(cancelled);
+      }
+      if (mode !== "cancel") {
+        if (this.#db.prepare(`DELETE FROM voice_reminders WHERE id = ? AND status NOT IN ${reminderActiveStatuses}`).run(id).changes) {
+          return { deleted: true as const, id };
+        }
+      }
+      const existing = this.#voiceReminderById(id);
+      if (existing) return { conflict: true as const, id, status: existing.status };
     });
-    if (result && "status" in result && result.lastRingAt !== null) this.#emitReminderEvents("ack", [result]);
+    if (result && "kind" in result && result.kind !== "action" && result.lastRingAt !== null) this.#emitReminderEvents("ack", [result]);
     return result;
   }
 
@@ -2003,9 +2246,10 @@ export class DeskStore {
   }
 
   #voiceReminderById(id: string): VoiceReminderRecord | undefined {
-    return this.#db.prepare<[string], VoiceReminderRecord>(`
+    const row = this.#db.prepare<[string], VoiceReminderRow>(`
       SELECT ${voiceReminderColumns} FROM voice_reminders WHERE id = ?
     `).get(id);
+    return row && readVoiceReminder(row);
   }
 
   #offset(includeCursor: false): Pick<OffsetRow, "prunedThrough"> | undefined;
@@ -2052,7 +2296,7 @@ export class DeskStore {
         ["runs", displayColumns], ["events", displayColumns],
         ["outbox", ["reviewed_at", "uncertain_at", "episode_id", "thread_key", "session_json", "continues_run_id"]],
         ["vision_calibrations", ["seat_json", "head_forward_json"]],
-        ["voice_reminders", ["origin_terminal_id"]],
+        ["voice_reminders", ["origin_terminal_id", "action_json", "execution_summary"]],
         ["lan_sessions", ["credential_version"]],
       ] as const) {
         const existing = new Set(

@@ -15,8 +15,9 @@ import type {
   VisionCustomSignUpdateRequest, VisionForwardDirection, VisionGestureAction, VisionGestureKind, VisionModeConfig,
   VisionReminderLevel, VisionSettings, VisionSignRecordingProgress, VoiceLifecycleState, VoiceLlmStatus,
   VoicePermissionState, VoiceSnapshot,
-  VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
+  VoiceReminderAction, VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
 } from "@ai-desk/shared";
+import { parseScheduledAction } from "./scheduled-home-action.js";
 import { deskRole, safeDeskPreferences } from "./voice-preferences.js";
 
 const digest = /^[0-9a-f]{64}$/;
@@ -987,7 +988,10 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
 }
 
 export function redactReminderUtterance(value: string): string {
-  return /闹钟|提醒|叫我/.test(value) && isSensitiveReminderContent(value) ? "[已脱敏]" : value;
+  const compact = value.normalize("NFKC").replace(/\s+/gu, "");
+  return /(?:闹钟|提醒|叫我|定时(?:任务|控制|执行)?|设备执行|(?:秒钟?|分钟?|小时|钟头|天)以?后|(?:[0-9一二两三四五六七八九十]+)[点:：时])/u.test(compact)
+    && isSensitiveReminderContent(value)
+    ? "[已脱敏]" : value;
 }
 
 const voiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);
@@ -1066,6 +1070,18 @@ export function safeVoiceTurn(turn: VoiceTurnRecord): VoiceTurnRecord[] {
   }];
 }
 
+export function safeVoiceReminderAction(value: unknown, sensitiveValues: readonly string[] = []): VoiceReminderAction | null {
+  const action = parseScheduledAction(value);
+  if (!action || action.type !== "smart_home_control") return action ?? null;
+  const { request } = action;
+  if (isSensitiveReminderContent(request.entityId)
+    || sensitiveValues.some((secret) => secret.length >= 4 && request.entityId.includes(secret))) return null;
+  const name = cleanHomeLabel((value as { deviceName?: unknown }).deviceName, 64);
+  return name && !isSensitiveReminderContent(name) && !isForbiddenHomeDevice(request.entityId, name)
+    && !sensitiveValues.some((secret) => secret.length >= 4 && name.includes(secret))
+    ? { ...action, deviceName: name } : action;
+}
+
 function safeVoiceReminderSummary(
   summary: VoiceReminderSummary | null | undefined,
   status: "scheduled" | "ringing",
@@ -1073,7 +1089,7 @@ function safeVoiceReminderSummary(
   if (!summary || typeof summary !== "object" || summary.status !== status) return null;
   const { id, kind, label, fireAt, ringCount, maxRepeats, repeatIntervalSec, nextRingAt } = summary;
   const cleanedLabel = cleanDisplayText(label, Infinity);
-  if (typeof id !== "string" || !homeActionId.test(id) || (kind !== "alarm" && kind !== "reminder")
+  if (typeof id !== "string" || !homeActionId.test(id) || (kind !== "alarm" && kind !== "reminder" && (kind !== "action" || status !== "scheduled"))
     || typeof label !== "string" || !cleanedLabel || [...cleanedLabel].length > 80 || isSensitiveReminderContent(label)
     || typeof fireAt !== "string" || !isTimestamp(fireAt)
     || !Number.isSafeInteger(maxRepeats) || maxRepeats < 1 || maxRepeats > 20
@@ -1085,6 +1101,7 @@ function safeVoiceReminderSummary(
   }
   const origin = summary.originTerminalId;
   return { id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt,
+    ...(kind === "action" && { action: safeVoiceReminderAction(summary.action) }),
     ...(isTerminalId(origin) ? { originTerminalId: origin } : {}) };
 }
 

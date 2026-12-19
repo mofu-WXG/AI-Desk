@@ -25,12 +25,20 @@ export function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  const navigate = useCallback((path: string) => {
-    const next = normalizeRoute(path);
-    if (window.location.pathname !== next) {
-      window.history.pushState(null, "", next);
+  const navigate = useCallback((target: string) => {
+    const hashIndex = target.indexOf("#");
+    const rawPath = hashIndex >= 0 ? target.slice(0, hashIndex) : target;
+    const hash = hashIndex >= 0 ? target.slice(hashIndex) : "";
+    const next = normalizeRoute(rawPath);
+    const nextUrl = `${next}${hash}`;
+    const prevHash = window.location.hash;
+    if (`${window.location.pathname}${prevHash}` !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
     }
     setRoute(next);
+    if (hash !== prevHash) {
+      window.dispatchEvent(new Event("hashchange"));
+    }
   }, []);
 
   if (route === "/console") {
