@@ -494,6 +494,7 @@ export function ConsoleLiveSection({
 
   useEffect(() => {
     statusAbortRef.current?.abort();
+    setRefreshingLive(false);
     const ac = new AbortController();
     statusAbortRef.current = ac;
     void runLiveStatusFetch(adminToken.trim(), ac.signal).finally(() => {

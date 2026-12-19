@@ -418,17 +418,20 @@ export function useDeskStream(options: UseDeskStreamOptions = {}) {
     async (adminToken: string, signal?: AbortSignal): Promise<FetchLiveStatusResult> => {
       const reqGeneration = generationRef.current;
       const reqConnected = stateRef.current.connectionStatus === "live";
+      const reqEpoch = stateRef.current.liveStatus?.statusEpoch ?? null;
       const res = await fetchLiveStatus(adminToken, signal);
       if (!mountedRef.current || signal?.aborted || reqGeneration !== generationRef.current) {
         return res;
       }
       if (res.ok && res.status) {
         const nextLive = res.status;
-        setState((prev) =>
-          applyLiveStatus(prev, nextLive, {
-            allowEpochSwitch: !reqConnected && prev.connectionStatus !== "live",
-          }),
-        );
+        setState((prev) => {
+          const currentEpoch = prev.liveStatus?.statusEpoch ?? null;
+          return applyLiveStatus(prev, nextLive, {
+            allowEpochSwitch:
+              !reqConnected && prev.connectionStatus !== "live" && currentEpoch === reqEpoch,
+          });
+        });
       }
       return res;
     },
