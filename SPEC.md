@@ -457,8 +457,14 @@
   - `{ kind: "live_status", live }`（全局脱敏状态与今日额度消费，供 `/desk` 与 `/console` 展示）；
   - `{ kind: "live_event", terminalId, liveSessionId, event }`（按 `terminalId` 定向推送的脱敏字幕、工具执行状态、额度预警与结束原因）。
 
-### 15.5 Phase 2 原生 Swift 桌面双轨语音约束（预留）
-- **前置门禁**：须先完成 `P0-AEC`（`UGREEN CM769` + `Mac mini 扬声器` 开启 Apple `AVAudioEngine.inputNode.setVoiceProcessingEnabled(true)` 实测）及 `VOICE-MIC` 锁麦，确认全双工不自听循环后方可启动 Phase 2。
-- **零第三方依赖原生直连**：得益于 Gemini Live 纯 WebSocket + 16kHz/24kHz PCM 协议，`AI Desk.app` 无需引入 WebRTC SDK 或绕道 `WKWebView`，直接由 Swift 6 原生 `URLSessionWebSocketTask`（持回环 `voice-bridge.token` 连 `/api/v1/live/ws`）+ `AVAudioEngine`（VoiceProcessingIO）实现主机双轨无缝切换（口令/`⌘⇧L` 切入挂起离线识别，退出延迟 `250ms` 恢复离线唤醒）。
+### 15.5 Phase 2 原生 Swift 桌面双轨语音约束（`P0-AEC` 已实机验证锁定）
+- **实机 `P0-AEC` 结论（2026-12-19，Mac mini M4 + `UGREEN USB MIC-CM769` + `Mac mini扬声器`）**：
+  - 实测在独立 USB 麦克风 + 内置扬声器组合下，若先调 `inputNode.setVoiceProcessingEnabled(true)` 再连接播放节点会触发 `kAudioUnitErr_FailedInitialization (-10875)`；
+  - **已验证稳定初始化顺序**：先挂载并连接 `AVAudioPlayerNode` → `mainMixerNode`（`24000 Hz Float32` 单声道），再启用 `inputNode.setVoiceProcessingEnabled(true)`（及 `outputNode.setVoiceProcessingEnabled(true)`），最后以 `format: nil` 在 `inputNode` bus 0 安装 tap（实测 `48000 Hz` 4 声道正常回调 `14400 frames / 0.4s`），在回调中动态混单声道并重采样为 `16000 Hz Int16 LE` 50ms 帧（`1,600 bytes`）；若极端音频设备切换导致 `VoiceProcessingIO` 启动失败，自动降级为标准 `AVAudioEngine` + 播放期软件回声门控，确保永不启动失败。
+- **零第三方依赖原生直连与双轨麦权交接**：
+  - `AI Desk.app`（Swift 6）直接通过 `URLSessionWebSocketTask`（持回环 `voice-bridge.token`，无 `Origin` 头，`Authorization: Bearer <bridgeToken>`）调用 `POST /api/v1/live/sessions`（`profile: "desktop_voice"`, `videoMode: "none"`）并连接 `WS /api/v1/live/ws?sessionId=<id>`；
+  - **双入口触发**：支持快捷键 **`⌘⇧L`**、菜单栏开关、以及语音口令（`"你好小桌"` + `"开启实时对话" / "开启实时多模态" / "进入实时语音" / "开启 Live"` 在 `VoiceController` 本地优先拦截，严禁落入离线 LLM 误触发护姿模式）；
+  - **严格单麦交接**：进入 Live 前先彻底停掉离线 `SFSpeechRecognizer` 与 `VoiceController` 的 `AVAudioEngine`；退出（快捷键、菜单、语音说 `"退出实时对话" / "挂断" / "结束通话"`、系统休眠、服务端超时/额度熔断）后先关闭 Live `AVAudioEngine` 与 WS，延迟 **`250ms`** 恢复离线唤醒监听。
+  - `/desk` 副屏在主机 Live 会话活跃时实时展示 `WS /api/v1/stream` 推送的脱敏流式字幕、在途工具徽章与今日额度消耗胶囊（视频/看屏态继续严格保留醒目红色胶囊）。
 
 

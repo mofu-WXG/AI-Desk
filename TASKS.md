@@ -356,13 +356,13 @@
 | `LIVE-07` | Wave 3 | 全分支集成 + 异厂交叉只读终审（Codex 6.2 Sol 审全量网关/前端/安全/并发竞态并完成多轮闭环复审，全仓 6 workspace 门禁通过） | Codex 6.2 Sol（只读复审）⇄ Antigravity / Qwen4 128K | **APPROVE 已签收 ✅**（最终签收提交 `671a6a9`，0 P0 / 0 P1 / 0 P2） |
 | `LIVE-08` | Wave 4 | `self-check.sh` 扩展 Keychain/健康白名单/脱敏检查、PR 合入、Mac mini 热部署与实机 `L01～L07` 验收留证（`docs/evidence/v1.5-live-acceptance.md`） | 主控 + 项目负责人（真机） | `self-check.sh` 与全仓门禁就绪，待确认合并热部署与真机 `L01～L07` 验收 |
 
-#### Phase 2（`LIVE-09` ～ `LIVE-12` · 原生 Swift 桌面双轨全双工语音，待 Phase 1 稳定 + `P0-AEC` & `VOICE-MIC` 就绪后启动）
+#### Phase 2（`LIVE-09` ～ `LIVE-12` · 原生 Swift 桌面双轨全双工语音 · 已启动）
 
 | 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
 | --- | --- | --- | --- | --- |
-| `LIVE-09` | Phase 2-W0 | 实测 `P0-AEC`（`UGREEN CM769` + `Mac mini 扬声器` 开启 Apple `VoiceProcessingIO` 远场回声表现），锁定桌面双轨策略并修订 `SPEC.md §15.5` | 主控 + 项目负责人 | 待前置条件就绪 |
-| `LIVE-10` | Phase 2-W1 | `apps/desk-shell`（Swift 6）：新增零第三方依赖 `GeminiLiveAudioClient`（`URLSessionWebSocketTask` + `AVAudioEngine` VoiceProcessingIO 16kHz/24kHz PCM + 打断清缓冲）、口令/`⌘⇧L` 与 `VoiceController` 麦权交接 + Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 待前置条件就绪 |
-| `LIVE-11` | Phase 2-W1 | `apps/ui`：`/desk` 主机 Live 角色表情、流式字幕与赠送额度进度胶囊及视口验收 | Antigravity · Gemini 4 Neon（Cloud UI，独立 worktree） | 待前置条件就绪 |
-| `LIVE-12` | Phase 2-W2 | 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）、持久化代码签名打包发布与实机 `L08` 验收 | 主控 + 异厂审查 + 项目负责人 | 待前置条件就绪 |
+| `LIVE-09` | Phase 2-W0 | 实测 `P0-AEC`（`UGREEN CM769` + `Mac mini 扬声器` 开启 Apple `VoiceProcessingIO` 初始化顺序与声道行为），锁定桌面双轨策略并修订 `SPEC.md §15.5` | 主控 | 已完成 ✅（锁定先连 `player->mixer` 再开 `VoiceProcessingIO` + `format: nil` 动态混音降采样与标准引擎回退） |
+| `LIVE-10` | Phase 2-W1 | `apps/desk-shell`（Swift 6）：新增零第三方依赖 `GeminiLiveLogic.swift` + `GeminiLiveAudioClient.swift`（`URLSessionWebSocketTask` + `AVAudioEngine` VoiceProcessingIO 16kHz/24kHz PCM + 打断清缓冲）、口令/`⌘⇧L`/菜单栏与 `VoiceController` 麦权交接（退出 250ms 恢复）+ `VoiceEngine` 误路由防护 + Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 进行中 |
+| `LIVE-11` | Phase 2-W1 | `apps/ui`：`/desk` 主机 Live 角色流式字幕、工具状态徽章与今日赠送额度胶囊及单元测试 | Antigravity · Gemini 4 Neon（Cloud UI） | 进行中 |
+| `LIVE-12` | Phase 2-W2 | 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）、持久化代码签名打包发布与实机 `L08` 验收 | 主控 + 异厂审查 + 项目负责人 | 待前置完成 |
 
 
