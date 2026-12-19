@@ -31,6 +31,38 @@ enum GeminiLiveTriggerMatcher {
     }
 }
 
+/// Accumulates streaming `inputTranscription` chunks within a single user turn so
+/// multi-chunk spoken exit phrases (e.g. "退出" + "实时对话") match reliably without
+/// false-triggering on longer ordinary sentences.
+struct GeminiLiveExitTranscriptBuffer {
+    private static let continuationWindowSeconds: TimeInterval = 3.0
+    private static let maxChars = 64
+
+    private var accumulated = ""
+    private var lastChunkAt: Date?
+
+    mutating func reset() {
+        accumulated = ""
+        lastChunkAt = nil
+    }
+
+    mutating func appendUserChunk(_ text: String, at now: Date = Date(), wakeWords: [String] = VoiceWakeMatcher.defaultWakeWords) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let last = lastChunkAt, now.timeIntervalSince(last) > Self.continuationWindowSeconds {
+            accumulated = ""
+        }
+        lastChunkAt = now
+        if accumulated.isEmpty || trimmed.hasPrefix(accumulated) {
+            accumulated = String(trimmed.suffix(Self.maxChars))
+        } else if !accumulated.hasSuffix(trimmed) {
+            let combined = accumulated + trimmed
+            accumulated = String(combined.suffix(Self.maxChars))
+        }
+        return GeminiLiveTriggerMatcher.isExitTrigger(accumulated, wakeWords: wakeWords)
+    }
+}
+
 struct GeminiLivePcm16Framer {
     static let sampleRate = 16_000
     static let frameBytes = 1_600

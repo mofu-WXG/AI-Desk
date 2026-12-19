@@ -111,6 +111,7 @@ final class GeminiLiveAudioClient {
     private var graph: AudioGraph?
     private var captureOutput: AsyncStream<Data>.Continuation?
     private var wakeWords = VoiceWakeMatcher.defaultWakeWords
+    private var exitTranscriptBuffer = GeminiLiveExitTranscriptBuffer()
 
     var onSessionEnded: ((End) -> Void)?
 
@@ -132,6 +133,7 @@ final class GeminiLiveAudioClient {
     func start(wakeWords: [String]) {
         guard let id = state.start() else { return }
         self.wakeWords = wakeWords
+        exitTranscriptBuffer.reset()
         startup = Task { [weak self] in await self?.connect(id) }
     }
 
@@ -213,15 +215,23 @@ final class GeminiLiveAudioClient {
                     }
                 case .audio(let audio):
                     if state.phase == .active(id) { play(audio.dataBase64) }
-                case .interrupted: interruptPlayback()
+                case .interrupted:
+                    exitTranscriptBuffer.reset()
+                    interruptPlayback()
                 case .transcript(let transcript):
-                    if transcript.role == .user, transcript.final != false,
-                       GeminiLiveTriggerMatcher.isExitTrigger(transcript.text, wakeWords: wakeWords) {
-                        stop(.local(.voiceExit))
+                    if transcript.role == .user, transcript.final != false {
+                        if exitTranscriptBuffer.appendUserChunk(transcript.text, wakeWords: wakeWords) {
+                            stop(.local(.voiceExit))
+                        }
+                    } else if transcript.role == .assistant {
+                        exitTranscriptBuffer.reset()
                     }
                 case .closed(let closed): stop(.server(closed.reason), serverClosed: true)
-                case .error(let error): stop(.server(error.code))
-                case .turnComplete, .toolStatus, .usage, .warning, .pong: break
+                case .error(let error):
+                    if error.fatal != false { stop(.server(error.code)) }
+                case .turnComplete:
+                    exitTranscriptBuffer.reset()
+                case .toolStatus, .usage, .warning, .pong: break
                 }
             } catch {
                 if state.isRunning(id) { stop(.disconnected) }

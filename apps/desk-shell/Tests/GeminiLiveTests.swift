@@ -24,6 +24,20 @@ func runGeminiLiveTests() throws {
         expect(!GeminiLiveTriggerMatcher.isExitTrigger(ordinary), "Live exit rejects \(ordinary)")
     }
 
+    var exitBuffer = GeminiLiveExitTranscriptBuffer()
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    expect(!exitBuffer.appendUserChunk("退出", at: t0), "Partial exit chunk does not prematurely end session")
+    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.4)), "Chunked spoken exit phrase triggers hangup")
+    exitBuffer.reset()
+    expect(!exitBuffer.appendUserChunk("请问怎么", at: t0), "Ordinary prefix does not exit")
+    expect(!exitBuffer.appendUserChunk("退出实时对话", at: t0.addingTimeInterval(0.5)),
+           "Chunked ordinary question containing exit phrase does not false-trigger")
+    exitBuffer.reset()
+    expect(!exitBuffer.appendUserChunk("不要", at: t0), "Negation prefix does not exit")
+    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.3)), "Chunked negation before hangup does not false-trigger")
+    expect(!exitBuffer.appendUserChunk("退出", at: t0.addingTimeInterval(5.0)), "Expired window resets previous buffer")
+    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(5.5)), "Fresh chunked exit after window reset triggers")
+
     for (rate, channels) in [(48_000, 4), (44_100, 2), (16_000, 1), (8_000, 1)] {
         let count = rate + 17
         func sample(_ frame: Int, _ channel: Int) -> Float {
