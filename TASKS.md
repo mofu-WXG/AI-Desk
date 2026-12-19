@@ -354,15 +354,15 @@
 | `LIVE-05` | Wave 2 | `apps/ui` 核心视觉与交互：`/pad` 全双工语音与 `homework_tutor` 1fps 看题（含服务端原子 `ifNotPaused`/`expectedPauseVersion` 本地护姿暂停/恢复协同）、`/console` 单窗看屏排障副驾驶与 `displaySurface === "window"` 强校验、`/desk` 5 英寸副屏醒目红色「LIVE 中」状态胶囊 | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅（`9258099`、`cf74979`、`41691d9`、`6d0515a`） |
 | `LIVE-06` | Wave 2 | `apps/ui` 控制台管理页：`ConsoleLiveSection.tsx`（开关、模型/音色、日 Token/费用上限、活跃会话强制挂断与每日额度账本明细）+ 单一 `useDeskStream` 状态源与前端单测 | DeepSeek Flash（首发）+ 主控收口 | 已完成 ✅（`65f05fe`、`03521f6`、`e2e330c`、`671a6a9`） |
 | `LIVE-07` | Wave 3 | 全分支集成 + 异厂交叉只读终审（Codex 6.2 Sol 审全量网关/前端/安全/并发竞态并完成多轮闭环复审，全仓 6 workspace 门禁通过） | Codex 6.2 Sol（只读复审）⇄ Antigravity / Qwen4 128K | **APPROVE 已签收 ✅**（最终签收提交 `671a6a9`，0 P0 / 0 P1 / 0 P2） |
-| `LIVE-08` | Wave 4 | `self-check.sh` 扩展 Keychain/健康白名单/脱敏检查、PR 合入、Mac mini 热部署与实机 `L01～L07` 验收留证（`docs/evidence/v1.5-live-acceptance.md`） | 主控 + 项目负责人（真机） | `self-check.sh` 与全仓门禁就绪，待确认合并热部署与真机 `L01～L07` 验收 |
+| `LIVE-08` | Wave 4 | `self-check.sh` 扩展 Keychain/健康白名单/脱敏检查、PR 合入、Mac mini 热部署与实机 `L01～L07` 验收留证（`docs/evidence/v1.5-live-acceptance.md`） | 主控 + 项目负责人（真机） | 已完成生产热部署 ✅（`5e68e98`，`self-check` 13/13 PASS，已通过 `models/gemini-4-live` 真机通话） |
 
-#### Phase 2（`LIVE-09` ～ `LIVE-12` · 原生 Swift 桌面双轨全双工语音 · 已启动）
+#### Phase 2（`LIVE-09` ～ `LIVE-12` · 原生 Swift 桌面双轨全双工语音 · 已签收待实机 `L08`）
 
 | 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
 | --- | --- | --- | --- | --- |
-| `LIVE-09` | Phase 2-W0 | 实测 `P0-AEC`（`UGREEN CM769` + `Mac mini 扬声器` 开启 Apple `VoiceProcessingIO` 初始化顺序与声道行为），锁定桌面双轨策略并修订 `SPEC.md §15.5` | 主控 | 已完成 ✅（锁定先连 `player->mixer` 再开 `VoiceProcessingIO` + `format: nil` 动态混音降采样与标准引擎回退） |
-| `LIVE-10` | Phase 2-W1 | `apps/desk-shell`（Swift 6）：新增零第三方依赖 `GeminiLiveLogic.swift` + `GeminiLiveAudioClient.swift`（`URLSessionWebSocketTask` + `AVAudioEngine` VoiceProcessingIO 16kHz/24kHz PCM + 打断清缓冲）、口令/`⌘⇧L`/菜单栏与 `VoiceController` 麦权交接（退出 250ms 恢复）+ `VoiceEngine` 误路由防护 + Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 进行中 |
-| `LIVE-11` | Phase 2-W1 | `apps/ui`：`/desk` 主机 Live 角色流式字幕、工具状态徽章与今日赠送额度胶囊及单元测试 | Antigravity · Gemini 4 Neon（Cloud UI） | 进行中 |
-| `LIVE-12` | Phase 2-W2 | 异厂交叉只读终审（Antigravity ⇄ Codex 6.2 Sol）、持久化代码签名打包发布与实机 `L08` 验收 | 主控 + 异厂审查 + 项目负责人 | 待前置完成 |
+| `LIVE-09` | Phase 2-W0 | 实测 `P0-AEC`（`UGREEN CM769` + `Mac mini 扬声器` 开启 Apple `VoiceProcessingIO` 初始化顺序与声道行为），锁定桌面双轨策略并修订 `SPEC.md §15.5` | 主控 | 已完成 ✅（`c1d8825`，锁定先连 `player->mixer` 再开 `VoiceProcessingIO` + `format: nil` 动态混音降采样与标准引擎回退） |
+| `LIVE-10` | Phase 2-W1 | `apps/desk-shell`（Swift 6）：新增零第三方依赖 `GeminiLiveLogic.swift` + `GeminiLiveAudioClient.swift`（`URLSessionWebSocketTask` + `AVAudioEngine` VoiceProcessingIO 16kHz/24kHz PCM + 打断清缓冲）、口令/`⌘⇧L`/菜单栏与 `VoiceController` 麦权交接（退出 250ms 恢复）+ `VoiceEngine` 误路由防护 + `end_live_session` 确定性语音挂断工具 + Swift 单测 | Codex 6.2 Sol（Cloud，独立 worktree）+ 主控收口 | 已完成 ✅（`811649e`、`27e8204`，Swift 6 1,697 项检查通过） |
+| `LIVE-11` | Phase 2-W1 | `apps/ui`：`/desk` 主机 Live 角色流式字幕、并发工具徽章（不透明 `callId`）、轮次号隔离（`turnSeq`）与今日赠送额度胶囊及单元测试 | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅（`e9d02c9`、`89ce5ac`、`98fb8a0`，UI 148/148 通过） |
+| `LIVE-12` | Phase 2-W2 | 异厂交叉只读终审（Codex 6.2 Sol R1～R9 闭环签收 `APPROVE`）、持久化代码签名打包发布与实机 `L08` 验收 | Codex 6.2 Sol（只读复审）⇄ Antigravity + 项目负责人 | **APPROVE 已签收 ✅**（最终签收提交 `356362f`，0 P0 / 0 P1 / 0 P2；已完成持久化签名打包与 Mac mini 热部署，待真机 `L08` 体验） |
 
 
