@@ -1443,9 +1443,11 @@ export class VoiceEngine {
       const unsentHomeControl = homeControls.length === 0 && !liveEntry && !allowlist && !scene && !homeQuery
         && !preference && !scrollCommand && !weather && !otherMutation
         && isSpokenHomeControlRequest(userText, homeTurn.snapshot.devices, lastPresentation?.role === "home");
+      const reminderSets = toolCalls.filter(({ name }) => name === "set_reminder");
       if (homeResults.length || visionResults.length) {
-        const homeFacts = homeControls.length ? homeControls : homeResults;
-        const facts = [...homeFacts, ...visionResults, ...toolCalls.filter(({ name }) => name === "set_reminder")];
+        const homeFacts = homeControls.length ? homeControls
+          : !visionResults.length && reminderSets.length ? [] : homeResults;
+        const facts = [...homeFacts, ...visionResults, ...reminderSets];
         replyText = [...new Set(facts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
       } else if (isHomeInventoryRead(userText) && !toolCalls.length) {
         replyText = "没有读到 Home Assistant 的查询结果。可以试试说出设备名、型号或所在区域。";

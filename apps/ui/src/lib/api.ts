@@ -1123,6 +1123,21 @@ function voiceReminderMutationError(res: Response, reason?: string): VoiceRemind
   if (reason === "entity_not_allowed") {
     return { ok: false, reason, message: "目标设备不在智能家居白名单内，或属于受限安全级别设备" };
   }
+  if (reason === "forbidden_l4_device") {
+    return { ok: false, reason, message: "高风险设备（L3/L4）禁止设为定时自动执行" };
+  }
+  if (reason === "scene_unconfigured") {
+    return { ok: false, reason, message: "所选家居场景尚未配置，请先在智能家居设置中配置" };
+  }
+  if (reason === "temperature_out_of_range") {
+    return { ok: false, reason, message: "目标温度超出设备允许范围，请调整后重试" };
+  }
+  if (reason === "hvac_mode_unsupported") {
+    return { ok: false, reason, message: "该空调不支持所选运行模式" };
+  }
+  if (reason === "brightness_not_supported" || reason === "position_not_supported") {
+    return { ok: false, reason, message: "该设备不支持此调节参数" };
+  }
   if (reason === "invalid_reminder_action") {
     return { ok: false, reason, message: "定时执行的设备动作或参数不合法，请重新选择" };
   }

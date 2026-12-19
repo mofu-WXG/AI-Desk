@@ -218,6 +218,9 @@ test("Chinese timed device commands resolve deterministically and preserve immed
   }
   deepEqual(parseScheduledHomeAction("十一点执行睡眠模式", devices, start).action, scene);
   equal(parseScheduledHomeAction("关闭客厅空调", devices, start), undefined);
+  for (const nonDevice of ["十分钟后开会", "明天九点开始写代码", "晚上八点关于架构评审"]) {
+    equal(parseScheduledHomeAction(nonDevice, devices, start), undefined, nonDevice);
+  }
 
   const fixture = setup(t);
   const writes = [];

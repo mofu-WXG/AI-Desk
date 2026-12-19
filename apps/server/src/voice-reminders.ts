@@ -192,10 +192,10 @@ export function parseScheduledHomeAction(text: string, devices: readonly SmartHo
     return [name, area + name, area + "的" + name, type, area + type, area + "的" + type].includes(target);
   }) : [];
   const [device] = matches;
-  if (!spoken || !device || matches.length !== 1) {
-    return { reason: matches.length > 1 ? "ambiguous_reminder_device" : "invalid_reminder_action",
-      summary: matches.length > 1 ? "找到多个设备，请说出具体房间和设备名称" : "没有找到匹配的定时动作或白名单设备" };
+  if (matches.length > 1) {
+    return { reason: "ambiguous_reminder_device", summary: "找到多个设备，请说出具体房间和设备名称" };
   }
+  if (!spoken || !device) return;
   const { entityId, alias, room, category } = device;
   const deviceName = deviceKey(alias).startsWith(deviceKey(room)) ? alias : room + alias;
   let action: HomeActionCommand;
