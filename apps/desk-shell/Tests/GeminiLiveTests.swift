@@ -49,13 +49,26 @@ func runGeminiLiveTests() throws {
     expect(exitBuffer.appendUserChunk("挂断", at: t0), "Initial exit chunk arms settle timer")
     expect(!exitBuffer.appendUserChunk("是什么意思", at: t0.addingTimeInterval(0.2)), "Continuation chunk cancels pending exit")
 
-    // P1-3 R2: User exit buffer never resets mid-utterance (e.g. interleaved assistant chunks cannot erase "不要"),
-    // and naturally resets after the 3s continuation window expires.
+    // P1-3 R2 & R3: Distinguish completed assistant response turn (resets previous user utterance) from
+    // barge-in while assistant is already speaking (preserves negation and chunked exit across interleaved frames).
     exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("不要", at: t0), "Negation chunk at 0ms stored")
-    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.5)), "Negated hangup at 500ms never false-triggers")
-    expect(!exitBuffer.appendUserChunk("退出", at: t0.addingTimeInterval(4.0)), "New turn after >3s resets previous negation")
-    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(4.45)), "Fresh chunked exit after continuation window matches")
+    expect(!exitBuffer.appendUserChunk("几点了", at: t0), "Question in turn 1 stored")
+    exitBuffer.noteAssistantOutput()
+    exitBuffer.noteTurnComplete()
+    expect(exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(1.1)), "Standalone hangup after completed assistant turn exits even within 3s")
+
+    exitBuffer.reset()
+    exitBuffer.noteAssistantOutput()
+    expect(!exitBuffer.appendUserChunk("不要", at: t0), "Barge-in negation while assistant active stored")
+    exitBuffer.noteAssistantOutput()
+    exitBuffer.noteTurnComplete()
+    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.5)), "Stale assistant chunks/turnComplete during barge-in do not erase negation")
+
+    exitBuffer.reset()
+    exitBuffer.noteAssistantOutput()
+    expect(!exitBuffer.appendUserChunk("退出", at: t0), "First barge-in exit chunk stored while assistant active")
+    exitBuffer.noteInterrupted()
+    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.45)), "Barge-in interrupted does not erase chunked exit")
 
     for (rate, channels) in [(48_000, 4), (44_100, 2), (16_000, 1), (8_000, 1)] {
         let count = rate + 17

@@ -217,8 +217,12 @@ final class GeminiLiveAudioClient {
                         stop(.microphoneUnavailable)
                     }
                 case .audio(let audio):
-                    if state.phase == .active(id) { play(audio.dataBase64) }
+                    if state.phase == .active(id) {
+                        exitTranscriptBuffer.noteAssistantOutput()
+                        play(audio.dataBase64)
+                    }
                 case .interrupted:
+                    exitTranscriptBuffer.noteInterrupted()
                     interruptPlayback()
                 case .transcript(let transcript):
                     if transcript.role == .user {
@@ -241,11 +245,15 @@ final class GeminiLiveAudioClient {
                                 }
                             }
                         }
+                    } else if transcript.role == .assistant {
+                        exitTranscriptBuffer.noteAssistantOutput()
                     }
                 case .closed(let closed): stop(.server(closed.reason), serverClosed: true)
                 case .error(let error):
                     if error.fatal == true { stop(.server(error.code)) }
-                case .turnComplete, .toolStatus, .usage, .warning, .pong: break
+                case .turnComplete:
+                    exitTranscriptBuffer.noteTurnComplete()
+                case .toolStatus, .usage, .warning, .pong: break
                 }
             } catch {
                 if state.isRunning(id) { stop(.disconnected) }

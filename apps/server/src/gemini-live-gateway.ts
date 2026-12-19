@@ -736,7 +736,7 @@ export class GeminiLiveGateway {
       const raw = object(content[field])?.text;
       if (typeof raw !== "string" || !raw.length) continue;
       const nowMs = this.options.now();
-      const prevRaw = session.transcriptRaw[role];
+      const prevRaw = nowMs - session.transcriptAt[role] <= 5_000 ? session.transcriptRaw[role] : "";
       const secrets = this.#secrets(session);
       const singleSafe = safeText(raw, secrets, 500);
       // Scan the full un-truncated concatenation so a long second chunk cannot slice off a sensitive prefix.
@@ -764,6 +764,7 @@ export class GeminiLiveGateway {
       }
     }
     if (content.turnComplete === true) {
+      session.transcriptRaw.assistant = "";
       if (session.firstToolTurnPending) {
         session.firstToolTurnPending = false;
         this.#activity(session);
@@ -853,7 +854,7 @@ export class GeminiLiveGateway {
         this.#completeTool(session, id, { ok: false, reason: "tool_timeout" });
       }, toolTimeoutMs).unref();
       session.pendingToolCalls.set(id, { controller, timeout, name, batch });
-      this.#toolEvent(session, name, "running");
+      this.#toolEvent(session, id, name, "running");
       const args = object(call?.args) ?? {};
       const secrets = this.#secrets(session);
       const fields = object(toolDeclarations.find((tool) => tool.name === name)?.parameters.properties) ?? {};
@@ -879,9 +880,9 @@ export class GeminiLiveGateway {
     }
   }
 
-  #toolEvent(session: Session, name: string, state: Extract<LiveStreamEvent, { kind: "tool_status" }>["state"]) {
+  #toolEvent(session: Session, callId: string, name: string, state: Extract<LiveStreamEvent, { kind: "tool_status" }>["state"]) {
     const label = toolDeclarations.find((tool) => tool.name === name)?.description;
-    this.#deliverEvent(session, { kind: "tool_status", toolName: name, label: label ?? name, state });
+    this.#deliverEvent(session, { kind: "tool_status", callId, toolName: name, label: label ?? name, state });
   }
 
   #completeTool(session: Session, id: string, result: JsonObject) {
@@ -894,7 +895,7 @@ export class GeminiLiveGateway {
     const response = JSON.stringify(safe).length <= 32_768 ? safe : { ok: false, reason: "tool_response_too_large" };
     this.#settleBatch(session, call.batch, { id, name: call.name, response });
     if (this.#sessions.has(session.summary.id)) {
-      this.#toolEvent(session, call.name, result.ok === false ? "failed" : "done");
+      this.#toolEvent(session, id, call.name, result.ok === false ? "failed" : "done");
     }
   }
 
@@ -915,7 +916,7 @@ export class GeminiLiveGateway {
       session.pendingToolCalls.delete(id);
       clearTimeout(call.timeout);
       call.controller.abort();
-      this.#toolEvent(session, call.name, "cancelled");
+      this.#toolEvent(session, id, call.name, "cancelled");
       this.#settleBatch(session, call.batch);
     }
   }

@@ -39,6 +39,7 @@ export interface FrozenDeskPresentation {
 }
 
 export interface DeskHostLiveTool {
+  key: string;
   toolName: string;
   label: string;
   count: number;
@@ -210,15 +211,17 @@ export function applyHostLiveEvent(
   }
   if (event.kind === "tool_status") {
     const label = event.label.trim() || event.toolName;
-    const existing = base.runningTools.find((item) => item.toolName === event.toolName);
-    const withoutTool = base.runningTools.filter((item) => item.toolName !== event.toolName);
+    const key = event.callId ? `id:${event.callId}` : `name:${event.toolName}`;
+    const existing = base.runningTools.find((item) => item.key === key);
+    const withoutKey = base.runningTools.filter((item) => item.key !== key);
     let nextTools: readonly DeskHostLiveTool[];
     if (event.state === "running") {
-      nextTools = [...withoutTool, { toolName: event.toolName, label, count: (existing?.count ?? 0) + 1 }];
+      const nextCount = event.callId ? 1 : (existing?.count ?? 0) + 1;
+      nextTools = [...withoutKey, { key, toolName: event.toolName, label, count: nextCount }];
     } else if (existing && existing.count > 1) {
-      nextTools = [...withoutTool, { ...existing, count: existing.count - 1 }];
+      nextTools = [...withoutKey, { ...existing, count: existing.count - 1 }];
     } else {
-      nextTools = withoutTool;
+      nextTools = withoutKey;
     }
     return {
       ...base,

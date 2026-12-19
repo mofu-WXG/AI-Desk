@@ -1650,7 +1650,7 @@ export type LiveServerWsMessage =
   | { kind: "turn_complete" }
   | { kind: "pong"; ts: number }
   | { kind: "transcript"; role: "user" | "assistant"; text: string; final?: boolean }
-  | { kind: "tool_status"; toolName: string; label: string; state: "running" | "done" | "cancelled" | "failed" }
+  | { kind: "tool_status"; callId?: string; toolName: string; label: string; state: "running" | "done" | "cancelled" | "failed" }
   | {
       kind: "usage";
       audioSeconds: number;
@@ -1666,7 +1666,7 @@ export type LiveServerWsMessage =
 
 export type LiveStreamEvent =
   | { kind: "transcript"; role: "user" | "assistant"; text: string; at: string }
-  | { kind: "tool_status"; toolName: string; label: string; state: "running" | "done" | "cancelled" | "failed"; at: string }
+  | { kind: "tool_status"; callId?: string; toolName: string; label: string; state: "running" | "done" | "cancelled" | "failed"; at: string }
   | { kind: "warning"; code: string; message: string; at: string }
   | { kind: "closed"; reason: string; message?: string; at: string };
 

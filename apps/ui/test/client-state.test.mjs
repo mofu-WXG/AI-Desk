@@ -2688,32 +2688,60 @@ test("Phase 2 LIVE-11: host live_event drives /desk subtitle, tool badge, compan
   );
   assert.equal(resolveDeskLiveCompanionPose(parallelState.hostLive, hostSession, true, Date.parse(T1) + 450), "listening");
 
-  // P2-2 R2: Same-name concurrent tool calls retain thinking pose and badge until every instance completes
+  // P2-2 R2 & R3: Same-name concurrent tool calls (including across reconnect via callId) retain thinking pose until own call completes
   let sameNameState = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));
   sameNameState = applyStreamMessage(
     sameNameState,
-    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", callId: "call-1", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
     Date.parse(T1) + 100,
   );
   sameNameState = applyStreamMessage(
     sameNameState,
-    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", callId: "call-2", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
     Date.parse(T1) + 150,
   );
   assert.equal(resolveDeskLiveSubtitle(sameNameState.hostLive, hostSession, true)?.text, "正在查询天气等 2 项…");
   sameNameState = applyStreamMessage(
     sameNameState,
-    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", callId: "call-1", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
     Date.parse(T1) + 250,
   );
   assert.equal(resolveDeskLiveCompanionPose(sameNameState.hostLive, hostSession, true, Date.parse(T1) + 300), "thinking");
   assert.equal(resolveDeskLiveSubtitle(sameNameState.hostLive, hostSession, true)?.text, "正在查询天气…");
   sameNameState = applyStreamMessage(
     sameNameState,
-    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", callId: "call-2", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
     Date.parse(T1) + 350,
   );
   assert.equal(resolveDeskLiveCompanionPose(sameNameState.hostLive, hostSession, true, Date.parse(T1) + 400), "listening");
+
+  // Reconnect after call-A started: call-B starts after reconnect, then call-A finishes -> call-B must remain thinking
+  let reconnTool = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));
+  reconnTool = applyConnectionState(reconnTool, "live", null, Date.parse(T1));
+  reconnTool = applyStreamMessage(
+    reconnTool,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", callId: "call-A", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    Date.parse(T1) + 50,
+  );
+  reconnTool = applyConnectionState(reconnTool, "disconnected", "ws_closed", Date.parse(T1) + 100);
+  reconnTool = applyConnectionState(reconnTool, "live", null, Date.parse(T1) + 200);
+  reconnTool = applyStreamMessage(
+    reconnTool,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", callId: "call-B", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    Date.parse(T1) + 250,
+  );
+  reconnTool = applyStreamMessage(
+    reconnTool,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", callId: "call-A", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
+    Date.parse(T1) + 300,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(reconnTool.hostLive, hostSession, true, Date.parse(T1) + 320), "thinking");
+  reconnTool = applyStreamMessage(
+    reconnTool,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", callId: "call-B", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
+    Date.parse(T1) + 400,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(reconnTool.hostLive, hostSession, true, Date.parse(T1) + 420), "listening");
 
   // P2-3: Disconnect clears ephemeral hostLive so reconnect on same liveSessionId does not resurrect stale running tools
   let reconnState = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));

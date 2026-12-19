@@ -611,6 +611,17 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   );
   assert.equal(longRedacted.event.text, "[已脱敏]");
 
+  // P2-2 R3: Independent assistant turns separated by turnComplete / >5s gap are not falsely redacted ("web" + "hook")
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "web" }, turnComplete: true } });
+  await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "web");
+  now += 6_000;
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "hook" }, turnComplete: true } });
+  const separateHook = await next(
+    deskStream.messages,
+    (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "hook",
+  );
+  assert.equal(separateHook.event.text, "hook");
+
   // P2-1: Invalid ping emits recoverable error with explicit fatal: false and keeps session alive
   push(native.socket, { kind: "ping", ts: -1 });
   const errMsg = await next(native.messages, (m) => m.kind === "error");
