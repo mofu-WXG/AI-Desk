@@ -288,6 +288,7 @@ export class GeminiLiveGateway {
   #lastOkAt: string | null = null;
   #lastError: string | null = null;
   #historyDay?: string;
+  readonly #statusGeneration: number;
   readonly #statusEpoch = randomUUID();
   #statusVersion = 0;
   #closed = false;
@@ -296,6 +297,13 @@ export class GeminiLiveGateway {
 
   constructor(private readonly options: LiveGatewayOptions) {
     this.#envLimit = options.maxConcurrentEnv === "2" ? 2 : 1;
+    let generation = 1;
+    try {
+      generation = options.store.nextLiveStatusGeneration();
+    } catch {
+      generation = 1;
+    }
+    this.#statusGeneration = generation;
   }
 
   start(): void {
@@ -338,6 +346,7 @@ export class GeminiLiveGateway {
       activeSessions: [...this.#sessions.values()].map(({ summary }) => ({ ...summary })),
       ...this.options.store.readLiveHistory(time),
       ...this.#remaining(settings, todayUsage),
+      statusGeneration: this.#statusGeneration,
       statusEpoch: this.#statusEpoch,
       statusVersion: this.#statusVersion,
       lastError: this.#lastError,

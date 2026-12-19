@@ -18,7 +18,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { mergeLiveStatusSnapshot } from "../lib/client-state";
+import { pickFresherLiveStatus } from "../lib/client-state";
 import {
   GeminiLiveClient,
   LIVE_MAX_VIDEO_FRAME_BYTES,
@@ -150,21 +150,13 @@ export function PadLivePanel({
   onLiveSessionActiveChange,
   onRefresh,
 }: PadLivePanelProps) {
-  const [liveStatusState, setLiveStatusState] = useState<{
-    status: LiveStatusSnapshot | null;
-    retiredEpochs: readonly string[];
-  }>(() => ({ status: propLiveStatus, retiredEpochs: [] }));
-  const liveStatusEpochSeqRef = useRef(0);
+  const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(propLiveStatus);
   const [statusLoading, setStatusLoading] = useState(false);
   const liveStatus = useMemo(() => {
-    if (!propLiveStatus) return liveStatusState.status;
-    if (!liveStatusState.status) return propLiveStatus;
-    return mergeLiveStatusSnapshot(
-      liveStatusState.status,
-      propLiveStatus,
-      liveStatusState.retiredEpochs,
-    ).status;
-  }, [liveStatusState, propLiveStatus]);
+    if (!propLiveStatus) return polledLiveStatus;
+    if (!polledLiveStatus) return propLiveStatus;
+    return pickFresherLiveStatus(polledLiveStatus, propLiveStatus);
+  }, [polledLiveStatus, propLiveStatus]);
 
   const [clientState, setClientState] = useState<LiveClientState>("idle");
   const [activeProfile, setActiveProfile] = useState<LiveProfile | null>(null);
@@ -214,37 +206,16 @@ export function PadLivePanel({
   const liveCameraReportedRef = useRef(false);
   const startingRef = useRef(false);
 
-  const applyIncomingLiveStatus = useCallback(
-    (incoming: LiveStatusSnapshot, requestEpochSeq?: number) => {
-      setLiveStatusState((prev) => {
-        if (
-          requestEpochSeq !== undefined &&
-          requestEpochSeq !== liveStatusEpochSeqRef.current &&
-          prev.status?.statusEpoch &&
-          incoming.statusEpoch &&
-          prev.status.statusEpoch !== incoming.statusEpoch
-        ) {
-          return prev;
-        }
-        const merged = mergeLiveStatusSnapshot(prev.status, incoming, prev.retiredEpochs);
-        if (merged.status !== prev.status && merged.status.statusEpoch !== prev.status?.statusEpoch) {
-          liveStatusEpochSeqRef.current += 1;
-        }
-        return merged.status === prev.status && merged.retiredEpochs === prev.retiredEpochs
-          ? prev
-          : { status: merged.status, retiredEpochs: merged.retiredEpochs };
-      });
-    },
-    [],
-  );
+  const applyIncomingLiveStatus = useCallback((incoming: LiveStatusSnapshot) => {
+    setPolledLiveStatus((prev) => pickFresherLiveStatus(prev, incoming));
+  }, []);
 
   const refreshLiveStatus = useCallback(async () => {
     setStatusLoading(true);
-    const requestEpochSeq = liveStatusEpochSeqRef.current;
     try {
       const res = await fetchLiveStatus(adminTokenRef.current.trim());
       if (mountedRef.current && res.ok && res.status) {
-        applyIncomingLiveStatus(res.status, requestEpochSeq);
+        applyIncomingLiveStatus(res.status);
       }
     } finally {
       if (mountedRef.current) setStatusLoading(false);

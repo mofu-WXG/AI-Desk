@@ -33,7 +33,6 @@ import {
   applyConnectionState,
   applyDeskSnapshot,
   applyEventsPage,
-  mergeLiveStatusSnapshot,
   pickFresherLiveStatus,
   applyStreamMessage,
   computeDeskPresentation,
@@ -2445,21 +2444,22 @@ test("pickFresherLiveStatus and terminalOnly stream ignore stale live_status sna
 
   const epochA = "11111111-1111-4111-8111-111111111111";
   const epochB = "22222222-2222-4222-8222-222222222222";
-  const staleWs = { ...baseLive, configured: false, statusEpoch: epochA, statusVersion: 2 };
-  const fresherHttp = { ...baseLive, configured: true, statusEpoch: epochA, statusVersion: 3 };
-  const newerWs = { ...baseLive, configured: true, enabled: false, statusEpoch: epochA, statusVersion: 4 };
-  const lateOldProcess = { ...baseLive, configured: false, enabled: false, statusEpoch: epochA, statusVersion: 7 };
-  const restartedServer = { ...baseLive, configured: true, enabled: true, statusEpoch: epochB, statusVersion: 1 };
+  const staleWs = { ...baseLive, configured: false, statusGeneration: 1, statusEpoch: epochA, statusVersion: 2 };
+  const fresherHttp = { ...baseLive, configured: true, statusGeneration: 1, statusEpoch: epochA, statusVersion: 3 };
+  const newerWs = { ...baseLive, configured: true, enabled: false, statusGeneration: 1, statusEpoch: epochA, statusVersion: 4 };
+  const lateOldProcess = { ...baseLive, configured: false, enabled: false, statusGeneration: 1, statusEpoch: epochA, statusVersion: 7 };
+  const restartedServer = { ...baseLive, configured: true, enabled: true, statusGeneration: 2, statusEpoch: epochB, statusVersion: 1 };
+  const restartedServerV2 = { ...baseLive, configured: true, enabled: true, statusGeneration: 2, statusEpoch: epochB, statusVersion: 2 };
 
   assert.equal(pickFresherLiveStatus(fresherHttp, staleWs), fresherHttp);
   assert.equal(pickFresherLiveStatus(fresherHttp, newerWs), newerWs);
-  // Server restart resets statusVersion to 1 under a new statusEpoch -> must be accepted and retire old epoch
-  const afterRestart = mergeLiveStatusSnapshot(newerWs, restartedServer, []);
-  assert.equal(afterRestart.status, restartedServer);
-  assert.ok(afterRestart.retiredEpochs.includes(epochA));
-  // Late snapshot A/v7 from the superseded process must NOT roll back restarted B/v1
-  const afterLateA = mergeLiveStatusSnapshot(afterRestart.status, lateOldProcess, afterRestart.retiredEpochs);
-  assert.equal(afterLateA.status, restartedServer);
+  // Server restart increments statusGeneration (2 > 1) and resets statusVersion to 1 -> accepted
+  assert.equal(pickFresherLiveStatus(newerWs, restartedServer), restartedServer);
+  // StrictMode replay & pure idempotency: repeated evaluation with same prev returns identical winner
+  assert.equal(pickFresherLiveStatus(newerWs, restartedServer), restartedServer);
+  // Both A -> B -> late A AND [] -> B -> late A -> B/v2 keep restarted B cleanly
+  assert.equal(pickFresherLiveStatus(restartedServer, lateOldProcess), restartedServer);
+  assert.equal(pickFresherLiveStatus(restartedServer, restartedServerV2), restartedServerV2);
 
   let state = createInitialDeskClientState();
   state = applyStreamMessage(state, { kind: "live_status", live: fresherHttp }, Date.parse(T1));
@@ -2483,20 +2483,32 @@ test("pickFresherLiveStatus and terminalOnly stream ignore stale live_status sna
   assert.equal(state.snapshot?.live?.enabled, false);
   assert.equal(state.liveStatus?.statusVersion, 4);
 
-  // Server restart epoch with reset v1 advances both liveStatus and snapshot.live and retires epochA
+  // Server restart generation (gen 2, v1) advances both liveStatus and snapshot.live
   state = applyStreamMessage(state, { kind: "live_status", live: restartedServer }, Date.parse(T2) + 2_000);
+  assert.equal(state.liveStatus?.statusGeneration, 2);
   assert.equal(state.liveStatus?.statusEpoch, epochB);
   assert.equal(state.liveStatus?.statusVersion, 1);
-  assert.equal(state.snapshot?.live?.statusEpoch, epochB);
+  assert.equal(state.snapshot?.live?.statusGeneration, 2);
   assert.equal(state.snapshot?.live?.enabled, true);
 
-  // A -> B -> late A/v7 via HTTP desk snapshot or WS must NEVER revert B/v1 back to A/v7
+  // A -> B -> late A/v7 via HTTP desk snapshot or WS must NEVER revert gen 2 B/v1 back to gen 1 A/v7
   state = applyDeskSnapshot(state, makeSnapshot({ seq: 6, live: lateOldProcess }), Date.parse(T2) + 2_500);
+  assert.equal(state.liveStatus?.statusGeneration, 2);
   assert.equal(state.liveStatus?.statusEpoch, epochB);
   assert.equal(state.liveStatus?.statusVersion, 1);
-  assert.equal(state.snapshot?.live?.statusEpoch, epochB);
+  assert.equal(state.snapshot?.live?.statusGeneration, 2);
   assert.equal(state.snapshot?.live?.statusVersion, 1);
   state = applyStreamMessage(state, { kind: "live_status", live: lateOldProcess }, Date.parse(T2) + 3_000);
-  assert.equal(state.liveStatus?.statusEpoch, epochB);
+  assert.equal(state.liveStatus?.statusGeneration, 2);
   assert.equal(state.liveStatus?.statusVersion, 1);
+
+  // Even starting fresh with B/v1 first, a late A/v7 from old generation 1 never sticks or blocks B/v2
+  let freshAfterRestart = createInitialDeskClientState();
+  freshAfterRestart = applyStreamMessage(freshAfterRestart, { kind: "live_status", live: restartedServer }, Date.parse(T2) + 3_500);
+  freshAfterRestart = applyDeskSnapshot(freshAfterRestart, makeSnapshot({ seq: 7, live: lateOldProcess }), Date.parse(T2) + 4_000);
+  assert.equal(freshAfterRestart.liveStatus?.statusGeneration, 2);
+  assert.equal(freshAfterRestart.snapshot?.live?.statusGeneration, 2);
+  freshAfterRestart = applyStreamMessage(freshAfterRestart, { kind: "live_status", live: restartedServerV2 }, Date.parse(T2) + 4_500);
+  assert.equal(freshAfterRestart.liveStatus?.statusVersion, 2);
+  assert.equal(freshAfterRestart.snapshot?.live?.statusVersion, 2);
 });

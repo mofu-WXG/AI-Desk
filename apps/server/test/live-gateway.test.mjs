@@ -484,3 +484,21 @@ test("Live accepts video_state(false, 'none'), larger PCM16 fallback frames, and
   assert.equal(closed.reason, "page_hidden");
   assert.equal(live.messages.some((m) => m.kind === "error"), false);
 });
+
+test("Live statusGeneration increments persistently across restarts on the same SQLite store", async (t) => {
+  const fixture = setup(t);
+  const app1 = await fixture.start({ adminToken });
+  const s1a = (await local(app1).get(`${api}/status`)).json();
+  const s1b = (await local(app1).get(`${api}/status`)).json();
+  assert.equal(s1a.statusGeneration, 1);
+  assert.equal(s1b.statusGeneration, 1);
+  assert.equal(s1b.statusEpoch, s1a.statusEpoch);
+  assert.ok(s1b.statusVersion > s1a.statusVersion);
+  await app1.close();
+
+  const app2 = await fixture.start({ adminToken });
+  const s2a = (await local(app2).get(`${api}/status`)).json();
+  assert.equal(s2a.statusGeneration, 2);
+  assert.notEqual(s2a.statusEpoch, s1a.statusEpoch);
+  assert.equal(s2a.statusVersion, 1);
+});

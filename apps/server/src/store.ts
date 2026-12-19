@@ -79,6 +79,10 @@ const liveSchema = `
     output_text_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
     estimated_cost_usd REAL NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS live_runtime_meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+  );
 `;
 
 const liveSettingsColumns = `enabled, model, voice_name AS voiceName, vad_sensitivity AS vadSensitivity,
@@ -738,6 +742,19 @@ export class DeskStore {
     const saved = this.#db.prepare(`SELECT ${liveSettingsColumns} FROM live_settings WHERE id = 1`)
       .get() as (Omit<LiveSettings, "enabled"> & { enabled: number }) | undefined;
     return saved ? { ...saved, enabled: Boolean(saved.enabled) } : { ...DEFAULT_LIVE_SETTINGS };
+  }
+
+  nextLiveStatusGeneration(): number {
+    return this.#db.transaction(() => {
+      this.#db.prepare(
+        `INSERT INTO live_runtime_meta (key, value) VALUES ('status_generation', 1)
+         ON CONFLICT(key) DO UPDATE SET value = value + 1`,
+      ).run();
+      const row = this.#db.prepare(
+        `SELECT value FROM live_runtime_meta WHERE key = 'status_generation'`,
+      ).get() as { value: number } | undefined;
+      return row?.value ?? 1;
+    })();
   }
 
   writeLiveSettings(patch: LiveSettingsUpdateRequest): LiveSettings {

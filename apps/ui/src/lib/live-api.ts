@@ -211,6 +211,12 @@ export function isLiveStatusSnapshot(value: unknown): value is LiveStatusSnapsho
   if (!isFiniteNumber(value.remainingBudgetUsd)) return false;
   if (!(value.remainingTokens === null || isNonNegativeNumber(value.remainingTokens))) return false;
   if (
+    value.statusGeneration !== undefined &&
+    (!Number.isInteger(value.statusGeneration) || (value.statusGeneration as number) < 1)
+  ) {
+    return false;
+  }
+  if (
     value.statusEpoch !== undefined &&
     (typeof value.statusEpoch !== "string" || !LIVE_UUID_V4_PATTERN.test(value.statusEpoch))
   ) {

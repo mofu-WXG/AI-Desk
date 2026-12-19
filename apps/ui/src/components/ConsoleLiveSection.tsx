@@ -29,7 +29,7 @@ import {
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isLanTlsOrigin } from "../lib/api";
-import { mergeLiveStatusSnapshot } from "../lib/client-state";
+import { pickFresherLiveStatus } from "../lib/client-state";
 import { formatDateTimeWithSeconds, formatDuration, formatTimeWithSeconds } from "../lib/format";
 import {
   GeminiLiveClient,
@@ -450,45 +450,17 @@ export function ConsoleLiveSection({
   onRefresh,
   sectionMode = "all",
 }: ConsoleLiveSectionProps) {
-  const [liveStatusState, setLiveStatusState] = useState<{
-    status: LiveStatusSnapshot | null;
-    retiredEpochs: readonly string[];
-  }>(() => ({ status: propLiveStatus, retiredEpochs: [] }));
-  const liveStatusEpochSeqRef = useRef(0);
+  const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(propLiveStatus);
   const [refreshingLive, setRefreshingLive] = useState(false);
   const liveStatus = useMemo(() => {
-    if (!propLiveStatus) return liveStatusState.status;
-    if (!liveStatusState.status) return propLiveStatus;
-    return mergeLiveStatusSnapshot(
-      liveStatusState.status,
-      propLiveStatus,
-      liveStatusState.retiredEpochs,
-    ).status;
-  }, [liveStatusState, propLiveStatus]);
+    if (!propLiveStatus) return polledLiveStatus;
+    if (!polledLiveStatus) return propLiveStatus;
+    return pickFresherLiveStatus(polledLiveStatus, propLiveStatus);
+  }, [polledLiveStatus, propLiveStatus]);
 
-  const applyIncomingLiveStatus = useCallback(
-    (incoming: LiveStatusSnapshot, requestEpochSeq?: number) => {
-      setLiveStatusState((prev) => {
-        if (
-          requestEpochSeq !== undefined &&
-          requestEpochSeq !== liveStatusEpochSeqRef.current &&
-          prev.status?.statusEpoch &&
-          incoming.statusEpoch &&
-          prev.status.statusEpoch !== incoming.statusEpoch
-        ) {
-          return prev;
-        }
-        const merged = mergeLiveStatusSnapshot(prev.status, incoming, prev.retiredEpochs);
-        if (merged.status !== prev.status && merged.status.statusEpoch !== prev.status?.statusEpoch) {
-          liveStatusEpochSeqRef.current += 1;
-        }
-        return merged.status === prev.status && merged.retiredEpochs === prev.retiredEpochs
-          ? prev
-          : { status: merged.status, retiredEpochs: merged.retiredEpochs };
-      });
-    },
-    [],
-  );
+  const applyIncomingLiveStatus = useCallback((incoming: LiveStatusSnapshot) => {
+    setPolledLiveStatus((prev) => pickFresherLiveStatus(prev, incoming));
+  }, []);
 
   useEffect(() => {
     if (propLiveStatus) {
@@ -498,11 +470,10 @@ export function ConsoleLiveSection({
 
   const handleRefreshLiveStatus = useCallback(async () => {
     setRefreshingLive(true);
-    const requestEpochSeq = liveStatusEpochSeqRef.current;
     try {
       const res = await fetchLiveStatus(adminToken.trim());
       if (res.ok && res.status) {
-        applyIncomingLiveStatus(res.status, requestEpochSeq);
+        applyIncomingLiveStatus(res.status);
       }
     } finally {
       setRefreshingLive(false);
@@ -512,10 +483,9 @@ export function ConsoleLiveSection({
 
   useEffect(() => {
     let active = true;
-    const requestEpochSeq = liveStatusEpochSeqRef.current;
     void fetchLiveStatus(adminToken.trim()).then((res) => {
       if (active && res.ok && res.status) {
-        applyIncomingLiveStatus(res.status, requestEpochSeq);
+        applyIncomingLiveStatus(res.status);
       }
     });
     return () => {
