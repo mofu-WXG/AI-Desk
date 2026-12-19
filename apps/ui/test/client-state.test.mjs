@@ -33,8 +33,11 @@ import {
   applyConnectionState,
   applyDeskSnapshot,
   applyEventsPage,
+  applyHostLiveEvent,
   applyLiveStatus,
   pickFresherLiveStatus,
+  resolveDeskLiveCompanionPose,
+  resolveDeskLiveSubtitle,
   applyStreamMessage,
   computeDeskPresentation,
   computeDisplayElapsedSec,
@@ -2517,4 +2520,130 @@ test("pickFresherLiveStatus and terminalOnly stream ignore stale live_status sna
   freshAfterRestart = applyStreamMessage(freshAfterRestart, { kind: "live_status", live: restartedServerV2 }, Date.parse(T2) + 4_500);
   assert.equal(freshAfterRestart.liveStatus?.statusVersion, 2);
   assert.equal(freshAfterRestart.snapshot?.live?.statusVersion, 2);
+});
+
+test("Phase 2 LIVE-11: host live_event drives /desk subtitle, tool badge, companion pose, and clears on close", () => {
+  const hostSession = {
+    id: "host-live-1",
+    terminalId: "host",
+    profile: "desktop_voice",
+    model: "models/gemini-4-live",
+    videoMode: "none",
+    state: "active",
+    videoActive: false,
+    startedAt: T1,
+    expiresAt: T2,
+    audioSeconds: 5,
+    videoFrames: 0,
+    totalTokens: 1200,
+    estimatedCostUsd: 0.01,
+    toolCallCount: 0,
+  };
+  const liveWithHost = {
+    configured: true,
+    enabled: true,
+    settings: {
+      enabled: true,
+      model: "models/gemini-4-live",
+      voiceName: "Aoede",
+      vadSensitivity: "medium",
+      maxSessionSeconds: 600,
+      idleTimeoutSeconds: 60,
+      dailyBudgetUsd: 1.5,
+      dailyMaxTokens: null,
+      maxConcurrentSessions: 1,
+      updatedAt: null,
+    },
+    activeSessions: [hostSession],
+    todayUsage: {
+      date: "2026-12-19",
+      sessionCount: 1,
+      audioSeconds: 5,
+      videoFrames: 0,
+      inputAudioTokens: 500,
+      inputVideoTokens: 0,
+      inputTextTokens: 500,
+      outputAudioTokens: 100,
+      outputTextTokens: 100,
+      totalTokens: 1200,
+      estimatedCostUsd: 0.01,
+      updatedAt: T1,
+    },
+    recentSessions: [],
+    recentDays: [],
+    remainingBudgetUsd: 1.49,
+    remainingTokens: null,
+    statusEpoch: "33333333-3333-4333-8333-333333333333",
+    statusVersion: 1,
+    lastError: null,
+  };
+
+  let state = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));
+  assert.equal(resolveDeskLiveCompanionPose(state.hostLive, hostSession, true, Date.parse(T1)), "listening");
+  assert.equal(resolveDeskLiveSubtitle(state.hostLive, hostSession, true)?.tag, "Live 实时对话");
+
+  // Streaming user transcript chunks merge cleanly within continuation window
+  state = applyStreamMessage(
+    state,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "transcript", role: "user", text: "今天上海", at: T1 } },
+    Date.parse(T1) + 200,
+  );
+  state = applyStreamMessage(
+    state,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "transcript", role: "user", text: "天气怎么样", at: T1 } },
+    Date.parse(T1) + 400,
+  );
+  assert.equal(resolveDeskLiveSubtitle(state.hostLive, hostSession, true)?.text, "今天上海天气怎么样");
+
+  // Running tool switches companion pose to thinking and displays tool label
+  state = applyStreamMessage(
+    state,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    Date.parse(T1) + 600,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(state.hostLive, hostSession, true, Date.parse(T1) + 650), "thinking");
+  assert.equal(resolveDeskLiveSubtitle(state.hostLive, hostSession, true)?.text, "正在查询天气…");
+
+  // Tool finishes and assistant streams reply -> pose switches to speaking, then returns to listening after quiet window
+  state = applyStreamMessage(
+    state,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
+    Date.parse(T1) + 800,
+  );
+  state = applyStreamMessage(
+    state,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "transcript", role: "assistant", text: "上海今天多云", at: T1 } },
+    Date.parse(T1) + 900,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(state.hostLive, hostSession, true, Date.parse(T1) + 1_200), "speaking");
+  assert.equal(resolveDeskLiveCompanionPose(state.hostLive, hostSession, true, Date.parse(T1) + 5_000), "listening");
+  assert.equal(resolveDeskLiveSubtitle(state.hostLive, hostSession, true)?.tag, "小桌 Live");
+
+  // Remote terminal live_event does not pollute hostLive
+  state = applyStreamMessage(
+    state,
+    { kind: "live_event", terminalId: "pad-1", liveSessionId: "pad-live-1", event: { kind: "transcript", role: "user", text: "pad消息", at: T1 } },
+    Date.parse(T1) + 1_000,
+  );
+  assert.equal(state.hostLive?.transcript, "上海今天多云");
+
+  // Session close clears hostLive immediately
+  state = applyStreamMessage(
+    state,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "closed", reason: "user_hangup", at: T2 } },
+    Date.parse(T1) + 1_200,
+  );
+  assert.equal(state.hostLive, null);
+
+  // live_status or HTTP desk snapshot dropping host activeSession also clears hostLive cleanly
+  const recreated = applyHostLiveEvent(null, "host-live-1", { kind: "warning", code: "idle_soon", message: "即将静默关闭", at: T2 }, Date.parse(T1) + 1_300);
+  assert.equal(resolveDeskLiveSubtitle(recreated, hostSession, true)?.tone, "warning");
+  const clearedByStatus = applyLiveStatus({ ...state, hostLive: recreated }, { ...liveWithHost, activeSessions: [], statusVersion: 2 });
+  assert.equal(clearedByStatus.hostLive, null);
+  const clearedBySnapshot = applyDeskSnapshot(
+    { ...state, hostLive: recreated },
+    makeSnapshot({ seq: 2, live: { ...liveWithHost, activeSessions: [], statusVersion: 2 } }),
+    Date.parse(T1) + 1_400,
+  );
+  assert.equal(clearedBySnapshot.hostLive, null);
 });

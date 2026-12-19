@@ -38,6 +38,23 @@ export interface FrozenDeskPresentation {
   activeCount: number;
 }
 
+export interface DeskHostLiveState {
+  sessionId: string;
+  role: "user" | "assistant" | null;
+  transcript: string;
+  toolLabel: string | null;
+  toolState: "running" | "done" | "cancelled" | "failed" | null;
+  warningText: string | null;
+  updatedAtMs: number;
+}
+
+export interface DeskLiveSubtitlePresentation {
+  tone: "listening" | "thinking" | "speaking" | "warning";
+  tag: string;
+  text: string;
+  allowTwoLines: boolean;
+}
+
 export interface DeskClientState {
   snapshot: DeskSnapshotResponse | null;
   /** Multi-terminal overview from `/api/v1/desk` or the `terminals` stream frame (optional, backward compatible). */
@@ -55,6 +72,8 @@ export interface DeskClientState {
   liveStatus: LiveStatusSnapshot | null;
   /** Last targeted Gemini Live stream event (transcript/tool/warning/closed). */
   latestLiveEvent: { terminalId: TerminalId; liveSessionId: string; event: LiveStreamEvent } | null;
+  /** Aggregated host-terminal Gemini Live streaming subtitle & tool badge for /desk (Phase 2). */
+  hostLive: DeskHostLiveState | null;
   events: StoredEvent[];
   timelineLimit: number;
   timelineFloorReached: boolean;
@@ -103,18 +122,161 @@ export function pickFresherLiveStatus(
   return incoming;
 }
 
+const MAX_HOST_LIVE_SUBTITLE_CHARS = 120;
+const HOST_LIVE_TRANSCRIPT_CONTINUE_WINDOW_MS = 4_000;
+const HOST_LIVE_SPEAKING_HOLD_MS = 3_500;
+
+function mergeHostLiveTranscript(existing: string, incoming: string): string {
+  const next = incoming.trim();
+  if (!next) return existing;
+  if (!existing) return next.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS);
+  if (next.startsWith(existing)) return next.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS);
+  if (existing.endsWith(next)) return existing;
+  const needsSpace = /[A-Za-z0-9]$/.test(existing) && /^[A-Za-z0-9]/.test(next);
+  const combined = needsSpace ? `${existing} ${next}` : `${existing}${next}`;
+  return combined.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS);
+}
+
+export function applyHostLiveEvent(
+  prev: DeskHostLiveState | null,
+  sessionId: string,
+  event: LiveStreamEvent,
+  nowMs = Date.now(),
+): DeskHostLiveState | null {
+  if (event.kind === "closed") {
+    return null;
+  }
+  const base: DeskHostLiveState =
+    prev && prev.sessionId === sessionId
+      ? prev
+      : {
+          sessionId,
+          role: null,
+          transcript: "",
+          toolLabel: null,
+          toolState: null,
+          warningText: null,
+          updatedAtMs: nowMs,
+        };
+  if (event.kind === "transcript") {
+    const clean = event.text.trim();
+    if (!clean) return base;
+    const continuing =
+      base.role === event.role &&
+      nowMs - base.updatedAtMs >= 0 &&
+      nowMs - base.updatedAtMs <= HOST_LIVE_TRANSCRIPT_CONTINUE_WINDOW_MS;
+    return {
+      ...base,
+      role: event.role,
+      transcript: continuing
+        ? mergeHostLiveTranscript(base.transcript, clean)
+        : clean.slice(-MAX_HOST_LIVE_SUBTITLE_CHARS),
+      toolLabel: event.role === "assistant" && base.toolState !== "running" ? null : base.toolLabel,
+      toolState: event.role === "assistant" && base.toolState !== "running" ? null : base.toolState,
+      warningText: null,
+      updatedAtMs: nowMs,
+    };
+  }
+  if (event.kind === "tool_status") {
+    return {
+      ...base,
+      toolLabel: event.label.trim() || event.toolName,
+      toolState: event.state,
+      updatedAtMs: nowMs,
+    };
+  }
+  if (event.kind === "warning") {
+    return {
+      ...base,
+      warningText: event.message.trim() || null,
+      updatedAtMs: nowMs,
+    };
+  }
+  return base;
+}
+
+export function resolveDeskLiveCompanionPose(
+  hostLive: DeskHostLiveState | null,
+  activeHostSession: LiveStatusSnapshot["activeSessions"][number] | null,
+  connected: boolean,
+  nowMs = Date.now(),
+): "listening" | "thinking" | "speaking" | null {
+  if (!connected || !activeHostSession) return null;
+  const scoped = hostLive && hostLive.sessionId === activeHostSession.id ? hostLive : null;
+  if (scoped?.toolState === "running") return "thinking";
+  if (
+    scoped?.role === "assistant" &&
+    scoped.transcript &&
+    nowMs - scoped.updatedAtMs <= HOST_LIVE_SPEAKING_HOLD_MS
+  ) {
+    return "speaking";
+  }
+  return "listening";
+}
+
+export function resolveDeskLiveSubtitle(
+  hostLive: DeskHostLiveState | null,
+  activeHostSession: LiveStatusSnapshot["activeSessions"][number] | null,
+  connected: boolean,
+): DeskLiveSubtitlePresentation | null {
+  if (!connected || !activeHostSession) return null;
+  const scoped = hostLive && hostLive.sessionId === activeHostSession.id ? hostLive : null;
+  if (scoped?.warningText) {
+    return {
+      tone: "warning",
+      tag: "Live 提示",
+      text: scoped.warningText,
+      allowTwoLines: false,
+    };
+  }
+  if (scoped?.toolState === "running" && scoped.toolLabel) {
+    return {
+      tone: "thinking",
+      tag: "Live 执行中",
+      text: `正在${scoped.toolLabel}…`,
+      allowTwoLines: false,
+    };
+  }
+  if (scoped?.transcript) {
+    const isAssistant = scoped.role === "assistant";
+    return {
+      tone: isAssistant ? "speaking" : "listening",
+      tag: isAssistant ? "小桌 Live" : "你说",
+      text: scoped.transcript,
+      allowTwoLines: true,
+    };
+  }
+  return {
+    tone: "listening",
+    tag: "Live 实时对话",
+    text: "正在倾听 · 直接说话，随时可插话打断",
+    allowTwoLines: false,
+  };
+}
+
 export function applyLiveStatus(
   state: DeskClientState,
   live: LiveStatusSnapshot,
   options: { allowEpochSwitch?: boolean } = {},
 ): DeskClientState {
   const nextLive = pickFresherLiveStatus(state.liveStatus, live, options);
-  if (nextLive === state.liveStatus && (!state.snapshot || state.snapshot.live === nextLive)) {
+  const hostStillActive =
+    state.hostLive !== null &&
+    nextLive.activeSessions.some(
+      (s) => s.terminalId === "host" && s.id === state.hostLive!.sessionId,
+    );
+  const nextHostLive = hostStillActive ? state.hostLive : null;
+  if (
+    nextLive === state.liveStatus &&
+    nextHostLive === state.hostLive &&
+    (!state.snapshot || state.snapshot.live === nextLive)
+  ) {
     return state;
   }
   return {
     ...state,
     liveStatus: nextLive,
+    hostLive: nextHostLive,
     ...(state.snapshot
       ? {
           snapshot: {
@@ -135,6 +297,7 @@ export function createInitialDeskClientState(): DeskClientState {
     terminalReminder: null,
     liveStatus: null,
     latestLiveEvent: null,
+    hostLive: null,
     events: [],
     timelineLimit: DEFAULT_TIMELINE_LIMIT,
     timelineFloorReached: false,
@@ -517,6 +680,13 @@ export function applyDeskSnapshot(
   if (nextLiveStatus && effectiveSnapshot.live !== nextLiveStatus) {
     effectiveSnapshot = { ...effectiveSnapshot, live: nextLiveStatus };
   }
+  const nextHostLive =
+    state.hostLive !== null &&
+    nextLiveStatus?.activeSessions.some(
+      (s) => s.terminalId === "host" && s.id === state.hostLive!.sessionId,
+    )
+      ? state.hostLive
+      : null;
 
   return {
     ...state,
@@ -530,6 +700,7 @@ export function applyDeskSnapshot(
     // field keeps the last known overview instead of clearing it.
     terminals: effectiveSnapshot.terminals ?? state.terminals,
     liveStatus: nextLiveStatus,
+    hostLive: nextHostLive,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
       : state.deskVoice,
@@ -699,6 +870,10 @@ export function applyStreamMessage(
           liveSessionId: message.liveSessionId,
           event: message.event,
         },
+        hostLive:
+          message.terminalId === "host"
+            ? applyHostLiveEvent(state.hostLive, message.liveSessionId, message.event, nowMs)
+            : state.hostLive,
       };
     }
     return state;
@@ -842,6 +1017,10 @@ export function applyStreamMessage(
         liveSessionId: message.liveSessionId,
         event: message.event,
       },
+      hostLive:
+        message.terminalId === "host"
+          ? applyHostLiveEvent(state.hostLive, message.liveSessionId, message.event, nowMs)
+          : state.hostLive,
     };
   }
 

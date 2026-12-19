@@ -16,14 +16,19 @@ import {
 } from "lucide-react";
 import { fetchLanSession, isLanTlsOrigin, markLanSessionConfirmedExpired, subscribeLanSessionRecheck } from "../lib/api";
 import type { LanSessionEvent } from "../lib/api";
-import { closeLiveSession } from "../lib/live-api";
+import { closeLiveSession, formatLiveUsd } from "../lib/live-api";
 import { ModelBrandBadge } from "../components/ModelBrandIcon";
 import { DeskConversationBubble } from "../components/DeskConversationBubble";
 import { DeskPostureInstrument } from "../components/DeskPostureInstrument";
 import { DeskVisionOverlay, DeskVisionPill } from "../components/DeskVisionOverlay";
 import { DeskRoleAvatar } from "../components/DeskRoleAvatar";
 import { RightPanelDeck } from "../components/RightPanelDeck";
-import { computeDeskPresentation, computeDisplayElapsedSec } from "../lib/client-state";
+import {
+  computeDeskPresentation,
+  computeDisplayElapsedSec,
+  resolveDeskLiveCompanionPose,
+  resolveDeskLiveSubtitle,
+} from "../lib/client-state";
 import { deskCompanionPose, deskConversationCue, deskPreferencesFor } from "../lib/desk-voice-presentation";
 import {
   formatClock,
@@ -363,7 +368,11 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
 
   const face = pixelFaceForDesk(effectiveVisual, connected);
   const activeVoice = connected ? snapshot?.voice : undefined;
-  const pose = deskCompanionPose(effectiveVisual, activeVoice?.state, bubble);
+  const liveSnapshot = connected ? (state.liveStatus ?? snapshot?.live ?? null) : null;
+  const liveActiveList = liveSnapshot?.activeSessions ?? [];
+  const activeHostLiveSession = liveActiveList.find((session) => session.terminalId === "host") ?? null;
+  const livePose = resolveDeskLiveCompanionPose(state.hostLive, activeHostLiveSession, connected, nowMs);
+  const pose = livePose ?? deskCompanionPose(effectiveVisual, activeVoice?.state, bubble);
   const conversationCue = bubble ? deskConversationCue(activeVoice) : undefined;
   const title = stateTitleForDesk(effectiveVisual, freshness.status, state.connectionStatus, focusRun?.state);
   const elapsedSec = computeDisplayElapsedSec(focusRun, freshness, state.connectionStatus, nowMs);
@@ -439,7 +448,6 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
 
   const voiceCapsule = resolveDeskVoiceCapsule(snapshot?.voice, connected);
   const voiceCapsuleStyle = voiceCapsuleStyleForTone(voiceCapsule.tone);
-  const liveActiveList = connected ? (snapshot?.live?.activeSessions ?? []) : [];
   // Prefer any session actively streaming video/screen so multi-session never hides a video indicator.
   const activeLiveSession =
     liveActiveList.find((session) => session.videoActive) ?? liveActiveList[0] ?? null;
@@ -457,6 +465,16 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
         ? `LIVE 视频中 · ${formatDuration(activeLiveElapsedSec)}`
         : `LIVE 通话中 · ${formatDuration(activeLiveElapsedSec)}`
     : null;
+  const liveQuotaLabel =
+    activeLiveSession && liveSnapshot
+      ? `${formatLiveUsd(liveSnapshot.todayUsage.estimatedCostUsd)}/${formatLiveUsd(liveSnapshot.settings.dailyBudgetUsd)}`
+      : null;
+  const liveQuotaNearLimit = Boolean(
+    activeLiveSession &&
+      liveSnapshot &&
+      liveSnapshot.settings.dailyBudgetUsd > 0 &&
+      liveSnapshot.todayUsage.estimatedCostUsd / liveSnapshot.settings.dailyBudgetUsd >= 0.8,
+  );
   const [liveStopNotice, setLiveStopNotice] = useState<string | null>(null);
   const handleStopDeskLive = useCallback(async () => {
     if (!activeLiveSession) return;
@@ -482,8 +500,48 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
     : voiceCapsule.tone === "thinking" ? Sparkles : voiceCapsule.micActive ? Mic : MicOff;
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
   const nextReminder = connected && !ringingReminder ? snapshot?.voice?.nextReminder : null;
+  const deskLiveSubtitle = ringingReminder
+    ? null
+    : resolveDeskLiveSubtitle(state.hostLive, activeHostLiveSession, connected);
   const subtitle = ringingReminder ? null : resolveDeskVoiceSubtitle(snapshot?.voice, connected);
   const voiceSubtitle = bubble && subtitle?.state === "speaking" ? null : subtitle;
+
+  const deskLiveSubtitleStyle =
+    deskLiveSubtitle?.tone === "warning"
+      ? {
+          bg: "#3a2515",
+          border: "#f59e0b",
+          tagClass: "text-[#fde68a]",
+          iconClass: "text-[#fbbf24] animate-pulse",
+          textClass: "text-[#fffbeb]",
+          Icon: AlertTriangle,
+        }
+      : deskLiveSubtitle?.tone === "thinking"
+        ? {
+            bg: "#2d2817",
+            border: "#facc15",
+            tagClass: "text-[#fef08a]",
+            iconClass: "text-[#fde047] animate-pulse",
+            textClass: "text-[#fefce8]",
+            Icon: Sparkles,
+          }
+        : deskLiveSubtitle?.tone === "speaking"
+          ? {
+              bg: "#17332e",
+              border: "#34d399",
+              tagClass: "text-[#a7f3d0]",
+              iconClass: "text-[#6ee7b7]",
+              textClass: "text-[#ecfdf5]",
+              Icon: Volume2,
+            }
+          : {
+              bg: "#122c2a",
+              border: "#2dd4bf",
+              tagClass: "text-[#99f6e4]",
+              iconClass: "text-[#5eead4] animate-pulse",
+              textClass: "text-[#f0fdfa]",
+              Icon: Radio,
+            };
 
   const voiceSubtitleStyle =
     voiceSubtitle?.state === "listening"
@@ -576,6 +634,17 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
                 />
                 <Radio aria-hidden="true" className="w-[1.5cqw] h-[1.5cqw] shrink-0" />
                 <span>{liveStopNotice ?? activeLiveLabel}</span>
+                {liveQuotaLabel && !liveStopNotice && (
+                  <span
+                    className={`rounded-[0.4cqw] border px-[0.48cqw] py-[0.06cqw] font-mono-tabular text-[1.3cqw] leading-tight ${
+                      liveQuotaNearLimit
+                        ? "border-[#f59e0b]/60 bg-[#4a2b10]/70 text-[#fde68a]"
+                        : "border-current/25 bg-black/20 text-current/90"
+                    }`}
+                  >
+                    {liveQuotaLabel}
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleStopDeskLive()}
@@ -730,8 +799,36 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
         </main>
         )}
 
-        {/* Event Highlight Band / Active Voice Live Subtitle Band */}
-        {ringingReminder ? null : voiceSubtitle ? (
+        {/* Event Highlight Band / Active Live or Voice Subtitle Band */}
+        {ringingReminder ? null : deskLiveSubtitle ? (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-label="Gemini Live 实时字幕"
+            data-live-subtitle={deskLiveSubtitle.tone}
+            className="flex items-center gap-[1.1cqw] px-[1.6cqw] py-[1.1cqw] rounded-[0.5cqw] min-w-0 shrink-0 transition-colors duration-200"
+            style={{
+              backgroundColor: deskLiveSubtitleStyle.bg,
+              borderLeft: `0.48cqw solid ${deskLiveSubtitleStyle.border}`,
+            }}
+          >
+            <deskLiveSubtitleStyle.Icon
+              className={`w-[2.2cqw] h-[2.2cqw] shrink-0 ${deskLiveSubtitleStyle.iconClass}`}
+            />
+            <span
+              className={`text-[2.05cqw] font-semibold leading-snug shrink-0 ${deskLiveSubtitleStyle.tagClass}`}
+            >
+              {deskLiveSubtitle.tag}
+            </span>
+            <span
+              className={`text-[2.05cqw] leading-snug min-w-0 ${deskLiveSubtitleStyle.textClass} ${
+                deskLiveSubtitle.allowTwoLines ? "line-clamp-2 break-words" : "truncate"
+              }`}
+            >
+              {deskLiveSubtitle.text}
+            </span>
+          </div>
+        ) : voiceSubtitle ? (
           <div
             role="status"
             aria-live="polite"
