@@ -41,6 +41,7 @@ export interface FrozenDeskPresentation {
 export interface DeskHostLiveTool {
   toolName: string;
   label: string;
+  count: number;
 }
 
 export interface DeskHostLiveState {
@@ -209,11 +210,16 @@ export function applyHostLiveEvent(
   }
   if (event.kind === "tool_status") {
     const label = event.label.trim() || event.toolName;
+    const existing = base.runningTools.find((item) => item.toolName === event.toolName);
     const withoutTool = base.runningTools.filter((item) => item.toolName !== event.toolName);
-    const nextTools =
-      event.state === "running"
-        ? [...withoutTool, { toolName: event.toolName, label }]
-        : withoutTool;
+    let nextTools: readonly DeskHostLiveTool[];
+    if (event.state === "running") {
+      nextTools = [...withoutTool, { toolName: event.toolName, label, count: (existing?.count ?? 0) + 1 }];
+    } else if (existing && existing.count > 1) {
+      nextTools = [...withoutTool, { ...existing, count: existing.count - 1 }];
+    } else {
+      nextTools = withoutTool;
+    }
     return {
       ...base,
       runningTools: nextTools,
@@ -266,7 +272,8 @@ export function resolveDeskLiveSubtitle(
   }
   if (scoped && scoped.runningTools.length > 0) {
     const latest = scoped.runningTools[scoped.runningTools.length - 1]!;
-    const suffix = scoped.runningTools.length > 1 ? `等 ${scoped.runningTools.length} 项` : "";
+    const totalRunning = scoped.runningTools.reduce((sum, item) => sum + item.count, 0);
+    const suffix = totalRunning > 1 ? `等 ${totalRunning} 项` : "";
     return {
       tone: "thinking",
       tag: "Live 执行中",

@@ -2688,6 +2688,33 @@ test("Phase 2 LIVE-11: host live_event drives /desk subtitle, tool badge, compan
   );
   assert.equal(resolveDeskLiveCompanionPose(parallelState.hostLive, hostSession, true, Date.parse(T1) + 450), "listening");
 
+  // P2-2 R2: Same-name concurrent tool calls retain thinking pose and badge until every instance completes
+  let sameNameState = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));
+  sameNameState = applyStreamMessage(
+    sameNameState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    Date.parse(T1) + 100,
+  );
+  sameNameState = applyStreamMessage(
+    sameNameState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "running", at: T1 } },
+    Date.parse(T1) + 150,
+  );
+  assert.equal(resolveDeskLiveSubtitle(sameNameState.hostLive, hostSession, true)?.text, "正在查询天气等 2 项…");
+  sameNameState = applyStreamMessage(
+    sameNameState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
+    Date.parse(T1) + 250,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(sameNameState.hostLive, hostSession, true, Date.parse(T1) + 300), "thinking");
+  assert.equal(resolveDeskLiveSubtitle(sameNameState.hostLive, hostSession, true)?.text, "正在查询天气…");
+  sameNameState = applyStreamMessage(
+    sameNameState,
+    { kind: "live_event", terminalId: "host", liveSessionId: "host-live-1", event: { kind: "tool_status", toolName: "get_weather", label: "查询天气", state: "done", at: T1 } },
+    Date.parse(T1) + 350,
+  );
+  assert.equal(resolveDeskLiveCompanionPose(sameNameState.hostLive, hostSession, true, Date.parse(T1) + 400), "listening");
+
   // P2-3: Disconnect clears ephemeral hostLive so reconnect on same liveSessionId does not resurrect stale running tools
   let reconnState = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));
   reconnState = applyConnectionState(reconnState, "live", null, Date.parse(T1));

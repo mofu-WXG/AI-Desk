@@ -36,7 +36,6 @@ enum GeminiLiveTriggerMatcher {
 /// ever dropping leading negation/question words on long turns.
 struct GeminiLiveExitTranscriptBuffer {
     static let continuationWindowSeconds: TimeInterval = 3.0
-    static let assistantResetDelaySeconds: TimeInterval = 0.4
     static let settleDelayMilliseconds = 650
     private static let maxChars = 128
 
@@ -48,12 +47,6 @@ struct GeminiLiveExitTranscriptBuffer {
         accumulated = ""
         overflowed = false
         lastChunkAt = nil
-    }
-
-    mutating func noteAssistantActivity(at now: Date = Date()) {
-        if let last = lastChunkAt, now.timeIntervalSince(last) >= Self.assistantResetDelaySeconds {
-            reset()
-        }
     }
 
     mutating func appendUserChunk(_ text: String, at now: Date = Date(), wakeWords: [String] = VoiceWakeMatcher.defaultWakeWords) -> Bool {

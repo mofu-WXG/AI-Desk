@@ -589,6 +589,28 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   assert.equal(joined.includes("/Users/fixture/note.txt"), false, `leaked chunked path: ${joined}`);
   assert.ok(receivedChunks.some((m) => m.event.text === "[已脱敏]"), "chunked path triggers redaction");
 
+  // P1-1 R2: Interleaved assistant transcript must not clear user redaction buffer, and long second chunks must not drop sensitive prefix
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "AIzaSyTestPrefix" } } });
+  const half1 = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.text === "AIzaSyTestPrefix");
+  assert.equal(half1.event.role, "user");
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "好的" } } });
+  await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "好的");
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "1234567890SecretTail" } } });
+  const half2 = await next(
+    deskStream.messages,
+    (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "[已脱敏]" && !receivedChunks.includes(m),
+  );
+  assert.equal(half2.event.text, "[已脱敏]");
+
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "AIza" } } });
+  await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "AIza");
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "SyLongSuffix1234567890 " + "普通中文内容".repeat(90) } } });
+  const longRedacted = await next(
+    deskStream.messages,
+    (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "[已脱敏]" && m !== half2 && !receivedChunks.includes(m),
+  );
+  assert.equal(longRedacted.event.text, "[已脱敏]");
+
   // P2-1: Invalid ping emits recoverable error with explicit fatal: false and keeps session alive
   push(native.socket, { kind: "ping", ts: -1 });
   const errMsg = await next(native.messages, (m) => m.kind === "error");

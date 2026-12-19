@@ -49,15 +49,13 @@ func runGeminiLiveTests() throws {
     expect(exitBuffer.appendUserChunk("挂断", at: t0), "Initial exit chunk arms settle timer")
     expect(!exitBuffer.appendUserChunk("是什么意思", at: t0.addingTimeInterval(0.2)), "Continuation chunk cancels pending exit")
 
-    // P1-3: Interleaved assistant barge-in (<0.4s) preserves chunked user exit; real assistant reply (>=0.4s) resets previous turn
+    // P1-3 R2: User exit buffer never resets mid-utterance (e.g. interleaved assistant chunks cannot erase "不要"),
+    // and naturally resets after the 3s continuation window expires.
     exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("退出", at: t0), "First barge-in chunk stored")
-    exitBuffer.noteAssistantActivity(at: t0.addingTimeInterval(0.15))
-    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.45)), "Interleaved assistant overlap does not erase barge-in exit")
-    exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("几点了", at: t0), "Previous user question stored")
-    exitBuffer.noteAssistantActivity(at: t0.addingTimeInterval(0.6))
-    expect(exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(1.1)), "Assistant reply resets previous user turn before hangup")
+    expect(!exitBuffer.appendUserChunk("不要", at: t0), "Negation chunk at 0ms stored")
+    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.5)), "Negated hangup at 500ms never false-triggers")
+    expect(!exitBuffer.appendUserChunk("退出", at: t0.addingTimeInterval(4.0)), "New turn after >3s resets previous negation")
+    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(4.45)), "Fresh chunked exit after continuation window matches")
 
     for (rate, channels) in [(48_000, 4), (44_100, 2), (16_000, 1), (8_000, 1)] {
         let count = rate + 17

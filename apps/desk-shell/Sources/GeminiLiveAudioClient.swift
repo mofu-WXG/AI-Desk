@@ -241,8 +241,6 @@ final class GeminiLiveAudioClient {
                                 }
                             }
                         }
-                    } else if transcript.role == .assistant {
-                        exitTranscriptBuffer.noteAssistantActivity()
                     }
                 case .closed(let closed): stop(.server(closed.reason), serverClosed: true)
                 case .error(let error):
