@@ -5,11 +5,11 @@ import { basename, dirname, resolve } from "node:path";
 import { cleanPublicModelToken, defaultDatabasePath, isWatchCursor } from "@ai-desk/agent-watcher";
 import type { CompleteSnapshot, ResyncReason, WatchCursor, WatchUpdate } from "@ai-desk/agent-watcher";
 import {
-  HOST_TERMINAL_ID, isTerminalId, cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, opaqueId,
+  DEFAULT_LIVE_SETTINGS, LIVE_SETTINGS_BOUNDS, HOST_TERMINAL_ID, isTerminalId, cleanDisplayText, defaultDeskPreferences, deskRoles, failureReasons, opaqueId,
   runKey, safeSummary, schemaVersion, source, VISION_CUSTOM_SIGN_LIMITS,
 } from "@ai-desk/shared";
 import type {
-  TerminalDeviceKind, TerminalId, TerminalReminderEvent, ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
+  LiveDailyUsage, LiveSessionRecord, LiveSettings, LiveSettingsUpdateRequest, TerminalDeviceKind, TerminalId, TerminalReminderEvent, ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
   FailureClass, HomeActionOutcome, RunIdentity, RunState, StoredEvent, TaskNotifyKind, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
   VisionCustomSignPhrase, VisionDailySummary, VisionSensorSource, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
@@ -54,6 +54,70 @@ const supersedingTerminalDelivery = `EXISTS (
         ))
     ))
 )`;
+const liveSchema = `
+  CREATE TABLE IF NOT EXISTS live_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL, model TEXT NOT NULL, voice_name TEXT NOT NULL,
+    vad_sensitivity TEXT NOT NULL, max_session_seconds INTEGER NOT NULL,
+    idle_timeout_seconds INTEGER NOT NULL, daily_budget_usd REAL NOT NULL,
+    daily_max_tokens INTEGER, max_concurrent_sessions INTEGER NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS live_sessions (
+    id TEXT PRIMARY KEY, terminal_id TEXT NOT NULL, profile TEXT NOT NULL, model TEXT NOT NULL,
+    state TEXT NOT NULL, video_used INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL,
+    ended_at TEXT, end_reason TEXT, audio_seconds REAL NOT NULL DEFAULT 0,
+    video_frames INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0, tool_call_count INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS live_sessions_started_at ON live_sessions (started_at);
+  CREATE TABLE IF NOT EXISTS live_usage_ledger (
+    date_shanghai TEXT PRIMARY KEY, session_count INTEGER NOT NULL DEFAULT 0,
+    audio_seconds REAL NOT NULL DEFAULT 0, video_frames INTEGER NOT NULL DEFAULT 0,
+    input_audio_tokens INTEGER NOT NULL DEFAULT 0, input_video_tokens INTEGER NOT NULL DEFAULT 0,
+    input_text_tokens INTEGER NOT NULL DEFAULT 0, output_audio_tokens INTEGER NOT NULL DEFAULT 0,
+    output_text_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+  );
+`;
+
+const liveSettingsColumns = `enabled, model, voice_name AS voiceName, vad_sensitivity AS vadSensitivity,
+  max_session_seconds AS maxSessionSeconds, idle_timeout_seconds AS idleTimeoutSeconds,
+  daily_budget_usd AS dailyBudgetUsd, daily_max_tokens AS dailyMaxTokens,
+  max_concurrent_sessions AS maxConcurrentSessions, updated_at AS updatedAt`;
+const liveSessionColumns = `id, terminal_id AS terminalId, profile, model, state, video_used AS videoUsed,
+  started_at AS startedAt, ended_at AS endedAt, end_reason AS endReason,
+  audio_seconds AS audioSeconds, video_frames AS videoFrames, input_tokens AS inputTokens,
+  output_tokens AS outputTokens, total_tokens AS totalTokens, estimated_cost_usd AS estimatedCostUsd,
+  tool_call_count AS toolCallCount`;
+const liveUsageColumns = {
+  sessionCount: "session_count", audioSeconds: "audio_seconds", videoFrames: "video_frames",
+  inputAudioTokens: "input_audio_tokens", inputVideoTokens: "input_video_tokens",
+  inputTextTokens: "input_text_tokens", outputAudioTokens: "output_audio_tokens",
+  outputTextTokens: "output_text_tokens", totalTokens: "total_tokens", estimatedCostUsd: "estimated_cost_usd",
+} as const;
+
+type LiveUsageCounters = Pick<LiveDailyUsage, keyof typeof liveUsageColumns>;
+export type LiveUsageDelta = Partial<LiveUsageCounters & Pick<LiveSessionRecord, "inputTokens" | "outputTokens" | "toolCallCount">>;
+
+const liveUsageEntries = Object.entries(liveUsageColumns);
+const emptyLiveUsageCounters: LiveUsageCounters = {
+  sessionCount: 0, audioSeconds: 0, videoFrames: 0, inputAudioTokens: 0, inputVideoTokens: 0,
+  inputTextTokens: 0, outputAudioTokens: 0, outputTextTokens: 0, totalTokens: 0, estimatedCostUsd: 0,
+};
+const shanghaiCalendar = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai",
+  year: "numeric", month: "2-digit", day: "2-digit" });
+const liveDayMs = 86_400_000;
+
+export function liveShanghaiDate(time: number): string {
+  return shanghaiCalendar.format(time);
+}
+
+function clampLiveSetting(key: keyof typeof LIVE_SETTINGS_BOUNDS, value: number): number {
+  const { min, max } = LIVE_SETTINGS_BOUNDS[key];
+  return Math.max(min, Math.min(max, key === "dailyBudgetUsd" ? value : Math.trunc(value)));
+}
+
 const outboxTableSchema = `
   CREATE TABLE IF NOT EXISTS outbox (
     event_key TEXT NOT NULL REFERENCES events (event_key) ON DELETE CASCADE, channel TEXT NOT NULL,
@@ -650,6 +714,7 @@ export class DeskStore {
       this.#db.pragma("synchronous = FULL");
       this.#db.pragma("foreign_keys = ON");
       this.#db.exec(schema);
+      this.#db.exec(liveSchema);
       this.#migrateColumns();
       this.#markHealthy();
     } catch (error) {
@@ -667,6 +732,100 @@ export class DeskStore {
     if (this.#closed) return;
     this.#closed = true;
     this.#db.close();
+  }
+
+  readLiveSettings(): LiveSettings {
+    const saved = this.#db.prepare(`SELECT ${liveSettingsColumns} FROM live_settings WHERE id = 1`)
+      .get() as (Omit<LiveSettings, "enabled"> & { enabled: number }) | undefined;
+    return saved ? { ...saved, enabled: Boolean(saved.enabled) } : { ...DEFAULT_LIVE_SETTINGS };
+  }
+
+  writeLiveSettings(patch: LiveSettingsUpdateRequest): LiveSettings {
+    return this.#db.transaction(() => {
+      const settings = { ...this.readLiveSettings(), ...patch, updatedAt: new Date(this.#now()).toISOString() };
+      for (const key of Object.keys(LIVE_SETTINGS_BOUNDS) as (keyof typeof LIVE_SETTINGS_BOUNDS)[]) {
+        const value = settings[key];
+        if (value !== null) settings[key] = clampLiveSetting(key, value);
+      }
+      this.#db.prepare(`INSERT OR REPLACE INTO live_settings VALUES (1, @enabled, @model, @voiceName,
+        @vadSensitivity, @maxSessionSeconds, @idleTimeoutSeconds, @dailyBudgetUsd, @dailyMaxTokens,
+        @maxConcurrentSessions, @updatedAt)`).run({ ...settings, enabled: Number(settings.enabled) });
+      return settings;
+    }).immediate();
+  }
+
+  maintainLiveHistory(time: number, recover = false): void {
+    this.#db.transaction(() => {
+      if (recover) this.#db.prepare(`UPDATE live_sessions SET state = 'failed', ended_at = ?, end_reason = 'process_interrupted'
+        WHERE ended_at IS NULL`).run(new Date(time).toISOString());
+      this.#db.prepare("DELETE FROM live_sessions WHERE started_at < ? AND ended_at IS NOT NULL")
+        .run(new Date(time - 30 * liveDayMs).toISOString());
+      this.#db.prepare("DELETE FROM live_usage_ledger WHERE date_shanghai < ?")
+        .run(liveShanghaiDate(time - 89 * liveDayMs));
+    }).immediate();
+  }
+
+  openLiveSession(session: Pick<LiveSessionRecord, "id" | "terminalId" | "profile" | "model" | "startedAt">): void {
+    this.#db.prepare(`INSERT INTO live_sessions (id, terminal_id, profile, model, state, started_at)
+      VALUES (@id, @terminalId, @profile, @model, 'pending', @startedAt)`).run(session);
+  }
+
+  activateLiveSession(id: string, time: number): void {
+    this.#db.transaction(() => {
+      const result = this.#db.prepare(`UPDATE live_sessions SET state = 'active'
+        WHERE id = ? AND state = 'pending'`).run(id);
+      if (result.changes !== 1) throw new Error("live_session_inactive");
+      this.#incrementLiveDailyUsage(time, { sessionCount: 1 });
+    }).immediate();
+  }
+
+  recordLiveUsage(id: string, time: number, delta: LiveUsageDelta): void {
+    this.#db.transaction(() => {
+      const { audioSeconds = 0, videoFrames = 0, inputTokens = 0, outputTokens = 0, totalTokens = 0,
+        estimatedCostUsd = 0, toolCallCount = 0 } = delta;
+      const result = this.#db.prepare(`UPDATE live_sessions SET
+        audio_seconds = audio_seconds + @audioSeconds, video_frames = video_frames + @videoFrames,
+        video_used = MAX(video_used, @videoUsed), input_tokens = input_tokens + @inputTokens,
+        output_tokens = output_tokens + @outputTokens, total_tokens = total_tokens + @totalTokens,
+        estimated_cost_usd = estimated_cost_usd + @estimatedCostUsd, tool_call_count = tool_call_count + @toolCallCount
+        WHERE id = @id AND state = 'active'`).run({ id, audioSeconds, videoFrames, videoUsed: Number(videoFrames > 0),
+        inputTokens, outputTokens, totalTokens, estimatedCostUsd, toolCallCount });
+      if (result.changes !== 1) throw new Error("live_session_inactive");
+      if (!toolCallCount) this.#incrementLiveDailyUsage(time, delta);
+    }).immediate();
+  }
+
+  #incrementLiveDailyUsage(time: number, delta: LiveUsageDelta): void {
+    this.#db.prepare(`INSERT INTO live_usage_ledger
+      (date_shanghai, updated_at, ${liveUsageEntries.map(([, column]) => column).join(", ")})
+      VALUES (@date, @updatedAt, ${liveUsageEntries.map(([key]) => `@${key}`).join(", ")})
+      ON CONFLICT(date_shanghai) DO UPDATE SET updated_at = excluded.updated_at,
+      ${liveUsageEntries.map(([, column]) => `${column} = ${column} + excluded.${column}`).join(", ")}`)
+      .run({ ...emptyLiveUsageCounters, ...delta, date: liveShanghaiDate(time), updatedAt: new Date(time).toISOString() });
+  }
+
+  closeLiveSession(id: string, time: number, state: "closed" | "failed", reason: string): void {
+    this.#db.prepare(`UPDATE live_sessions SET state = ?, ended_at = ?, end_reason = ?
+      WHERE id = ? AND ended_at IS NULL`).run(state, new Date(time).toISOString(), reason, id);
+  }
+
+  readLiveDailyUsage(time: number): LiveDailyUsage {
+    const date = liveShanghaiDate(time);
+    return this.#db.prepare(`SELECT date_shanghai AS date, updated_at AS updatedAt,
+      ${liveUsageEntries.map(([key, column]) => `${column} AS ${key}`).join(", ")}
+      FROM live_usage_ledger WHERE date_shanghai = ?`).get(date) as LiveDailyUsage | undefined
+      ?? { ...emptyLiveUsageCounters, date, updatedAt: null };
+  }
+
+  readLiveHistory(time: number): { recentSessions: LiveSessionRecord[]; recentDays: LiveDailyUsage[] } {
+    const rows = this.#db.prepare(`SELECT ${liveSessionColumns} FROM live_sessions
+      WHERE started_at >= ? AND ended_at IS NOT NULL ORDER BY started_at DESC LIMIT 20`)
+      .all(new Date(time - 30 * liveDayMs).toISOString()) as (Omit<LiveSessionRecord, "videoUsed"> & { videoUsed: number })[];
+    const recentDays = this.#db.prepare(`SELECT date_shanghai AS date, updated_at AS updatedAt,
+      ${liveUsageEntries.map(([key, column]) => `${column} AS ${key}`).join(", ")}
+      FROM live_usage_ledger WHERE date_shanghai >= ? ORDER BY date_shanghai DESC LIMIT 7`)
+      .all(liveShanghaiDate(time - 89 * liveDayMs)) as LiveDailyUsage[];
+    return { recentSessions: rows.map((row) => ({ ...row, videoUsed: Boolean(row.videoUsed) })), recentDays };
   }
 
   openFeishuQueryInbox(): FeishuQueryInbox {

@@ -15,13 +15,18 @@ type VoiceMessage = Extract<StreamServerMessage, { kind: "voice" }>;
 type PanelCommandMessage = Extract<StreamServerMessage, { kind: "panel_command" }>;
 type VisionMessage = Extract<StreamServerMessage, { kind: "vision" }>;
 type VisionCommandMessage = Extract<StreamServerMessage, { kind: "vision_command" }>;
+type LiveStatusMessage = Extract<StreamServerMessage, { kind: "live_status" }>;
+type LiveEventMessage = Extract<StreamServerMessage, { kind: "live_event" }>;
 type TerminalsMessage = Extract<StreamServerMessage, { kind: "terminals" }>;
 type TerminalMessage = Extract<StreamServerMessage, {
-  kind: "terminal_vision" | "terminal_evicted" | "terminal_reminder" | "pad_speech";
+  kind: "terminal_vision" | "terminal_evicted" | "terminal_reminder" | "pad_speech" | "live_event" | "live_status";
 }>;
 
 interface StreamOptions {
   heartbeatMs: number;
+  live?: () => LiveStatusMessage["live"] | undefined;
+  onLiveStatus?: (listener: () => void) => () => void;
+  onLiveEvent?: (listener: (message: LiveEventMessage) => void) => () => void;
   now: () => number;
   health: () => StatusMessage;
   metrics: () => { revision: number; message: MetricsMessage };
@@ -49,6 +54,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
   const bufferedPanelCommands: PanelCommandMessage[] = [];
   const bufferedVisionCommands: VisionCommandMessage[] = [];
   let heartbeat: NodeJS.Timeout | undefined;
+  let detachLiveStatus: (() => void) | undefined;
+  let detachLiveEvent: (() => void) | undefined;
   let detachVoice: (() => void) | undefined;
   let detachPanelCommand: (() => void) | undefined;
   let detachVision: (() => void) | undefined;
@@ -57,6 +64,8 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
 
   function stop() {
     store.events.off("event", receive);
+    detachLiveStatus?.();
+    detachLiveEvent?.();
     detachVoice?.();
     detachVoice = undefined;
     detachPanelCommand?.();
@@ -149,12 +158,19 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     bufferedVisionCommands.push(message);
   }
 
+  function publishLiveStatus() {
+    const live = options.live?.();
+    if (live) send({ kind: "live_status", live });
+  }
+
   socket.on("error", () => {
     stop();
     socket.terminate();
   });
   socket.once("close", stop);
   store.events.on("event", receive);
+  detachLiveStatus = options.onLiveStatus?.(() => { if (!replaying) publishLiveStatus(); });
+  detachLiveEvent = options.onLiveEvent?.((message) => { if (!replaying) send(message); });
   detachVoice = options.onVoiceUpdate?.(receiveVoice);
   detachPanelCommand = options.onPanelCommand?.(receivePanelCommand);
   detachVision = options.onVisionUpdate?.(receiveVision);
@@ -188,6 +204,7 @@ export async function streamEvents(socket: WebSocket, store: DeskStore, after: n
     replaying = false;
 
     publishStatus();
+    publishLiveStatus();
     const terminals = options.terminals?.();
     if (terminals && !send(terminals)) return;
     for (const command of bufferedPanelCommands) {

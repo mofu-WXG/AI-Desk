@@ -446,6 +446,19 @@ const voiceToolDefinitions = [
 type AllowedToolName = (typeof voiceToolDefinitions)[number]["function"]["name"];
 type ReminderToolName = Extract<AllowedToolName, "set_reminder" | "list_reminders" | "cancel_reminder" | "ack_reminder">;
 const reminderMutationTools = new Set<string>(["set_reminder", "cancel_reminder", "ack_reminder"]);
+const liveVoiceToolNames = new Set<AllowedToolName>([
+  "get_desk_status", "get_host_metrics", "get_model_usage", "get_smart_home_status",
+  "switch_desk_panel", "control_smart_home", "get_weather", "get_current_time",
+  "remember_memory", "forget_memory", "list_memories", "set_reminder",
+  "list_reminders", "cancel_reminder", "ack_reminder",
+]);
+
+export const liveVoiceToolDeclarations = voiceToolDefinitions
+  .filter(({ function: tool }) => liveVoiceToolNames.has(tool.name))
+  .map(({ function: { parameters: { additionalProperties: _strict, ...parameters }, ...tool } }) => ({
+    ...tool, parameters,
+  }));
+
 const allowedToolNames = new Set<string>(voiceToolDefinitions.map((tool) => tool.function.name));
 
 export interface VoiceDeskStatusInput {
@@ -1733,6 +1746,26 @@ export class VoiceEngine {
           typeof value === "string" ? redactSecrets(value, secrets) : value),
       });
     }
+  }
+
+  async executeLiveTool(
+    name: string,
+    args: Record<string, unknown>,
+    onPanelCommand: (command: DeskPanelCommandEvent) => void,
+  ): Promise<Record<string, unknown>> {
+    if (!liveVoiceToolNames.has(name as AllowedToolName)) return { ok: false, reason: "tool_not_allowed" };
+    if (name === "control_smart_home"
+      && (typeof args.entityId !== "string" || !/^(?:light|climate|cover)\./.test(args.entityId))) {
+      return { ok: false, reason: "tool_not_allowed", summary: "此设备不在 Live 可控制的类别内。" };
+    }
+    const calls: VoiceToolCallRecord[] = [];
+    const result = await this.#executeTool(name, args, calls, onPanelCommand);
+    if (name === "control_smart_home") {
+      const response = result as unknown as HomeActionResponse;
+      const action = typeof args.action === "string" ? args.action : "unknown";
+      return { ...result, summary: this.#summarizeControlOutcomes([{ action, result: response }]) };
+    }
+    return { ...result, summary: result.summary ?? calls[0]?.summary };
   }
 
   async #executeTool(

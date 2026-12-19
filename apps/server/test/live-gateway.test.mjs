@@ -1,0 +1,464 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { request } from "node:https";
+import { join } from "node:path";
+import { test } from "node:test";
+import WebSocket, { WebSocketServer } from "ws";
+import { createHomeAssistantProvider } from "@ai-desk/ha-client";
+import { entity, mockHa, state } from "../adapters/ha-client/test/mock-ha.mjs";
+import { createLanUserCredential } from "../dist/lan-auth.js";
+import { startLanGateway } from "../dist/lan-gateway.js";
+import { setup, until } from "./support.mjs";
+
+const adminToken = "synthetic-live-admin-token";
+const apiKey = "synthetic-live-credential";
+const api = "/api/v1/live";
+const pcm = Buffer.alloc(1_280, 1).toString("base64");
+
+function collect(socket) {
+  const messages = [];
+  socket.on("message", (raw) => messages.push(JSON.parse(raw.toString())));
+  socket.on("error", () => {});
+  return messages;
+}
+
+function next(messages, match) {
+  return until(() => messages.find(match));
+}
+
+function push(socket, message) {
+  socket.send(JSON.stringify(message));
+}
+
+function openWs(url, options, fixture) {
+  const socket = new WebSocket(url, options);
+  const messages = collect(socket);
+  fixture.onClose(() => socket.terminate());
+  return { socket, messages };
+}
+
+async function rejectUpgrade(url, options, code) {
+  await new Promise((resolve, reject) => {
+    const socket = new WebSocket(url, options);
+    socket.on("error", reject);
+    socket.on("open", () => {
+      socket.terminate();
+      reject(new Error("unexpected_websocket_upgrade"));
+    });
+    socket.on("unexpected-response", (_request, response) => {
+      response.resume();
+      try {
+        assert.equal(response.statusCode, code);
+        resolve();
+      } catch (error) {
+        reject(error);
+      } finally {
+        socket.off("error", reject);
+        socket.on("error", () => {});
+        socket.terminate();
+      }
+    });
+  });
+}
+
+async function mockGemini(fixture) {
+  const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(wss, "listening");
+  const connections = [];
+  wss.on("connection", (socket, req) => {
+    const messages = collect(socket);
+    connections.push({ socket, messages, req });
+  });
+  fixture.onClose(async () => {
+    for (const client of wss.clients) client.terminate();
+    await new Promise((resolve) => wss.close(resolve));
+  });
+  return {
+    wss, connections,
+    provider: { async read() {
+      return { apiKey, baseUrl: `ws://127.0.0.1:${wss.address().port}`, model: "gemini-4-live" };
+    } },
+  };
+}
+
+function local(app) {
+  const httpUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const wsUrl = httpUrl.replace("http:", "ws:");
+  const headers = { host: new URL(httpUrl).host, origin: httpUrl, authorization: `Bearer ${adminToken}` };
+  const get = (path, override = headers) => app.inject({ method: "GET", url: path, headers: override });
+  const post = (path, payload, override = headers) => app.inject({ method: "POST", url: path, headers: override, payload });
+  return { httpUrl, wsUrl, get, post, headers };
+}
+
+async function begin(client, fixture, model, profile, videoMode = "none", index = 0) {
+  const created = await client.post(`${api}/sessions`, { profile, videoMode });
+  assert.equal(created.statusCode, 201, created.body);
+  const ticket = created.json();
+  const browser = openWs(client.wsUrl + ticket.wsPath, { origin: client.httpUrl }, fixture);
+  const upstream = await until(() => model.connections[index]);
+  const wire = await next(upstream.messages, (message) => message.setup);
+  push(upstream.socket, { setupComplete: {} });
+  await next(browser.messages, (message) => message.kind === "ready");
+  return { ...browser, upstream, ticket, wire };
+}
+
+function call(socket, id, name, args = {}) {
+  push(socket, { toolCall: { functionCalls: [{ id, name, args }] } });
+}
+
+test("Live relays audio and deterministic tools, filters empty and sensitive transcripts, and settles two-part turns", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [entity("light.desk", "书桌灯", "light")],
+    states: [state("light.desk", "off")],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  const root = realpathSync(fixture.directory);
+  const vault = join(root, "vault");
+  const destination = join(vault, "memo");
+  const staging = join(root, "private");
+  for (const directory of [vault, destination, staging]) mkdirSync(directory, { mode: 0o700 });
+  const app = await fixture.start({
+    adminToken, liveCredentialProvider: model.provider, homeProvider,
+    memoDirectories: { vault, destination, staging },
+  });
+  const client = local(app);
+  assert.equal((await client.get(`${api}/status`, {})).statusCode, 401);
+  const status = (await client.get(`${api}/status`)).json();
+  assert.equal(status.configured, true);
+  assert.equal(status.settings.model, "models/gemini-4-live");
+  assert.ok(!JSON.stringify(status).includes(apiKey));
+  await until(async () => (await client.get("/api/v1/home")).json().onlineCount === 1);
+
+  const stream = openWs(`${client.wsUrl}/api/v1/stream`, { headers: client.headers }, fixture);
+  const publicStream = openWs(`${client.wsUrl}/api/v1/stream`, {}, fixture);
+  await next(stream.messages, (message) => message.kind === "live_status");
+  await next(publicStream.messages, (message) => message.kind === "live_status");
+  const { socket, messages, upstream, wire } = await begin(client, fixture, model, "companion_audio");
+  assert.equal(upstream.req.headers["x-goog-api-key"], apiKey);
+  assert.equal(upstream.req.url, "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent");
+  assert.equal(wire.setup.model, "models/gemini-4-live");
+  assert.deepEqual(wire.setup.generationConfig.responseModalities, ["AUDIO"]);
+  assert.equal(wire.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, "Aoede");
+  assert.deepEqual(wire.setup.contextWindowCompression, { slidingWindow: {} });
+  assert.deepEqual(wire.setup.outputAudioTranscription, {});
+  assert.deepEqual(wire.setup.inputAudioTranscription, {});
+  const tools = wire.setup.tools[0].functionDeclarations.map(({ name }) => name);
+  for (const name of ["get_desk_status", "get_current_time", "control_smart_home", "create_memo_draft", "run_home_scene"]) {
+    assert.ok(tools.includes(name), name);
+  }
+  assert.ok(!tools.some((name) => /shutdown|allowlist|vault|lock|execute_code/.test(name)));
+
+  push(socket, { kind: "video_jpeg", dataBase64: "/9j/2Q==" });
+  await next(messages, (message) => message.code === "video_not_enabled");
+  push(socket, { kind: "audio_pcm16", dataBase64: pcm, sampleRate: 16000 });
+  const input = await next(upstream.messages, (message) => message.realtimeInput?.audio);
+  assert.deepEqual(input.realtimeInput.audio, { mimeType: "audio/pcm;rate=16000", data: pcm });
+  push(upstream.socket, { serverContent: {
+    interrupted: true, modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: pcm } }] },
+  } });
+  await next(messages, (message) => message.kind === "interrupted");
+  assert.deepEqual(await next(messages, (message) => message.kind === "audio_pcm24"),
+    { kind: "audio_pcm24", dataBase64: pcm, sampleRate: 24000 });
+
+  call(upstream.socket, "first", "get_current_time");
+  push(upstream.socket, { serverContent: { turnComplete: true, outputTranscription: {} } });
+  const first = await next(upstream.messages, (m) => m.toolResponse?.functionResponses[0].id === "first");
+  assert.match(first.toolResponse.functionResponses[0].response.summary, /北京时间/);
+  await next(messages, (message) => message.kind === "tool_status" && message.state === "done");
+  assert.equal(messages.filter((message) => ["turn_complete", "transcript"].includes(message.kind)).length, 0);
+
+  push(upstream.socket, { serverContent: { outputTranscription: { text: apiKey }, inputTranscription: {} } });
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "现在是北京时间。" }, turnComplete: true } });
+  await next(messages, (m) => m.kind === "turn_complete");
+  assert.deepEqual(messages.filter((m) => m.kind === "transcript").map((m) => m.text),
+    ["[已脱敏]", "现在是北京时间。"]);
+  await next(stream.messages, (m) => m.kind === "live_event" && m.event.text === "现在是北京时间。");
+  assert.equal(publicStream.messages.some((m) => m.kind === "live_event"), false);
+
+  push(upstream.socket, { toolCall: { functionCalls: [
+    { id: "light", name: "control_smart_home", args: { entityId: "light.desk", action: "turn_on" } },
+    { id: "desk", name: "get_desk_status", args: {} },
+    { id: "locked", name: "edit_home_allowlist", args: {} },
+    { id: "forbidden", name: "control_smart_home", args: { entityId: "lock.door", action: "turn_on" } },
+    { id: "memo", name: "create_memo_draft", args: { title: "研发备忘", body: "复查构建状态" } },
+    { id: "secret-memo", name: "create_memo_draft", args: { title: "凭据", body: apiKey } },
+  ] } });
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  const batch = await next(upstream.messages, (m) => m.toolResponse?.functionResponses.length === 6);
+  const results = Object.fromEntries(batch.toolResponse.functionResponses.map(({ id, response }) => [id, response]));
+  assert.equal(results.light.outcome, "confirmed");
+  assert.match(results.light.summary, /书桌灯/);
+  assert.equal(results.desk.ok, true);
+  assert.equal(results.locked.reason, "tool_not_allowed");
+  assert.equal(results.forbidden.reason, "tool_not_allowed");
+  assert.equal(ha.posts().length, 1);
+  assert.equal(results.memo.ok, true);
+  assert.equal(results["secret-memo"].reason, "sensitive_input_rejected");
+  assert.deepEqual((await client.get("/api/v1/memos")).json().drafts.map(({ title, body }) => [title, body]),
+    [["研发备忘", "复查构建状态"]]);
+  assert.deepEqual(readdirSync(destination), []);
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  await until(() => messages.filter((m) => m.kind === "turn_complete").length === 2);
+
+  const closed = once(upstream.socket, "close");
+  socket.terminate();
+  await closed;
+  await until(() => model.wss.clients.size === 0);
+  const db = fixture.reader();
+  const row = db.prepare("SELECT * FROM live_sessions").get();
+  assert.equal(row.end_reason, "client_disconnected");
+  assert.equal(row.tool_call_count, 6);
+  assert.ok(Math.abs(row.audio_seconds - 0.04) < 1e-10);
+  assert.equal(db.prepare("SELECT audio_seconds FROM live_usage_ledger").get().audio_seconds, row.audio_seconds);
+});
+
+test("Live drops cancelled function responses and books all incremental Gemini usage by Shanghai day", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  let now = Date.parse("2026-12-19T15:59:59Z");
+  let sendWeather;
+  const weather = new Promise((resolve) => { sendWeather = resolve; });
+  let weatherStarted = false;
+  const app = await fixture.start({
+    adminToken, liveCredentialProvider: model.provider, now: () => now,
+    voiceFetch: async () => { weatherStarted = true; return weather; },
+  });
+  const client = local(app);
+  const { messages, upstream } = await begin(client, fixture, model, "companion_audio");
+
+  call(upstream.socket, "weather", "get_weather", { city: "上海" });
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  await until(() => weatherStarted);
+  push(upstream.socket, { toolCallCancellation: { ids: ["weather"] } });
+  await next(messages, (m) => m.kind === "tool_status" && m.state === "cancelled");
+  sendWeather(Response.json({ current_condition: [], weather: [] }));
+  call(upstream.socket, "time", "get_current_time");
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  await next(upstream.messages, (m) => m.toolResponse?.functionResponses[0].id === "time");
+  assert.ok(!upstream.messages.some((m) => m.toolResponse?.functionResponses.some(({ id }) => id === "weather")));
+
+  const usage = {
+    promptTokenCount: 100, responseTokenCount: 30, thoughtsTokenCount: 5, totalTokenCount: 135,
+    promptTokensDetails: [{ modality: "AUDIO", tokenCount: 20 }, { modality: "IMAGE", tokenCount: 10 }],
+    responseTokensDetails: [{ modality: "AUDIO", tokenCount: 15 }],
+  };
+  push(upstream.socket, { usageMetadata: usage });
+  await next(messages, (m) => m.kind === "usage" && m.totalTokens === 135);
+  push(upstream.socket, { usageMetadata: usage });
+  const total = await next(messages, (m) => m.kind === "usage" && m.totalTokens === 270);
+  const unitUsd = (20 * 3 + 10 + 70 * 0.75 + 15 * 12 + 20 * 4.5) / 1_000_000;
+  assert.ok(Math.abs(total.estimatedCostUsd - unitUsd * 2) < 1e-10);
+  now += 2_000;
+  push(upstream.socket, { usageMetadata: usage });
+  await next(messages, (m) => m.kind === "usage" && m.totalTokens === 405);
+
+  const db = fixture.reader();
+  const days = db.prepare("SELECT * FROM live_usage_ledger ORDER BY date_shanghai").all();
+  assert.deepEqual(days.map(({ date_shanghai, session_count, total_tokens }) => [date_shanghai, session_count, total_tokens]),
+    [["2026-12-19", 1, 270], ["2026-12-20", 0, 135]]);
+  assert.deepEqual([days[0].input_audio_tokens, days[0].input_video_tokens, days[0].input_text_tokens,
+    days[0].output_audio_tokens, days[0].output_text_tokens], [40, 20, 140, 30, 40]);
+  assert.deepEqual(db.prepare("SELECT input_tokens, output_tokens, total_tokens FROM live_sessions").get(),
+    { input_tokens: 300, output_tokens: 105, total_tokens: 405 });
+  assert.ok(!JSON.stringify(await client.get(`${api}/status`).then((r) => r.json())).includes(apiKey));
+});
+
+test("Live applies caps, short tickets, video opt-in/size/rate limits, and durable budget shutdown", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  let now = Date.parse("2026-12-19T03:00:00Z");
+  const app = await fixture.start({ adminToken, liveCredentialProvider: model.provider, now: () => now });
+  const client = local(app);
+  const create = (profile = "homework_tutor", videoMode = "camera") =>
+    client.post(`${api}/sessions`, { profile, videoMode });
+  const settings = await client.post(`${api}/settings`, {
+    dailyBudgetUsd: 0.01, dailyMaxTokens: 2, maxConcurrentSessions: 1, maxSessionSeconds: 1,
+  });
+  assert.equal(settings.statusCode, 200, settings.body);
+  assert.deepEqual([
+    settings.json().settings.dailyBudgetUsd, settings.json().settings.dailyMaxTokens, settings.json().settings.maxSessionSeconds,
+  ], [0.1, 50_000, 60]);
+  assert.equal((await client.post(`${api}/settings`, { model: "models/gemini-live-translate" })).statusCode, 400);
+  assert.equal((await create("companion_audio", "camera")).statusCode, 400);
+
+  const [a, b] = await Promise.all([create(), create()]);
+  const pending = [a, b].find((response) => response.statusCode === 201).json();
+  const full = [a, b].find((response) => response.statusCode === 409).json();
+  assert.equal(full.reason, "live_capacity_full");
+  assert.equal(full.activeSessions[0].id, pending.liveSessionId);
+  assert.equal((await client.get("/api/v1/desk")).json().live.activeSessions[0].id, pending.liveSessionId);
+  await rejectUpgrade(client.wsUrl + `${api}/ws?sessionId=${pending.liveSessionId}`, { origin: client.httpUrl }, 403);
+  await rejectUpgrade(client.wsUrl + pending.wsPath, { origin: "https://unrelated.example" }, 403);
+  now += 30_001;
+  await rejectUpgrade(client.wsUrl + pending.wsPath, { origin: client.httpUrl }, 403);
+
+  const { socket, messages, upstream, ticket } = await begin(client, fixture, model, "homework_tutor", "camera");
+  assert.match(wireInstruction(upstream), /不直接给出答案/);
+  await rejectUpgrade(client.wsUrl + ticket.wsPath, { origin: client.httpUrl }, 403);
+  const large = Buffer.alloc(120 * 1024 + 1, 1).toString("base64");
+  push(socket, { kind: "video_jpeg", dataBase64: large });
+  await next(messages, (m) => m.code === "invalid_video_frame");
+  const jpeg = Buffer.from([255, 216, 255, 217]).toString("base64");
+  push(socket, { kind: "video_jpeg", dataBase64: jpeg });
+  await next(upstream.messages, (m) => m.realtimeInput?.video?.data === jpeg);
+  push(socket, { kind: "video_jpeg", dataBase64: jpeg });
+  await next(messages, (m) => m.code === "video_rate_limited");
+  push(socket, { kind: "video_state", active: false });
+  push(socket, { kind: "video_jpeg", dataBase64: jpeg });
+  await next(messages, (m) => m.code === "video_not_enabled");
+  assert.equal(upstream.messages.filter((m) => m.realtimeInput?.video).length, 1);
+  assert.equal((await client.get("/api/v1/desk")).json().live.activeSessions[0].videoActive, false);
+
+  const closed = once(upstream.socket, "close");
+  // Text output costs $4.50/M and also crosses the configured token threshold via the total.
+  push(upstream.socket, { usageMetadata: { responseTokenCount: 30_000, totalTokenCount: 50_000 } });
+  await next(messages, (m) => m.kind === "closed" && m.reason === "live_budget_exceeded");
+  await closed;
+  const denied = await create();
+  assert.equal(denied.statusCode, 429);
+  assert.equal(denied.json().reason, "live_budget_exceeded");
+  const db = fixture.reader();
+  assert.deepEqual(db.prepare("SELECT state, video_used, video_frames, total_tokens, end_reason FROM live_sessions WHERE id = ?")
+    .get(ticket.liveSessionId), {
+    state: "closed", video_used: 1, video_frames: 1, total_tokens: 50_000, end_reason: "live_budget_exceeded",
+  });
+});
+
+function wireInstruction(upstream) {
+  return upstream.messages[0].setup.systemInstruction.parts[0].text;
+}
+
+test("Live enforces heartbeat and idle expiry without affecting normal server health", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  let now = Date.now();
+  const app = await fixture.start({ adminToken, liveCredentialProvider: model.provider, now: () => now });
+  const client = local(app);
+  await client.post(`${api}/settings`, { idleTimeoutSeconds: 20, maxSessionSeconds: 60 });
+  const idle = await begin(client, fixture, model, "desktop_voice");
+  now += 6_000;
+  push(idle.socket, { kind: "heartbeat" });
+  await next(idle.messages, (m) => m.code === "idle_soon");
+  now += 14_001;
+  await next(idle.messages, (m) => m.kind === "closed" && m.reason === "idle_timeout");
+  const heartbeat = await begin(client, fixture, model, "companion_audio", "none", 1);
+  const closed = once(heartbeat.upstream.socket, "close");
+  now += 25_001;
+  await next(heartbeat.messages, (m) => m.kind === "closed" && m.reason === "heartbeat_timeout");
+  await closed;
+  const health = (await client.get("/api/v1/health")).json();
+  assert.equal(health.components.live.status, "healthy");
+  assert.equal((await client.get(`${api}/status`)).json().activeSessions.length, 0);
+
+  await client.post(`${api}/settings`, { idleTimeoutSeconds: 180 });
+  const duration = await begin(client, fixture, model, "desktop_voice", "none", 2);
+  for (let step = 0; step < 3; step++) {
+    now += 15_000;
+    push(duration.socket, { kind: "heartbeat" });
+    // A round-trip gives the heartbeat a chance to enter the receiver before advancing the fake clock.
+    push(duration.socket, { kind: "invalid" });
+    await until(() => duration.messages.filter(({ code }) => code === "invalid_live_message").length === step + 1);
+  }
+  await next(duration.messages, (m) => m.code === "session_expiring");
+  now += 15_001;
+  await next(duration.messages, (m) => m.kind === "closed" && m.reason === "session_limit");
+});
+
+test("Live reports missing credentials without trying an upstream connection", async (t) => {
+  const fixture = setup(t);
+  const app = await fixture.start({ adminToken });
+  const client = local(app);
+  const status = (await client.get(`${api}/status`)).json();
+  assert.equal(status.configured, false);
+  const result = await client.post(`${api}/sessions`, { profile: "desktop_voice" });
+  assert.equal(result.statusCode, 503);
+  assert.equal(result.json().reason, "live_not_configured");
+  assert.equal((await client.get("/api/v1/health")).json().components.live, undefined);
+});
+
+function httpsJson(origin, ca, path, payload, cookie) {
+  return new Promise((resolve, reject) => {
+    const req = request(origin + path, {
+      method: "POST", ca, agent: false, headers: { origin, cookie: cookie ?? "", "content-type": "application/json" },
+    }, (res) => {
+      const parts = [];
+      res.on("data", (part) => parts.push(part));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: JSON.parse(Buffer.concat(parts)) }));
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify(payload));
+  });
+}
+
+test("LAN Live upgrades require the ticket owner's verified session and use a separate 256 KiB receiver", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  const secret = "synthetic-live-internal-lan";
+  let sessionStore;
+  const app = await fixture.start({
+    adminToken, liveCredentialProvider: model.provider, lanGatewaySecret: secret,
+    onLanSessionStoreReady: (store) => { sessionStore = store; },
+  });
+  const key = join(fixture.directory, "test-tls.key");
+  const cert = join(fixture.directory, "test-tls.crt");
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1",
+    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+  ], { stdio: "ignore" });
+  const ca = readFileSync(cert);
+  const gateway = await startLanGateway({
+    host: "127.0.0.1", port: 0, allowLoopbackBindForTest: true,
+    upstreamPort: app.server.address().port, adminToken, lanGatewaySecret: secret, sessionStore,
+    userCredential: await createLanUserCredential("admin", "synthetic-test-password"),
+    tlsCert: ca, tlsKey: readFileSync(key),
+  });
+  fixture.onClose(() => gateway.close());
+  const origin = `https://127.0.0.1:${gateway.port}`;
+  const wss = origin.replace("https:", "wss:");
+  async function login() {
+    const result = await httpsJson(origin, ca, "/api/v1/lan/session", {
+      username: "admin", password: "synthetic-test-password", remember: false,
+    });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    return result.headers["set-cookie"][0].split(";")[0];
+  }
+  const cookie = await login();
+  const otherCookie = await login();
+  const created = await httpsJson(origin, ca, `${api}/sessions`, { profile: "dev_screen_copilot", videoMode: "screen" }, cookie);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const wsPath = created.body.wsPath;
+  await rejectUpgrade(wss + wsPath, { origin, ca }, 401);
+  await rejectUpgrade(wss + wsPath, { origin, ca, headers: { cookie: otherCookie } }, 403);
+  await rejectUpgrade(wss + wsPath, { origin: "https://unrelated.example", ca, headers: { cookie } }, 403);
+  const loopback = local(app);
+  await rejectUpgrade(loopback.wsUrl + wsPath, { origin: loopback.httpUrl }, 403);
+
+  const browser = openWs(wss + wsPath, { origin, ca, headers: { cookie } }, fixture);
+  const upstream = await until(() => model.connections[0]);
+  const { setup: config } = await next(upstream.messages, (m) => m.setup);
+  assert.ok(!config.tools[0].functionDeclarations.some(({ name }) => name === "control_smart_home"));
+  push(upstream.socket, { setupComplete: {} });
+  await next(browser.messages, (m) => m.kind === "ready");
+  const frame = Buffer.alloc(110 * 1024);
+  frame[0] = 255;
+  frame[1] = 216;
+  push(browser.socket, { kind: "video_jpeg", dataBase64: frame.toString("base64") });
+  const forwarded = await next(upstream.messages, (m) => m.realtimeInput?.video);
+  assert.equal(Buffer.from(forwarded.realtimeInput.video.data, "base64").length, frame.length);
+
+  const stream = openWs(wss + "/api/v1/stream", { origin, ca, headers: { cookie } }, fixture);
+  await next(stream.messages, (m) => m.kind === "live_status");
+  const streamClosed = once(stream.socket, "close");
+  stream.socket.send("a".repeat(4_097));
+  assert.equal((await streamClosed)[0], 1009);
+  const browserClosed = once(browser.socket, "close");
+  browser.socket.send("a".repeat(256 * 1024 + 1));
+  assert.equal((await browserClosed)[0], 1009);
+  await until(() => model.wss.clients.size === 0);
+});

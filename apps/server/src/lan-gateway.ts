@@ -35,6 +35,8 @@ const maxTrackedLoginPeers = 256;
 const maxLoginBodyBytes = 4_096;
 const maxProxyBodyBytes = 4 * 1024 * 1024;
 const maxClientWsPayloadBytes = 4_096;
+const liveWsPath = "/api/v1/live/ws";
+const maxLiveWsPayloadBytes = 256 * 1024;
 const maxWsBufferedBytes = 1_048_576;
 const maxPendingWsUpgrades = 64;
 const upstreamWsHandshakeMs = 3_000;
@@ -351,6 +353,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
     noServer: true,
     maxPayload: maxClientWsPayloadBytes,
   });
+  const liveWss = new WebSocketServer({ noServer: true, maxPayload: maxLiveWsPayloadBytes });
   const pendingWsUpgrades = new Map<Duplex, WebSocket>();
   const activeWsPairs = new Set<{ sessionHash: string; expiresAt: number; client: WebSocket; upstream: WebSocket }>();
 
@@ -741,7 +744,8 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       try {
         const limit = canonicalPath === "/api/v1/pad/vision-frame" ? maxPadJpegBytes
           : canonicalPath === "/api/v1/pad/voice-turn" ? maxPadWavBytes
-          : canonicalPath === "/api/v1/pad/lease" || canonicalPath.startsWith("/api/v1/terminals/") ? 4_096
+          : canonicalPath === "/api/v1/pad/lease" || canonicalPath.startsWith("/api/v1/terminals/")
+            || canonicalPath.startsWith("/api/v1/live/") ? 4_096
           : maxProxyBodyBytes;
         bodyBuffer = await readBoundedBodyBuffer(req, limit);
       } catch (error) {
@@ -860,7 +864,8 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       return;
     }
 
-    if (parsed.canonicalPath !== "/api/v1/stream") {
+    const live = parsed.canonicalPath === liveWsPath;
+    if (!live && parsed.canonicalPath !== "/api/v1/stream") {
       rejectUpgrade(socket, 404, "Not Found");
       return;
     }
@@ -923,7 +928,8 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         return;
       }
       let proxying = false;
-      wss.handleUpgrade(req, socket, head, (clientWs) => {
+      const downstream = live ? liveWss : wss;
+      downstream.handleUpgrade(req, socket, head, (clientWs) => {
         proxying = true;
         upstreamWs.off("error", upstreamError);
         const pair = { sessionHash: session.sessionHash, expiresAt: session.expiresAt, client: clientWs, upstream: upstreamWs };
@@ -973,13 +979,20 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
         });
         upstreamWs.on("close", (code) => {
           activeWsPairs.delete(pair);
-          if (clientWs.readyState !== WebSocket.OPEN) return cleanup();
+          if (clientWs.readyState !== WebSocket.OPEN) return;
           if (code === 1008 || code === 1000 || code === 1011) clientWs.close(code);
           else cleanup();
         });
         upstreamWs.on("error", cleanup);
         clientWs.on("close", cleanup);
-        clientWs.on("error", cleanup);
+        clientWs.on("error", (error: Error & { code?: string }) => {
+          if (error.code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH") {
+            activeWsPairs.delete(pair);
+            upstreamWs.terminate();
+            return;
+          }
+          cleanup();
+        });
       });
       if (!proxying) upstreamWs.terminate();
     });
@@ -1000,6 +1013,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
   } catch (error) {
     clearInterval(sessionSweepTimer);
     wss.close();
+    liveWss.close();
     server.close();
     throw error;
   }
@@ -1029,6 +1043,7 @@ export async function startLanGateway(options: LanGatewayOptions): Promise<LanGa
       clearInterval(sessionSweepTimer);
       terminateAllSockets();
       await new Promise<void>((resolve) => {
+        liveWss.close();
         wss.close(() => {
           server.close(() => resolve());
           server.closeAllConnections();
