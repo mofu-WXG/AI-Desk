@@ -133,6 +133,7 @@ interface Session {
   nextToolCallSeq: number;
   transcriptTurnSeq: Record<"user" | "assistant", number>;
   assistantSpokeThisTurn: boolean;
+  userChunkWhileAssistantActive: boolean;
 }
 
 function object(value: unknown): JsonObject | undefined {
@@ -469,6 +470,7 @@ export class GeminiLiveGateway {
       nextToolCallSeq: 0,
       transcriptTurnSeq: { user: 1, assistant: 1 },
       assistantSpokeThisTurn: false,
+      userChunkWhileAssistantActive: false,
     };
     this.#sessions.set(id, session);
     this.events.emit("status");
@@ -745,17 +747,22 @@ export class GeminiLiveGateway {
     if (content.interrupted === true) {
       session.transcriptRaw.assistant = "";
       session.transcriptTurnSeq.assistant++;
-      if (session.assistantSpokeThisTurn) {
+      if (session.assistantSpokeThisTurn && !session.userChunkWhileAssistantActive) {
         session.transcriptRaw.user = "";
         session.transcriptTurnSeq.user++;
-        session.assistantSpokeThisTurn = false;
       }
+      session.assistantSpokeThisTurn = false;
+      session.userChunkWhileAssistantActive = false;
       this.#sendClient(session, { kind: "interrupted" });
     }
     for (const [field, role] of [["inputTranscription", "user"], ["outputTranscription", "assistant"]] as const) {
       const raw = object(content[field])?.text;
       if (typeof raw !== "string" || !raw.length) continue;
-      if (role === "assistant") session.assistantSpokeThisTurn = true;
+      if (role === "assistant") {
+        session.assistantSpokeThisTurn = true;
+      } else if (session.assistantSpokeThisTurn) {
+        session.userChunkWhileAssistantActive = true;
+      }
       const nowMs = this.options.now();
       const prevRaw = nowMs - session.transcriptAt[role] <= 5_000 ? session.transcriptRaw[role] : "";
       const secrets = this.#secrets(session);
@@ -793,11 +800,12 @@ export class GeminiLiveGateway {
     if (content.turnComplete === true) {
       session.transcriptRaw.assistant = "";
       session.transcriptTurnSeq.assistant++;
-      if (session.assistantSpokeThisTurn) {
+      if (session.assistantSpokeThisTurn && !session.userChunkWhileAssistantActive) {
         session.transcriptRaw.user = "";
         session.transcriptTurnSeq.user++;
-        session.assistantSpokeThisTurn = false;
       }
+      session.assistantSpokeThisTurn = false;
+      session.userChunkWhileAssistantActive = false;
       if (session.firstToolTurnPending) {
         session.firstToolTurnPending = false;
         this.#activity(session);

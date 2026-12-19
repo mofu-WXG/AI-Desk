@@ -694,6 +694,22 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   assert.notEqual(bargeSep.event.turnSeq, bargeHttp.event.turnSeq);
   push(upstream.socket, { serverContent: { turnComplete: true } });
 
+  // P2 R7: Single barge-in utterance split across interrupted keeps the same turnSeq so /desk merges "我要" + "看时间"
+  push(upstream.socket, {
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.alloc(64).toString("base64") } }] },
+    },
+  });
+  await next(native.messages, (m) => m.kind === "audio_pcm24");
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "我要" } } });
+  const bargePart1 = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "我要");
+  push(upstream.socket, { serverContent: { interrupted: true } });
+  await next(native.messages, (m) => m.kind === "interrupted");
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "看时间" } } });
+  const bargePart2 = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "看时间");
+  assert.equal(bargePart2.event.turnSeq, bargePart1.event.turnSeq);
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+
   // P1 R6: Non-object args (e.g. array) on end_live_session are rejected with invalid_tool_args without closing the session
   push(upstream.socket, { toolCall: { functionCalls: [{ id: "exit-bad", name: "end_live_session", args: ["extra"] }] } });
   const badExitResp = await next(upstream.messages, (m) => m.toolResponse?.functionResponses?.[0]?.id === "exit-bad");
