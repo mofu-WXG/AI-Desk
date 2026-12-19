@@ -29,6 +29,7 @@ import type {
   VoiceMemoryCategory,
   VoiceMemoryRecord,
   VoicePermissionState,
+  VoiceReminderRecord,
   VoiceSnapshot,
   VoiceStateUpdateRequest,
   VoiceToolCallRecord,
@@ -49,6 +50,7 @@ import type {
 } from "@ai-desk/shared";
 import { homeActionReasonMessage, matchSpokenHomeScene } from "./home-scenes.js";
 import { isSensitiveReminderContent, redactReminderUtterance, safeVoiceTurn } from "./safe-data.js";
+import { validateScheduledAction } from "./scheduled-home-action.js";
 import type { DeskStore } from "./store.js";
 import {
   describeHomeEntities, describePhysicalHome, homeInventoryQueryDomains, isHomeInventoryRead, isSpokenHomeControlRequest,
@@ -66,7 +68,7 @@ import {
 import type { VoiceLlmCredentialProvider, VoiceLlmCredentials } from "./voice-keychain.js";
 import { matchSpokenDeskPreference, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import { matchDeskScrollCommand, summarizeVoiceBubble, turnRole } from "./voice-presentation.js";
-import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, parseLocalReminder } from "./voice-reminders.js";
+import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, parseLocalReminder, parseScheduledHomeAction } from "./voice-reminders.js";
 import { lookupWeather, matchWeatherQuestion } from "./voice-weather.js";
 import type { ReadQWeatherCredentials } from "./weather-keychain.js";
 import type { WeatherLocation } from "./voice-weather.js";
@@ -102,6 +104,8 @@ const panelLabels: Record<DeskRightPanelId, string> = {
   smart_home: "智能家居",
 };
 
+export const scheduledActionPrompt = "用户要求定时执行家居动作时，先用 get_smart_home_status 确认白名单实体，再用 set_reminder（kind=action），不要立即执行。action.type 为 smart_home_control 时传 entityId、action 和对应参数，为 smart_home_scene 时传已配置的 work 或 sleep。只允许灯光、空调和窗帘，禁止定时控制 L3 电脑及 L4 门锁、安防、燃气和高风险电热设备。";
+
 const systemPrompt = [
   "你是运行在 Mac mini 桌面副屏上的全能中文语音助手「小桌」（AI Desk），既负责本机研发副屏与家居交互，也随时支持通用百科、编程技术、生活常识、翻译、写作与日常多轮聊天。",
   "回答必须口语化、自然、直奔主题，默认控制在 1 到 3 句话（约 40 到 100 字内），适合直接语音播报；除非用户明确要求详细展开，否则不要念冗长列表，也不要使用 Markdown 标题、表格或代码块。",
@@ -109,6 +113,7 @@ const systemPrompt = [
   "涉及天气、空气质量或穿衣建议时，必须调用 get_weather 工具。将城市传入 city，时间传入 when，例如明天、下周或未来七天。未指定城市时省略 city，使用控制台的默认城市。只根据工具返回的日期和数据回答。涉及当前日期、星期或时间时调用 get_current_time 工具。",
   "涉及当前研发任务、T3 Code 运行状态、主机 CPU/内存/磁盘、模型用量/配额、智能家居状态或切换副屏面板时，必须优先调用对应工具获取实时数据，严禁编造数字。",
   "长期记忆与音色管理规则：当用户说「记住……」「以后……」「帮我记一下……」时，必须调用 remember_memory 工具落库保存；当用户说「忘掉……」「删掉关于……的记忆」时调用 forget_memory；当用户问「你记住了我什么」时调用 list_memories；当用户想换男声、女声、晓晓或云希时调用 set_voice_persona。",
+  scheduledActionPrompt,
   "设置闹钟或提醒时调用 set_reminder。相对时间优先传 delaySeconds，绝对时间传带 +08:00 的 ISO-8601 fireAt，两者只传其一。默认每隔 15 秒响一次，最多响 10 次，用户应答即停止。查询、取消和应答分别调用 list_reminders、cancel_reminder 和 ack_reminder。取消全部须有用户明确指示。标题不得包含密钥、令牌、密码或文件路径。",
   "智能家居控制只允许控制白名单内的 L1 灯光与 L2 空调/窗帘；严禁尝试或承诺执行电脑关机（L3）、门锁、安防、燃气阀或高风险电热设备（L4）操作。",
   "书桌视觉感知是只读 L0：打开感知默认用 set_vision_mode 切到 computer，切换写作业或关闭也用 set_vision_mode。3 秒坐姿校准用 calibrate_posture，暂停 1 到 60 分钟或 resume=true 恢复用 pause_vision，查询摄像头、模式、校准结果或统计必须调用 get_vision_status。播报必须以工具返回的 summary 和 runtimeState 为准，starting 只表示正在启动。严禁在未调用 calibrate_posture 工具时声称开始校准或让用户保持三秒；若用户意图不明，请简短确认。set_vision_mode 可额外带 gesturesEnabled 布尔值，只开关本地手势。这些工具不能控制灯光、关机、门锁或任何 L3/L4 设备。",
@@ -329,16 +334,33 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "set_reminder",
-      description: "设置一次闹钟或提醒。相对时间和绝对时间只传其一。",
+      description: "设置一次闹钟、提醒或家居定时任务。定时控制前先查询白名单。相对和绝对时间只传其一。",
       parameters: {
         type: "object",
         properties: {
-          kind: { type: "string", enum: ["alarm", "reminder"] },
+          kind: { type: "string", enum: ["alarm", "reminder", "action"] },
           label: { type: "string", minLength: 1, maxLength: 80 },
           delaySeconds: { type: "number", minimum: 3, maximum: 2_592_000 },
           fireAt: { type: "string", description: "带 +08:00 偏移的 ISO-8601 时间。" },
           repeatIntervalSec: { type: "integer", minimum: 5, maximum: 120, default: 15 },
           maxRepeats: { type: "integer", minimum: 1, maximum: 20, default: 10 },
+          action: {
+            type: "object",
+            description: "仅 kind=action 时传。控制设备传 entityId、action 和动作需要的一个参数，场景传 scene。",
+            properties: {
+              type: { type: "string", enum: ["smart_home_control", "smart_home_scene"] },
+              entityId: { type: "string" },
+              action: { type: "string", enum: [
+                "turn_on", "turn_off", "set_temperature", "set_hvac_mode", "set_brightness", "open", "close", "stop", "set_position",
+              ] },
+              temperature: { type: "number" },
+              brightnessPercent: { type: "integer", minimum: 0, maximum: 100 },
+              hvacMode: { type: "string", enum: ["off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"] },
+              positionPercent: { type: "integer", minimum: 0, maximum: 100 },
+              scene: { type: "string", enum: ["work", "sleep"] },
+            },
+            required: ["type"],
+          },
         },
         additionalProperties: false,
       },
@@ -348,7 +370,7 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "list_reminders",
-      description: "列出响铃中和待响的闹钟与提醒，包含北京时间和剩余时长。",
+      description: "列出闹钟、提醒与设备定时任务，包含状态、北京时间和剩余时长。",
       parameters: { type: "object", properties: {}, additionalProperties: false },
     },
   },
@@ -356,14 +378,15 @@ const voiceToolDefinitions = [
     type: "function",
     function: {
       name: "cancel_reminder",
-      description: "按 id、标题关键词 query 或 all=true 取消活跃提醒。三者只传其一。取消某一类别全部提醒时附加 kind。",
+      description: "按 id、标题关键词 query 或 all=true 取消提醒或设备定时任务。三者只传其一。可按 kind 筛选类别，取消多个类别的全部任务时使用 kinds。",
       parameters: {
         type: "object",
         properties: {
           id: { type: "string" },
           query: { type: "string" },
           all: { type: "boolean" },
-          kind: { type: "string", enum: ["alarm", "reminder"] },
+          kind: { type: "string", enum: ["alarm", "reminder", "action"] },
+          kinds: { type: "array", items: { type: "string", enum: ["alarm", "reminder", "action"] }, minItems: 1, maxItems: 3 },
         },
         additionalProperties: false,
       },
@@ -483,6 +506,7 @@ export interface VoiceEngineContext {
   };
   executeSmartHomeAction: (input: unknown, confirmation?: HomeActionConfirmation) => Promise<HomeActionResponse>;
   runHomeScene?: (scene: HomeSceneId) => Promise<HomeSceneResult>;
+  validateReminderAction?: (input: unknown) => ReturnType<typeof validateScheduledAction>;
   getDefaultWeatherLocation?: () => WeatherLocation;
   listMemories?: (category?: VoiceMemoryCategory) => VoiceMemoryRecord[];
   addMemory?: (
@@ -695,7 +719,7 @@ interface VoiceControlOutcome {
   alias?: string;
 }
 
-const homeActionLabels: Record<string, string> = {
+export const homeActionLabels: Record<string, string> = {
   turn_on: "开启", turn_off: "关闭", set_brightness: "调节亮度",
   set_hvac_mode: "切换模式", set_temperature: "调节温度",
   open: "打开", close: "关闭", stop: "停止", set_position: "调节开合",
@@ -1110,6 +1134,25 @@ export class VoiceEngine {
     return this.#emitUpdate(force);
   }
 
+  publishScheduledActionReceipt(record: VoiceReminderRecord): void {
+    const ok = record.status === "executed";
+    const summary = record.executionSummary;
+    if (!summary || (record.status !== "failed" && !ok)) return;
+    const replyText = `${ok ? "定时任务已执行" : "定时任务执行失败"}：${summary}`;
+    const receipts = safeVoiceTurn({
+      id: record.id,
+      source: "console",
+      userText: "设备定时任务",
+      replyText,
+      mode: "local_fallback",
+      toolCalls: [],
+      createdAt: record.updatedAt,
+      latencyMs: 0,
+      presentation: { role: "home", bubbleAnswer: summarizeVoiceBubble(replyText) },
+    });
+    this.#turns = [...this.#turns, ...receipts].slice(-maxHistoryTurns);
+  }
+
   getHealth(): ComponentStatusDetail {
     if (this.#micPermission === "denied") {
       return { status: "degraded", lastOkAt: this.#lastOkAt, reason: "voice_mic_denied" };
@@ -1281,6 +1324,9 @@ export class VoiceEngine {
       const allowlist = liveEntry ? undefined : await this.#homeAllowlist.handle(userText, native, homeTurn.snapshot, this.#now);
       if (homeTurn.cleared) this.#homeAllowlist.clear();
       const localAck = !allowlist && isReminderAcknowledgement(userText) && this.#readReminderSummary()?.ringingReminder;
+      const scheduledAction = !allowlist && !localAck
+        ? parseScheduledHomeAction(userText, homeTurn.snapshot.devices, this.#now()) : undefined;
+      const reminderQuery = !allowlist && !localAck && !scheduledAction ? parseLocalReminder(userText, this.#now()) : undefined;
       const lastPresentation = this.#turns.at(-1)?.presentation;
       const detailInContext = Boolean(lastPresentation?.detail || lastPresentation?.scrollCommand === "pause"
         || lastPresentation?.scrollCommand === "resume");
@@ -1298,7 +1344,8 @@ export class VoiceEngine {
       const stageView = !spokenVision ? matchSpokenDeskStageView(userText) : undefined;
       const weather = !allowlist && !localAck && !scrollCommand && !preference && !scene && !climatePower && !homeQuery && !spokenVision && !stageView
         ? matchWeatherQuestion(userText) : undefined;
-      const creds = liveEntry || allowlist || localAck || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || stageView || weather
+      const creds = liveEntry || allowlist || localAck || scheduledAction
+        || (reminderQuery && reminderQuery.tool !== "set_reminder") || scrollCommand || preference || scene || climatePower || homeQuery || spokenVision || stageView || weather
         ? null : await this.refreshCredentials();
       let mode: "llm" | "local_fallback" = "local_fallback";
       let replyText = "";
@@ -1323,6 +1370,18 @@ export class VoiceEngine {
         } else if (allowlist) {
           replyText = allowlist.summary;
           toolCalls.push({ name: "edit_home_allowlist", ok: allowlist.changed === true, summary: replyText });
+        } else if (scheduledAction) {
+          if ("reason" in scheduledAction) {
+            replyText = scheduledAction.summary;
+            toolCalls.push({ name: "set_reminder", ok: false, summary: replyText });
+          } else {
+            const result = await this.#executeTool("set_reminder", { ...scheduledAction, kind: "action" },
+              toolCalls, () => {}, secretsToRedact);
+            replyText = String(result.summary);
+          }
+        } else if (reminderQuery && reminderQuery.tool !== "set_reminder") {
+          const result = await this.#executeTool(reminderQuery.tool, reminderQuery.args, toolCalls, () => {}, secretsToRedact);
+          replyText = String(result.summary);
         } else if (preference) {
           const patch = parseDeskPreferencesPatch(preference.patch);
           const result = this.#saveSpokenPreferences(patch, preference.summary);
@@ -1386,7 +1445,7 @@ export class VoiceEngine {
         && isSpokenHomeControlRequest(userText, homeTurn.snapshot.devices, lastPresentation?.role === "home");
       if (homeResults.length || visionResults.length) {
         const homeFacts = homeControls.length ? homeControls : homeResults;
-        const facts = [...homeFacts, ...visionResults];
+        const facts = [...homeFacts, ...visionResults, ...toolCalls.filter(({ name }) => name === "set_reminder")];
         replyText = [...new Set(facts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
       } else if (isHomeInventoryRead(userText) && !toolCalls.length) {
         replyText = "没有读到 Home Assistant 的查询结果。可以试试说出设备名、型号或所在区域。";
@@ -2322,19 +2381,35 @@ export class VoiceEngine {
     const remote = origin === HOST_TERMINAL_ID ? undefined : origin;
     switch (tool) {
       case "set_reminder": {
-        const label = args.label === undefined ? (args.kind === "alarm" ? "闹钟" : "时间提醒") : args.label;
-        const result = reminders.createVoiceReminder({ ...args, label }, "voice", secrets, origin);
+        const label = args.label === undefined && args.kind !== "action"
+          ? (args.kind === "alarm" ? "闹钟" : "时间提醒") : args.label;
+        let input: Record<string, unknown> = { ...args, label };
+        if (args.kind === "action") {
+          let action = args.action;
+          if (action && typeof action === "object" && !Array.isArray(action)) {
+            const { type, scene, request, ...command } = action as Record<string, unknown>;
+            if (type === "smart_home_control") action = { type, request: request ?? command };
+            if (type === "smart_home_scene") action = { type, scene };
+          }
+          const validated = this.#context.validateReminderAction?.(action)
+            ?? validateScheduledAction(action, this.#context.getSmartHomeStatus());
+          if (!validated.ok) return { ...validated, summary: homeActionReasonMessage(validated.reason)
+            ?? (validated.reason === "scene_unconfigured" ? "家居场景还没有配置" : "定时设备动作或参数无效") };
+          input = { ...args, label, action: validated.action };
+        }
+        const result = reminders.createVoiceReminder(input, "voice", secrets, origin);
         if (!result.ok) {
           const messages = {
             invalid_reminder: "提醒的标题、时间或重复参数无效",
+            invalid_reminder_action: "定时设备动作或参数无效",
             sensitive_reminder_rejected: "标题包含凭据或文件路径，无法保存提醒",
-            reminder_limit_reached: "已有 50 条待响或响铃的提醒，请先取消一条",
+            reminder_limit_reached: "已有 50 条活跃的定时任务，请先取消一条",
           };
           return { ...result, summary: messages[result.reason] };
         }
         const { id, kind, label: savedLabel, fireAt, repeatIntervalSec, maxRepeats } = result.record;
         const beijingTime = formatBeijingTime(fireAt);
-        const summary = `已设置${kind === "alarm" ? "闹钟" : "提醒"}「${savedLabel}」，北京时间${beijingTime}`;
+        const summary = `已设置${kind === "action" ? "设备定时任务" : kind === "alarm" ? "闹钟" : "提醒"}「${savedLabel}」，北京时间${beijingTime}`;
         return { ok: true, changed: true, id, kind, label: savedLabel, fireAt, beijingTime, repeatIntervalSec, maxRepeats, summary };
       }
       case "list_reminders": {
@@ -2345,29 +2420,36 @@ export class VoiceEngine {
           remainingSeconds: Math.max(0, Math.ceil((Date.parse(fireAt) - nowMs) / 1_000)),
           remainingTime: formatRemainingTime(fireAt, nowMs),
         }));
-        if (!entries.length) return { ok: true, reminders: entries, summary: "目前没有待响或正在响铃的提醒" };
-        const preview = entries.slice(0, 3).map(({ label, status, beijingTime, remainingTime }) => (
-          status === "ringing" ? `「${label}」正在响铃` : `「${label}」在${beijingTime}，还有${remainingTime}`
-        ));
-        return { ok: true, reminders: entries, summary: `共有 ${entries.length} 条提醒，${preview.join("；")}` };
+        if (!entries.length) return { ok: true, reminders: entries, summary: "目前没有待响提醒或设备定时任务" };
+        const preview = entries.slice(0, 3).map(({ kind, label, status, beijingTime, remainingTime }) => {
+          if (status === "ringing") return `「${label}」正在响铃`;
+          if (status === "executing") return `设备任务「${label}」正在执行`;
+          return `${kind === "action" ? "设备任务" : kind === "alarm" ? "闹钟" : "提醒"}「${label}」在${beijingTime}，还有${remainingTime}`;
+        });
+        const category = entries.some(({ kind }) => kind === "action") ? "定时任务" : "提醒";
+        return { ok: true, reminders: entries, summary: `共有 ${entries.length} 条${category}，${preview.join("；")}` };
       }
       case "cancel_reminder": {
-        const { id, query, all, kind } = args;
+        const { id, query, all, kind, kinds } = args;
+        const validKind = (value: unknown): value is VoiceReminderRecord["kind"] =>
+          value === "alarm" || value === "reminder" || value === "action";
         const selectors = Number(id !== undefined) + Number(query !== undefined) + Number(all === true);
         const invalid = { ok: false, reason: "invalid_reminder_selector", summary: "请按编号、标题关键词或明确指定取消全部" };
         if (selectors !== 1 || (all !== undefined && typeof all !== "boolean")
-          || (kind !== undefined && (all !== true || (kind !== "alarm" && kind !== "reminder")))) return invalid;
+          || (kind !== undefined && ((all !== true && query === undefined) || !validKind(kind)))) return invalid;
+        if (kinds !== undefined && (all !== true || kind !== undefined || !Array.isArray(kinds)
+          || kinds.length < 1 || kinds.length > 3 || !kinds.every(validKind))) return invalid;
         let count: number;
         if (all === true) {
-          count = reminders.cancelActiveVoiceReminders({ all: true, kind }, remote);
+          count = reminders.cancelActiveVoiceReminders({ all: true, kind, kinds }, remote);
         } else if (typeof id === "string" && id.trim() && id.length <= 64) {
           count = reminders.cancelActiveVoiceReminders({ id: id.trim() }, remote);
         } else if (typeof query === "string" && query.trim() && query.length <= 160) {
-          count = reminders.cancelActiveVoiceReminders({ query: query.trim() }, remote);
+          count = reminders.cancelActiveVoiceReminders({ query: query.trim(), kind }, remote);
         } else {
           return invalid;
         }
-        const summary = count > 0 ? `已取消 ${count} 条提醒` : "没有找到符合条件的待响或响铃提醒";
+        const summary = count > 0 ? `已取消 ${count} 条提醒` : "没有找到符合条件的可取消任务";
         return { ok: true, changed: count > 0, count, summary };
       }
       case "ack_reminder": {

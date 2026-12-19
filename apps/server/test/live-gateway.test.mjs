@@ -745,3 +745,54 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   );
   assert.equal(deskClosed.event.reason, "voice_exit");
 });
+
+test("Gemini Live schedules a validated action through set_reminder and keeps screen copilot read-only", async (t) => {
+  const fixture = setup(t);
+  const model = await mockGemini(fixture);
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [entity("light.desk", "书桌灯", "light")],
+    states: [state("light.desk", "off")],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, readbackIntervalMs: 0,
+  });
+  const app = await fixture.start({ adminToken, homeProvider, liveCredentialProvider: model.provider });
+  const client = local(app);
+  await until(async () => (await client.get("/api/v1/home")).json().configuredCount === 1);
+  const { socket, upstream, wire } = await begin(client, fixture, model, "desktop_voice");
+  const declaration = wire.setup.tools[0].functionDeclarations.find(({ name }) => name === "set_reminder");
+  assert.ok(declaration.parameters.properties.kind.enum.includes("action"));
+  assert.deepEqual(declaration.parameters.properties.action.required, ["type"]);
+  assert.match(wire.setup.systemInstruction.parts[0].text, /get_smart_home_status.*set_reminder/);
+
+  const args = { kind: "action", label: "打开书桌灯", delaySeconds: 30,
+    action: { type: "smart_home_control", entityId: "light.desk", action: "turn_on" } };
+  call(upstream.socket, "schedule", "set_reminder", args);
+  const response = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "schedule")).toolResponse.functionResponses[0].response;
+  assert.equal(response.ok, true);
+  const saved = (await client.get("/api/v1/voice/reminders")).json().reminders[0];
+  assert.equal(saved.id, response.id);
+  assert.equal(saved.status, "scheduled");
+  assert.deepEqual(saved.action.request, { entityId: "light.desk", action: "turn_on" });
+  assert.equal(ha.posts().length, 0);
+
+  call(upstream.socket, "lock", "set_reminder", {
+    ...args, label: "开门锁", action: { ...args.action, entityId: "lock.door" },
+  });
+  const rejected = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "lock")).toolResponse.functionResponses[0].response;
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.reason, "invalid_reminder_action");
+
+  const closed = once(upstream.socket, "close");
+  socket.terminate();
+  await closed;
+  const readonly = await begin(client, fixture, model, "dev_screen_copilot", "none", 1);
+  assert.ok(!readonly.wire.setup.tools[0].functionDeclarations.some(({ name }) => name === "set_reminder"));
+  call(readonly.upstream.socket, "read-only", "set_reminder", args);
+  const denied = (await next(readonly.upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "read-only")).toolResponse.functionResponses[0].response;
+  assert.equal(denied.reason, "tool_not_allowed");
+  assert.equal((await client.get("/api/v1/voice/reminders")).json().reminders.length, 1);
+});

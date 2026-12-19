@@ -1,3 +1,8 @@
+import { isForbiddenHomeDevice } from "@ai-desk/ha-client";
+import type { HomeActionCommand, SmartHomeDevice, VoiceReminderAction, VoiceReminderRecord } from "@ai-desk/shared";
+import { matchSpokenHomeScene } from "./home-scenes.js";
+import { matchSpokenClimatePower } from "./voice-home.js";
+
 const maxDelaySeconds = 30 * 86_400;
 const beijingOffsetMs = 8 * 60 * 60 * 1_000;
 const beijingFormatter = new Intl.DateTimeFormat("zh-CN", {
@@ -54,7 +59,7 @@ const unitSeconds: Readonly<Record<string, number>> = {
 
 function chineseNumber(value: string): number {
   const normalized = value.replace(/\s+|个/g, "").replace(/两/g, "二").replace(/〇/g, "零");
-  if (/^\d+$/.test(normalized)) return Number(normalized);
+  if (/^\d+(?:\.\d+)?$/.test(normalized)) return Number(normalized);
   if (normalized === "半") return 0.5;
   const parts = /^(?:([一二三四五六七八九])百)?(?:零?([一二三四五六七八九]?)十)?零?([一二三四五六七八九])?(半)?$/.exec(normalized);
   if (!parts) {
@@ -77,39 +82,26 @@ function parseReminderAction(text: string) {
   return { kind, label: label.trim() || (kind === "alarm" ? "闹钟" : "时间提醒") };
 }
 
-export function parseLocalReminder(text: string, nowMs: number): LocalReminderCommand | undefined {
-  const command = text.trim().replace(/^[\s]*(?:请帮我|帮我|请)\s*/, "").replace(/[\s。！!？?]+$/, "");
-  if (/^(?:我)?(?:还有|有)?(?:什么|哪些|几个)(?:待响的)?(?:闹钟|提醒)(?:[、/和](?:闹钟|提醒))?(?:吗|了)?$/.test(command)
-    || /^(?:查看|看看|查一下)(?:我的|待响的)?(?:闹钟|提醒)$/.test(command)) {
-    return { tool: "list_reminders", args: {} };
-  }
-  const cancelAll = /^(?:取消|删除|删掉|关掉)(?:全部|所有)(?:的)?(?:(闹钟|提醒)(?:[、/和](闹钟|提醒))?)$/.exec(command);
-  if (cancelAll) {
-    const kind = cancelAll[1] === "闹钟" ? "alarm" : "reminder";
-    return { tool: "cancel_reminder", args: cancelAll[2] ? { all: true } : { all: true, kind } };
-  }
-  const cancel = /^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(?:闹钟|提醒)$/.exec(command);
-  if (cancel?.[1]) return { tool: "cancel_reminder", args: { query: cancel[1].trim() } };
+function normalizeReminderCommand(text: string): string {
+  return text.normalize("NFKC").trim()
+    .replace(/^(?:(?:你好小桌|小桌|请帮我|帮我|请)[,，、\s]*)+/u, "")
+    .replace(/[\s。！!？?]+$/u, "");
+}
 
+function parseTimePrefix(command: string, nowMs: number) {
   const relative = relativeTime.exec(command);
   if (relative) {
     const [, duration = "", unit = "", actionText = ""] = relative;
-    const action = parseReminderAction(actionText);
-    if (action) {
-      return { tool: "set_reminder", args: { ...action, delaySeconds: chineseNumber(duration) * (unitSeconds[unit] ?? NaN) } };
-    }
-    return;
+    return { actionText, timing: { delaySeconds: chineseNumber(duration) * unitSeconds[unit]! } };
   }
 
   const absolute = absoluteTime.exec(command);
   if (!absolute) return;
   const [, day, period, hours = "", half, minutes, clockMinutes, actionText = ""] = absolute;
-  const action = parseReminderAction(actionText);
-  if (!action) return;
   let hour = chineseNumber(hours);
   const minute = half ? 30 : chineseNumber(minutes ?? clockMinutes ?? "0");
   if (hour > 23 || minute > 59 || !Number.isFinite(hour) || !Number.isFinite(minute)) {
-    return { tool: "set_reminder", args: action };
+    return { actionText, timing: {} };
   }
   if (/^(?:中午|下午|傍晚|晚上|晚)$/.test(period ?? "") && hour < 12) hour += 12;
   if (period === "凌晨" && hour === 12) hour = 0;
@@ -117,10 +109,129 @@ export function parseLocalReminder(text: string, nowMs: number): LocalReminderCo
   if (day === "后天") local.setUTCDate(local.getUTCDate() + 2);
   else if (day?.startsWith("明")) local.setUTCDate(local.getUTCDate() + 1);
   local.setUTCHours(hour, minute, 0, 0);
-  if (!day && local.getTime() - beijingOffsetMs <= nowMs) {
-    local.setUTCDate(local.getUTCDate() + 1);
+  if (!day && local.getTime() - beijingOffsetMs <= nowMs) local.setUTCDate(local.getUTCDate() + 1);
+  return { actionText, timing: { fireAt: new Date(local.getTime() - beijingOffsetMs).toISOString() }, day };
+}
+
+const reminderKinds = {
+  闹钟: "alarm", 提醒: "reminder", 定时任务: "action", 定时控制: "action", 设备执行: "action",
+} as const;
+const reminderTopic = "闹钟|提醒|定时任务|定时控制|设备执行";
+const listReminders = new RegExp(
+  `^(?:(?:我)?(?:还有|有)?(?:什么|哪些|几个)(?:待响的)?|(?:查看|看看|查一下)(?:我的|待响的)?)(?:${reminderTopic})(?:[、/和](?:${reminderTopic}))?(?:有哪些|吗|了)?$`, "u",
+);
+const cancelAllReminders = new RegExp(
+  `^(?:取消|删除|删掉|关掉)(?:全部|所有)(?:的)?(?:(${reminderTopic})(?:[、/和](${reminderTopic}))?)$`, "u",
+);
+const cancelReminder = new RegExp(`^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(?:${reminderTopic})$`, "u");
+const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|拉上|调到|设为|执行|启动|切换|解锁|锁上|关机|开机|[开关]/u;
+
+export function parseLocalReminder(text: string, nowMs: number): LocalReminderCommand | undefined {
+  const command = normalizeReminderCommand(text);
+  if (listReminders.test(command) || /^(?:定时任务|定时控制|设备执行)(?:有哪些)?$/u.test(command)) return { tool: "list_reminders", args: {} };
+  const cancelAll = cancelAllReminders.exec(command);
+  if (cancelAll) {
+    const kind = reminderKinds[cancelAll[1] as keyof typeof reminderKinds];
+    const second = reminderKinds[cancelAll[2] as keyof typeof reminderKinds];
+    return { tool: "cancel_reminder", args: second && kind !== second ? { all: true, kinds: [kind, second] } : { all: true, kind } };
   }
-  return { tool: "set_reminder", args: { ...action, fireAt: new Date(local.getTime() - beijingOffsetMs).toISOString() } };
+  const cancel = cancelReminder.exec(command);
+  if (cancel?.[1]) return { tool: "cancel_reminder", args: { query: cancel[1].trim() } };
+  const cancelTimed = /^(?:取消|删除|删掉)\s*(.+)$/u.exec(command)?.[1];
+  const timed = cancelTimed && parseTimePrefix(cancelTimed, nowMs);
+  if (timed && scheduledControlTerms.test(timed.actionText)) {
+    return { tool: "cancel_reminder", args: { query: cancelTimed, kind: "action" } };
+  }
+
+  const time = parseTimePrefix(command, nowMs);
+  const reminder = time && parseReminderAction(time.actionText);
+  if (reminder) return { tool: "set_reminder", args: { ...reminder, ...time.timing } };
+}
+
+const categoryNames = { light: "灯", climate: "空调", cover: "窗帘" } as const;
+const powerVerb = "打开|开启|关闭|关掉|关上|关了|拉开|拉上|开了|开|关";
+const powerFirst = new RegExp(`^(${powerVerb})(.+)$`, "u");
+const targetFirst = new RegExp(`^(?:把|将)?(.+?)(${powerVerb})$`, "u");
+const deviceKey = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[\s·•_-]+/gu, "");
+const actionQueryKey = (value: string) => deviceKey(value)
+  .replace(/^(?:把|将)/u, "")
+  .replace(/打开|开启|拉开|开了/g, "开")
+  .replace(/关闭|关掉|关上|关了|拉上/g, "关");
+
+function spokenTargetAction(text: string) {
+  const command = text.replace(/(?:一下|吧)$/u, "");
+  const temperature = /^(?:把|将)?(.+?)(?:的温度)?(?:调到|设为|设到)([0-9.零〇一二两三四五六七八九十]+)(?:度|℃|°C)$/iu.exec(command);
+  if (temperature) return { target: temperature[1]!.trim(), temperature: chineseNumber(temperature[2]!) };
+  const climate = matchSpokenClimatePower(command);
+  if (climate) return { target: climate.target, on: climate.action === "turn_on" };
+  const prefix = powerFirst.exec(command);
+  const suffix = prefix ? null : targetFirst.exec(command);
+  const target = prefix?.[2] ?? suffix?.[1];
+  const verb = prefix?.[1] ?? suffix?.[2];
+  if (target && verb) return { target: target.trim(), on: /开/u.test(verb) };
+}
+
+export function parseScheduledHomeAction(text: string, devices: readonly SmartHomeDevice[], nowMs: number):
+  | ({ label: string; action: VoiceReminderAction; fireAt?: string; delaySeconds?: number })
+  | { reason: string; summary: string }
+  | undefined {
+  const time = parseTimePrefix(normalizeReminderCommand(text), nowMs);
+  if (!time || parseReminderAction(time.actionText) || !scheduledControlTerms.test(time.actionText)) return;
+  const { actionText, timing } = time;
+  if (isForbiddenHomeDevice(undefined, actionText) || /电脑|计算机|关机|开机|门锁|(?:^|\W)(?:pc|windows)(?:$|\W)/iu.test(actionText)) {
+    return { reason: "forbidden_scheduled_device", summary: "定时任务只支持已授权的灯光、空调、窗帘和家居场景" };
+  }
+  const scene = matchSpokenHomeScene(actionText.replace(/模式$/u, "场景"));
+  if (scene) return { ...timing, label: scene === "work" ? "执行工作场景" : "执行睡眠场景", action: { type: "smart_home_scene", scene } };
+  const spoken = spokenTargetAction(actionText);
+  const target = spoken && deviceKey(spoken.target);
+  const matches = target ? devices.filter(({ alias, room, category }) => {
+    const name = deviceKey(alias);
+    const area = deviceKey(room);
+    const type = categoryNames[category];
+    return [name, area + name, area + "的" + name, type, area + type, area + "的" + type].includes(target);
+  }) : [];
+  const [device] = matches;
+  if (!spoken || !device || matches.length !== 1) {
+    return { reason: matches.length > 1 ? "ambiguous_reminder_device" : "invalid_reminder_action",
+      summary: matches.length > 1 ? "找到多个设备，请说出具体房间和设备名称" : "没有找到匹配的定时动作或白名单设备" };
+  }
+  const { entityId, alias, room, category } = device;
+  const deviceName = deviceKey(alias).startsWith(deviceKey(room)) ? alias : room + alias;
+  let action: HomeActionCommand;
+  let label: string;
+  if ("temperature" in spoken) {
+    const temperature = spoken.temperature!;
+    action = { action: "set_temperature", temperature };
+    label = `${deviceName}调到${temperature}度`;
+  } else {
+    action = { action: category === "cover" ? spoken.on ? "open" : "close" : spoken.on ? "turn_on" : "turn_off" };
+    label = `${spoken.on ? "打开" : "关闭"}${deviceName}`;
+  }
+  return { ...timing, label, action: { type: "smart_home_control", request: { entityId, ...action }, deviceName } };
+}
+
+export function matchesScheduledActionQuery(record: VoiceReminderRecord, query: string, nowMs: number): boolean {
+  const timed = parseTimePrefix(query, nowMs);
+  if (!timed) {
+    const key = actionQueryKey(query);
+    return Boolean(key) && actionQueryKey(record.label).includes(key);
+  }
+  const { fireAt } = timed.timing;
+  if (!fireAt || (timed.day ? fireAt.slice(0, 16) !== record.fireAt.slice(0, 16)
+    : fireAt.slice(11, 16) !== record.fireAt.slice(11, 16))) return false;
+
+  const target = spokenTargetAction(timed.actionText);
+  const action = record.action;
+  if (!target || action?.type !== "smart_home_control") {
+    return actionQueryKey(record.label).includes(actionQueryKey(timed.actionText.replace(/模式$/u, "场景")));
+  }
+  const command = action.request;
+  const name = action.deviceName ?? record.label;
+  if (!deviceKey(name).includes(deviceKey(target.target))) return false;
+  if ("temperature" in target) return command.action === "set_temperature" && command.temperature === target.temperature;
+  return target.on ? command.action === "turn_on" || command.action === "open"
+    : command.action === "turn_off" || command.action === "close";
 }
 
 export function formatRemainingTime(fireAt: string, nowMs: number): string {

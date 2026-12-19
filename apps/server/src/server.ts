@@ -19,7 +19,7 @@ import type {
   HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, HomeConnectionConfigResult,
   HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
   SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
-  VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
+  VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceReminderRecord, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
   RemoteTerminalId, TerminalId, TerminalSessionSnapshot, TerminalsOverview,
   VisionActionResponse, VisionSnapshot, VoiceTtsVoiceId, VoiceTurnResponse,
 } from "@ai-desk/shared";
@@ -34,7 +34,7 @@ import type { FeishuTaskQueryOptions } from "./feishu-query/index.js";
 import type { FeishuFetch } from "./feishu.js";
 import { GeminiLiveGateway, liveWsMaxPayload, liveWsPath, parseLiveSettings } from "./gemini-live-gateway.js";
 import type { LiveCredentialProvider } from "./gemini-live-gateway.js";
-import { HomeScenes } from "./home-scenes.js";
+import { HomeScenes, homeActionReasonMessage } from "./home-scenes.js";
 import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
@@ -56,16 +56,17 @@ import {
   parseTerminalSessionAction, TerminalSessionRegistry, terminalIdHeader, terminalLeaseHeader, validatePcm16Mono16kWav,
 } from "./pad-terminal.js";
 import {
-  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, isTimestamp, runKeyPattern, safeHomeActionResponse,
+  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isSensitiveReminderContent, isDigest, isTimestamp, runKeyPattern, safeHomeActionResponse,
   safeHomeSnapshot, safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
+import { validateScheduledAction } from "./scheduled-home-action.js";
 import { streamEvents, streamTerminal } from "./stream.js";
 import { DeskStore, isNotificationDate } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
 import { avatarRequestLimit, parseVoiceAvatar } from "./voice-avatar.js";
 import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bridge.js";
 import { maxVisionPreviewFrameBytes, VisionEngine, VisionEnginePool } from "./vision-engine.js";
-import { expiredVoiceTurn, TerminalVoiceSessions, VoiceEngine } from "./voice-engine.js";
+import { expiredVoiceTurn, homeActionLabels, TerminalVoiceSessions, VoiceEngine } from "./voice-engine.js";
 import type { VoiceEngineOptions } from "./voice-engine.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
@@ -542,11 +543,24 @@ export function createServer(
     visionBus.emit("vision_command", { kind: "vision_command", command });
   });
 
-  const homeScenes = new HomeScenes(options.homeSceneConfig ?? {}, {
+  const homeSceneConfig = options.homeSceneConfig ?? {};
+  const homeScenes = new HomeScenes(homeSceneConfig, {
     readHome: () => home,
     execute: (action) => executeHomeAction(action, true),
     isForbidden: (entityId) => restrictedHomeIds.has(entityId),
   });
+
+  function validateReminderAction(input: unknown) {
+    const isRestricted = (entityId: string) => restrictedHomeIds.has(entityId);
+    const result = validateScheduledAction(input, home, (scene) => homeScenes.isConfigured(scene), isRestricted);
+    if (result.ok && result.action.type === "smart_home_scene") {
+      for (const request of homeSceneConfig[result.action.scene] ?? []) {
+        const step = validateScheduledAction({ type: "smart_home_control", request }, home, undefined, isRestricted);
+        if (!step.ok) return step;
+      }
+    }
+    return result;
+  }
 
   const qWeatherCredentials = options.readQWeatherCredentials ?? (options.voiceEnabled ? readQWeatherCredentials : undefined);
   const voiceOptions: VoiceEngineOptions = {
@@ -560,6 +574,7 @@ export function createServer(
     context: {
       getDefaultWeatherLocation: () => store.getDefaultWeatherLocation(),
       runHomeScene: (scene) => homeScenes.run(scene),
+      validateReminderAction,
       ...(homeProvider?.getAllowlist && homeProvider.editAllowlist && { homeAllowlist: {
         read: () => homeProvider.getAllowlist!(),
         edit: (change) => homeProvider.editAllowlist!(change),
@@ -1055,9 +1070,59 @@ export function createServer(
     voiceBus.emit("voice", voiceRevision, { kind: "voice", voice });
   }
 
+  let reminderActionsInFlight: Promise<void> | undefined;
+
+  async function executeReminderAction(record: VoiceReminderRecord): Promise<{ ok: boolean; reason?: string; summary: string }> {
+    const validated = validateReminderAction(record.action);
+    if (!validated.ok) {
+      const summary = validated.reason === "entity_not_allowed" ? "设备已移出白名单，未执行"
+        : validated.reason === "scene_unconfigured" ? "场景已停用，未执行"
+        : homeActionReasonMessage(validated.reason) ?? "定时动作校验失败，未执行";
+      return { ok: false, reason: validated.reason, summary };
+    }
+    const { action } = validated;
+    if (action.type === "smart_home_scene") {
+      const result = await homeScenes.run(action.scene);
+      const ok = result.status === "finished" && result.steps.length > 0 && result.steps.every(({ status, reason }) =>
+        (status === "confirmed" || status === "accepted_unconfirmed") && reason !== "audit_unavailable");
+      return { ok, reason: result.status, summary: result.message };
+    }
+
+    const { result, auditFailed } = await executeHomeAction(action.request);
+    if (auditFailed) return { ok: false, reason: "audit_unavailable", summary: "审计记录写入失败，状态未确认" };
+    const command = homeActionLabels[action.request.action] ?? "控制";
+    const message = result.outcome === "confirmed" ? `${command}成功`
+      : result.outcome === "accepted_unconfirmed" ? `已发送${command}指令，设备状态尚未确认`
+      : homeActionReasonMessage(result.reason) ?? result.message;
+    return { ok: result.ok, reason: result.reason ?? result.outcome, summary: `${action.deviceName}：${message}` };
+  }
+
+  async function executeReminderActions(records: VoiceReminderRecord[]): Promise<void> {
+    for (const record of records) {
+      const result = await executeReminderAction(record).catch(() =>
+        ({ ok: false, reason: "scheduled_action_failed", summary: "定时任务执行失败" }));
+      try {
+        const summary = isSensitiveReminderContent(result.summary)
+          || voiceSecrets.some((secret) => secret.length >= 4 && result.summary.includes(secret))
+          ? result.ok ? "定时任务已执行" : "定时任务执行失败" : result.summary;
+        const completed = store.completeVoiceReminderAction(record.id, { ...result, summary }, now());
+        if (!completed) continue;
+        if (completed.originTerminalId === HOST_TERMINAL_ID) voiceEngine.publishScheduledActionReceipt(completed);
+        voiceEngine.syncMetadata(true);
+      } catch {
+        // Keep the claim durable. A storage fault must never cause redispatch.
+      }
+    }
+  }
+
   function tickReminders(): void {
     try {
-      if (store.tickVoiceReminders(now()).changed) voiceEngine.syncMetadata(true);
+      // Leave queued actions scheduled so they can still be cancelled or expire while readback is in flight.
+      const { changed, dueActions } = store.tickVoiceReminders(now(), { maxDueActions: reminderActionsInFlight ? 0 : 1 });
+      if (dueActions.length) {
+        reminderActionsInFlight = executeReminderActions(dueActions).finally(() => { reminderActionsInFlight = undefined; });
+      }
+      if (changed) voiceEngine.syncMetadata(true);
     } catch {
       // Store health records SQLite failures. Try again on the next tick.
     }
@@ -1187,6 +1252,7 @@ export function createServer(
     clearTimeout(terminalExpiryTimer);
     memos.close();
     try {
+      await reminderActionsInFlight;
       const stopped = await Promise.allSettled([
         collector.stop(),
         notifier.stop(),
@@ -2033,9 +2099,16 @@ export function createServer(
     });
 
     routes.post<{ Body: unknown }>(voiceRemindersPath, { onRequest: guardVoiceReminderWrite }, (request, reply) => {
-      const id = reminderTerminal(request, reply, recordBody(request)?.originTerminalId);
+      const body = recordBody(request);
+      const id = reminderTerminal(request, reply, body?.originTerminalId);
       if (!id) return reply;
-      const result = store.createVoiceReminder(request.body, "console", voiceSecrets, id);
+      let input = request.body;
+      if (body?.kind === "action") {
+        const validated = validateReminderAction(body.action);
+        if (!validated.ok) return reply.code(400).send(validated);
+        input = { ...body, action: validated.action };
+      }
+      const result = store.createVoiceReminder(input, "console", voiceSecrets, id);
       if (!result.ok) return reply.code(400).send(result);
       voiceEngine.syncMetadata(true);
       return result;
