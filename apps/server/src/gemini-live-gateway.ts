@@ -15,6 +15,7 @@ import { liveUpstreamWsUrl, normalizeLiveModel, validateLiveApiKey } from "./liv
 import { liveShanghaiDate } from "./store.js";
 import type { DeskStore, LiveUsageDelta } from "./store.js";
 import { liveVoiceToolDeclarations, scheduledActionPrompt } from "./voice-engine.js";
+import { hasStandaloneTimeCue } from "./voice-reminders.js";
 
 export interface LiveCredentialProvider {
   read(): Promise<{ apiKey?: string; baseUrl: string; model: string } | null>;
@@ -797,7 +798,6 @@ export class GeminiLiveGateway {
       }
       session.transcriptAt[role] = nowMs;
       if (role === "user") {
-        session.pendingAudioTurn = false;
         session.transcriptFromText = false;
         this.#resolveUserTranscriptWaiters(session);
       }
@@ -953,16 +953,25 @@ export class GeminiLiveGateway {
       void Promise.resolve().then(async () => {
         if (controller.signal.aborted) return { ok: false, reason: "tool_cancelled" };
         if (unsafe || invalid) return { ok: false, reason: unsafe ? "sensitive_input_rejected" : "invalid_tool_args" };
-        if ((name === "control_smart_home" || name === "run_home_scene")
-          && !session.transcriptRaw.user && session.pendingAudioTurn) {
-          await this.#waitForUserTranscript(session, controller.signal, 350);
+        let userTranscript = session.transcriptRaw.user;
+        if (name === "control_smart_home" || name === "run_home_scene") {
+          const awaited = await this.#waitForSettledUserTranscript(session, controller.signal, 1_200, 200);
           if (controller.signal.aborted) return { ok: false, reason: "tool_cancelled" };
+          if (!awaited.settled) {
+            return {
+              ok: false,
+              outcome: "rejected",
+              reason: "live_transcript_pending",
+              summary: "语音转写尚未到达，暂未执行家居控制，请稍等或再说一遍",
+            };
+          }
+          userTranscript = awaited.transcript;
         }
         return this.options.executeTool(name, args, {
           terminalId: session.summary.terminalId,
           signal: controller.signal,
           secrets,
-          ...(session.transcriptRaw.user ? { userTranscript: session.transcriptRaw.user } : {}),
+          ...(userTranscript ? { userTranscript } : {}),
         });
       }).then(
         (result) => this.#completeTool(session, id, result),
@@ -1055,18 +1064,43 @@ export class GeminiLiveGateway {
     for (const resolve of waiters) resolve();
   }
 
-  #waitForUserTranscript(session: Session, signal: AbortSignal, timeoutMs: number): Promise<void> {
-    if (session.transcriptRaw.user || !session.pendingAudioTurn || signal.aborted) return Promise.resolve();
+  #waitForSettledUserTranscript(
+    session: Session,
+    signal: AbortSignal,
+    maxWaitMs: number,
+    settleMs: number,
+  ): Promise<{ settled: boolean; transcript: string }> {
+    if (!session.pendingAudioTurn || signal.aborted) {
+      return Promise.resolve({ settled: true, transcript: session.transcriptRaw.user });
+    }
+    if (session.transcriptRaw.user && hasStandaloneTimeCue(session.transcriptRaw.user)) {
+      return Promise.resolve({ settled: true, transcript: session.transcriptRaw.user });
+    }
     return new Promise((resolve) => {
-      const done = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", done);
-        session.userTranscriptWaiters.delete(done);
-        resolve();
+      let settleTimer: NodeJS.Timeout | undefined;
+      const finish = (settled: boolean) => {
+        clearTimeout(hardTimer);
+        if (settleTimer) clearTimeout(settleTimer);
+        signal.removeEventListener("abort", onAbort);
+        session.userTranscriptWaiters.delete(onUpdate);
+        resolve({ settled, transcript: session.transcriptRaw.user });
       };
-      const timer = setTimeout(done, timeoutMs).unref();
-      signal.addEventListener("abort", done, { once: true });
-      session.userTranscriptWaiters.add(done);
+      const onAbort = () => finish(false);
+      const scheduleSettle = () => {
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => finish(true), settleMs).unref();
+      };
+      const onUpdate = () => {
+        if (!this.#sessions.has(session.summary.id) || signal.aborted) return finish(false);
+        const current = session.transcriptRaw.user;
+        if (current && hasStandaloneTimeCue(current)) return finish(true);
+        if (!session.pendingAudioTurn) return finish(Boolean(current));
+        if (current) scheduleSettle();
+      };
+      const hardTimer = setTimeout(() => finish(Boolean(session.transcriptRaw.user)), maxWaitMs).unref();
+      signal.addEventListener("abort", onAbort, { once: true });
+      session.userTranscriptWaiters.add(onUpdate);
+      if (session.transcriptRaw.user) scheduleSettle();
     });
   }
 

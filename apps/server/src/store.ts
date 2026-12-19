@@ -10,7 +10,7 @@ import {
 } from "@ai-desk/shared";
 import type {
   LiveDailyUsage, LiveSessionRecord, LiveSettings, LiveSettingsUpdateRequest, TerminalDeviceKind, TerminalId, TerminalReminderEvent, ComponentStatusDetail, DeskPreferences, DeskPreferencesPatch, DeskRole, DeskRoleVoice, DeskRunCard, EventsPageResponse, HomeActionRequest, HomeActionResponse,
-  FailureClass, HomeActionOutcome, RunIdentity, RunState, StoredEvent, TaskNotifyKind, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
+  FailureClass, HomeActionOutcome, RunIdentity, RunState, SmartHomeDevice, StoredEvent, TaskNotifyKind, UncertainNotification, UncertainNotificationList, VisionActiveMode, VisionCalibrationBaseline,
   VisionCustomSignPhrase, VisionDailySummary, VisionSensorSource, VisionSettings, VoiceMemoryCategory, VoiceMemoryRecord,
   VoiceReminderRecord, VoiceReminderSummary, VoiceTtsVoiceId, VoiceTurnRecord,
 } from "@ai-desk/shared";
@@ -2166,6 +2166,7 @@ export class DeskStore {
   cancelActiveVoiceReminders(
     filter: { id: string } | ({ query: string } | { all: true }) & { kind?: VoiceReminderRecord["kind"]; kinds?: readonly VoiceReminderRecord["kind"][] },
     terminalId?: TerminalId,
+    devices?: readonly SmartHomeDevice[],
   ): number {
     const cancelled = this.#write(() => {
       const active = this.listVoiceReminders({ activeOnly: true, terminalId });
@@ -2186,7 +2187,7 @@ export class DeskStore {
         ? scoped
         : !query ? [] : [
           ...scoped.filter((record) => record.kind !== "action" && record.label.toLowerCase().includes(query)),
-          ...selectScheduledActionCancelTargets(scoped.filter((record) => record.kind === "action"), query, nowMs),
+          ...selectScheduledActionCancelTargets(scoped.filter((record) => record.kind === "action"), query, nowMs, devices),
         ];
       const records: VoiceReminderRecord[] = [];
       for (const record of targets) {

@@ -2486,7 +2486,8 @@ export class VoiceEngine {
         } else if (typeof id === "string" && id.trim() && id.length <= 64) {
           count = reminders.cancelActiveVoiceReminders({ id: id.trim() }, remote);
         } else if (typeof query === "string" && query.trim() && query.length <= 160) {
-          count = reminders.cancelActiveVoiceReminders({ query: query.trim(), kind }, remote);
+          const devices = this.#homeTurn?.snapshot?.devices ?? this.#context.getSmartHomeStatus().devices;
+          count = reminders.cancelActiveVoiceReminders({ query: query.trim(), kind }, remote, devices);
         } else {
           return invalid;
         }

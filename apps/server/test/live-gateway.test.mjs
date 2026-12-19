@@ -795,19 +795,53 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
   assert.equal(blockedTextTurn.reason, "scheduled_action_must_use_set_reminder");
   assert.equal(ha.posts().length, 0);
 
-  // P0-1: Gemini Live delays control_smart_home briefly for pending audio turn so late inputTranscription still blocks it
+  // P0-1: Gemini Live handles chunked inputTranscription (20ms + 150ms, even when chunk 1 has no time cue) and late transcription (450ms)
   const speechPcm = Buffer.alloc(640);
   for (let i = 0; i < speechPcm.length; i += 2) speechPcm.writeInt16LE(1200, i);
   push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
   await next(upstream.messages, (m) => m.realtimeInput?.audio);
-  call(upstream.socket, "rogue-audio-race", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  call(upstream.socket, "rogue-chunked-race", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
   setTimeout(() => {
-    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后把书桌灯调到 50%" } } });
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "把书桌灯打开，" } } });
   }, 20);
-  const blockedAudioRace = (await next(upstream.messages, (message) =>
-    message.toolResponse?.functionResponses[0]?.id === "rogue-audio-race")).toolResponse.functionResponses[0].response;
-  assert.equal(blockedAudioRace.ok, false);
-  assert.equal(blockedAudioRace.reason, "scheduled_action_must_use_set_reminder");
+  setTimeout(() => {
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后执行" } } });
+  }, 150);
+  const blockedChunked = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "rogue-chunked-race")).toolResponse.functionResponses[0].response;
+  assert.equal(blockedChunked.ok, false);
+  assert.equal(blockedChunked.reason, "scheduled_action_must_use_set_reminder");
+  assert.equal(ha.posts().length, 0);
+
+  // Reset turn (finish tool turn + assistant reply turn), then test late full transcription arriving at 450ms
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "好的" }, turnComplete: true } });
+  await next(messages, (m) => m.kind === "turn_complete");
+  const audioCountBefore = upstream.messages.filter((m) => m.realtimeInput?.audio).length;
+  push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
+  await until(() => upstream.messages.filter((m) => m.realtimeInput?.audio).length > audioCountBefore);
+  call(upstream.socket, "rogue-late-450ms", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  setTimeout(() => {
+    push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后打开书桌灯" } } });
+  }, 450);
+  const blockedLate = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "rogue-late-450ms")).toolResponse.functionResponses[0].response;
+  assert.equal(blockedLate.ok, false);
+  assert.equal(blockedLate.reason, "scheduled_action_must_use_set_reminder");
+  assert.equal(ha.posts().length, 0);
+
+  // Reset turn, then test fail-closed when audio is sent but transcription never arrives
+  push(upstream.socket, { serverContent: { turnComplete: true } });
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "明白了" }, turnComplete: true } });
+  await until(() => messages.filter((m) => m.kind === "turn_complete").length >= 2);
+  const audioCountBefore2 = upstream.messages.filter((m) => m.realtimeInput?.audio).length;
+  push(socket, { kind: "audio_pcm16", dataBase64: speechPcm.toString("base64"), sampleRate: 16_000 });
+  await until(() => upstream.messages.filter((m) => m.realtimeInput?.audio).length > audioCountBefore2);
+  call(upstream.socket, "rogue-no-transcript", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  const failClosed = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "rogue-no-transcript")).toolResponse.functionResponses[0].response;
+  assert.equal(failClosed.ok, false);
+  assert.equal(failClosed.reason, "live_transcript_pending");
   assert.equal(ha.posts().length, 0);
 
   const closed = once(upstream.socket, "close");

@@ -299,6 +299,9 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   equal(isTimedSmartHomeControlIntent("把书房灯调到 50%，十分钟后执行", devices, start), true);
   equal(isTimedSmartHomeControlIntent("十分钟后把卧室窗帘拉到一半", devices, start), true);
   equal(isTimedSmartHomeControlIntent("十分钟后把客厅空调切到制冷", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("十分钟后，打开书房台灯", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("十分钟后，执行睡眠场景", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("十分钟后，提醒我喝水", devices, start), false);
   equal(isTimedSmartHomeControlIntent("现在打开书房灯，十分钟后提醒我喝水", devices, start), false);
   equal(isTimedSmartHomeControlIntent("十分钟后开会", devices, start), false);
   equal(isTimedSmartHomeControlIntent("关闭客厅空调", devices, start), false);
@@ -463,10 +466,12 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   // Clean up early before equidistant test
   await app.inject({ method: "DELETE", url: `${path}/${early.id}?mode=cancel`, headers });
 
-  // Similar device names: "小书房灯" (closer in time) must NOT be cancelled by "取消十分钟后打开书房的灯"
+  // Similar device names: "小书房灯" (closer in time) must NOT be cancelled by "取消十分钟后打开书房的灯" or "取消书房灯定时任务"
   now += 10_001;
   const smallLamp = device("light.small_study", "小书房灯", "小书房");
+  const deskLamp = device("light.study_desk_lamp", "台灯", "书房");
   home.add(smallLamp);
+  home.add(deskLamp);
   const mainStudy = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 590 }))).json().record;
   const smallStudyRow = (await post(app, body(control({ entityId: smallLamp.entityId, action: "turn_on" }), { label: "打开小书房灯", delaySeconds: 600 }))).json().record;
   const exactIdentityCancel = await speak("取消十分钟后打开书房的灯");
@@ -474,8 +479,26 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   const afterIdentity = await records(app);
   equal(afterIdentity.find((r) => r.id === mainStudy.id).status, "cancelled");
   equal(afterIdentity.find((r) => r.id === smallStudyRow.id).status, "scheduled");
+
+  // Untimed "取消书房灯定时任务" must NOT match "小书房灯"
+  now += 10_001;
+  const mainStudy2 = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 590 }))).json().record;
+  const untimedCancel = await speak("取消书房灯定时任务");
+  match(untimedCancel.replyText, /已取消 1 条/);
+  const afterUntimed = await records(app);
+  equal(afterUntimed.find((r) => r.id === mainStudy2.id).status, "cancelled");
+  equal(afterUntimed.find((r) => r.id === smallStudyRow.id).status, "scheduled");
   await app.inject({ method: "DELETE", url: `${path}/${smallStudyRow.id}?mode=cancel`, headers });
+
+  // Alias match preserved: create with "十分钟后打开台灯" (saved as 书房台灯), cancel with "取消十分钟后打开台灯"
+  now += 10_001;
+  const aliasSet = await speak("十分钟后打开台灯");
+  equal(aliasSet.toolCalls[0].ok, true, aliasSet.replyText);
+  now += 10_001;
+  const aliasCancel = await speak("取消十分钟后打开台灯");
+  match(aliasCancel.replyText, /已取消 1 条/);
   home.remove(smallLamp.entityId);
+  home.remove(deskLamp.entityId);
 
   // Equidistant actions (+550s and +650s): singular relative cancel refuses to delete both
   now += 10_001;
