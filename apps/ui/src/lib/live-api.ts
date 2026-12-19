@@ -208,6 +208,12 @@ export function isLiveStatusSnapshot(value: unknown): value is LiveStatusSnapsho
   if (!Array.isArray(value.recentDays) || !value.recentDays.every(isLiveDailyUsage)) return false;
   if (!isFiniteNumber(value.remainingBudgetUsd)) return false;
   if (!(value.remainingTokens === null || isNonNegativeNumber(value.remainingTokens))) return false;
+  if (value.statusEpoch !== undefined && (typeof value.statusEpoch !== "string" || !value.statusEpoch.trim())) {
+    return false;
+  }
+  if (value.statusVersion !== undefined && (!Number.isInteger(value.statusVersion) || (value.statusVersion as number) < 0)) {
+    return false;
+  }
   if (
     !(
       value.lastError === undefined ||

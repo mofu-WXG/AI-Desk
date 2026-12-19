@@ -2211,6 +2211,7 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     (value.signRecording === undefined || value.signRecording === null || isVisionSignRecordingProgress(value.signRecording)) &&
     isStringOrNull(value.pauseUntil) &&
     (value.pauseUntil === null || isParseableTimestamp(value.pauseUntil)) &&
+    (value.pauseVersion === undefined || (typeof value.pauseVersion === "number" && Number.isInteger(value.pauseVersion) && value.pauseVersion >= 1)) &&
     isVisionSettings(value.settings) &&
     isModeKeyedRecord(value.todayStats, isVisionDailySummary) &&
     isStringOrNull(value.lastUpdatedAt) &&
@@ -2263,6 +2264,7 @@ export type VisionWriteResult =
       snapshot: VisionSnapshot;
       command?: VisionCommandEvent;
       message?: string;
+      pauseApplied?: boolean;
     }
   | {
       ok: false;
@@ -2348,6 +2350,7 @@ async function postVision(
       snapshot,
       ...(command ? { command } : {}),
       ...(rawMessage ? { message: rawMessage } : {}),
+      ...(typeof body.pauseApplied === "boolean" ? { pauseApplied: body.pauseApplied } : {}),
     };
   }
 

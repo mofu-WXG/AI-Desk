@@ -2442,12 +2442,15 @@ test("pickFresherLiveStatus and terminalOnly stream ignore stale live_status sna
     lastError: null,
   };
 
-  const staleWs = { ...baseLive, configured: false, statusVersion: 2 };
-  const fresherHttp = { ...baseLive, configured: true, statusVersion: 3 };
-  const newerWs = { ...baseLive, configured: true, enabled: false, statusVersion: 4 };
+  const staleWs = { ...baseLive, configured: false, statusEpoch: "epoch-a", statusVersion: 2 };
+  const fresherHttp = { ...baseLive, configured: true, statusEpoch: "epoch-a", statusVersion: 3 };
+  const newerWs = { ...baseLive, configured: true, enabled: false, statusEpoch: "epoch-a", statusVersion: 4 };
+  const restartedServer = { ...baseLive, configured: true, enabled: true, statusEpoch: "epoch-b", statusVersion: 1 };
 
   assert.equal(pickFresherLiveStatus(fresherHttp, staleWs), fresherHttp);
   assert.equal(pickFresherLiveStatus(fresherHttp, newerWs), newerWs);
+  // Server restart resets statusVersion to 1 under a new statusEpoch -> must be accepted
+  assert.equal(pickFresherLiveStatus(newerWs, restartedServer), restartedServer);
 
   let state = createInitialDeskClientState();
   state = applyStreamMessage(state, { kind: "live_status", live: fresherHttp }, Date.parse(T1));
@@ -2459,8 +2462,22 @@ test("pickFresherLiveStatus and terminalOnly stream ignore stale live_status sna
   assert.equal(state.liveStatus?.configured, true);
   assert.equal(state.liveStatus?.statusVersion, 3);
 
+  // Late HTTP /api/v1/desk snapshot carrying older statusVersion must keep BOTH state.liveStatus and state.snapshot.live at v3
+  state = applyDeskSnapshot(state, makeSnapshot({ seq: 5, live: staleWs }), Date.parse(T2) + 500);
+  assert.equal(state.liveStatus?.statusVersion, 3);
+  assert.equal(state.snapshot?.live?.statusVersion, 3);
+  assert.equal(state.snapshot?.live?.configured, true);
+
   // Newer WS frame advances state
   state = applyStreamMessage(state, { kind: "live_status", live: newerWs }, Date.parse(T2) + 1_000);
   assert.equal(state.liveStatus?.enabled, false);
+  assert.equal(state.snapshot?.live?.enabled, false);
   assert.equal(state.liveStatus?.statusVersion, 4);
+
+  // Server restart epoch with reset v1 advances both liveStatus and snapshot.live
+  state = applyStreamMessage(state, { kind: "live_status", live: restartedServer }, Date.parse(T2) + 2_000);
+  assert.equal(state.liveStatus?.statusEpoch, "epoch-b");
+  assert.equal(state.liveStatus?.statusVersion, 1);
+  assert.equal(state.snapshot?.live?.statusEpoch, "epoch-b");
+  assert.equal(state.snapshot?.live?.enabled, true);
 });

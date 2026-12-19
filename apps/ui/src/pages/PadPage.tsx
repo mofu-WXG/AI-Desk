@@ -1951,17 +1951,13 @@ function PadTerminalWorkspace({
                 const currentTid = terminalIdRef.current;
                 if (active) {
                   stopCameraTracks();
-                  if (
-                    currentLease &&
-                    visionModeRef.current !== "off" &&
-                    runtimeStateRef.current !== "paused"
-                  ) {
+                  if (currentLease && visionModeRef.current !== "off") {
                     const paused = await pauseVision(
-                      { terminalId: currentTid, minutes: 15, source: "pad" },
+                      { terminalId: currentTid, minutes: 15, source: "pad", ifNotPaused: true },
                       adminTokenRef.current,
                       currentLease,
                     );
-                    if (paused.ok) {
+                    if (paused.ok && paused.pauseApplied === true) {
                       livePausedVisionLeaseRef.current = currentLease;
                       livePausedVisionVersionRef.current = paused.snapshot.pauseVersion ?? null;
                       livePausedVisionUntilRef.current = paused.snapshot.pauseUntil ?? null;

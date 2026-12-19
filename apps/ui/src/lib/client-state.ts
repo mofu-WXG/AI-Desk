@@ -90,6 +90,14 @@ export function pickFresherLiveStatus(
 ): LiveStatusSnapshot {
   if (!prev) return incoming;
   if (
+    typeof prev.statusEpoch === "string" &&
+    typeof incoming.statusEpoch === "string" &&
+    prev.statusEpoch !== incoming.statusEpoch
+  ) {
+    // Server restarted (new gateway epoch): accept the new process's snapshot even when statusVersion resets.
+    return incoming;
+  }
+  if (
     typeof prev.statusVersion === "number" &&
     typeof incoming.statusVersion === "number" &&
     incoming.statusVersion < prev.statusVersion
@@ -480,6 +488,12 @@ export function applyDeskSnapshot(
   if (settledVision && settledVision.vision !== effectiveSnapshot.vision) {
     effectiveSnapshot = { ...effectiveSnapshot, vision: settledVision.vision };
   }
+  const nextLiveStatus = effectiveSnapshot.live
+    ? pickFresherLiveStatus(state.liveStatus, effectiveSnapshot.live)
+    : state.liveStatus;
+  if (nextLiveStatus && effectiveSnapshot.live !== nextLiveStatus) {
+    effectiveSnapshot = { ...effectiveSnapshot, live: nextLiveStatus };
+  }
 
   return {
     ...state,
@@ -492,9 +506,7 @@ export function applyDeskSnapshot(
     // HTTP snapshots carry the terminals overview (optional field); a missing
     // field keeps the last known overview instead of clearing it.
     terminals: effectiveSnapshot.terminals ?? state.terminals,
-    liveStatus: effectiveSnapshot.live
-      ? pickFresherLiveStatus(state.liveStatus, effectiveSnapshot.live)
-      : state.liveStatus,
+    liveStatus: nextLiveStatus,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
       : state.deskVoice,

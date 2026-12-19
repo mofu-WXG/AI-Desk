@@ -288,6 +288,7 @@ export class GeminiLiveGateway {
   #lastOkAt: string | null = null;
   #lastError: string | null = null;
   #historyDay?: string;
+  readonly #statusEpoch = randomUUID();
   #statusVersion = 0;
   #closed = false;
   #refresh?: Promise<Credential | undefined>;
@@ -337,6 +338,7 @@ export class GeminiLiveGateway {
       activeSessions: [...this.#sessions.values()].map(({ summary }) => ({ ...summary })),
       ...this.options.store.readLiveHistory(time),
       ...this.#remaining(settings, todayUsage),
+      statusEpoch: this.#statusEpoch,
       statusVersion: this.#statusVersion,
       lastError: this.#lastError,
     };

@@ -900,11 +900,17 @@ export class VisionEngine {
   pause(body: unknown): VisionActionResponse {
     const row = asRecord(body);
     if (!row || !intIn(row.minutes, 1, 60)) return this.#fail("invalid_pause_minutes", "暂停时长需要在 1 到 60 分钟");
+    if (row.ifNotPaused !== undefined && typeof row.ifNotPaused !== "boolean") {
+      return this.#fail("invalid_pause_minutes", "暂停条件参数非法");
+    }
     if (this.#mode === "off") return this.#fail("vision_off", "视觉感知未开启");
+    if (row.ifNotPaused === true && (this.#runtime === "paused" || this.#serverPauseActive(Math.trunc(this.#now())))) {
+      return { ...this.#ok(undefined, "视觉感知已处于暂停状态，已保留原有暂停"), pauseApplied: false };
+    }
     const command = this.#applyPause(row.minutes);
     this.#touch();
     this.#publish();
-    return this.#ok(command, `已暂停视觉感知 ${row.minutes} 分钟`);
+    return { ...this.#ok(command, `已暂停视觉感知 ${row.minutes} 分钟`), pauseApplied: true };
   }
 
   resume(body?: unknown): VisionActionResponse {

@@ -1180,6 +1180,8 @@ export interface VisionPauseRequest {
   terminalId?: TerminalId;
   minutes: number;
   source?: "voice" | "console" | "shell" | "pad";
+  /** When true, preserve any existing active pause atomically instead of overwriting it. */
+  ifNotPaused?: boolean;
 }
 
 export interface VisionSettingsUpdateRequest {
@@ -1204,6 +1206,8 @@ export interface VisionActionResponse {
   command?: VisionCommandEvent;
   message?: string;
   reason?: string;
+  /** Present on pause() responses: true when a new pause was created, false when ifNotPaused preserved an existing pause. */
+  pauseApplied?: boolean;
 }
 
 export interface DeskHealthSummary {
@@ -1581,6 +1585,8 @@ export interface LiveStatusSnapshot {
   recentDays: LiveDailyUsage[];
   remainingBudgetUsd: number;
   remainingTokens: number | null;
+  /** Per-gateway-instance epoch identifier so clients accept version resets after a server restart. */
+  statusEpoch?: string;
   /** Monotonic server snapshot version shared by HTTP /api/v1/live/status and WS live_status so older frames never overwrite fresher state. */
   statusVersion?: number;
   lastError?: string | null;

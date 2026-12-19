@@ -36,7 +36,7 @@ export function App() {
       window.history.pushState(null, "", nextUrl);
     }
     setRoute(next);
-    if (hash && hash !== prevHash) {
+    if (hash !== prevHash) {
       window.dispatchEvent(new Event("hashchange"));
     }
   }, []);
