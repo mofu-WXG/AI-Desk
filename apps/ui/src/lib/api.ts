@@ -43,6 +43,7 @@ import type {
   VoiceMemoryCreateRequest,
   VoiceMemoryRecord,
   VoicePermissionState,
+  VoiceReminderAction,
   VoiceReminderCreateRequest,
   VoiceReminderListResponse,
   VoiceReminderMutationResponse,
@@ -749,6 +750,9 @@ const VALID_VOICE_MEMORY_SOURCES = new Set<VoiceMemoryRecord["source"]>(["voice"
 const VALID_VOICE_REMINDER_STATUSES = new Set<VoiceReminderStatus>([
   "scheduled",
   "ringing",
+  "executing",
+  "executed",
+  "failed",
   "acknowledged",
   "expired",
   "cancelled",
@@ -796,12 +800,50 @@ function isReminderTimestamp(value: unknown): value is string {
   return new Date(`${day}T00:00:00Z`).toISOString().startsWith(day);
 }
 
+export function isVoiceReminderAction(value: unknown): value is VoiceReminderAction {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (obj.type === "smart_home_scene") {
+    return obj.scene === "work" || obj.scene === "sleep";
+  }
+  if (obj.type === "smart_home_control") {
+    if (obj.deviceName !== undefined && typeof obj.deviceName !== "string") return false;
+    if (typeof obj.request !== "object" || obj.request === null || Array.isArray(obj.request)) return false;
+    const req = obj.request as Record<string, unknown>;
+    if (typeof req.entityId !== "string" || !/^(?:light|climate|cover)\.[a-z0-9_]+$/i.test(req.entityId)) {
+      return false;
+    }
+    switch (req.action) {
+      case "turn_on":
+      case "turn_off":
+      case "open":
+      case "close":
+      case "stop":
+        return true;
+      case "set_brightness":
+        return typeof req.brightnessPercent === "number" && Number.isFinite(req.brightnessPercent)
+          && req.brightnessPercent >= 0 && req.brightnessPercent <= 100;
+      case "set_temperature":
+        return typeof req.temperature === "number" && Number.isFinite(req.temperature)
+          && req.temperature >= 10 && req.temperature <= 35;
+      case "set_hvac_mode":
+        return typeof req.hvacMode === "string" && req.hvacMode.trim().length > 0 && req.hvacMode.length <= 32;
+      case "set_position":
+        return typeof req.positionPercent === "number" && Number.isFinite(req.positionPercent)
+          && req.positionPercent >= 0 && req.positionPercent <= 100;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSummary {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
   return (
     typeof obj.id === "string" && obj.id.trim().length > 0 &&
-    (obj.kind === "alarm" || obj.kind === "reminder") &&
+    (obj.kind === "alarm" || obj.kind === "reminder" || obj.kind === "action") &&
     typeof obj.label === "string" && obj.label.trim().length > 0 &&
     isReminderTimestamp(obj.fireAt) &&
     typeof obj.status === "string" &&
@@ -810,6 +852,7 @@ export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSu
     isIntegerInRange(obj.maxRepeats, 1, 20) &&
     isIntegerInRange(obj.ringCount, 0, obj.maxRepeats) &&
     (obj.nextRingAt === null || isReminderTimestamp(obj.nextRingAt)) &&
+    (obj.action === undefined || obj.action === null || isVoiceReminderAction(obj.action)) &&
     (obj.status !== "ringing" || obj.ringCount > 0) &&
     (obj.status !== "scheduled" || obj.ringCount === 0)
   );
@@ -822,6 +865,7 @@ export function isVoiceReminderRecord(value: unknown): value is VoiceReminderRec
     (record.lastRingAt === null || isReminderTimestamp(record.lastRingAt)) &&
     (record.acknowledgedAt === null || isReminderTimestamp(record.acknowledgedAt)) &&
     isStringOrNull(record.ackReason) &&
+    (record.executionSummary === undefined || isStringOrNull(record.executionSummary)) &&
     (record.source === "voice" || record.source === "console") &&
     isReminderTimestamp(record.createdAt) &&
     isReminderTimestamp(record.updatedAt)
@@ -1075,6 +1119,12 @@ function voiceReminderMutationError(res: Response, reason?: string): VoiceRemind
   }
   if (reason === "sensitive_reminder_rejected") {
     return { ok: false, reason, message: "提醒标题包含疑似密钥或本地路径，已被安全策略拦截" };
+  }
+  if (reason === "entity_not_allowed") {
+    return { ok: false, reason, message: "目标设备不在智能家居白名单内，或属于受限安全级别设备" };
+  }
+  if (reason === "invalid_reminder_action") {
+    return { ok: false, reason, message: "定时执行的设备动作或参数不合法，请重新选择" };
   }
   const retryAfterSec = parseRetryAfterSeconds(res);
   let message = "提醒操作失败，请稍后重试";

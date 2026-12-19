@@ -1,4 +1,5 @@
 import type {
+  SmartHomeSnapshot,
   VoiceLifecycleState,
   VoiceLlmStatus,
   VoiceMemoryCategory,
@@ -64,6 +65,7 @@ export type ConsoleVoiceSectionMode = "all" | "dialogue" | "reminders" | "memory
 
 interface ConsoleVoiceSectionProps {
   voice?: VoiceSnapshot;
+  home?: SmartHomeSnapshot;
   adminToken: string;
   nowMs: number;
   onTurnComplete: () => Promise<boolean> | void;
@@ -175,6 +177,7 @@ function panelCommandLabel(cmd: NonNullable<VoiceTurnResponse["panelCommand"]>):
 
 export function ConsoleVoiceSection({
   voice,
+  home,
   adminToken,
   nowMs,
   onTurnComplete,
@@ -490,7 +493,7 @@ export function ConsoleVoiceSection({
       )}
 
       {showRemindersSection && (
-        <ConsoleVoiceReminders voice={voice} adminToken={adminToken} nowMs={nowMs} onTurnComplete={onTurnComplete} />
+        <ConsoleVoiceReminders voice={voice} home={home} adminToken={adminToken} nowMs={nowMs} onTurnComplete={onTurnComplete} />
       )}
 
       {showDialogueSection && (

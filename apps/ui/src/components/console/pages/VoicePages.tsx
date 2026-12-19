@@ -80,6 +80,7 @@ export function VoiceRemindersPage({ stream, shared }: VoicePageProps) {
       <ConsoleVoiceSection
         sectionMode="reminders"
         voice={voice}
+        home={state.snapshot?.home}
         adminToken={shared.adminToken}
         nowMs={nowMs}
         onTurnComplete={refreshSnapshot}

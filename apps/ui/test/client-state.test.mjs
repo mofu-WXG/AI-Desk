@@ -18,6 +18,7 @@ import {
   isDeskPanelCommandEvent,
   isSmartHomeSnapshot,
   isVoiceMemoryRecord,
+  isVoiceReminderAction,
   isVoiceReminderRecord,
   isVoiceReminderSummary,
   isVoiceSnapshot,
@@ -97,6 +98,7 @@ import {
   formatReminderCountdown,
   formatReminderTime,
   formatVoiceLatency,
+  formatVoiceReminderActionSummary,
   mergeVoiceTurns,
   resolveDeskVoiceCapsule,
   resolveDeskVoiceSubtitle,
@@ -2766,4 +2768,51 @@ test("Phase 2 LIVE-11: host live_event drives /desk subtitle, tool badge, compan
   reconnState = applyDeskSnapshot(reconnState, makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1) + 500);
   assert.equal(reconnState.hostLive, null);
   assert.equal(resolveDeskLiveCompanionPose(reconnState.hostLive, hostSession, true, Date.parse(T1) + 550), "listening");
+});
+
+test("SCHED-ACTION: validates smart-home action reminders, execution statuses, and Chinese labels", () => {
+  const climateOff = {
+    type: "smart_home_control",
+    request: { entityId: "climate.living_room", action: "turn_off" },
+    deviceName: "客厅空调",
+  };
+  const sleepScene = { type: "smart_home_scene", scene: "sleep" };
+
+  assert.equal(isVoiceReminderAction(climateOff), true);
+  assert.equal(isVoiceReminderAction(sleepScene), true);
+  assert.equal(isVoiceReminderAction({ type: "smart_home_control", request: { entityId: "lock.front_door", action: "turn_off" } }), false);
+  assert.equal(isVoiceReminderAction({ type: "smart_home_control", request: { entityId: "switch.pc_power", action: "turn_off" } }), false);
+  assert.equal(isVoiceReminderAction({ type: "smart_home_scene", scene: "party" }), false);
+
+  const actionRecord = {
+    id: "rem-action-1",
+    kind: "action",
+    label: "关闭客厅空调",
+    fireAt: T2,
+    status: "executed",
+    repeatIntervalSec: 15,
+    maxRepeats: 10,
+    ringCount: 0,
+    nextRingAt: null,
+    lastRingAt: T2,
+    acknowledgedAt: T2,
+    ackReason: "executed",
+    action: climateOff,
+    executionSummary: "已关闭客厅空调",
+    source: "voice",
+    createdAt: T1,
+    updatedAt: T2,
+  };
+  assert.equal(isVoiceReminderSummary(actionRecord), true);
+  assert.equal(isVoiceReminderRecord(actionRecord), true);
+  assert.equal(isVoiceReminderRecord({ ...actionRecord, status: "executing" }), true);
+  assert.equal(isVoiceReminderRecord({ ...actionRecord, status: "failed", executionSummary: "设备已移出白名单" }), true);
+  assert.equal(isVoiceReminderRecord({ ...actionRecord, action: { type: "smart_home_control", request: { entityId: "lock.door", action: "open" } } }), false);
+
+  assert.equal(voiceReminderKindLabel("action"), "设备执行");
+  assert.equal(voiceReminderStatusLabel("executing"), "执行中");
+  assert.equal(voiceReminderStatusLabel("executed"), "已执行");
+  assert.equal(voiceReminderStatusLabel("failed"), "执行失败");
+  assert.equal(formatVoiceReminderActionSummary(climateOff), "关闭客厅空调");
+  assert.equal(formatVoiceReminderActionSummary(sleepScene), "执行睡眠模式");
 });

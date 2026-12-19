@@ -3,6 +3,7 @@ import type {
   VoiceLlmStatus,
   VoiceMemoryCategory,
   VoicePermissionState,
+  VoiceReminderAction,
   VoiceReminderKind,
   VoiceReminderStatus,
   VoiceSnapshot,
@@ -162,21 +163,71 @@ export function voiceToolLabel(name: string): string {
 }
 
 export function voiceReminderKindLabel(kind: VoiceReminderKind): string {
-  return kind === "alarm" ? "闹钟" : "提醒";
+  switch (kind) {
+    case "alarm":
+      return "闹钟";
+    case "action":
+      return "设备执行";
+    default:
+      return "提醒";
+  }
 }
 
-export function voiceReminderStatusLabel(status: VoiceReminderStatus): string {
+export function voiceReminderStatusLabel(status: VoiceReminderStatus, kind?: VoiceReminderKind): string {
   switch (status) {
     case "scheduled":
-      return "待响铃";
+      return kind === "action" ? "待执行" : "待响铃";
     case "ringing":
       return "响铃中";
+    case "executing":
+      return "执行中";
+    case "executed":
+      return "已执行";
+    case "failed":
+      return "执行失败";
     case "acknowledged":
       return "已应答";
     case "expired":
       return "已超时取消";
     case "cancelled":
       return "已取消";
+  }
+}
+
+const hvacModeShortLabels: Record<string, string> = {
+  cool: "制冷",
+  heat: "制热",
+  dry: "除湿",
+  fan_only: "送风",
+  auto: "自动",
+  heat_cool: "自动冷暖",
+  off: "关闭",
+};
+
+export function formatVoiceReminderActionSummary(action: VoiceReminderAction): string {
+  if (action.type === "smart_home_scene") {
+    return action.scene === "sleep" ? "执行睡眠模式" : "执行工作模式";
+  }
+  const target = action.deviceName?.trim() || action.request.entityId;
+  switch (action.request.action) {
+    case "turn_on":
+      return `打开${target}`;
+    case "turn_off":
+      return `关闭${target}`;
+    case "set_brightness":
+      return `${target}亮度调至 ${action.request.brightnessPercent}%`;
+    case "set_temperature":
+      return `${target}调至 ${action.request.temperature}°C`;
+    case "set_hvac_mode":
+      return `${target}切为${hvacModeShortLabels[action.request.hvacMode] ?? action.request.hvacMode}`;
+    case "open":
+      return `打开${target}`;
+    case "close":
+      return `关闭${target}`;
+    case "stop":
+      return `暂停${target}`;
+    case "set_position":
+      return `${target}调至 ${action.request.positionPercent}%`;
   }
 }
 

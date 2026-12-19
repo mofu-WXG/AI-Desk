@@ -797,6 +797,7 @@ export function ClassicConsoleView({
         {/* Voice Interaction & LLM Dialogue Hub */}
         <ConsoleVoiceSection
           voice={snapshot?.voice}
+          home={snapshot?.home}
           adminToken={adminToken}
           nowMs={nowMs}
           onTurnComplete={refreshSnapshot}
