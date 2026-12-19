@@ -597,7 +597,10 @@ export class GeminiLiveGateway {
       return;
     }
     if (message.kind === "video_state") {
-      if (typeof message.active !== "boolean" || (message.mode !== undefined && message.mode !== session.summary.videoMode)) {
+      const validMode = message.mode === undefined
+        || message.mode === session.summary.videoMode
+        || (message.active === false && message.mode === "none");
+      if (typeof message.active !== "boolean" || !validMode) {
         return this.#clientError(session, "invalid_video_state");
       }
       this.#videoState(session, message.active);
@@ -615,7 +618,7 @@ export class GeminiLiveGateway {
         break;
       }
       case "audio_pcm16": {
-        const bytes = base64Bytes(message.dataBase64, 3_200);
+        const bytes = base64Bytes(message.dataBase64, 16_000);
         if (!bytes || bytes.length % 2 || (message.sampleRate !== undefined && message.sampleRate !== 16_000)) {
           return this.#clientError(session, "invalid_audio_frame");
         }

@@ -26,6 +26,7 @@ import { startServer } from "./server.js";
 import { acquireStoreProcessLock, StoreProcessLockBusyError, StoreProcessLockError } from "./store-lock.js";
 import type { StoreProcessLock } from "./store-lock.js";
 import { defaultVoiceBridgeTokenPath } from "./voice-bridge.js";
+import { createMacKeychainLiveCredentialProvider } from "./live-keychain.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { defaultTtsCacheDir, EdgeTtsService } from "./voice-tts.js";
 
@@ -131,6 +132,7 @@ try {
     voiceEnabled: true,
     voiceBridgeTokenPath: process.env.AI_DESK_VOICE_BRIDGE_TOKEN?.trim() || defaultVoiceBridgeTokenPath,
     voiceLlmCredentialProvider: createMacKeychainVoiceLlmCredentialProvider(),
+    liveCredentialProvider: createMacKeychainLiveCredentialProvider(),
     ttsCacheDir,
     voiceTtsService: new EdgeTtsService({ cacheDir: ttsCacheDir }),
     adminToken,

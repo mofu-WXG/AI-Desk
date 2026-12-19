@@ -41,6 +41,8 @@ export interface PadLivePanelProps {
   adminToken: string;
   liveStatus: LiveStatusSnapshot | null;
   muted: boolean;
+  /** Ensures the remote terminal holds an active V1.4 session before requesting a Live ticket. */
+  ensureTerminalSession?: () => Promise<boolean>;
   /** Invoked when Live homework_tutor starts/stops using the device camera so PadPage can pause/resume local posture streaming. */
   onLiveCameraActiveChange?: (active: boolean) => void;
   /** Invoked when Live call active state changes so PadPage can display an indicator badge on the tab. */
@@ -125,6 +127,7 @@ export function PadLivePanel({
   adminToken,
   liveStatus,
   muted,
+  ensureTerminalSession,
   onLiveCameraActiveChange,
   onLiveSessionActiveChange,
   onRefresh,
@@ -331,7 +334,13 @@ export function PadLivePanel({
         });
         micStreamRef.current = micStream;
 
-        // 2. Request Live session ticket from server
+        // 2. Ensure remote terminal holds an active V1.4 session, then request Live session ticket
+        if (ensureTerminalSession) {
+          const ready = await ensureTerminalSession();
+          if (!ready) {
+            throw new Error("请先在顶部完成本终端接入后再开启实时 Live");
+          }
+        }
         const created = await createLiveSession(
           { terminalId, profile, videoMode: mode },
           adminToken,
@@ -423,6 +432,7 @@ export function PadLivePanel({
       adminToken,
       cleanupAll,
       clientState,
+      ensureTerminalSession,
       facingMode,
       onLiveSessionActiveChange,
       startCameraTrack,

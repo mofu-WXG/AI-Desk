@@ -1924,6 +1924,11 @@ function PadTerminalWorkspace({
             adminToken={adminToken}
             liveStatus={state.snapshot?.live ?? null}
             muted={muted}
+            ensureTerminalSession={async () => {
+              if (myLeaseIdRef.current && holdsActiveSessionRef.current) return true;
+              await handleClaimSession("off");
+              return Boolean(myLeaseIdRef.current);
+            }}
             onLiveSessionActiveChange={setLiveSessionBadge}
             onLiveCameraActiveChange={(active) => {
               liveCameraActiveRef.current = active;
