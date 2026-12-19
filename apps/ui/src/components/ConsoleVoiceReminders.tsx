@@ -120,12 +120,17 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
     [selectedDevice],
   );
 
+  function effectiveTempBounds(device: SmartHomeDevice) {
+    const min = Math.max(16, device.capabilities.minTemp ?? 16);
+    const max = Math.min(30, device.capabilities.maxTemp ?? 30);
+    return { min, max };
+  }
+
   function selectDevice(device: SmartHomeDevice | undefined) {
     setSelectedEntityId(device?.entityId ?? "");
     setDeviceAction(defaultActionForDevice(device));
     if (device?.category === "climate") {
-      const min = device.capabilities.minTemp ?? 16;
-      const max = device.capabilities.maxTemp ?? 30;
+      const { min, max } = effectiveTempBounds(device);
       const clamped = Math.min(max, Math.max(min, Math.round((min + max) / 2)));
       setTemperature(String(min <= 26 && 26 <= max ? 26 : clamped));
       setHvacMode(device.capabilities.supportedHvacModes?.[0] ?? "");
@@ -169,10 +174,10 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
         command = { action: deviceAction };
         break;
       case "set_temperature": {
+        if (temperature.trim() === "") return null;
         const temp = Number(temperature);
-        const min = selectedDevice.capabilities.minTemp ?? 16;
-        const max = selectedDevice.capabilities.maxTemp ?? 30;
-        if (!Number.isFinite(temp) || temp < min || temp > max) return null;
+        const { min, max } = effectiveTempBounds(selectedDevice);
+        if (!Number.isFinite(temp) || min > max || temp < min || temp > max) return null;
         command = { action: "set_temperature", temperature: temp };
         break;
       }
@@ -181,6 +186,7 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
         command = { action: "set_hvac_mode", hvacMode };
         break;
       case "set_brightness": {
+        if (percent.trim() === "") return null;
         const val = Number(percent);
         if (!selectedDevice.capabilities.supportsBrightness || !Number.isSafeInteger(val) || val < 0 || val > 100) {
           return null;
@@ -189,6 +195,7 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
         break;
       }
       case "set_position": {
+        if (percent.trim() === "") return null;
         const val = Number(percent);
         if (!selectedDevice.capabilities.supportsPosition || !Number.isSafeInteger(val) || val < 0 || val > 100) {
           return null;
@@ -545,9 +552,10 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
                         目标温度 (°C)
                         <input
                           type="number"
-                          min={selectedDevice.capabilities.minTemp ?? 16}
-                          max={selectedDevice.capabilities.maxTemp ?? 30}
+                          min={effectiveTempBounds(selectedDevice).min}
+                          max={effectiveTempBounds(selectedDevice).max}
                           step={1}
+                          required
                           value={temperature}
                           onChange={(event) => setTemperature(event.target.value)}
                           className={`${fieldClass} w-24`}
@@ -579,6 +587,7 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
                           min={0}
                           max={100}
                           step={1}
+                          required
                           value={percent}
                           onChange={(event) => setPercent(event.target.value)}
                           className={`${fieldClass} w-24`}

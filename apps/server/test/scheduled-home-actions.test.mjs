@@ -31,13 +31,16 @@ const devices = [
   device("cover.bedroom", "窗帘", "卧室", { supportsPosition: true }),
 ];
 
-function fakeHome(executeAction) {
+function fakeHome(executeAction, getNow = () => start) {
   let current = devices;
   let update;
-  const getSnapshot = () => ({
-    status: "healthy", sampledAt: dateAt(start), lastOkAt: dateAt(start),
-    configuredCount: current.length, onlineCount: current.length, devices: current,
-  });
+  const getSnapshot = () => {
+    const at = dateAt(getNow());
+    return {
+      status: "healthy", sampledAt: at, lastOkAt: at,
+      configuredCount: current.length, onlineCount: current.length, devices: current,
+    };
+  };
   return {
     start() {},
     stop() {},
@@ -50,6 +53,9 @@ function fakeHome(executeAction) {
     remove(entityId) {
       current = current.filter((d) => d.entityId !== entityId);
       update(getSnapshot());
+    },
+    refresh() {
+      update?.(getSnapshot());
     },
   };
 }
@@ -275,14 +281,19 @@ test("Chinese timed device commands resolve deterministically and preserve immed
 });
 
 test("R1 regressions: timed guard blocks immediate control, redacts paths, scopes cancel, enforces cancel/delete 409 and unconfirmed readback", async (t) => {
-  // P0-2: sensitive paths in timed action / reminder utterances are redacted before broadcast
+  // P0-2: sensitive paths/passwords in timed action / reminder utterances are redacted before broadcast
   equal(redactReminderUtterance("定时任务 打开 /Users/test/secret"), "[已脱敏]");
   equal(redactReminderUtterance("十分钟后打开 /Users/test/secret"), "[已脱敏]");
   equal(redactReminderUtterance("十点半关闭客厅空调 /Users/test/secret"), "[已脱敏]");
+  equal(redactReminderUtterance("十分钟以后把书房灯调到 50%，密码是 SYNTHETIC_VALUE"), "[已脱敏]");
+  equal(redactReminderUtterance("一天后打开书房灯，密码是 SYNTHETIC_VALUE"), "[已脱敏]");
 
-  // P0-1: distinguish timed smart-home intent vs non-device timed phrases
+  // P0-1: distinguish timed smart-home intent (prefix & embedded/adjust) vs non-device timed phrases
   equal(isTimedSmartHomeControlIntent("十分钟后把书房灯调到 50%", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("十分钟后调高书房灯亮度", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("把书房灯调到 50%，十分钟后执行", devices, start), true);
   equal(isTimedSmartHomeControlIntent("十分钟后开会", devices, start), false);
+  equal(isTimedSmartHomeControlIntent("关闭客厅空调", devices, start), false);
 
   const fixture = setup(t);
   let now = start;
@@ -292,21 +303,22 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   let llmRound = 0;
   let llmMode = "rogue_immediate";
   let nextOutcome = "confirmed";
+  const home = fakeHome(async (request) => {
+    writes.push(request);
+    return {
+      outcome: nextOutcome,
+      permissionLevel: "L2",
+      requestedAt: dateAt(now),
+      haAcceptedAt: dateAt(now),
+      ...(nextOutcome === "confirmed" ? { confirmedAt: dateAt(now) } : {}),
+    };
+  }, () => now);
   const app = await fixture.start({
     adminToken,
     voiceBridgeTokenPath,
     now: () => now,
     reminderTickMs: 5,
-    homeProvider: fakeHome(async (request) => {
-      writes.push(request);
-      return {
-        outcome: nextOutcome,
-        permissionLevel: "L2",
-        requestedAt: dateAt(now),
-        haAcceptedAt: dateAt(now),
-        ...(nextOutcome === "confirmed" ? { confirmedAt: dateAt(now) } : {}),
-      };
-    }),
+    homeProvider: home,
     voiceLlmCredentialProvider: {
       async read() {
         return llmMode === "offline"
@@ -351,6 +363,26 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
         }
         return Response.json({ choices: [{ message: { role: "assistant", content: "已查询并设置提醒。" } }] });
       }
+      if (llmMode === "query_and_action") {
+        if (llmRound === 1) {
+          return Response.json({
+            choices: [{
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  { id: "tc-a1", type: "function", function: { name: "get_smart_home_status", arguments: JSON.stringify({ scope: "controllable" }) } },
+                  { id: "tc-a2", type: "function", function: { name: "set_reminder", arguments: JSON.stringify({
+                    kind: "action", label: "打开书房灯", delaySeconds: 600,
+                    action: { type: "smart_home_control", entityId: lamp.entityId, action: "turn_on" },
+                  }) } },
+                ],
+              },
+            }],
+          });
+        }
+        return Response.json({ choices: [{ message: { role: "assistant", content: "已查询并设置定时任务。" } }] });
+      }
       return Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] });
     },
   });
@@ -364,13 +396,16 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
     return response.json().turn;
   }
 
-  // P0-1 online: rogue LLM trying control_smart_home on "十分钟后把书房灯调到 50%" is blocked
-  const blocked = await speak("十分钟后把书房灯调到 50%");
-  deepEqual(writes, []);
-  equal(blocked.toolCalls.some((c) => c.name === "control_smart_home" && !c.ok), true);
+  // P0-1 online: rogue LLM trying control_smart_home on timed utterances (prefix & suffix) is blocked
+  for (const phrase of ["十分钟后把书房灯调到 50%", "十分钟后调高书房灯亮度", "把书房灯调到 50%，十分钟后执行"]) {
+    llmRound = 0;
+    const blocked = await speak(phrase);
+    deepEqual(writes, [], phrase);
+    equal(blocked.toolCalls.some((c) => c.name === "control_smart_home" && !c.ok), true, phrase);
+    now += 10_001;
+  }
 
   // P0-1 offline: unparsed timed device command gives clear error without dispatching
-  now += 10_001;
   llmMode = "offline";
   const offlineBlocked = await speak("十分钟后把书房灯调到 50%");
   deepEqual(writes, []);
@@ -378,22 +413,58 @@ test("R1 regressions: timed guard blocks immediate control, redacts paths, scope
   equal(offlineBlocked.toolCalls[0].ok, false);
   match(offlineBlocked.replyText, /没有找到匹配/);
 
-  // P1-1: get_smart_home_status + normal reminder keeps BOTH home query & reminder receipt
+  // P1-1: get_smart_home_status + normal reminder AND get_smart_home_status + scheduled action both keep query facts
   now += 10_001;
+  home.refresh();
   llmMode = "query_and_reminder";
   llmRound = 0;
   const combo = await speak("查询可控设备，顺便提醒喝水");
   match(combo.replyText, /控制白名单共 3 个授权实体/);
   match(combo.replyText, /已设置提醒「喝水」/);
 
-  // P1-3: relative-time cancel + kind-scoped cancel
+  now += 10_001;
+  home.refresh();
+  llmMode = "query_and_action";
+  llmRound = 0;
+  const comboAction = await speak("查询可控设备，顺便十分钟后打开书房灯");
+  match(comboAction.replyText, /控制白名单共 3 个授权实体/);
+  match(comboAction.replyText, /已设置设备定时任务「打开书房灯」/);
+
+  // P1-3: relative-time cancel with "的" + disambiguation when two actions are 100s apart vs equidistant
   now += 10_001;
   llmMode = "offline";
-  const relSet = await speak("十分钟后打开书房灯");
-  equal(relSet.toolCalls[0].ok, true);
+  // Clear prior action first
+  equal((await app.inject({ method: "POST", url: "/api/v1/voice/turn", headers: { authorization: `Bearer ${bridgeToken}` }, payload: { source: "wake_word", text: "取消所有定时任务" } })).statusCode, 200);
   now += 10_001;
-  const relCancel = await speak("取消十分钟后打开书房灯");
-  match(relCancel.replyText, /已取消 1 条/);
+  const relSetDe = await speak("十分钟后打开书房的灯");
+  equal(relSetDe.toolCalls[0].ok, true);
+  now += 10_001;
+  const relCancelDe = await speak("取消十分钟后打开书房的灯");
+  match(relCancelDe.replyText, /已取消 1 条/);
+
+  // Two actions 100s apart (+500s and +600s): "取消十分钟后打开书房灯" cancels ONLY the +600s one
+  now += 10_001;
+  const early = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 500 }))).json().record;
+  const exact = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 600 }))).json().record;
+  const disambiguated = await speak("取消十分钟后打开书房灯");
+  match(disambiguated.replyText, /已取消 1 条/);
+  const afterDisambig = await records(app);
+  equal(afterDisambig.find((r) => r.id === exact.id).status, "cancelled");
+  equal(afterDisambig.find((r) => r.id === early.id).status, "scheduled");
+  // Clean up early before equidistant test
+  await app.inject({ method: "DELETE", url: `${path}/${early.id}?mode=cancel`, headers });
+
+  // Equidistant actions (+550s and +650s): singular relative cancel refuses to delete both
+  now += 10_001;
+  const eq1 = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 550 }))).json().record;
+  const eq2 = (await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 650 }))).json().record;
+  const ambiguousCancel = await speak("取消十分钟后打开书房灯");
+  match(ambiguousCancel.replyText, /没有找到符合条件/);
+  const afterAmbig = await records(app);
+  equal(afterAmbig.find((r) => r.id === eq1.id).status, "scheduled");
+  equal(afterAmbig.find((r) => r.id === eq2.id).status, "scheduled");
+  await app.inject({ method: "DELETE", url: `${path}/${eq1.id}?mode=cancel`, headers });
+  await app.inject({ method: "DELETE", url: `${path}/${eq2.id}?mode=cancel`, headers });
 
   now += 10_001;
   equal((await post(app, { kind: "alarm", label: "打开书房灯", delaySeconds: 600 })).statusCode, 200);

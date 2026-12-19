@@ -80,7 +80,7 @@ interface LiveGatewayOptions {
   secrets: readonly string[];
   isOwnerCurrent(owner: string, terminalId: TerminalId): boolean;
   executeTool(name: string, args: JsonObject, context: {
-    terminalId: TerminalId; signal: AbortSignal; secrets: readonly string[];
+    terminalId: TerminalId; signal: AbortSignal; secrets: readonly string[]; userTranscript?: string;
   }): Promise<JsonObject>;
 }
 
@@ -926,7 +926,10 @@ export class GeminiLiveGateway {
         if (controller.signal.aborted) return { ok: false, reason: "tool_cancelled" };
         if (unsafe || invalid) return { ok: false, reason: unsafe ? "sensitive_input_rejected" : "invalid_tool_args" };
         return this.options.executeTool(name, args, {
-          terminalId: session.summary.terminalId, signal: controller.signal, secrets,
+          terminalId: session.summary.terminalId,
+          signal: controller.signal,
+          secrets,
+          ...(session.transcriptRaw.user ? { userTranscript: session.transcriptRaw.user } : {}),
         });
       }).then(
         (result) => this.#completeTool(session, id, result),

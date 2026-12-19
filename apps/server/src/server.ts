@@ -68,6 +68,7 @@ import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bri
 import { maxVisionPreviewFrameBytes, VisionEngine, VisionEnginePool } from "./vision-engine.js";
 import { expiredVoiceTurn, homeActionLabels, TerminalVoiceSessions, VoiceEngine } from "./voice-engine.js";
 import type { VoiceEngineOptions } from "./voice-engine.js";
+import { isTimedSmartHomeControlIntent } from "./voice-reminders.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
@@ -641,8 +642,11 @@ export function createServer(
     secrets: [...voiceSecrets, options.lanGatewaySecret ?? ""],
     isOwnerCurrent: (owner, id) => (owner === "bridge" || currentLanOwner(owner))
       && (id === HOST_TERMINAL_ID || terminals.isCurrentOwner(id, owner)),
-    executeTool: async (name, args, { terminalId, signal, secrets }) => {
+    executeTool: async (name, args, { terminalId, signal, secrets, userTranscript }) => {
       if (signal.aborted) return { ok: false, reason: "tool_cancelled" };
+      const blockImmediateHomeControl = Boolean(
+        userTranscript && isTimedSmartHomeControlIntent(userTranscript, home.devices, now()),
+      );
       if (name === "create_memo_draft") {
         const input = parseMemoInput(args);
         if (!input) return { ok: false, reason: "invalid_memo" };
@@ -652,6 +656,13 @@ export function createServer(
           : { ok: true, summary: "已创建待确认的备忘草稿。" };
       }
       if (name === "run_home_scene") {
+        if (blockImmediateHomeControl) {
+          return {
+            ok: false,
+            reason: "scheduled_action_must_use_set_reminder",
+            summary: "这是定时场景请求，不会立即执行；请使用 set_reminder（kind=action）创建定时任务",
+          };
+        }
         if (args.scene !== "work" && args.scene !== "sleep") return { ok: false, reason: "invalid_scene" };
         const scene = args.scene;
         const result = await liveToolSignal.run(signal, () => homeScenes.run(scene));
@@ -668,7 +679,7 @@ export function createServer(
       const result = await liveToolSignal.run(signal, () => engine.executeLiveTool(name, args, (input) => {
         const command = safePanelCommand(input);
         if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
-      }));
+      }, { blockImmediateHomeControl }));
       if (name === "remember_memory" || name === "forget_memory") voiceEngine.syncMetadata(true);
       return result;
     },

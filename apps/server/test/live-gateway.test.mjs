@@ -759,7 +759,7 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
   const app = await fixture.start({ adminToken, homeProvider, liveCredentialProvider: model.provider });
   const client = local(app);
   await until(async () => (await client.get("/api/v1/home")).json().configuredCount === 1);
-  const { socket, upstream, wire } = await begin(client, fixture, model, "desktop_voice");
+  const { socket, upstream, wire, messages } = await begin(client, fixture, model, "desktop_voice");
   const declaration = wire.setup.tools[0].functionDeclarations.find(({ name }) => name === "set_reminder");
   assert.ok(declaration.parameters.properties.kind.enum.includes("action"));
   assert.deepEqual(declaration.parameters.properties.action.required, ["type"]);
@@ -784,6 +784,16 @@ test("Gemini Live schedules a validated action through set_reminder and keeps sc
     message.toolResponse?.functionResponses[0]?.id === "lock")).toolResponse.functionResponses[0].response;
   assert.equal(rejected.ok, false);
   assert.equal(rejected.reason, "invalid_reminder_action");
+
+  // P0-1: Gemini Live blocks immediate control_smart_home when current user transcript is a timed smart-home request
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "十分钟后把书桌灯调到 50%" } } });
+  await next(messages, (m) => m.kind === "transcript" && m.role === "user");
+  call(upstream.socket, "rogue-immediate", "control_smart_home", { entityId: "light.desk", action: "turn_on" });
+  const blockedLive = (await next(upstream.messages, (message) =>
+    message.toolResponse?.functionResponses[0]?.id === "rogue-immediate")).toolResponse.functionResponses[0].response;
+  assert.equal(blockedLive.ok, false);
+  assert.equal(blockedLive.reason, "scheduled_action_must_use_set_reminder");
+  assert.equal(ha.posts().length, 0);
 
   const closed = once(upstream.socket, "close");
   socket.terminate();

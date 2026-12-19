@@ -23,7 +23,7 @@ import { canonicalVisionDeviceName, isDigest, isSafeHomeworkReport, isSensitiveR
 import type { SanitizedVisionGestureEvent } from "./safe-data.js";
 import type { VoiceAvatar } from "./voice-avatar.js";
 import { deskRoleVoice, mergeDeskPreferences, safeDeskPreferences } from "./voice-preferences.js";
-import { matchesScheduledActionQuery, parseReminderFireAt } from "./voice-reminders.js";
+import { parseReminderFireAt, selectScheduledActionCancelTargets } from "./voice-reminders.js";
 import { parseConsoleWakeWords } from "./wake-words.js";
 import { initialWeatherLocation, parseWeatherLocation } from "./voice-weather.js";
 import type { WeatherLocation } from "./voice-weather.js";
@@ -2176,13 +2176,20 @@ export class DeskStore {
         WHERE id = ? AND status IN ${reminderCancellableStatuses} RETURNING ${voiceReminderColumns}
       `);
       const query = "query" in filter ? filter.query.toLowerCase() : undefined;
+      const scoped = active.filter((record) => {
+        if ("id" in filter && record.id !== filter.id) return false;
+        if ("kind" in filter && filter.kind !== undefined && record.kind !== filter.kind) return false;
+        if ("kinds" in filter && filter.kinds && !filter.kinds.includes(record.kind)) return false;
+        return true;
+      });
+      const targets = query === undefined
+        ? scoped
+        : !query ? [] : [
+          ...scoped.filter((record) => record.kind !== "action" && record.label.toLowerCase().includes(query)),
+          ...selectScheduledActionCancelTargets(scoped.filter((record) => record.kind === "action"), query, nowMs),
+        ];
       const records: VoiceReminderRecord[] = [];
-      for (const record of active) {
-        if ("id" in filter && record.id !== filter.id) continue;
-        if ("kind" in filter && filter.kind !== undefined && record.kind !== filter.kind) continue;
-        if ("kinds" in filter && filter.kinds && !filter.kinds.includes(record.kind)) continue;
-        if (query !== undefined && (!query || (record.kind === "action"
-          ? !matchesScheduledActionQuery(record, query, nowMs) : !record.label.toLowerCase().includes(query)))) continue;
+      for (const record of targets) {
         const changed = cancel.get(at, record.id);
         if (changed) records.push(readVoiceReminder(changed));
       }

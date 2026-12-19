@@ -1389,7 +1389,7 @@ export class VoiceEngine {
         } else if (reminderQuery && reminderQuery.tool !== "set_reminder") {
           const result = await this.#executeTool(reminderQuery.tool, reminderQuery.args, toolCalls, () => {}, secretsToRedact);
           replyText = String(result.summary);
-        } else if (timedHomeIntent && !toolCalls.length) {
+        } else if (timedHomeIntent && !reminderQuery && !toolCalls.length) {
           replyText = "没有找到匹配的定时动作或白名单设备，请说出白名单内的具体房间、设备和动作";
           toolCalls.push({ name: "set_reminder", ok: false, summary: replyText });
         } else if (preference) {
@@ -1456,8 +1456,10 @@ export class VoiceEngine {
       const reminderSets = toolCalls.filter(({ name }) => name === "set_reminder");
       const recoveredScheduledAction = homeTurn.scheduledActionCalled === true && reminderSets.some(({ ok }) => ok);
       if (homeResults.length || visionResults.length) {
+        const explicitHomeQuery = isHomeInventoryRead(userText)
+          || /查询|查一下|查看|看看|有哪些|有什么|多少|状态|列表|清单|目录|可控|白名单/u.test(userText);
         const omitHomeLookup = !homeControls.length && !visionResults.length
-          && homeTurn.scheduledActionCalled === true && !isHomeInventoryRead(userText);
+          && homeTurn.scheduledActionCalled === true && !explicitHomeQuery;
         const homeFacts = homeControls.length
           ? (homeTurn.blockImmediateHomeControl && recoveredScheduledAction ? [] : homeControls)
           : omitHomeLookup ? [] : homeResults;
@@ -1843,8 +1845,19 @@ export class VoiceEngine {
     name: string,
     args: Record<string, unknown>,
     onPanelCommand: (command: DeskPanelCommandEvent) => void,
+    options?: { blockImmediateHomeControl?: boolean },
   ): Promise<Record<string, unknown>> {
     if (!liveVoiceToolNames.has(name as AllowedToolName)) return { ok: false, reason: "tool_not_allowed" };
+    if (name === "control_smart_home" && options?.blockImmediateHomeControl) {
+      const summary = "这是定时设备控制请求，不会立即执行；请使用 set_reminder（kind=action）创建定时任务";
+      return {
+        ok: false,
+        outcome: "rejected",
+        reason: "scheduled_action_must_use_set_reminder",
+        message: summary,
+        summary,
+      };
+    }
     if (name === "control_smart_home"
       && (typeof args.entityId !== "string" || !/^(?:light|climate|cover)\./.test(args.entityId))) {
       return { ok: false, reason: "tool_not_allowed", summary: "此设备不在 Live 可控制的类别内。" };

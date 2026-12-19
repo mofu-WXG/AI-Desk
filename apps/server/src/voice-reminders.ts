@@ -124,8 +124,9 @@ const cancelAllReminders = new RegExp(
   `^(?:取消|删除|删掉|关掉)(?:全部|所有)(?:的)?(?:(${reminderTopic})(?:[、/和](${reminderTopic}))?)$`, "u",
 );
 const cancelReminder = new RegExp(`^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(${reminderTopic})$`, "u");
-const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|拉上|调到|调成|设为|设到|设成|执行|启动|切换|解锁|锁上|关机|开机|[开关]/u;
+const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|拉上|调到|调成|调高|调低|调亮|调暗|调大|调小|升高|降低|加亮|减暗|设为|设到|设成|执行|启动|切换|解锁|锁上|关机|开机|定时|[开关]/u;
 const scheduledHomeIntentTerms = /灯|空调|窗帘|亮度|温度|制冷|制热|除湿|送风|开合|工作场景|睡眠场景|工作模式|睡眠模式/u;
+const embeddedTimeCue = /(?:(?:[0-9.零〇一二两三四五六七八九十百半]+个?(?:秒钟?|分钟?|小时|钟头|天))以?后|(?:(?:今天|今晚|今早|明天|明早|明晚|后天)\s*)?(?:(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚)\s*)?(?:[0-9零〇一二两三四五六七八九十]{1,3})(?:点半|点(?:[0-9零〇一二两三四五六七八九十]{1,3}分?)?|[:：][0-5]\d)|定时(?:打开|开启|关闭|关掉|关上|调|设|控制|执行|切换|启动))/u;
 
 export function parseLocalReminder(text: string, nowMs: number): LocalReminderCommand | undefined {
   const command = normalizeReminderCommand(text);
@@ -157,7 +158,8 @@ const powerVerb = "打开|开启|关闭|关掉|关上|关了|拉开|拉上|开�
 const powerFirst = new RegExp(`^(${powerVerb})(.+)$`, "u");
 const targetFirst = new RegExp(`^(?:把|将)?(.+?)(${powerVerb})$`, "u");
 const deviceKey = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[\s·•_-]+/gu, "");
-const actionQueryKey = (value: string) => deviceKey(value)
+const canonicalTargetKey = (value: string) => deviceKey(value).replace(/的/gu, "");
+const actionQueryKey = (value: string) => canonicalTargetKey(value)
   .replace(/^(?:把|将)/u, "")
   .replace(/打开|开启|拉开|开了/g, "开")
   .replace(/关闭|关掉|关上|关了|拉上/g, "关");
@@ -216,17 +218,18 @@ export function parseScheduledHomeAction(text: string, devices: readonly SmartHo
 }
 
 export function isTimedSmartHomeControlIntent(text: string, devices: readonly SmartHomeDevice[], nowMs: number): boolean {
-  const time = parseTimePrefix(normalizeReminderCommand(text), nowMs);
-  if (!time || parseReminderAction(time.actionText) || !scheduledControlTerms.test(time.actionText)) return false;
-  const { actionText } = time;
-  if (isForbiddenHomeDevice(undefined, actionText)
-    || /电脑|计算机|关机|开机|门锁|(?:^|\W)(?:pc|windows)(?:$|\W)/iu.test(actionText)) return true;
-  if (matchSpokenHomeScene(actionText.replace(/模式$/u, "场景"))) return true;
-  if (scheduledHomeIntentTerms.test(actionText)) return true;
-  const key = deviceKey(actionText);
+  const command = normalizeReminderCommand(text);
+  const prefixed = parseTimePrefix(command, nowMs);
+  const body = prefixed ? prefixed.actionText : embeddedTimeCue.test(command) ? command : "";
+  if (!body || !scheduledControlTerms.test(body)) return false;
+  if (isForbiddenHomeDevice(undefined, body)
+    || /电脑|计算机|关机|开机|门锁|(?:^|\W)(?:pc|windows)(?:$|\W)/iu.test(body)) return true;
+  if (matchSpokenHomeScene(body.replace(/模式$/u, "场景"))) return true;
+  if (scheduledHomeIntentTerms.test(body)) return true;
+  const key = canonicalTargetKey(body);
   return devices.some(({ alias, room }) => {
-    const name = deviceKey(alias);
-    const area = deviceKey(room);
+    const name = canonicalTargetKey(alias);
+    const area = canonicalTargetKey(room);
     return Boolean(name) && (key.includes(name) || key.includes(area + name));
   });
 }
@@ -256,10 +259,29 @@ export function matchesScheduledActionQuery(record: VoiceReminderRecord, query: 
   }
   const command = action.request;
   const name = action.deviceName ?? record.label;
-  if (!deviceKey(name).includes(deviceKey(target.target))) return false;
+  if (!canonicalTargetKey(name).includes(canonicalTargetKey(target.target))) return false;
   if ("temperature" in target) return command.action === "set_temperature" && command.temperature === target.temperature;
   return target.on ? command.action === "turn_on" || command.action === "open"
     : command.action === "turn_off" || command.action === "close";
+}
+
+export function selectScheduledActionCancelTargets(
+  candidates: readonly VoiceReminderRecord[],
+  query: string,
+  nowMs: number,
+): VoiceReminderRecord[] {
+  const matched = candidates.filter((record) => matchesScheduledActionQuery(record, query, nowMs));
+  const delaySeconds = parseTimePrefix(query, nowMs)?.timing.delaySeconds;
+  if (matched.length <= 1 || delaySeconds === undefined || !Number.isFinite(delaySeconds)) return matched;
+  const expectedFireMs = nowMs + delaySeconds * 1_000;
+  const ranked = matched
+    .map((record) => ({ record, delta: Math.abs(Date.parse(record.fireAt) - expectedFireMs) }))
+    .sort((a, b) => a.delta - b.delta);
+  const [best, second] = ranked;
+  if (best && second && best.delta <= 30_000 && second.delta - best.delta >= 30_000) {
+    return [best.record];
+  }
+  return [];
 }
 
 export function formatRemainingTime(fireAt: string, nowMs: number): string {
