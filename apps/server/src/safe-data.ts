@@ -988,7 +988,9 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
 }
 
 export function redactReminderUtterance(value: string): string {
-  return /闹钟|提醒|叫我/.test(value) && isSensitiveReminderContent(value) ? "[已脱敏]" : value;
+  return /(?:闹钟|提醒|叫我|定时(?:任务|控制|执行)?|设备执行|(?:秒|分钟?|小时|钟头)后|(?:[0-9一二两三四五六七八九十]+)[点:：时])/u.test(value)
+    && isSensitiveReminderContent(value)
+    ? "[已脱敏]" : value;
 }
 
 const voiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);

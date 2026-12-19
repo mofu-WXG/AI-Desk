@@ -2782,6 +2782,10 @@ test("SCHED-ACTION: validates smart-home action reminders, execution statuses, a
   assert.equal(isVoiceReminderAction(sleepScene), true);
   assert.equal(isVoiceReminderAction({ type: "smart_home_control", request: { entityId: "lock.front_door", action: "turn_off" } }), false);
   assert.equal(isVoiceReminderAction({ type: "smart_home_control", request: { entityId: "switch.pc_power", action: "turn_off" } }), false);
+  assert.equal(isVoiceReminderAction({ type: "smart_home_control", request: { entityId: "light.study", action: "set_brightness", brightnessPercent: 50.5 } }), false);
+  assert.equal(isVoiceReminderAction({ type: "smart_home_control", request: { entityId: "cover.bedroom", action: "set_position", positionPercent: 33.3 } }), false);
+  assert.equal(isVoiceReminderAction({ type: "smart_home_control", request: { entityId: "climate.living_room", action: "set_hvac_mode", hvacMode: "turbo" } }), false);
+  assert.equal(isVoiceReminderAction({ type: "smart_home_control", request: { entityId: "climate.living_room", action: "set_hvac_mode", hvacMode: "cool" } }), true);
   assert.equal(isVoiceReminderAction({ type: "smart_home_scene", scene: "party" }), false);
 
   const actionRecord = {

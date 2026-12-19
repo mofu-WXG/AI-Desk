@@ -474,7 +474,7 @@
 - **统一类型契约（`@ai-desk/shared`）**：
   - `VoiceReminderKind = "alarm" | "reminder" | "action"`：
     - `alarm` / `reminder`：提醒类，保持原有响铃、语音播报、应答与 10 分钟离线宽限语义不变；
-    - `action`：智能设备定时执行类，须携带受控 `action: VoiceReminderAction`（`smart_home_control` 或 `smart_home_scene`），到期单飞执行并回读确认，不循环响铃。
+    - `action`：智能设备定时执行类，须携带受控 `action: VoiceReminderAction`（`smart_home_control` 或 `smart_home_scene`），到期单飞执行并回读确认，不循环响铃；仅回读确认（`confirmed`）写为 `executed`，仅 HA 受理但状态未回读确认（`accepted_unconfirmed`）写为 `failed`（`ackReason = "accepted_unconfirmed"`，在 `executionSummary` 与语音回执中如实标注未确认，不做假成功推断）。
   - `VoiceReminderStatus = "scheduled" | "ringing" | "executing" | "executed" | "failed" | "acknowledged" | "expired" | "cancelled"`。
   - `VoiceReminderRecord` 增量字段：`action?: VoiceReminderAction | null`、`executionSummary?: string | null`（纯脱敏结果摘要）。
 - **安全与权限分级红线（强约束）**：

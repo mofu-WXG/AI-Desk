@@ -68,7 +68,7 @@ import {
 import type { VoiceLlmCredentialProvider, VoiceLlmCredentials } from "./voice-keychain.js";
 import { matchSpokenDeskPreference, parseDeskPreferencesPatch } from "./voice-preferences.js";
 import { matchDeskScrollCommand, summarizeVoiceBubble, turnRole } from "./voice-presentation.js";
-import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, parseLocalReminder, parseScheduledHomeAction } from "./voice-reminders.js";
+import { formatBeijingTime, formatRemainingTime, isReminderAcknowledgement, isTimedSmartHomeControlIntent, parseLocalReminder, parseScheduledHomeAction } from "./voice-reminders.js";
 import { lookupWeather, matchWeatherQuestion } from "./voice-weather.js";
 import type { ReadQWeatherCredentials } from "./weather-keychain.js";
 import type { WeatherLocation } from "./voice-weather.js";
@@ -636,6 +636,8 @@ interface HomeVoiceTurn {
   cleared?: boolean;
   receiptIds?: string[];
   receiptGroupId?: string;
+  blockImmediateHomeControl?: boolean;
+  scheduledActionCalled?: boolean;
 }
 
 interface VoiceHomeReceipt {
@@ -1138,7 +1140,9 @@ export class VoiceEngine {
     const ok = record.status === "executed";
     const summary = record.executionSummary;
     if (!summary || (record.status !== "failed" && !ok)) return;
-    const replyText = `${ok ? "定时任务已执行" : "定时任务执行失败"}：${summary}`;
+    const prefix = ok ? "定时任务已执行"
+      : record.ackReason === "accepted_unconfirmed" ? "定时任务状态未确认" : "定时任务执行失败";
+    const replyText = `${prefix}：${summary}`;
     const receipts = safeVoiceTurn({
       id: record.id,
       source: "console",
@@ -1326,6 +1330,9 @@ export class VoiceEngine {
       const localAck = !allowlist && isReminderAcknowledgement(userText) && this.#readReminderSummary()?.ringingReminder;
       const scheduledAction = !allowlist && !localAck
         ? parseScheduledHomeAction(userText, homeTurn.snapshot.devices, this.#now()) : undefined;
+      const timedHomeIntent = !allowlist && !localAck && !scheduledAction
+        && isTimedSmartHomeControlIntent(userText, homeTurn.snapshot.devices, this.#now());
+      homeTurn.blockImmediateHomeControl = timedHomeIntent;
       const reminderQuery = !allowlist && !localAck && !scheduledAction ? parseLocalReminder(userText, this.#now()) : undefined;
       const lastPresentation = this.#turns.at(-1)?.presentation;
       const detailInContext = Boolean(lastPresentation?.detail || lastPresentation?.scrollCommand === "pause"
@@ -1382,6 +1389,9 @@ export class VoiceEngine {
         } else if (reminderQuery && reminderQuery.tool !== "set_reminder") {
           const result = await this.#executeTool(reminderQuery.tool, reminderQuery.args, toolCalls, () => {}, secretsToRedact);
           replyText = String(result.summary);
+        } else if (timedHomeIntent && !toolCalls.length) {
+          replyText = "没有找到匹配的定时动作或白名单设备，请说出白名单内的具体房间、设备和动作";
+          toolCalls.push({ name: "set_reminder", ok: false, summary: replyText });
         } else if (preference) {
           const patch = parseDeskPreferencesPatch(preference.patch);
           const result = this.#saveSpokenPreferences(patch, preference.summary);
@@ -1440,13 +1450,17 @@ export class VoiceEngine {
       const homeControls = toolCalls.filter((call) => call.name === "control_smart_home");
       const otherMutation = toolCalls.some(({ name }) => reminderMutationTools.has(name) || visionToolNames.has(name)
         || ["remember_memory", "forget_memory", "set_voice_persona", "switch_desk_panel"].includes(name));
-      const unsentHomeControl = homeControls.length === 0 && !liveEntry && !allowlist && !scene && !homeQuery
-        && !preference && !scrollCommand && !weather && !otherMutation
+      const unsentHomeControl = homeControls.length === 0 && !liveEntry && !allowlist && !scheduledAction && !timedHomeIntent
+        && !scene && !homeQuery && !preference && !scrollCommand && !weather && !otherMutation
         && isSpokenHomeControlRequest(userText, homeTurn.snapshot.devices, lastPresentation?.role === "home");
       const reminderSets = toolCalls.filter(({ name }) => name === "set_reminder");
+      const recoveredScheduledAction = homeTurn.scheduledActionCalled === true && reminderSets.some(({ ok }) => ok);
       if (homeResults.length || visionResults.length) {
-        const homeFacts = homeControls.length ? homeControls
-          : !visionResults.length && reminderSets.length ? [] : homeResults;
+        const omitHomeLookup = !homeControls.length && !visionResults.length
+          && homeTurn.scheduledActionCalled === true && !isHomeInventoryRead(userText);
+        const homeFacts = homeControls.length
+          ? (homeTurn.blockImmediateHomeControl && recoveredScheduledAction ? [] : homeControls)
+          : omitHomeLookup ? [] : homeResults;
         const facts = [...homeFacts, ...visionResults, ...reminderSets];
         replyText = [...new Set(facts.map(({ summary }) => summary))].map((summary) => /[。！？]$/u.test(summary) ? summary : `${summary}。`).join("");
       } else if (isHomeInventoryRead(userText) && !toolCalls.length) {
@@ -1939,6 +1953,17 @@ export class VoiceEngine {
         return { ok: true, command, summary };
       }
       case "control_smart_home": {
+        if (this.#homeTurn?.blockImmediateHomeControl) {
+          const summary = "这是定时设备控制请求，不会立即执行；请使用 set_reminder（kind=action）创建定时任务";
+          toolCalls.push({ name: "control_smart_home", ok: false, summary });
+          return {
+            ok: false,
+            outcome: "rejected",
+            reason: "scheduled_action_must_use_set_reminder",
+            message: summary,
+            summary,
+          };
+        }
         // Strictly forward only whitelisted fields to the server's authoritative L0-L4 engine.
         const payload: Record<string, unknown> = {
           entityId: args.entityId,
@@ -2387,6 +2412,7 @@ export class VoiceEngine {
           ? (args.kind === "alarm" ? "闹钟" : "时间提醒") : args.label;
         let input: Record<string, unknown> = { ...args, label };
         if (args.kind === "action") {
+          if (this.#homeTurn) this.#homeTurn.scheduledActionCalled = true;
           let action = args.action;
           if (action && typeof action === "object" && !Array.isArray(action)) {
             const { type, scene, request, ...command } = action as Record<string, unknown>;

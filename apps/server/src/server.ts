@@ -1084,8 +1084,12 @@ export function createServer(
     if (action.type === "smart_home_scene") {
       const result = await homeScenes.run(action.scene);
       const ok = result.status === "finished" && result.steps.length > 0 && result.steps.every(({ status, reason }) =>
-        (status === "confirmed" || status === "accepted_unconfirmed") && reason !== "audit_unavailable");
-      return { ok, reason: result.status, summary: result.message };
+        status === "confirmed" && reason !== "audit_unavailable");
+      const unconfirmed = !ok && result.status === "finished" && result.steps.length > 0
+        && result.steps.some(({ status }) => status === "accepted_unconfirmed")
+        && result.steps.every(({ status, reason }) =>
+          (status === "confirmed" || status === "accepted_unconfirmed") && reason !== "audit_unavailable");
+      return { ok, reason: unconfirmed ? "accepted_unconfirmed" : result.status, summary: result.message };
     }
 
     const { result, auditFailed } = await executeHomeAction(action.request);
@@ -1094,7 +1098,7 @@ export function createServer(
     const message = result.outcome === "confirmed" ? `${command}成功`
       : result.outcome === "accepted_unconfirmed" ? `已发送${command}指令，设备状态尚未确认`
       : homeActionReasonMessage(result.reason) ?? result.message;
-    return { ok: result.ok, reason: result.reason ?? result.outcome, summary: `${action.deviceName}：${message}` };
+    return { ok: result.outcome === "confirmed", reason: result.reason ?? result.outcome, summary: `${action.deviceName}：${message}` };
   }
 
   async function executeReminderActions(records: VoiceReminderRecord[]): Promise<void> {
@@ -2138,15 +2142,25 @@ export function createServer(
       return { ok: true, count };
     });
 
-    routes.delete<{ Params: { id: string } }>(`${voiceRemindersPath}/:id`, {
+    routes.delete<{ Params: { id: string }; Querystring: { mode?: string } }>(`${voiceRemindersPath}/:id`, {
       onRequest: guardVoiceReminderWrite,
     }, (request, reply) => {
       const origin = reminderTerminal(request, reply);
       if (!origin) return reply;
+      const mode = request.query?.mode;
+      if (mode !== undefined && mode !== "cancel" && mode !== "delete") {
+        return reply.code(400).send({ ok: false, reason: "invalid_reminder" });
+      }
       const { id } = request.params;
-      if ((origin !== HOST_TERMINAL_ID && store.getVoiceReminderById(id)?.originTerminalId !== origin)
-        || !store.deleteOrCancelVoiceReminder(id, "console_cancel")) {
+      if (origin !== HOST_TERMINAL_ID && store.getVoiceReminderById(id)?.originTerminalId !== origin) {
         return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
+      }
+      const result = store.deleteOrCancelVoiceReminder(id, "console_cancel", now(), mode);
+      if (!result) return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
+      if ("conflict" in result) {
+        const reason = result.status === "executing" ? "reminder_executing"
+          : mode === "delete" ? "reminder_still_active" : "reminder_already_finished";
+        return reply.code(409).send({ ok: false, reason });
       }
       voiceEngine.syncMetadata(true);
       return { ok: true, id };

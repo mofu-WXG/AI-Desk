@@ -2193,18 +2193,29 @@ export class DeskStore {
   }
 
   deleteOrCancelVoiceReminder(
-    id: string, reason = "cancelled", nowMs = this.#now(),
-  ): VoiceReminderRecord | { deleted: true; id: string } | undefined {
+    id: string,
+    reason = "cancelled",
+    nowMs = this.#now(),
+    mode?: "cancel" | "delete",
+  ): VoiceReminderRecord | { deleted: true; id: string } | { conflict: true; id: string; status: VoiceReminderRecord["status"] } | undefined {
     const at = new Date(nowMs).toISOString();
     const result = this.#write(() => {
-      const cancelled = this.#db.prepare<[string, string, string], VoiceReminderRow>(`
-        UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = ?, updated_at = ?
-        WHERE id = ? AND status IN ${reminderCancellableStatuses} RETURNING ${voiceReminderColumns}
-      `).get(safeReminderReason(reason, "cancelled"), at, id);
-      if (cancelled) return readVoiceReminder(cancelled);
-      if (this.#db.prepare(`DELETE FROM voice_reminders WHERE id = ? AND status NOT IN ${reminderActiveStatuses}`).run(id).changes) return { deleted: true as const, id };
+      if (mode !== "delete") {
+        const cancelled = this.#db.prepare<[string, string, string], VoiceReminderRow>(`
+          UPDATE voice_reminders SET status = 'cancelled', next_ring_at = NULL, ack_reason = ?, updated_at = ?
+          WHERE id = ? AND status IN ${reminderCancellableStatuses} RETURNING ${voiceReminderColumns}
+        `).get(safeReminderReason(reason, "cancelled"), at, id);
+        if (cancelled) return readVoiceReminder(cancelled);
+      }
+      if (mode !== "cancel") {
+        if (this.#db.prepare(`DELETE FROM voice_reminders WHERE id = ? AND status NOT IN ${reminderActiveStatuses}`).run(id).changes) {
+          return { deleted: true as const, id };
+        }
+      }
+      const existing = this.#voiceReminderById(id);
+      if (existing) return { conflict: true as const, id, status: existing.status };
     });
-    if (result && "status" in result && result.kind !== "action" && result.lastRingAt !== null) this.#emitReminderEvents("ack", [result]);
+    if (result && "kind" in result && result.kind !== "action" && result.lastRingAt !== null) this.#emitReminderEvents("ack", [result]);
     return result;
   }
 

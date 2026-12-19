@@ -800,6 +800,8 @@ function isReminderTimestamp(value: unknown): value is string {
   return new Date(`${day}T00:00:00Z`).toISOString().startsWith(day);
 }
 
+const VALID_VOICE_REMINDER_HVAC_MODES = new Set(["off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"]);
+
 export function isVoiceReminderAction(value: unknown): value is VoiceReminderAction {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
@@ -821,15 +823,15 @@ export function isVoiceReminderAction(value: unknown): value is VoiceReminderAct
       case "stop":
         return true;
       case "set_brightness":
-        return typeof req.brightnessPercent === "number" && Number.isFinite(req.brightnessPercent)
+        return typeof req.brightnessPercent === "number" && Number.isSafeInteger(req.brightnessPercent)
           && req.brightnessPercent >= 0 && req.brightnessPercent <= 100;
       case "set_temperature":
         return typeof req.temperature === "number" && Number.isFinite(req.temperature)
           && req.temperature >= 10 && req.temperature <= 35;
       case "set_hvac_mode":
-        return typeof req.hvacMode === "string" && req.hvacMode.trim().length > 0 && req.hvacMode.length <= 32;
+        return typeof req.hvacMode === "string" && VALID_VOICE_REMINDER_HVAC_MODES.has(req.hvacMode);
       case "set_position":
-        return typeof req.positionPercent === "number" && Number.isFinite(req.positionPercent)
+        return typeof req.positionPercent === "number" && Number.isSafeInteger(req.positionPercent)
           && req.positionPercent >= 0 && req.positionPercent <= 100;
       default:
         return false;
@@ -1135,8 +1137,21 @@ function voiceReminderMutationError(res: Response, reason?: string): VoiceRemind
   if (reason === "hvac_mode_unsupported") {
     return { ok: false, reason, message: "该空调不支持所选运行模式" };
   }
-  if (reason === "brightness_not_supported" || reason === "position_not_supported") {
-    return { ok: false, reason, message: "该设备不支持此调节参数" };
+  if (reason === "capability_unsupported" || reason === "action_not_supported"
+    || reason === "brightness_not_supported" || reason === "position_not_supported") {
+    return { ok: false, reason, message: "该设备不支持此控制动作或调节能力" };
+  }
+  if (reason === "brightness_out_of_range" || reason === "position_out_of_range") {
+    return { ok: false, reason, message: "亮度或窗帘开合度须为 0 到 100 的整数" };
+  }
+  if (reason === "reminder_executing") {
+    return { ok: false, reason, message: "该定时任务正在执行中，暂时无法取消或删除" };
+  }
+  if (reason === "reminder_already_finished") {
+    return { ok: false, reason, message: "该定时任务已结束，无需取消，已刷新最新记录" };
+  }
+  if (reason === "reminder_still_active") {
+    return { ok: false, reason, message: "该任务仍在生效中，请先取消后再删除" };
   }
   if (reason === "invalid_reminder_action") {
     return { ok: false, reason, message: "定时执行的设备动作或参数不合法，请重新选择" };
@@ -1274,10 +1289,12 @@ export async function deleteVoiceReminder(
   adminToken: string,
   id: string,
   signal?: AbortSignal,
+  mode?: "cancel" | "delete",
 ): Promise<VoiceReminderMutationResult> {
   const path = voiceReminderPath(id);
   if (!path) return invalidReminderId;
-  return mutateVoiceReminder(adminToken, path, "DELETE", undefined, signal);
+  const query = mode ? `?mode=${mode}` : "";
+  return mutateVoiceReminder(adminToken, `${path}${query}`, "DELETE", undefined, signal);
 }
 
 function fallbackVoiceTurnMessage(status: number, retryAfterSec?: number): string {

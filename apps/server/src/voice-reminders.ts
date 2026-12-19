@@ -123,8 +123,9 @@ const listReminders = new RegExp(
 const cancelAllReminders = new RegExp(
   `^(?:取消|删除|删掉|关掉)(?:全部|所有)(?:的)?(?:(${reminderTopic})(?:[、/和](${reminderTopic}))?)$`, "u",
 );
-const cancelReminder = new RegExp(`^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(?:${reminderTopic})$`, "u");
-const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|拉上|调到|设为|执行|启动|切换|解锁|锁上|关机|开机|[开关]/u;
+const cancelReminder = new RegExp(`^(?:取消|删除|删掉|关掉)(.+?)(?:的)?(${reminderTopic})$`, "u");
+const scheduledControlTerms = /打开|开启|关闭|关掉|关上|关了|拉开|拉上|调到|调成|设为|设到|设成|执行|启动|切换|解锁|锁上|关机|开机|[开关]/u;
+const scheduledHomeIntentTerms = /灯|空调|窗帘|亮度|温度|制冷|制热|除湿|送风|开合|工作场景|睡眠场景|工作模式|睡眠模式/u;
 
 export function parseLocalReminder(text: string, nowMs: number): LocalReminderCommand | undefined {
   const command = normalizeReminderCommand(text);
@@ -136,7 +137,10 @@ export function parseLocalReminder(text: string, nowMs: number): LocalReminderCo
     return { tool: "cancel_reminder", args: second && kind !== second ? { all: true, kinds: [kind, second] } : { all: true, kind } };
   }
   const cancel = cancelReminder.exec(command);
-  if (cancel?.[1]) return { tool: "cancel_reminder", args: { query: cancel[1].trim() } };
+  if (cancel?.[1] && cancel[2]) {
+    const kind = reminderKinds[cancel[2] as keyof typeof reminderKinds];
+    return { tool: "cancel_reminder", args: { query: cancel[1].trim(), kind } };
+  }
   const cancelTimed = /^(?:取消|删除|删掉)\s*(.+)$/u.exec(command)?.[1];
   const timed = cancelTimed && parseTimePrefix(cancelTimed, nowMs);
   if (timed && scheduledControlTerms.test(timed.actionText)) {
@@ -211,15 +215,39 @@ export function parseScheduledHomeAction(text: string, devices: readonly SmartHo
   return { ...timing, label, action: { type: "smart_home_control", request: { entityId, ...action }, deviceName } };
 }
 
+export function isTimedSmartHomeControlIntent(text: string, devices: readonly SmartHomeDevice[], nowMs: number): boolean {
+  const time = parseTimePrefix(normalizeReminderCommand(text), nowMs);
+  if (!time || parseReminderAction(time.actionText) || !scheduledControlTerms.test(time.actionText)) return false;
+  const { actionText } = time;
+  if (isForbiddenHomeDevice(undefined, actionText)
+    || /电脑|计算机|关机|开机|门锁|(?:^|\W)(?:pc|windows)(?:$|\W)/iu.test(actionText)) return true;
+  if (matchSpokenHomeScene(actionText.replace(/模式$/u, "场景"))) return true;
+  if (scheduledHomeIntentTerms.test(actionText)) return true;
+  const key = deviceKey(actionText);
+  return devices.some(({ alias, room }) => {
+    const name = deviceKey(alias);
+    const area = deviceKey(room);
+    return Boolean(name) && (key.includes(name) || key.includes(area + name));
+  });
+}
+
 export function matchesScheduledActionQuery(record: VoiceReminderRecord, query: string, nowMs: number): boolean {
   const timed = parseTimePrefix(query, nowMs);
   if (!timed) {
     const key = actionQueryKey(query);
     return Boolean(key) && actionQueryKey(record.label).includes(key);
   }
-  const { fireAt } = timed.timing;
-  if (!fireAt || (timed.day ? fireAt.slice(0, 16) !== record.fireAt.slice(0, 16)
-    : fireAt.slice(11, 16) !== record.fireAt.slice(11, 16))) return false;
+  const { fireAt, delaySeconds } = timed.timing;
+  if (fireAt) {
+    if (timed.day ? fireAt.slice(0, 16) !== record.fireAt.slice(0, 16)
+      : fireAt.slice(11, 16) !== record.fireAt.slice(11, 16)) return false;
+  } else if (delaySeconds !== undefined && Number.isFinite(delaySeconds)) {
+    const recordFireMs = Date.parse(record.fireAt);
+    const expectedFireMs = nowMs + delaySeconds * 1_000;
+    if (!Number.isFinite(recordFireMs) || Math.abs(recordFireMs - expectedFireMs) > 120_000) return false;
+  } else {
+    return false;
+  }
 
   const target = spokenTargetAction(timed.actionText);
   const action = record.action;

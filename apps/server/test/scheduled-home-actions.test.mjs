@@ -2,10 +2,10 @@ import { deepEqual, equal, match, ok } from "node:assert/strict";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
-import { emptyVoiceSnapshot, safeVoiceSnapshot } from "../dist/safe-data.js";
+import { emptyVoiceSnapshot, redactReminderUtterance, safeVoiceSnapshot } from "../dist/safe-data.js";
 import { DeskStore } from "../dist/store.js";
 import { ensureVoiceBridgeToken } from "../dist/voice-bridge.js";
-import { parseScheduledHomeAction } from "../dist/voice-reminders.js";
+import { isTimedSmartHomeControlIntent, parseScheduledHomeAction } from "../dist/voice-reminders.js";
 import { dateAt, json, setup, until } from "./support.mjs";
 
 const start = Date.parse("2026-12-03T00:00:00Z");
@@ -84,7 +84,7 @@ test("scheduled actions persist, cancel, honor the 5-minute boundary and recover
   equal(tick.expired[0].ackReason, "missed_offline");
   match(tick.expired[0].executionSummary, /5 分钟/);
   equal(store.cancelActiveVoiceReminders({ id: claimed.id }), 0);
-  equal(store.deleteOrCancelVoiceReminder(claimed.id), undefined);
+  deepEqual(store.deleteOrCancelVoiceReminder(claimed.id), { conflict: true, id: claimed.id, status: "executing" });
   equal(store.tickVoiceReminders(now).changed, false);
   const failed = store.completeVoiceReminderAction(malformed.id, { ok: false, reason: "password", summary: "打开 /Users/test/demo" });
   equal(failed.status, "failed");
@@ -272,4 +272,165 @@ test("Chinese timed device commands resolve deterministically and preserve immed
   now += 10_001;
   await speak("关闭客厅空调");
   deepEqual(writes, [ac]);
+});
+
+test("R1 regressions: timed guard blocks immediate control, redacts paths, scopes cancel, enforces cancel/delete 409 and unconfirmed readback", async (t) => {
+  // P0-2: sensitive paths in timed action / reminder utterances are redacted before broadcast
+  equal(redactReminderUtterance("定时任务 打开 /Users/test/secret"), "[已脱敏]");
+  equal(redactReminderUtterance("十分钟后打开 /Users/test/secret"), "[已脱敏]");
+  equal(redactReminderUtterance("十点半关闭客厅空调 /Users/test/secret"), "[已脱敏]");
+
+  // P0-1: distinguish timed smart-home intent vs non-device timed phrases
+  equal(isTimedSmartHomeControlIntent("十分钟后把书房灯调到 50%", devices, start), true);
+  equal(isTimedSmartHomeControlIntent("十分钟后开会", devices, start), false);
+
+  const fixture = setup(t);
+  let now = start;
+  const writes = [];
+  const voiceBridgeTokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(voiceBridgeTokenPath);
+  let llmRound = 0;
+  let llmMode = "rogue_immediate";
+  let nextOutcome = "confirmed";
+  const app = await fixture.start({
+    adminToken,
+    voiceBridgeTokenPath,
+    now: () => now,
+    reminderTickMs: 5,
+    homeProvider: fakeHome(async (request) => {
+      writes.push(request);
+      return {
+        outcome: nextOutcome,
+        permissionLevel: "L2",
+        requestedAt: dateAt(now),
+        haAcceptedAt: dateAt(now),
+        ...(nextOutcome === "confirmed" ? { confirmedAt: dateAt(now) } : {}),
+      };
+    }),
+    voiceLlmCredentialProvider: {
+      async read() {
+        return llmMode === "offline"
+          ? null
+          : { apiKey: "synthetic-key", baseUrl: "https://llm.example.test/v1", model: "test-model" };
+      },
+    },
+    voiceFetch: async () => {
+      llmRound++;
+      if (llmMode === "rogue_immediate") {
+        if (llmRound === 1) {
+          return Response.json({
+            choices: [{
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [{
+                  id: "tc-1",
+                  type: "function",
+                  function: { name: "control_smart_home", arguments: JSON.stringify({ entityId: lamp.entityId, action: "set_brightness", brightnessPercent: 50 }) },
+                }],
+              },
+            }],
+          });
+        }
+        return Response.json({ choices: [{ message: { role: "assistant", content: "已拒绝立即执行。" } }] });
+      }
+      if (llmMode === "query_and_reminder") {
+        if (llmRound === 1) {
+          return Response.json({
+            choices: [{
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  { id: "tc-q1", type: "function", function: { name: "get_smart_home_status", arguments: JSON.stringify({ scope: "controllable" }) } },
+                  { id: "tc-q2", type: "function", function: { name: "set_reminder", arguments: JSON.stringify({ kind: "reminder", label: "喝水", delaySeconds: 600 }) } },
+                ],
+              },
+            }],
+          });
+        }
+        return Response.json({ choices: [{ message: { role: "assistant", content: "已查询并设置提醒。" } }] });
+      }
+      return Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] });
+    },
+  });
+
+  async function speak(text) {
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn", headers: { authorization: `Bearer ${bridgeToken}` },
+      payload: { source: "wake_word", text },
+    });
+    equal(response.statusCode, 200, response.body);
+    return response.json().turn;
+  }
+
+  // P0-1 online: rogue LLM trying control_smart_home on "十分钟后把书房灯调到 50%" is blocked
+  const blocked = await speak("十分钟后把书房灯调到 50%");
+  deepEqual(writes, []);
+  equal(blocked.toolCalls.some((c) => c.name === "control_smart_home" && !c.ok), true);
+
+  // P0-1 offline: unparsed timed device command gives clear error without dispatching
+  now += 10_001;
+  llmMode = "offline";
+  const offlineBlocked = await speak("十分钟后把书房灯调到 50%");
+  deepEqual(writes, []);
+  equal(offlineBlocked.toolCalls[0].name, "set_reminder");
+  equal(offlineBlocked.toolCalls[0].ok, false);
+  match(offlineBlocked.replyText, /没有找到匹配/);
+
+  // P1-1: get_smart_home_status + normal reminder keeps BOTH home query & reminder receipt
+  now += 10_001;
+  llmMode = "query_and_reminder";
+  llmRound = 0;
+  const combo = await speak("查询可控设备，顺便提醒喝水");
+  match(combo.replyText, /控制白名单共 3 个授权实体/);
+  match(combo.replyText, /已设置提醒「喝水」/);
+
+  // P1-3: relative-time cancel + kind-scoped cancel
+  now += 10_001;
+  llmMode = "offline";
+  const relSet = await speak("十分钟后打开书房灯");
+  equal(relSet.toolCalls[0].ok, true);
+  now += 10_001;
+  const relCancel = await speak("取消十分钟后打开书房灯");
+  match(relCancel.replyText, /已取消 1 条/);
+
+  now += 10_001;
+  equal((await post(app, { kind: "alarm", label: "打开书房灯", delaySeconds: 600 })).statusCode, 200);
+  equal((await post(app, body(control(lamp), { label: "打开书房灯", delaySeconds: 600 }))).statusCode, 200);
+  const scopedCancel = await speak("取消打开书房灯定时任务");
+  match(scopedCancel.replyText, /已取消 1 条/);
+  const remaining = (await records(app)).filter((r) => r.status === "scheduled" && r.label === "打开书房灯");
+  deepEqual(remaining.map((r) => r.kind), ["alarm"]);
+
+  // P1-2 & P1-5: accepted_unconfirmed becomes failed(accepted_unconfirmed) + mode=cancel/delete 409 conflict
+  nextOutcome = "accepted_unconfirmed";
+  const unconfirmedCreate = await post(app, body(control(ac), { delaySeconds: 3 }));
+  equal(unconfirmedCreate.statusCode, 200);
+  const unconfirmedId = unconfirmedCreate.json().record.id;
+  // Cannot delete while scheduled
+  const delActive = await app.inject({ method: "DELETE", url: `${path}/${unconfirmedId}?mode=delete`, headers });
+  equal(delActive.statusCode, 409);
+  deepEqual(delActive.json(), { ok: false, reason: "reminder_still_active" });
+
+  now += 3_000;
+  const finishedRows = await until(() => records(app), (rows) =>
+    rows.some((r) => r.id === unconfirmedId && r.status === "failed"));
+  const unconfirmedRow = finishedRows.find((r) => r.id === unconfirmedId);
+  equal(unconfirmedRow.status, "failed");
+  equal(unconfirmedRow.ackReason, "accepted_unconfirmed");
+  match(unconfirmedRow.executionSummary, /尚未确认/);
+  const voiceAfter = await json(app, "/api/v1/voice");
+  ok(voiceAfter.turns.some((turn) => /定时任务状态未确认.*客厅空调/.test(turn.replyText)));
+
+  // Stale cancel after finish must return 409 and NOT delete the record!
+  const staleCancel = await app.inject({ method: "DELETE", url: `${path}/${unconfirmedId}?mode=cancel`, headers });
+  equal(staleCancel.statusCode, 409);
+  deepEqual(staleCancel.json(), { ok: false, reason: "reminder_already_finished" });
+  ok((await records(app)).some((r) => r.id === unconfirmedId));
+
+  // Explicit mode=delete removes the finished record
+  const explicitDelete = await app.inject({ method: "DELETE", url: `${path}/${unconfirmedId}?mode=delete`, headers });
+  equal(explicitDelete.statusCode, 200);
+  ok(!(await records(app)).some((r) => r.id === unconfirmedId));
 });

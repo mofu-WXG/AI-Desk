@@ -55,7 +55,7 @@ function allowedActionsForDevice(device: SmartHomeDevice): Array<{ value: Device
       { value: "turn_off", label: "关闭" },
       { value: "turn_on", label: "打开" },
       { value: "set_temperature", label: "设温度" },
-      { value: "set_hvac_mode", label: "切模式" },
+      ...(device.capabilities.supportedHvacModes?.length ? [{ value: "set_hvac_mode" as const, label: "切模式" }] : []),
     ];
   }
   return [
@@ -106,24 +106,59 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
     [home?.devices],
   );
   const selectedDevice = useMemo(
-    () => controllableDevices.find((d) => d.entityId === selectedEntityId) ?? controllableDevices[0],
+    () => controllableDevices.find((d) => d.entityId === selectedEntityId),
     [controllableDevices, selectedEntityId],
   );
+  const deviceRemovedFromAllowlist = selectedEntityId !== "" && !selectedDevice;
+
+  const allowedActions = useMemo(
+    () => (selectedDevice ? allowedActionsForDevice(selectedDevice) : []),
+    [selectedDevice],
+  );
+  const supportedHvacModes = useMemo(
+    () => selectedDevice?.capabilities.supportedHvacModes ?? [],
+    [selectedDevice],
+  );
+
+  function selectDevice(device: SmartHomeDevice | undefined) {
+    setSelectedEntityId(device?.entityId ?? "");
+    setDeviceAction(defaultActionForDevice(device));
+    if (device?.category === "climate") {
+      const min = device.capabilities.minTemp ?? 16;
+      const max = device.capabilities.maxTemp ?? 30;
+      const clamped = Math.min(max, Math.max(min, Math.round((min + max) / 2)));
+      setTemperature(String(min <= 26 && 26 <= max ? 26 : clamped));
+      setHvacMode(device.capabilities.supportedHvacModes?.[0] ?? "");
+    }
+  }
+
+  useEffect(() => {
+    if (selectedEntityId === "" && controllableDevices.length > 0) {
+      selectDevice(controllableDevices[0]);
+    }
+  }, [controllableDevices, selectedEntityId]);
 
   useEffect(() => {
     if (!selectedDevice) return;
-    if (selectedEntityId !== selectedDevice.entityId) {
-      setSelectedEntityId(selectedDevice.entityId);
+    if (allowedActions.length > 0 && !allowedActions.some((opt) => opt.value === deviceAction)) {
       setDeviceAction(defaultActionForDevice(selectedDevice));
     }
-  }, [selectedDevice, selectedEntityId]);
+    if (selectedDevice.category === "climate") {
+      const modes = selectedDevice.capabilities.supportedHvacModes ?? [];
+      if (modes.length > 0 && !modes.includes(hvacMode)) {
+        setHvacMode(modes[0]!);
+      } else if (modes.length === 0 && hvacMode !== "") {
+        setHvacMode("");
+      }
+    }
+  }, [selectedDevice, allowedActions, deviceAction, hvacMode]);
 
   const builtAction = useMemo<VoiceReminderAction | null>(() => {
     if (kind !== "action") return null;
     if (actionTarget === "scene") {
       return { type: "smart_home_scene", scene: sceneId };
     }
-    if (!selectedDevice) return null;
+    if (!selectedDevice || !allowedActions.some((opt) => opt.value === deviceAction)) return null;
     let command: HomeActionCommand;
     switch (deviceAction) {
       case "turn_on":
@@ -135,23 +170,30 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
         break;
       case "set_temperature": {
         const temp = Number(temperature);
-        if (!Number.isFinite(temp)) return null;
+        const min = selectedDevice.capabilities.minTemp ?? 16;
+        const max = selectedDevice.capabilities.maxTemp ?? 30;
+        if (!Number.isFinite(temp) || temp < min || temp > max) return null;
         command = { action: "set_temperature", temperature: temp };
         break;
       }
       case "set_hvac_mode":
+        if (!supportedHvacModes.includes(hvacMode)) return null;
         command = { action: "set_hvac_mode", hvacMode };
         break;
       case "set_brightness": {
         const val = Number(percent);
-        if (!Number.isFinite(val)) return null;
-        command = { action: "set_brightness", brightnessPercent: Math.round(val) };
+        if (!selectedDevice.capabilities.supportsBrightness || !Number.isSafeInteger(val) || val < 0 || val > 100) {
+          return null;
+        }
+        command = { action: "set_brightness", brightnessPercent: val };
         break;
       }
       case "set_position": {
         const val = Number(percent);
-        if (!Number.isFinite(val)) return null;
-        command = { action: "set_position", positionPercent: Math.round(val) };
+        if (!selectedDevice.capabilities.supportsPosition || !Number.isSafeInteger(val) || val < 0 || val > 100) {
+          return null;
+        }
+        command = { action: "set_position", positionPercent: val };
         break;
       }
     }
@@ -160,7 +202,7 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
       request: { entityId: selectedDevice.entityId, ...command },
       deviceName: selectedDevice.alias,
     };
-  }, [kind, actionTarget, sceneId, selectedDevice, deviceAction, temperature, hvacMode, percent]);
+  }, [kind, actionTarget, sceneId, selectedDevice, allowedActions, supportedHvacModes, deviceAction, temperature, hvacMode, percent]);
 
   const effectiveLabel = label.trim() || (builtAction ? formatVoiceReminderActionSummary(builtAction) : "");
 
@@ -213,7 +255,12 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
     event.preventDefault();
     if (!canWrite || !effectiveLabel) return;
     if (kind === "action" && !builtAction) {
-      setFeedback({ ok: false, message: "请选择有效的白名单智能设备或家居场景" });
+      setFeedback({
+        ok: false,
+        message: deviceRemovedFromAllowlist
+          ? "原选设备已移出白名单，请重新选择白名单设备后再创建"
+          : "请检查设备、动作及参数范围是否符合当前设备能力",
+      });
       return;
     }
     const input: VoiceReminderCreateRequest = {
@@ -450,85 +497,95 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
               ) : controllableDevices.length === 0 ? (
                 <p className="text-xs text-[#78512a]">当前暂无可用的 L1/L2 白名单智能设备，请先在「智能家居」页面配置白名单。</p>
               ) : (
-                <div className="flex flex-wrap items-end gap-2.5">
-                  <label className="grid min-w-40 flex-1 gap-1 text-xs text-[#43564b]">
-                    白名单设备
-                    <select
-                      value={selectedDevice?.entityId ?? ""}
-                      onChange={(event) => {
-                        const nextId = event.target.value;
-                        setSelectedEntityId(nextId);
-                        const nextDev = controllableDevices.find((d) => d.entityId === nextId);
-                        setDeviceAction(defaultActionForDevice(nextDev));
-                      }}
-                      className={fieldClass}
-                    >
-                      {controllableDevices.map((device) => (
-                        <option key={device.entityId} value={device.entityId}>
-                          {device.alias}（{device.category === "light" ? "灯光" : device.category === "climate" ? "空调" : "窗帘"}）
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  {selectedDevice && (
-                    <label className="grid gap-1 text-xs text-[#43564b]">
-                      执行动作
+                <div className="space-y-2">
+                  {deviceRemovedFromAllowlist && (
+                    <p role="alert" className="text-xs font-medium text-[#953d23]">
+                      原选设备已从白名单移除，请重新选择设备后再创建定时任务。
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-end gap-2.5">
+                    <label className="grid min-w-40 flex-1 gap-1 text-xs text-[#43564b]">
+                      白名单设备
                       <select
-                        value={deviceAction}
-                        onChange={(event) => setDeviceAction(event.target.value as DeviceActionType)}
+                        value={selectedDevice?.entityId ?? ""}
+                        onChange={(event) => {
+                          const nextDev = controllableDevices.find((d) => d.entityId === event.target.value);
+                          selectDevice(nextDev);
+                        }}
                         className={fieldClass}
                       >
-                        {allowedActionsForDevice(selectedDevice).map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        {!selectedDevice && (
+                          <option value="" disabled>
+                            {deviceRemovedFromAllowlist ? "原选设备已移出白名单，请重新选择" : "请选择白名单设备"}
+                          </option>
+                        )}
+                        {controllableDevices.map((device) => (
+                          <option key={device.entityId} value={device.entityId}>
+                            {device.alias}（{device.category === "light" ? "灯光" : device.category === "climate" ? "空调" : "窗帘"}）
+                          </option>
                         ))}
                       </select>
                     </label>
-                  )}
-                  {deviceAction === "set_temperature" && (
-                    <label className="grid gap-1 text-xs text-[#43564b]">
-                      目标温度 (°C)
-                      <input
-                        type="number"
-                        min={selectedDevice?.capabilities.minTemp ?? 16}
-                        max={selectedDevice?.capabilities.maxTemp ?? 30}
-                        step={1}
-                        value={temperature}
-                        onChange={(event) => setTemperature(event.target.value)}
-                        className={`${fieldClass} w-24`}
-                      />
-                    </label>
-                  )}
-                  {deviceAction === "set_hvac_mode" && (
-                    <label className="grid gap-1 text-xs text-[#43564b]">
-                      空调模式
-                      <select
-                        value={hvacMode}
-                        onChange={(event) => setHvacMode(event.target.value)}
-                        className={fieldClass}
-                      >
-                        {(selectedDevice?.capabilities.supportedHvacModes?.length
-                          ? selectedDevice.capabilities.supportedHvacModes
-                          : ["cool", "heat", "dry", "fan_only", "auto"]
-                        ).map((m: string) => (
-                          <option key={m} value={m}>{m}</option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                  {(deviceAction === "set_brightness" || deviceAction === "set_position") && (
-                    <label className="grid gap-1 text-xs text-[#43564b]">
-                      {deviceAction === "set_brightness" ? "亮度 (%)" : "开合度 (%)"}
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        step={5}
-                        value={percent}
-                        onChange={(event) => setPercent(event.target.value)}
-                        className={`${fieldClass} w-24`}
-                      />
-                    </label>
-                  )}
+                    {selectedDevice && (
+                      <label className="grid gap-1 text-xs text-[#43564b]">
+                        执行动作
+                        <select
+                          value={deviceAction}
+                          onChange={(event) => setDeviceAction(event.target.value as DeviceActionType)}
+                          className={fieldClass}
+                        >
+                          {allowedActions.map((opt) => (
+                            <option key={opt.value} value={opt.value}>{opt.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    {selectedDevice && deviceAction === "set_temperature" && (
+                      <label className="grid gap-1 text-xs text-[#43564b]">
+                        目标温度 (°C)
+                        <input
+                          type="number"
+                          min={selectedDevice.capabilities.minTemp ?? 16}
+                          max={selectedDevice.capabilities.maxTemp ?? 30}
+                          step={1}
+                          value={temperature}
+                          onChange={(event) => setTemperature(event.target.value)}
+                          className={`${fieldClass} w-24`}
+                        />
+                      </label>
+                    )}
+                    {selectedDevice && deviceAction === "set_hvac_mode" && (
+                      <label className="grid gap-1 text-xs text-[#43564b]">
+                        空调模式
+                        <select
+                          value={supportedHvacModes.includes(hvacMode) ? hvacMode : ""}
+                          onChange={(event) => setHvacMode(event.target.value)}
+                          className={fieldClass}
+                        >
+                          {supportedHvacModes.length === 0 && (
+                            <option value="" disabled>当前空调未上报可用模式</option>
+                          )}
+                          {supportedHvacModes.map((m: string) => (
+                            <option key={m} value={m}>{m}</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    {selectedDevice && (deviceAction === "set_brightness" || deviceAction === "set_position") && (
+                      <label className="grid gap-1 text-xs text-[#43564b]">
+                        {deviceAction === "set_brightness" ? "亮度 (%)" : "开合度 (%)"}
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={percent}
+                          onChange={(event) => setPercent(event.target.value)}
+                          className={`${fieldClass} w-24`}
+                        />
+                      </label>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -595,7 +652,7 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
                       aria-label={`取消任务 ${record.label}`}
                       disabled={!canWrite || record.status === "executing"}
                       onClick={() => void runMutation(
-                        (signal) => deleteVoiceReminder(token, record.id, signal),
+                        (signal) => deleteVoiceReminder(token, record.id, signal, "cancel"),
                         "已取消定时任务",
                       )}
                       className={`shrink-0 ${buttonClass}`}
@@ -643,7 +700,7 @@ export function ConsoleVoiceReminders({ voice, home, adminToken, nowMs, onTurnCo
                       title="删除记录"
                       disabled={!canWrite}
                       onClick={() => void runMutation(
-                        (signal) => deleteVoiceReminder(token, record.id, signal),
+                        (signal) => deleteVoiceReminder(token, record.id, signal, "delete"),
                         "已删除记录",
                       )}
                       className={buttonClass}
