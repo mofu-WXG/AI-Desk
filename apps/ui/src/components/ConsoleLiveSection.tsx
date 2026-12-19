@@ -533,6 +533,7 @@ export function ConsoleLiveSection({
   const micStreamRef = useRef<MediaStream | null>(null);
   const displayStreamRef = useRef<MediaStream | null>(null);
   const micCaptureRef = useRef<MicCaptureHandle | null>(null);
+  const micAbortRef = useRef<AbortController | null>(null);
   const frameTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const endedTrackRef = useRef<{ track: MediaStreamTrack; handler: () => void } | null>(null);
@@ -615,13 +616,15 @@ export function ConsoleLiveSection({
     micStreamRef.current = null;
     stopMediaStream(displayStreamRef.current);
     displayStreamRef.current = null;
+    micAbortRef.current?.abort();
+    micAbortRef.current = null;
     videoFpsRef.current = 1;
     videoStaticRef.current = false;
   }, []);
 
   const closeServerSessionQuietly = useCallback((sid: string | null, reason: string) => {
     const token = adminTokenRef.current.trim();
-    if (!sid || !token) {
+    if (!sid) {
       onRefreshRef.current?.();
       return;
     }
@@ -683,6 +686,8 @@ export function ConsoleLiveSection({
   const handleHangup = useCallback(
     (reason = "user_hangup", options?: { skipServerClose?: boolean }) => {
       callTokenRef.current += 1;
+      micAbortRef.current?.abort();
+      micAbortRef.current = null;
       const client = clientRef.current;
       clientRef.current = null;
       releaseCallResources();
@@ -714,12 +719,17 @@ export function ConsoleLiveSection({
     [closeServerSessionQuietly, releaseCallResources],
   );
 
-  // Unmount cleanup: stop all media tracks, timers, and WebSocket connections.
+  // Unmount & pre-WS visibility cleanup: stop all media tracks, abort pending mic capture, timers, and WS.
   useEffect(() => {
     disposedRef.current = false;
-    return () => {
-      disposedRef.current = true;
+    const teardownOnHide = () => {
+      if (callTokenRef.current === 0) return;
+      if (!clientRef.current && !micStreamRef.current && !displayStreamRef.current && !liveSessionIdRef.current && !micAbortRef.current) {
+        return;
+      }
       callTokenRef.current += 1;
+      micAbortRef.current?.abort();
+      micAbortRef.current = null;
       const client = clientRef.current;
       clientRef.current = null;
       releaseCallResources();
@@ -727,16 +737,48 @@ export function ConsoleLiveSection({
       liveSessionIdRef.current = null;
       if (client) {
         try {
-          client.close("component_unmounted");
+          client.close("page_hidden");
+        } catch {
+          // Ignore close errors.
+        }
+      }
+      if (sid) {
+        void closeLiveSession(sid, adminTokenRef.current.trim(), "page_hidden").catch(() => undefined);
+      }
+      setCallPhase("closed");
+      setReadyInfo(null);
+      setCallWarning(null);
+      setCallVideoActive(false);
+    };
+    const onVisibility = () => {
+      if (document.hidden) teardownOnHide();
+    };
+    const onPageHide = () => {
+      teardownOnHide();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      disposedRef.current = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      callTokenRef.current += 1;
+      micAbortRef.current?.abort();
+      micAbortRef.current = null;
+      const client = clientRef.current;
+      clientRef.current = null;
+      releaseCallResources();
+      const sid = liveSessionIdRef.current;
+      liveSessionIdRef.current = null;
+      if (client) {
+        try {
+          client.close("unmount");
         } catch {
           // Ignore close errors during unmount.
         }
       }
       if (sid) {
-        const token = adminTokenRef.current.trim();
-        if (token) {
-          void closeLiveSession(sid, token, "component_unmounted").catch(() => undefined);
-        }
+        void closeLiveSession(sid, adminTokenRef.current.trim(), "unmount").catch(() => undefined);
       }
     };
   }, [releaseCallResources]);
@@ -902,7 +944,29 @@ export function ConsoleLiveSection({
     setVideoFramesSent(0);
 
     let createdSid: string | null = null;
+    let localDisplayStream: MediaStream | null = null;
+    let localMicStream: MediaStream | null = null;
+    const localMicAbort = new AbortController();
+    micAbortRef.current?.abort();
+    micAbortRef.current = localMicAbort;
     let mediaStage: "mic" | "screen" = videoMode === "screen" ? "screen" : "mic";
+
+    const cleanupLocalOnly = (reason?: string) => {
+      localMicAbort.abort();
+      if (micAbortRef.current === localMicAbort) micAbortRef.current = null;
+      stopMediaStream(localDisplayStream);
+      if (displayStreamRef.current === localDisplayStream) displayStreamRef.current = null;
+      localDisplayStream = null;
+      stopMediaStream(localMicStream);
+      if (micStreamRef.current === localMicStream) micStreamRef.current = null;
+      localMicStream = null;
+      if (createdSid && reason) {
+        const sidToClose = createdSid;
+        createdSid = null;
+        if (liveSessionIdRef.current === sidToClose) liveSessionIdRef.current = null;
+        void closeLiveSession(sidToClose, token, reason).catch(() => undefined);
+      }
+    };
 
     try {
       // P1-1 & P0-3: Invoke getDisplayMedia FIRST inside the click user-activation window,
@@ -918,14 +982,15 @@ export function ConsoleLiveSection({
           },
           audio: false,
         });
+        localDisplayStream = displayStream;
         if (stale()) {
-          stopMediaStream(displayStream);
+          cleanupLocalOnly("page_hidden");
           return;
         }
         const videoTracks = displayStream.getVideoTracks();
         const track = videoTracks[0];
         if (!track) {
-          stopMediaStream(displayStream);
+          cleanupLocalOnly();
           throw new Error("未获取到应用窗口视频轨，已取消本次看屏会话。");
         }
         const settings =
@@ -933,7 +998,7 @@ export function ConsoleLiveSection({
             ? (track.getSettings() as MediaTrackSettings & { displaySurface?: string })
             : undefined;
         if (settings?.displaySurface !== "window") {
-          stopMediaStream(displayStream);
+          cleanupLocalOnly();
           throw new Error(
             "安全红线：仅允许共享单个应用窗口，已自动拦截整屏/标签页共享。请重新点击并选择具体应用窗口。",
           );
@@ -954,24 +1019,24 @@ export function ConsoleLiveSection({
       const micStream = await mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
+      localMicStream = micStream;
       if (stale()) {
-        stopMediaStream(micStream);
-        releaseCallResources();
+        cleanupLocalOnly("page_hidden");
         return;
       }
       micStreamRef.current = micStream;
 
       setCallPhase("connecting");
       const created = await createLiveSession({ profile, videoMode }, token);
+      if (created.ok && created.liveSessionId) {
+        createdSid = created.liveSessionId;
+      }
       if (stale()) {
-        releaseCallResources();
-        if (created.ok && created.liveSessionId) {
-          void closeLiveSession(created.liveSessionId, token, "start_failed").catch(() => undefined);
-        }
+        cleanupLocalOnly("page_hidden");
         return;
       }
       if (!created.ok || !created.liveSessionId || !created.wsPath) {
-        releaseCallResources();
+        cleanupLocalOnly();
         setCallPhase("idle");
         setCallStartedAtMs(null);
         setCallVideoActive(false);
@@ -979,7 +1044,6 @@ export function ConsoleLiveSection({
         void handleRefreshLiveStatus();
         return;
       }
-      createdSid = created.liveSessionId;
       liveSessionIdRef.current = created.liveSessionId;
 
       const client = new GeminiLiveClient({
@@ -997,12 +1061,16 @@ export function ConsoleLiveSection({
           const mic = micStreamRef.current;
           if (mic) {
             void client
-              .startMicCapture(mic, (samples, sampleRate) => {
-                if (clientRef.current !== client || mutedRef.current) return;
-                client.sendAudioPcm16(samples, sampleRate);
-              })
+              .startMicCapture(
+                mic,
+                (samples, sampleRate) => {
+                  if (clientRef.current !== client || mutedRef.current) return;
+                  client.sendAudioPcm16(samples, sampleRate);
+                },
+                localMicAbort.signal,
+              )
               .then((handle) => {
-                if (clientRef.current !== client) {
+                if (clientRef.current !== client || localMicAbort.signal.aborted) {
                   try {
                     handle.stop();
                   } catch {
@@ -1013,7 +1081,7 @@ export function ConsoleLiveSection({
                 micCaptureRef.current = handle;
               })
               .catch((error: unknown) => {
-                if (clientRef.current !== client) return;
+                if (clientRef.current !== client || localMicAbort.signal.aborted) return;
                 const errMsg = `麦克风音频采集启动失败，已自动终止本次会话：${error instanceof Error ? error.message : "未知错误"}`;
                 clientRef.current = null;
                 try {
@@ -1186,24 +1254,26 @@ export function ConsoleLiveSection({
       });
       clientRef.current = client;
       client.attachVisibilityGuard(document, window);
-      if (clientRef.current !== client || stale()) return;
+      if (clientRef.current !== client || stale()) {
+        if (clientRef.current === client) clientRef.current = null;
+        try {
+          client.close("page_hidden");
+        } catch {
+          // Ignore.
+        }
+        cleanupLocalOnly("page_hidden");
+        return;
+      }
       const wsUrl = buildLiveWsUrl(created.wsPath, window.location);
       client.connect(wsUrl, created.limits);
     } catch (error) {
-      if (stale()) return;
+      if (stale()) {
+        cleanupLocalOnly("start_failed");
+        return;
+      }
+      cleanupLocalOnly("start_failed");
       releaseCallResources();
       liveSessionIdRef.current = null;
-      if (createdSid) {
-        void closeLiveSession(
-          createdSid,
-          token,
-          mediaStage === "screen" ? "screen_capture_cancelled" : "client_setup_failed",
-        )
-          .catch(() => undefined)
-          .finally(() => {
-            onRefreshRef.current?.();
-          });
-      }
       setCallPhase("idle");
       setCallStartedAtMs(null);
       setCallVideoActive(false);

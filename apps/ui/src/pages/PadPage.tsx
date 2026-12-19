@@ -417,6 +417,7 @@ function PadTerminalWorkspace({
   });
   const liveCameraActiveRef = useRef(false);
   const livePausedVisionLeaseRef = useRef<string | null>(null);
+  const livePausedVisionUntilRef = useRef<string | null>(null);
   const liveVisionHandoffChainRef = useRef<Promise<void>>(Promise.resolve());
   const [muted, setMuted] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
@@ -686,6 +687,8 @@ function PadTerminalWorkspace({
   const visionMode = ownVision?.mode ?? serverSession?.visionMode ?? "off";
   const visionModeRef = useRef(visionMode);
   visionModeRef.current = visionMode;
+  const ownVisionPauseUntilRef = useRef<string | null>(ownVision?.pauseUntil ?? null);
+  ownVisionPauseUntilRef.current = ownVision?.pauseUntil ?? null;
   const visionRuntimeState = ownVision?.runtimeState ?? serverSession?.visionRuntimeState ?? "off";
   const isLiveVisionSession = Boolean(
     holdsActiveSession &&
@@ -1934,7 +1937,7 @@ function PadTerminalWorkspace({
             }}
             onLiveSessionActiveChange={setLiveSessionBadge}
             onLiveCameraActiveChange={(active) => {
-              // Serialize pause/resume handoffs on the same lease and never override user-paused posture (P1-2).
+              // Serialize pause/resume handoffs on the same lease, preserve independent user pauses, and never restart camera when hidden (P1-2).
               liveVisionHandoffChainRef.current = liveVisionHandoffChainRef.current.then(async () => {
                 liveCameraActiveRef.current = active;
                 const currentLease = myLeaseIdRef.current;
@@ -1953,21 +1956,29 @@ function PadTerminalWorkspace({
                     );
                     if (paused.ok) {
                       livePausedVisionLeaseRef.current = currentLease;
+                      livePausedVisionUntilRef.current = paused.snapshot.pauseUntil ?? null;
                     }
                   }
                 } else {
                   const pausedLease = livePausedVisionLeaseRef.current;
+                  const expectedUntil = livePausedVisionUntilRef.current;
                   livePausedVisionLeaseRef.current = null;
-                  if (pausedLease && pausedLease === currentLease) {
+                  livePausedVisionUntilRef.current = null;
+                  const currentPauseUntil = ownVisionPauseUntilRef.current;
+                  const stillOurPause =
+                    pausedLease !== null &&
+                    pausedLease === currentLease &&
+                    (expectedUntil === null || currentPauseUntil === null || currentPauseUntil === expectedUntil);
+                  if (stillOurPause && currentLease) {
                     const resumed = await resumeVision(
                       adminTokenRef.current,
                       currentTid,
                       currentLease,
                     );
-                    if (resumed.ok) {
+                    if (resumed.ok && !document.hidden && !liveCameraActiveRef.current) {
                       await ensureCameraStreaming();
                     }
-                  } else {
+                  } else if (!document.hidden && !liveCameraActiveRef.current) {
                     await ensureCameraStreaming();
                   }
                 }

@@ -207,3 +207,15 @@ test("live credential usability requires valid URL, valid model, and key for non
     model: "models/gemini-4-live",
   }), false);
 });
+
+test("liveUpstreamWsUrl preserves wss: for public endpoints and rejects public ws: (P0-A)", () => {
+  equal(
+    liveUpstreamWsUrl("wss://generativelanguage.googleapis.com"),
+    "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+  );
+  equal(
+    liveUpstreamWsUrl("ws://127.0.0.1:9999"),
+    "ws://127.0.0.1:9999/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+  );
+  throws(() => liveUpstreamWsUrl("ws://generativelanguage.googleapis.com"), /invalid_live_url/);
+});

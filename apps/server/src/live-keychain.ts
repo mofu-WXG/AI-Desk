@@ -95,8 +95,11 @@ export function normalizeLiveModel(raw: string): string {
 
 export function liveUpstreamWsUrl(baseUrl: string): string {
   const url = validateLiveBaseUrl(baseUrl);
-  // validateLiveBaseUrl only accepts https: and loopback http:, matching the gateway upstream rules.
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  const secure = url.protocol === "https:" || url.protocol === "wss:";
+  if (!secure && !isLoopbackLiveUrl(baseUrl)) {
+    throw new TypeError("invalid_live_url");
+  }
+  url.protocol = secure ? "wss:" : "ws:";
   url.pathname = liveUpstreamPath;
   return url.toString();
 }

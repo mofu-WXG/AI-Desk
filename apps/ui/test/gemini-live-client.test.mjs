@@ -34,6 +34,7 @@ const {
   createStaticFrameThrottle,
   float32ToPcm16Bytes,
   pcm16BytesToFloat32,
+  startMicCapture,
 } = await import(pathToFileURL(clientModulePath).href);
 process.on("exit", () => {
   try {
@@ -608,4 +609,78 @@ test("GeminiLiveClient packs 128-sample Worklet callbacks into 50ms PCM16 frames
   assert.equal(audioMsgs.length, 1);
   assert.equal(base64ToBytes(audioMsgs[0].dataBase64).byteLength, 1_600);
   client.close("user_hangup");
+});
+
+test("startMicCapture aborts cleanly during audioWorklet.addModule without leaking AudioContext or falling back", async () => {
+  let ctxClosed = false;
+  let trackStopped = false;
+  let scriptProcessorCreated = false;
+  let resolveAddModule = null;
+
+  class FakeAudioContext {
+    constructor() {
+      this.sampleRate = 48_000;
+      this.state = "running";
+      this.destination = {};
+      this.audioWorklet = {
+        addModule: () =>
+          new Promise((resolve) => {
+            resolveAddModule = resolve;
+          }),
+      };
+    }
+    createMediaStreamSource() {
+      return { connect() {}, disconnect() {} };
+    }
+    createGain() {
+      return { gain: { value: 1 }, connect() {}, disconnect() {} };
+    }
+    createScriptProcessor() {
+      scriptProcessorCreated = true;
+      return { connect() {}, disconnect() {}, onaudioprocess: null };
+    }
+    async close() {
+      ctxClosed = true;
+    }
+  }
+
+  const origWindow = globalThis.window;
+  const origAudioContext = globalThis.AudioContext;
+  const origAudioWorkletNode = globalThis.AudioWorkletNode;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  try {
+    globalThis.window = { AudioContext: FakeAudioContext };
+    globalThis.AudioContext = FakeAudioContext;
+    globalThis.AudioWorkletNode = class {};
+    URL.createObjectURL = () => "blob:mock-worklet";
+    URL.revokeObjectURL = () => {};
+
+    const stream = {
+      getTracks() {
+        return [
+          {
+            stop() {
+              trackStopped = true;
+            },
+          },
+        ];
+      },
+    };
+    const ac = new AbortController();
+    const promise = startMicCapture(stream, () => {}, ac.signal);
+    assert.equal(typeof resolveAddModule, "function");
+    ac.abort();
+    assert.equal(ctxClosed, true);
+    assert.equal(trackStopped, true);
+    resolveAddModule();
+    await assert.rejects(promise, /mic_capture_aborted/);
+    assert.equal(scriptProcessorCreated, false);
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.AudioContext = origAudioContext;
+    globalThis.AudioWorkletNode = origAudioWorkletNode;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
 });

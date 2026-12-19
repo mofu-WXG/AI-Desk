@@ -457,7 +457,8 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
         ? `LIVE 视频中 · ${formatDuration(activeLiveElapsedSec)}`
         : `LIVE 通话中 · ${formatDuration(activeLiveElapsedSec)}`
     : null;
-  const handleStopDeskLive = useCallback(() => {
+  const [liveStopNotice, setLiveStopNotice] = useState<string | null>(null);
+  const handleStopDeskLive = useCallback(async () => {
     if (!activeLiveSession) return;
     let token = "";
     try {
@@ -465,8 +466,18 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
     } catch {
       token = "";
     }
-    void closeLiveSession(activeLiveSession.id, token, "closed_by_admin");
-  }, [activeLiveSession]);
+    if (!token && !isLanTlsOrigin()) {
+      // Loopback /desk has no admin token in sessionStorage; jump directly to console Live controls.
+      onNavigate("/console#/voice/live");
+      return;
+    }
+    setLiveStopNotice(null);
+    const res = await closeLiveSession(activeLiveSession.id, token, "closed_by_admin");
+    if (!res.ok) {
+      setLiveStopNotice("停止失败，请在控制台处理");
+      window.setTimeout(() => setLiveStopNotice(null), 3000);
+    }
+  }, [activeLiveSession, onNavigate]);
   const VoiceCapsuleIcon = voiceCapsule.tone === "speaking" ? Volume2
     : voiceCapsule.tone === "thinking" ? Sparkles : voiceCapsule.micActive ? Mic : MicOff;
   const ringingReminder = connected ? snapshot?.voice?.ringingReminder : null;
@@ -564,10 +575,10 @@ function DeskScreen({ onNavigate, onStreamDisconnected }: DeskScreenProps) {
                   }`}
                 />
                 <Radio aria-hidden="true" className="w-[1.5cqw] h-[1.5cqw] shrink-0" />
-                <span>{activeLiveLabel}</span>
+                <span>{liveStopNotice ?? activeLiveLabel}</span>
                 <button
                   type="button"
-                  onClick={handleStopDeskLive}
+                  onClick={() => void handleStopDeskLive()}
                   title="立即结束当前 Gemini Live 会话"
                   aria-label="停止当前 Live 会话"
                   className="ml-[0.35cqw] rounded-[0.4cqw] border border-current/35 bg-black/25 px-[0.55cqw] py-[0.1cqw] text-[1.35cqw] leading-tight hover:bg-black/45 cursor-pointer"

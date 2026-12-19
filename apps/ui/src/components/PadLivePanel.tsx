@@ -151,7 +151,8 @@ export function PadLivePanel({
 }: PadLivePanelProps) {
   const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
-  const liveStatus = propLiveStatus ?? polledLiveStatus;
+  // Prefer the latest polled status (e.g. manual refresh after Keychain entry) over a stale WS prop (P1-1).
+  const liveStatus = polledLiveStatus ?? propLiveStatus;
 
   const [clientState, setClientState] = useState<LiveClientState>("idle");
   const [activeProfile, setActiveProfile] = useState<LiveProfile | null>(null);
@@ -185,8 +186,10 @@ export function PadLivePanel({
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
   const micHandleRef = useRef<MicCaptureHandle | null>(null);
+  const micAbortRef = useRef<AbortController | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
+  const liveCameraHandoffPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const sessionIdRef = useRef<string | null>(null);
   const frameTimerRef = useRef<number | null>(null);
   const elapsedTimerRef = useRef<number | null>(null);
@@ -235,15 +238,18 @@ export function PadLivePanel({
     }
     if (!options.keepVisionPaused && liveCameraReportedRef.current) {
       liveCameraReportedRef.current = false;
-      void onLiveCameraActiveChangeRef.current?.(false);
+      const done = Promise.resolve(onLiveCameraActiveChangeRef.current?.(false));
+      liveCameraHandoffPromiseRef.current = done;
     }
   }, []);
 
   const cleanupAll = useCallback(
     async (notifyServerReason?: string) => {
-      // Advance generations immediately so any in-flight getUserMedia/createLiveSession/startMicCapture aborts cleanly.
+      // Advance generations & abort any in-flight mic AudioContext init immediately.
       callGenRef.current += 1;
       startingRef.current = false;
+      micAbortRef.current?.abort();
+      micAbortRef.current = null;
 
       if (elapsedTimerRef.current !== null) {
         window.clearInterval(elapsedTimerRef.current);
@@ -327,8 +333,12 @@ export function PadLivePanel({
 
       if (!liveCameraReportedRef.current) {
         liveCameraReportedRef.current = true;
-        await onLiveCameraActiveChangeRef.current?.(true);
+        liveCameraHandoffPromiseRef.current = Promise.resolve(
+          onLiveCameraActiveChangeRef.current?.(true),
+        );
       }
+      // Always await the active pauseVision handoff even during fast lens flips (P1-2).
+      await liveCameraHandoffPromiseRef.current;
       if (isStale()) return;
 
       // Brief settle window for iPadOS Safari hardware camera release
@@ -423,6 +433,37 @@ export function PadLivePanel({
       setElapsedSec(0);
       setUsage(null);
 
+      const localMicAbort = new AbortController();
+      micAbortRef.current?.abort();
+      micAbortRef.current = localMicAbort;
+      let localMicStream: MediaStream | null = null;
+      let localCreatedSid: string | null = null;
+      let localClient: GeminiLiveClient | null = null;
+
+      const cleanupLocalAttemptOnly = (reason?: string) => {
+        localMicAbort.abort();
+        if (micAbortRef.current === localMicAbort) micAbortRef.current = null;
+        stopStreamTracks(localMicStream);
+        if (micStreamRef.current === localMicStream) micStreamRef.current = null;
+        localMicStream = null;
+        if (localClient) {
+          const c = localClient;
+          localClient = null;
+          if (clientRef.current === c) clientRef.current = null;
+          try {
+            c.close(reason ?? "start_failed");
+          } catch {
+            // ignore
+          }
+        }
+        if (localCreatedSid && reason) {
+          const sid = localCreatedSid;
+          localCreatedSid = null;
+          if (sessionIdRef.current === sid) sessionIdRef.current = null;
+          void closeLiveSession(sid, adminTokenRef.current.trim(), reason);
+        }
+      };
+
       try {
         setClientState("connecting");
         setActiveProfile(profile);
@@ -437,8 +478,9 @@ export function PadLivePanel({
           },
           video: false,
         });
+        localMicStream = micStream;
         if (isStale()) {
-          stopStreamTracks(micStream);
+          cleanupLocalAttemptOnly("page_hidden");
           return;
         }
         micStreamRef.current = micStream;
@@ -448,7 +490,7 @@ export function PadLivePanel({
         if (ensureTerminalSessionRef.current) {
           const claimedTid = await ensureTerminalSessionRef.current();
           if (isStale()) {
-            await cleanupAll("start_failed");
+            cleanupLocalAttemptOnly("page_hidden");
             return;
           }
           if (!claimedTid) {
@@ -462,11 +504,11 @@ export function PadLivePanel({
           { terminalId: activeTid, profile, videoMode: mode },
           adminTokenRef.current.trim(),
         );
+        if (created.ok && created.liveSessionId) {
+          localCreatedSid = created.liveSessionId;
+        }
         if (isStale()) {
-          if (created.ok && created.liveSessionId) {
-            void closeLiveSession(created.liveSessionId, adminTokenRef.current.trim(), "page_hidden");
-          }
-          await cleanupAll("page_hidden");
+          cleanupLocalAttemptOnly("page_hidden");
           return;
         }
         if (!created.ok || !created.liveSessionId || !created.wsPath) {
@@ -537,28 +579,33 @@ export function PadLivePanel({
             void cleanupAll();
           },
         });
+        localClient = client;
         clientRef.current = client;
         client.attachVisibilityGuard(document, window);
         if (isStale() || client.state === "closed") {
-          await cleanupAll("page_hidden");
+          cleanupLocalAttemptOnly("page_hidden");
           return;
         }
 
         const wsUrl = buildLiveWsUrl(created.wsPath, window.location);
         client.connect(wsUrl, created.limits);
 
-        // 5. Start PCM16 microphone capture
-        const micHandle = await startMicCapture(micStream, (samples, sampleRate) => {
-          if (micMutedRef.current || clientRef.current !== client) return;
-          client.sendAudioPcm16(samples, sampleRate);
-        });
+        // 5. Start PCM16 microphone capture with AbortSignal for instant teardown during resume/addModule (P1-3)
+        const micHandle = await startMicCapture(
+          micStream,
+          (samples, sampleRate) => {
+            if (micMutedRef.current || clientRef.current !== client) return;
+            client.sendAudioPcm16(samples, sampleRate);
+          },
+          localMicAbort.signal,
+        );
         if (isStale() || clientRef.current !== client) {
           try {
             await micHandle.stop();
           } catch {
             // ignore
           }
-          await cleanupAll("start_failed");
+          cleanupLocalAttemptOnly("start_failed");
           return;
         }
         micHandleRef.current = micHandle;
@@ -570,10 +617,15 @@ export function PadLivePanel({
           client.setVideoState(true, "camera");
         }
       } catch (err) {
-        if (mountedRef.current && callGenRef.current === myGen) {
-          setErrorBanner(err instanceof Error ? err.message : "启动 Gemini Live 失败");
+        if (callGenRef.current === myGen) {
+          if (mountedRef.current) {
+            setErrorBanner(err instanceof Error ? err.message : "启动 Gemini Live 失败");
+          }
+          await cleanupAll("start_failed");
+        } else {
+          // Stale attempt must never clobber a newer session's shared resources (P0-2).
+          cleanupLocalAttemptOnly("start_failed");
         }
-        await cleanupAll("start_failed");
       } finally {
         if (callGenRef.current === myGen) {
           startingRef.current = false;

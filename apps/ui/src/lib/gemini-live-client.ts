@@ -652,9 +652,15 @@ function stopStreamTracks(stream: MediaStream): void {
 export async function startMicCapture(
   stream: MediaStream,
   onPcmChunk: MicPcmChunkHandler,
+  signal?: AbortSignal,
 ): Promise<MicCaptureHandle> {
+  if (signal?.aborted) {
+    stopStreamTracks(stream);
+    throw new Error("mic_capture_aborted");
+  }
   const Ctor = resolveWindowWebAudioCtor();
   if (!Ctor) {
+    stopStreamTracks(stream);
     throw new Error("web_audio_unsupported");
   }
   const ctx = new Ctor();
@@ -664,9 +670,13 @@ export async function startMicCapture(
   let processor: ScriptProcessorNode | null = null;
   let workletNode: AudioWorkletNode | null = null;
 
+  const onAbort = () => {
+    stop();
+  };
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    signal?.removeEventListener("abort", onAbort);
     if (processor) {
       processor.onaudioprocess = null;
       try {
@@ -713,7 +723,10 @@ export async function startMicCapture(
     }
   };
 
+  signal?.addEventListener("abort", onAbort, { once: true });
+
   try {
+    if (signal?.aborted) throw new Error("mic_capture_aborted");
     source = ctx.createMediaStreamSource(stream);
     sink = ctx.createGain();
     sink.gain.value = 0;
@@ -724,6 +737,7 @@ export async function startMicCapture(
       } catch {
         // Best effort; some browsers resume on the next user gesture.
       }
+      if (stopped || signal?.aborted) throw new Error("mic_capture_aborted");
     }
 
     let workletReady = false;
@@ -746,6 +760,7 @@ export async function startMicCapture(
             // Ignore.
           }
         }
+        if (stopped || signal?.aborted) throw new Error("mic_capture_aborted");
         const node = new AudioWorkletNode(ctx, "live-pcm-capture", {
           numberOfInputs: 1,
           numberOfOutputs: 1,
@@ -787,6 +802,10 @@ export async function startMicCapture(
       }
     }
 
+    if (stopped || signal?.aborted) {
+      throw new Error("mic_capture_aborted");
+    }
+
     if (!workletReady) {
       if (typeof ctx.createScriptProcessor !== "function") {
         throw new Error("mic_capture_unsupported");
@@ -804,6 +823,7 @@ export async function startMicCapture(
       processor = scriptProcessor;
     }
 
+    if (stopped || signal?.aborted) throw new Error("mic_capture_aborted");
     return {
       sampleRate: ctx.sampleRate,
       usingWorklet: workletReady,
@@ -1158,8 +1178,12 @@ export class GeminiLiveClient {
     return this.sendRaw({ kind: "heartbeat", videoActive: this.videoActive });
   }
 
-  async startMicCapture(stream: MediaStream, onPcmChunk: MicPcmChunkHandler): Promise<MicCaptureHandle> {
-    const raw = await startMicCapture(stream, onPcmChunk);
+  async startMicCapture(
+    stream: MediaStream,
+    onPcmChunk: MicPcmChunkHandler,
+    signal?: AbortSignal,
+  ): Promise<MicCaptureHandle> {
+    const raw = await startMicCapture(stream, onPcmChunk, signal);
     const tracked: MicCaptureHandle = {
       sampleRate: raw.sampleRate,
       usingWorklet: raw.usingWorklet,

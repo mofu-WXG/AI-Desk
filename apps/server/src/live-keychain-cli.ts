@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import { checkLiveKeychain, deleteLiveKeychain, setLiveKeychain } from "./live-keychain.js";
 
-async function readCredential(): Promise<string> {
+async function readPipeCredential(): Promise<string> {
   const data: Buffer[] = [];
   let size = 0;
   for await (const chunk of process.stdin) {
@@ -15,17 +14,76 @@ async function readCredential(): Promise<string> {
   return decode.decode(Buffer.concat(data, size)).replace(/\r?\n$/, "");
 }
 
-// Disable terminal echo while an interactive API key is typed so the plaintext never
-// shows on screen. POSIX only (stty); non-TTY pipes and Windows are unaffected.
-function setTerminalEcho(enabled: boolean): boolean {
-  if (!process.stdin.isTTY || process.platform === "win32") return false;
-  try {
-    const stty = process.platform === "darwin" ? "/usr/bin/stty" : "stty";
-    execFileSync(stty, [enabled ? "echo" : "-echo"], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
+/**
+ * Reads a secret interactively from a TTY using raw mode with zero local echo.
+ * Fail-closed: if the TTY does not support disabling echo via setRawMode, aborts before reading.
+ */
+async function readSilentTtyCredential(promptText: string): Promise<string> {
+  const stdin = process.stdin;
+  if (typeof stdin.setRawMode !== "function") {
+    throw new Error("tty_no_echo_unavailable");
   }
+  const previousRaw = Boolean(stdin.isRaw);
+  try {
+    stdin.setRawMode(true);
+  } catch {
+    throw new Error("tty_no_echo_unavailable");
+  }
+  process.stderr.write(promptText);
+  const bytes: number[] = [];
+  stdin.resume();
+  return new Promise<string>((resolve, reject) => {
+    const cleanup = () => {
+      stdin.off("data", onData);
+      stdin.off("error", onError);
+      stdin.off("end", onEnd);
+      try {
+        stdin.setRawMode(previousRaw);
+      } catch {
+        // Ignore restore errors on closed TTY.
+      }
+      stdin.pause();
+    };
+    const finish = (err?: Error) => {
+      cleanup();
+      process.stderr.write("\n");
+      if (err) reject(err);
+      else resolve(Buffer.from(bytes).toString("utf8"));
+    };
+    const onError = () => finish(new Error("invalid_live_credential"));
+    const onEnd = () => finish();
+    const onData = (chunk: Buffer) => {
+      for (const byte of chunk) {
+        if (byte === 0x03) {
+          finish(new Error("cancelled"));
+          return;
+        }
+        if (byte === 0x04 || byte === 0x0d || byte === 0x0a) {
+          finish();
+          return;
+        }
+        if (byte === 0x7f || byte === 0x08) {
+          if (bytes.length > 0) bytes.pop();
+          continue;
+        }
+        if (bytes.length >= 512) {
+          finish(new Error("invalid_live_credential"));
+          return;
+        }
+        bytes.push(byte);
+      }
+    };
+    stdin.on("data", onData);
+    stdin.on("error", onError);
+    stdin.on("end", onEnd);
+  });
+}
+
+async function readCredential(secret: boolean): Promise<string> {
+  if (secret && process.stdin.isTTY) {
+    return readSilentTtyCredential("请输入 Gemini Live API Key（输入不回显，回车确认）: ");
+  }
+  return readPipeCredential();
 }
 
 const rawArgs = process.argv.slice(2);
@@ -36,22 +94,16 @@ try {
     case "--status":
       process.stdout.write(JSON.stringify(await checkLiveKeychain()) + "\n");
       break;
-    case "--set-api-key": {
-      const echoHidden = setTerminalEcho(false);
-      try {
-        await setLiveKeychain("api-key", await readCredential());
-        process.stdout.write("Gemini Live API Key 已写入 macOS Keychain\n");
-      } finally {
-        if (echoHidden) setTerminalEcho(true);
-      }
+    case "--set-api-key":
+      await setLiveKeychain("api-key", await readCredential(true));
+      process.stdout.write("Gemini Live API Key 已写入 macOS Keychain\n");
       break;
-    }
     case "--set-base-url":
-      await setLiveKeychain("base-url", await readCredential());
+      await setLiveKeychain("base-url", await readCredential(false));
       process.stdout.write("Gemini Live Base URL 已写入 macOS Keychain\n");
       break;
     case "--set-model":
-      await setLiveKeychain("model", await readCredential());
+      await setLiveKeychain("model", await readCredential(false));
       process.stdout.write("Gemini Live 模型名称已写入 macOS Keychain\n");
       break;
     case "--delete":
