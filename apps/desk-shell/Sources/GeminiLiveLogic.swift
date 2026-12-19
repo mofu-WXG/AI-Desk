@@ -31,78 +31,6 @@ enum GeminiLiveTriggerMatcher {
     }
 }
 
-/// Accumulates streaming `inputTranscription` chunks within a single user turn so
-/// multi-chunk spoken exit phrases (e.g. "退出" + "实时对话") match reliably without
-/// ever dropping leading negation/question words on long turns.
-struct GeminiLiveExitTranscriptBuffer {
-    static let continuationWindowSeconds: TimeInterval = 3.0
-    static let settleDelayMilliseconds = 650
-    private static let maxChars = 128
-
-    private var accumulated = ""
-    private var overflowed = false
-    private var lastChunkAt: Date?
-    private var assistantActive = false
-    private var awaitingNewAssistantResponse = false
-
-    mutating func reset() {
-        accumulated = ""
-        overflowed = false
-        lastChunkAt = nil
-        assistantActive = false
-        awaitingNewAssistantResponse = false
-    }
-
-    mutating func noteAssistantOutput() {
-        if !assistantActive && awaitingNewAssistantResponse {
-            accumulated = ""
-            overflowed = false
-            lastChunkAt = nil
-            awaitingNewAssistantResponse = false
-        }
-        assistantActive = true
-    }
-
-    mutating func noteInterrupted() {
-        assistantActive = false
-    }
-
-    mutating func noteTurnComplete() {
-        assistantActive = false
-    }
-
-    mutating func appendUserChunk(_ text: String, at now: Date = Date(), wakeWords: [String] = VoiceWakeMatcher.defaultWakeWords) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if let last = lastChunkAt, now.timeIntervalSince(last) > Self.continuationWindowSeconds {
-            accumulated = ""
-            overflowed = false
-        }
-        lastChunkAt = now
-        if !assistantActive {
-            awaitingNewAssistantResponse = true
-        }
-        if overflowed { return false }
-
-        let next: String
-        if accumulated.isEmpty || trimmed.hasPrefix(accumulated) {
-            next = trimmed
-        } else if accumulated.hasSuffix(trimmed) {
-            next = accumulated
-        } else {
-            next = accumulated + trimmed
-        }
-
-        if next.count > Self.maxChars {
-            // Preserve prefix semantics: an over-long turn can never be an exact exit phrase.
-            overflowed = true
-            return false
-        }
-        accumulated = next
-        return GeminiLiveTriggerMatcher.isExitTrigger(accumulated, wakeWords: wakeWords)
-    }
-}
-
 struct GeminiLivePcm16Framer {
     static let sampleRate = 16_000
     static let frameBytes = 1_600
@@ -212,7 +140,7 @@ enum GeminiLiveStateMachine {
             case .server("live_budget_exceeded"), .server("budget_exceeded"): "实时对话已达到今日额度。"
             case .server("idle_timeout"): "实时对话因静默已结束。"
             case .server("session_limit"): "实时对话已达到本次时长上限。"
-            case .server("user_hangup"), .server("closed_by_admin"), .server("upstream_closed"), .local: nil
+            case .server("user_hangup"), .server("voice_exit"), .server("closed_by_admin"), .server("upstream_closed"), .local: nil
             case .server: "实时对话暂时不可用。"
             }
         }

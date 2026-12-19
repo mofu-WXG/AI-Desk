@@ -105,14 +105,12 @@ final class GeminiLiveAudioClient {
     private var receive: Task<Void, Never>?
     private var uplink: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
-    private var pendingExit: Task<Void, Never>?
     private var socket: URLSessionWebSocketTask?
     private var reservation: Reservation?
     private var cleanup: Cleanup?
     private var graph: AudioGraph?
     private var captureOutput: AsyncStream<Data>.Continuation?
     private var wakeWords = VoiceWakeMatcher.defaultWakeWords
-    private var exitTranscriptBuffer = GeminiLiveExitTranscriptBuffer()
 
     var onSessionEnded: ((End) -> Void)?
 
@@ -134,9 +132,6 @@ final class GeminiLiveAudioClient {
     func start(wakeWords: [String]) {
         guard let id = state.start() else { return }
         self.wakeWords = wakeWords
-        pendingExit?.cancel()
-        pendingExit = nil
-        exitTranscriptBuffer.reset()
         startup = Task { [weak self] in await self?.connect(id) }
     }
 
@@ -217,43 +212,13 @@ final class GeminiLiveAudioClient {
                         stop(.microphoneUnavailable)
                     }
                 case .audio(let audio):
-                    if state.phase == .active(id) {
-                        exitTranscriptBuffer.noteAssistantOutput()
-                        play(audio.dataBase64)
-                    }
+                    if state.phase == .active(id) { play(audio.dataBase64) }
                 case .interrupted:
-                    exitTranscriptBuffer.noteInterrupted()
                     interruptPlayback()
-                case .transcript(let transcript):
-                    if transcript.role == .user {
-                        let nonEmpty = !transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        if nonEmpty {
-                            pendingExit?.cancel()
-                            pendingExit = nil
-                        }
-                        if nonEmpty, transcript.final != false,
-                           exitTranscriptBuffer.appendUserChunk(transcript.text, wakeWords: wakeWords) {
-                            if transcript.final == true {
-                                stop(.local(.voiceExit))
-                            } else {
-                                pendingExit = Task { [weak self] in
-                                    do {
-                                        try await Task.sleep(for: .milliseconds(GeminiLiveExitTranscriptBuffer.settleDelayMilliseconds))
-                                    } catch { return }
-                                    guard let self, self.state.isRunning(id) else { return }
-                                    self.stop(.local(.voiceExit))
-                                }
-                            }
-                        }
-                    } else if transcript.role == .assistant {
-                        exitTranscriptBuffer.noteAssistantOutput()
-                    }
                 case .closed(let closed): stop(.server(closed.reason), serverClosed: true)
                 case .error(let error):
                     if error.fatal == true { stop(.server(error.code)) }
-                case .turnComplete:
-                    exitTranscriptBuffer.noteTurnComplete()
-                case .toolStatus, .usage, .warning, .pong: break
+                case .transcript, .turnComplete, .toolStatus, .usage, .warning, .pong: break
                 }
             } catch {
                 if state.isRunning(id) { stop(.disconnected) }
@@ -375,9 +340,6 @@ final class GeminiLiveAudioClient {
 
     func stop(_ end: End, serverClosed: Bool = false) {
         guard let id = state.stop() else { return }
-        pendingExit?.cancel()
-        pendingExit = nil
-        exitTranscriptBuffer.reset()
         startup?.cancel()
         startup = nil
         captureOutput?.finish()

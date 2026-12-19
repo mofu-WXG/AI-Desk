@@ -43,7 +43,7 @@ const profiles: Record<LiveProfile, string> = {
   companion_audio: "你是中文语音陪伴助手，回答简短自然。",
   homework_tutor: "你是中文伴学老师。用提问、提示和分步引导帮助学生自行推理，不直接给出答案。",
   dev_screen_copilot: "你是中文桌面排障副驾驶。只读查看和解释用户分享的内容，可整理待确认备忘草稿。",
-  desktop_voice: "你是中文桌面语音助手，简洁地回应用户。",
+  desktop_voice: "你是中文桌面语音助手，简洁地回应用户。仅当用户明确要求退出实时对话、结束通话或挂断时调用 end_live_session；若用户只是询问或否定（如不要挂断），严禁调用。",
 };
 
 const toolDeclarations = [...liveVoiceToolDeclarations, {
@@ -55,6 +55,11 @@ const toolDeclarations = [...liveVoiceToolDeclarations, {
   name: "create_memo_draft", description: "创建 MEM-01 待确认备忘草稿。只写脱敏摘要，禁止记录凭据、路径和源码。",
   parameters: {
     type: "object", properties: { title: { type: "string" }, body: { type: "string" } }, required: ["title", "body"],
+  },
+}, {
+  name: "end_live_session", description: "仅当用户明确要求退出实时对话、结束通话或挂断时，结束本次桌面实时语音会话。",
+  parameters: {
+    type: "object", properties: {},
   },
 }];
 const readonlyTools = new Set([
@@ -126,7 +131,7 @@ interface Session {
   transcriptRaw: Record<"user" | "assistant", string>;
   transcriptAt: Record<"user" | "assistant", number>;
   nextToolCallSeq: number;
-  assistantTurnSeq: number;
+  transcriptTurnSeq: Record<"user" | "assistant", number>;
   assistantSpokeThisTurn: boolean;
 }
 
@@ -278,6 +283,7 @@ function meaningfulAudio(bytes: Buffer): boolean {
 }
 
 function allowedTool(name: string, profile: LiveProfile): boolean {
+  if (name === "end_live_session") return profile === "desktop_voice";
   return allowedTools.has(name) && (profile !== "dev_screen_copilot" || readonlyTools.has(name));
 }
 
@@ -461,7 +467,7 @@ export class GeminiLiveGateway {
       transcriptRaw: { user: "", assistant: "" },
       transcriptAt: { user: 0, assistant: 0 },
       nextToolCallSeq: 0,
-      assistantTurnSeq: 1,
+      transcriptTurnSeq: { user: 1, assistant: 1 },
       assistantSpokeThisTurn: false,
     };
     this.#sessions.set(id, session);
@@ -738,8 +744,7 @@ export class GeminiLiveGateway {
     if (!content) return;
     if (content.interrupted === true) {
       session.transcriptRaw.assistant = "";
-      session.assistantTurnSeq++;
-      session.assistantSpokeThisTurn = false;
+      session.transcriptTurnSeq.assistant++;
       this.#sendClient(session, { kind: "interrupted" });
     }
     for (const [field, role] of [["inputTranscription", "user"], ["outputTranscription", "assistant"]] as const) {
@@ -766,7 +771,7 @@ export class GeminiLiveGateway {
           kind: "transcript",
           role,
           text,
-          ...(role === "assistant" ? { turnSeq: session.assistantTurnSeq } : {}),
+          turnSeq: session.transcriptTurnSeq[role],
         });
       }
     }
@@ -782,9 +787,10 @@ export class GeminiLiveGateway {
     }
     if (content.turnComplete === true) {
       session.transcriptRaw.assistant = "";
-      session.assistantTurnSeq++;
+      session.transcriptTurnSeq.assistant++;
       if (session.assistantSpokeThisTurn) {
         session.transcriptRaw.user = "";
+        session.transcriptTurnSeq.user++;
         session.assistantSpokeThisTurn = false;
       }
       if (session.firstToolTurnPending) {
@@ -867,6 +873,17 @@ export class GeminiLiveGateway {
       if (!allowedTool(name, session.summary.profile)) {
         this.#settleBatch(session, batch, { id, name, response: { ok: false, reason: "tool_not_allowed" } });
         continue;
+      }
+      if (name === "end_live_session") {
+        if (Object.keys(object(call?.args) ?? {}).length > 0) {
+          this.#settleBatch(session, batch, { id, name, response: { ok: false, reason: "invalid_tool_args" } });
+          continue;
+        }
+        this.options.store.recordLiveUsage(session.summary.id, this.options.now(), { toolCallCount: 1 });
+        session.summary.toolCallCount++;
+        send(session.upstream, { toolResponse: { functionResponses: [{ id, name, response: { ok: true, summary: "已结束实时对话。" } }] } });
+        this.#finish(session, "voice_exit");
+        return;
       }
       this.options.store.recordLiveUsage(session.summary.id, this.options.now(), { toolCallCount: 1 });
       session.summary.toolCallCount++;

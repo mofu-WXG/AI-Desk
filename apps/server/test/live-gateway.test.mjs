@@ -611,15 +611,38 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   );
   assert.equal(longRedacted.event.text, "[已脱敏]");
 
-  // P2-2 R3 & R4: Adjacent turns separated by turnComplete are not falsely redacted ("web"->"hook" at 1s, "http"->"://" with distinct turnSeq)
+  // P2-2 R3, R4 & R5: Adjacent turns separated by turnComplete (including interrupted & audio-only turns) get distinct turnSeq and are never falsely redacted
   push(upstream.socket, { serverContent: { inputTranscription: { text: "web" } } });
-  await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "web");
-  push(upstream.socket, { serverContent: { outputTranscription: { text: "http" }, turnComplete: true } });
-  const turn1Http = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "http");
+  const webEv = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "web");
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "嗯" }, interrupted: true } });
+  await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "嗯");
+  push(upstream.socket, { serverContent: { turnComplete: true } });
   now += 1_000;
   push(upstream.socket, { serverContent: { inputTranscription: { text: "hook" } } });
   const userHook = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "hook");
   assert.equal(userHook.event.text, "hook");
+  assert.notEqual(userHook.event.turnSeq, webEv.event.turnSeq);
+
+  // Audio-only assistant turn still advances user turnSeq so adjacent user "http" -> "://" never merges on /desk
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "http" } } });
+  const userHttp = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "http");
+  push(upstream.socket, {
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.alloc(64).toString("base64") } }] },
+      turnComplete: true,
+    },
+  });
+  await next(native.messages, (m) => m.kind === "turn_complete");
+  now += 1_000;
+  push(upstream.socket, { serverContent: { inputTranscription: { text: "://" } } });
+  const userSep = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "user" && m.event.text === "://");
+  assert.equal(userSep.event.text, "://");
+  assert.notEqual(userSep.event.turnSeq, userHttp.event.turnSeq);
+
+  // Assistant adjacent turns also get distinct turnSeq
+  push(upstream.socket, { serverContent: { outputTranscription: { text: "http" }, turnComplete: true } });
+  const turn1Http = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "http");
+  now += 1_000;
   push(upstream.socket, { serverContent: { outputTranscription: { text: "://" }, turnComplete: true } });
   const turn2Sep = await next(deskStream.messages, (m) => m.kind === "live_event" && m.event.role === "assistant" && m.event.text === "://");
   assert.equal(turn2Sep.event.text, "://");
@@ -648,6 +671,15 @@ test("native desktop Live streams redacted live_event to unauthenticated loopbac
   const pong = await next(native.messages, (m) => m.kind === "pong");
   assert.equal(pong.ts, now);
 
-  push(native.socket, { kind: "close", reason: "user_hangup" });
-  await next(native.messages, (m) => m.kind === "closed");
+  // P1 R5: Spoken exit uses deterministic end_live_session tool -> closes cleanly with voice_exit
+  push(upstream.socket, { toolCall: { functionCalls: [{ id: "exit-1", name: "end_live_session", args: {} }] } });
+  const exitResp = await next(upstream.messages, (m) => m.toolResponse?.functionResponses?.[0]?.id === "exit-1");
+  assert.equal(exitResp.toolResponse.functionResponses[0].response.ok, true);
+  const closedMsg = await next(native.messages, (m) => m.kind === "closed");
+  assert.equal(closedMsg.reason, "voice_exit");
+  const deskClosed = await next(
+    deskStream.messages,
+    (m) => m.kind === "live_event" && m.liveSessionId === liveSessionId && m.event.kind === "closed",
+  );
+  assert.equal(deskClosed.event.reason, "voice_exit");
 });

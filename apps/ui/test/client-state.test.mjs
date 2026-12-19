@@ -2662,10 +2662,13 @@ test("Phase 2 LIVE-11: host live_event drives /desk subtitle, tool badge, compan
   serverRedacted = applyHostLiveEvent(serverRedacted, "host-live-1", { kind: "transcript", role: "user", text: "[已脱敏]", at: T1 }, Date.parse(T1) + 100);
   assert.equal(serverRedacted?.transcript, "[已脱敏]");
 
-  // P2 R4: Distinct assistant turnSeq prevents adjacent turns ("http" then "://" 1s later) from merging into false URL redaction
+  // P2 R4 & R5: Distinct turnSeq prevents adjacent assistant OR user turns ("http" then "://" 1s later) from merging into false URL redaction
   let turnScoped = applyHostLiveEvent(null, "host-live-1", { kind: "transcript", role: "assistant", text: "http", turnSeq: 1, at: T1 }, Date.parse(T1));
   turnScoped = applyHostLiveEvent(turnScoped, "host-live-1", { kind: "transcript", role: "assistant", text: "://", turnSeq: 2, at: T1 }, Date.parse(T1) + 1_000);
   assert.equal(turnScoped?.transcript, "://");
+  let userTurnScoped = applyHostLiveEvent(null, "host-live-1", { kind: "transcript", role: "user", text: "http", turnSeq: 1, at: T1 }, Date.parse(T1));
+  userTurnScoped = applyHostLiveEvent(userTurnScoped, "host-live-1", { kind: "transcript", role: "user", text: "://", turnSeq: 2, at: T1 }, Date.parse(T1) + 1_000);
+  assert.equal(userTurnScoped?.transcript, "://");
 
   // P2-2: Parallel running tools keep thinking pose and remaining tool badge until all finish
   let parallelState = applyDeskSnapshot(createInitialDeskClientState(), makeSnapshot({ seq: 1, live: liveWithHost }), Date.parse(T1));

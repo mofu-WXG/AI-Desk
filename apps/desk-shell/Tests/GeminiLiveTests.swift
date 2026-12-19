@@ -24,67 +24,6 @@ func runGeminiLiveTests() throws {
         expect(!GeminiLiveTriggerMatcher.isExitTrigger(ordinary), "Live exit rejects \(ordinary)")
     }
 
-    var exitBuffer = GeminiLiveExitTranscriptBuffer()
-    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-    expect(!exitBuffer.appendUserChunk("退出", at: t0), "Partial exit chunk does not prematurely end session")
-    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.4)), "Chunked spoken exit phrase triggers hangup")
-    exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("请问怎么", at: t0), "Ordinary prefix does not exit")
-    expect(!exitBuffer.appendUserChunk("退出实时对话", at: t0.addingTimeInterval(0.5)),
-           "Chunked ordinary question containing exit phrase does not false-trigger")
-    exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("不要", at: t0), "Negation prefix does not exit")
-    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.3)), "Chunked negation before hangup does not false-trigger")
-    expect(!exitBuffer.appendUserChunk("退出", at: t0.addingTimeInterval(5.0)), "Expired window resets previous buffer")
-    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(5.5)), "Fresh chunked exit after window reset triggers")
-
-    // P1-2: Never drop negation prefix when padded with punctuation or overflowed, and follow-up chunks cancel exit
-    exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("不要" + String(repeating: "，", count: 62), at: t0), "Punctuation-padded negation does not exit")
-    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.2)), "Negation prefix is retained across 64+ chars")
-    exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("不要" + String(repeating: "，", count: 140), at: t0), "Over-long turn latches overflow")
-    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.2)), "Overflowed turn never drops prefix to match exit")
-    exitBuffer.reset()
-    expect(exitBuffer.appendUserChunk("挂断", at: t0), "Initial exit chunk arms settle timer")
-    expect(!exitBuffer.appendUserChunk("是什么意思", at: t0.addingTimeInterval(0.2)), "Continuation chunk cancels pending exit")
-
-    // P1-3 R2 & R3: Distinguish completed assistant response turn (resets previous user utterance) from
-    // barge-in while assistant is already speaking (preserves negation and chunked exit across interleaved frames).
-    exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("几点了", at: t0), "Question in turn 1 stored")
-    exitBuffer.noteAssistantOutput()
-    exitBuffer.noteTurnComplete()
-    expect(exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(1.1)), "Standalone hangup after completed assistant turn exits even within 3s")
-
-    exitBuffer.reset()
-    exitBuffer.noteAssistantOutput()
-    expect(!exitBuffer.appendUserChunk("不要", at: t0), "Barge-in negation while assistant active stored")
-    exitBuffer.noteAssistantOutput()
-    exitBuffer.noteTurnComplete()
-    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.5)), "Stale assistant chunks/turnComplete during barge-in do not erase negation")
-
-    exitBuffer.reset()
-    exitBuffer.noteAssistantOutput()
-    expect(!exitBuffer.appendUserChunk("退出", at: t0), "First barge-in exit chunk stored while assistant active")
-    exitBuffer.noteInterrupted()
-    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.45)), "Barge-in interrupted does not erase chunked exit")
-
-    // P1-1 R4: Multi-turn barge-in after prior user utterance in <1s
-    exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("几点了", at: t0), "Turn 1 user utterance stored")
-    exitBuffer.noteAssistantOutput()
-    expect(!exitBuffer.appendUserChunk("不要", at: t0.addingTimeInterval(0.3)), "Barge-in negation after assistant starts replying")
-    exitBuffer.noteTurnComplete()
-    expect(!exitBuffer.appendUserChunk("挂断", at: t0.addingTimeInterval(0.7)), "Old turnComplete does not erase barge-in negation")
-
-    exitBuffer.reset()
-    expect(!exitBuffer.appendUserChunk("几点了", at: t0), "Turn 1 user utterance stored before barge-in exit")
-    exitBuffer.noteAssistantOutput()
-    expect(!exitBuffer.appendUserChunk("退出", at: t0.addingTimeInterval(0.3)), "Barge-in exit starts fresh without Turn 1 residue")
-    exitBuffer.noteInterrupted()
-    expect(exitBuffer.appendUserChunk("实时对话", at: t0.addingTimeInterval(0.7)), "Barge-in chunked exit matches cleanly after Turn 1")
-
     for (rate, channels) in [(48_000, 4), (44_100, 2), (16_000, 1), (8_000, 1)] {
         let count = rate + 17
         func sample(_ frame: Int, _ channel: Int) -> Float {
@@ -213,6 +152,7 @@ func runGeminiLiveTests() throws {
     expect(!state.isRunning(firstAttempt) && !state.finish(firstAttempt) && state.isRunning(secondAttempt),
            "A stale Live callback cannot affect the next attempt")
     expect(GeminiLiveStateMachine.End.local(.voiceExit).closeReason == .voiceExit, "Live maps spoken hangup")
+    expect(GeminiLiveStateMachine.End.server("voice_exit").notice == nil, "Server voice_exit closes cleanly without error beep")
     expect(GeminiLiveStateMachine.End.microphonePermission.notice != nil, "Live provides a mic permission hint")
     print("GeminiLiveLogic: \(checks - initialChecks) checks passed (total \(checks))")
 }
