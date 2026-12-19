@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import { checkLiveKeychain, deleteLiveKeychain, setLiveKeychain } from "./live-keychain.js";
 
 async function readCredential(): Promise<string> {
@@ -14,6 +15,19 @@ async function readCredential(): Promise<string> {
   return decode.decode(Buffer.concat(data, size)).replace(/\r?\n$/, "");
 }
 
+// Disable terminal echo while an interactive API key is typed so the plaintext never
+// shows on screen. POSIX only (stty); non-TTY pipes and Windows are unaffected.
+function setTerminalEcho(enabled: boolean): boolean {
+  if (!process.stdin.isTTY || process.platform === "win32") return false;
+  try {
+    const stty = process.platform === "darwin" ? "/usr/bin/stty" : "stty";
+    execFileSync(stty, [enabled ? "echo" : "-echo"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const rawArgs = process.argv.slice(2);
 const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
 try {
@@ -22,10 +36,16 @@ try {
     case "--status":
       process.stdout.write(JSON.stringify(await checkLiveKeychain()) + "\n");
       break;
-    case "--set-api-key":
-      await setLiveKeychain("api-key", await readCredential());
-      process.stdout.write("Gemini Live API Key 已写入 macOS Keychain\n");
+    case "--set-api-key": {
+      const echoHidden = setTerminalEcho(false);
+      try {
+        await setLiveKeychain("api-key", await readCredential());
+        process.stdout.write("Gemini Live API Key 已写入 macOS Keychain\n");
+      } finally {
+        if (echoHidden) setTerminalEcho(true);
+      }
       break;
+    }
     case "--set-base-url":
       await setLiveKeychain("base-url", await readCredential());
       process.stdout.write("Gemini Live Base URL 已写入 macOS Keychain\n");

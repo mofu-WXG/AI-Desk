@@ -27,11 +27,13 @@ export class LiveCredentialError extends Error {
 const securityPath = "/usr/bin/security";
 const itemNotFound = 44;
 const controls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
-const liveModelPattern = /^models\/[A-Za-z0-9._-]{1,120}$/;
-const unsupportedLiveModelPattern = /(transcribe|translate|robotics)/i;
+// Aligned with the runtime rules in gemini-live-gateway.ts (normalizeModel / upstreamUrl).
+const liveModelPattern = /^gemini-[a-z0-9][a-z0-9.-]{0,62}$/;
+const unsupportedLiveModelPattern = /transcrib|translat|robotics/;
 const loopbackHosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const rawAuthorityPattern = /^(https?):\/\/([^/?#\\]*)(?:[/?#]|$)/i;
 const loopbackRawHostPattern = /^https?:\/\/(\[::1\]|[a-z0-9.-]+)(?::[0-9]+)?(?:\/|$)/i;
+const liveUpstreamPath = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 export function isLoopbackLiveUrl(rawUrl: string): boolean {
   if (typeof rawUrl !== "string" || !rawUrl || rawUrl.length > 2_048
@@ -59,6 +61,8 @@ export function validateLiveBaseUrl(rawUrl: string): URL {
 
   const url = URL.parse(rawUrl);
   if (!url || !url.hostname || url.username || url.password || url.port === "0") throw fail();
+  // The gateway only dials the root endpoint; reject base URLs carrying sub-paths (e.g. ".../v1").
+  if (url.pathname !== "/") throw fail();
 
   const scheme = rawScheme.toLowerCase();
   if (scheme === "https" && url.protocol === "https:") {
@@ -73,21 +77,28 @@ export function validateLiveBaseUrl(rawUrl: string): URL {
 }
 
 export function validateLiveApiKey(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 8_192
+  return typeof value === "string" && value.length > 0 && value.length <= 512
     && !controls.test(value) && /^[\x21-\x7e]+$/.test(value);
 }
 
 export function normalizeLiveModel(raw: string): string {
   if (typeof raw !== "string") throw new TypeError("invalid_live_model");
-  const trimmed = raw.trim();
-  const normalized = trimmed.startsWith("models/") ? trimmed : `models/${trimmed}`;
-  if (unsupportedLiveModelPattern.test(normalized)) {
+  const model = raw.trim().toLowerCase().replace(/^models\//, "");
+  if (unsupportedLiveModelPattern.test(model)) {
     throw new TypeError("unsupported_live_model");
   }
-  if (!liveModelPattern.test(normalized)) {
+  if (!liveModelPattern.test(model)) {
     throw new TypeError("invalid_live_model");
   }
-  return normalized;
+  return `models/${model}`;
+}
+
+export function liveUpstreamWsUrl(baseUrl: string): string {
+  const url = validateLiveBaseUrl(baseUrl);
+  // validateLiveBaseUrl only accepts https: and loopback http:, matching the gateway upstream rules.
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.pathname = liveUpstreamPath;
+  return url.toString();
 }
 
 export function validateLiveModel(value: unknown): value is string {
