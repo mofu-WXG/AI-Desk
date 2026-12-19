@@ -467,4 +467,23 @@
   - **严格单麦交接**：进入 Live 前先彻底停掉离线 `SFSpeechRecognizer` 与 `VoiceController` 的 `AVAudioEngine`；退出（快捷键、菜单、语音说 `"退出实时对话" / "挂断" / "结束通话"`、系统休眠、服务端超时/额度熔断）后先关闭 Live `AVAudioEngine` 与 WS，延迟 **`250ms`** 恢复离线唤醒监听。
   - `/desk` 副屏在主机 Live 会话活跃时实时展示 `WS /api/v1/stream` 推送的脱敏流式字幕、在途工具徽章与今日额度消耗胶囊（视频/看屏态继续严格保留醒目红色胶囊）。
 
+---
+
+## 16. 定时任务扩展：提醒类与智能设备执行类（`SCHED-ACTION`）
+
+- **统一类型契约（`@ai-desk/shared`）**：
+  - `VoiceReminderKind = "alarm" | "reminder" | "action"`：
+    - `alarm` / `reminder`：提醒类，保持原有响铃、语音播报、应答与 10 分钟离线宽限语义不变；
+    - `action`：智能设备定时执行类，须携带受控 `action: VoiceReminderAction`（`smart_home_control` 或 `smart_home_scene`），到期单飞执行并回读确认，不循环响铃。
+  - `VoiceReminderStatus = "scheduled" | "ringing" | "executing" | "executed" | "failed" | "acknowledged" | "expired" | "cancelled"`。
+  - `VoiceReminderRecord` 增量字段：`action?: VoiceReminderAction | null`、`executionSummary?: string | null`（纯脱敏结果摘要）。
+- **安全与权限分级红线（强约束）**：
+  - **仅允许已配置白名单内的 L1 灯光（`light`）与 L2 空调/窗帘（`climate` / `cover`）及合法白名单场景（`work` / `sleep`）**；
+  - 创建时与到期执行前均**双重校验**当前智能家居白名单实体、设备域与参数合法性（空调温度边界、模式、亮度/窗帘开合度 `0..100`）；严禁定时执行 L3 电脑关机及 L4 门锁、安防、燃气、高风险电热设备；
+  - 错过宽限期：**`action` 类默认 5 分钟**（超过 5 分钟标为 `expired` / `missed_offline`，绝不补执行）；进程崩溃重启后残留 `executing` 标为 `failed` / `interrupted_restart`（绝不盲目重试）。
+- **双语音入口与控制台**：
+  - 离线「你好小桌」（`parseLocalReminder` 本地确定性解析 + `VoiceEngine` `set_reminder` 工具）与 Gemini Live（复用 `liveVoiceToolDeclarations` 中的 `set_reminder`，`dev_screen_copilot` 只读模式除外）均支持定时设备控制（如「十点半关闭客厅空调」「半小时后打开书房灯」）、查询与取消；
+  - `/console#/voice/reminders` 支持按「时间提醒 / 闹钟 / 设备执行」三类创建、查看执行结果摘要与一键取消。
+
+
 

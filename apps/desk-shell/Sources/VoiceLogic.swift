@@ -455,6 +455,7 @@ enum VoiceReplyParts {
 enum VoiceReminderKind: String, Codable, Equatable, Sendable {
     case alarm
     case reminder
+    case action
 }
 
 struct VoiceReminderItem: Codable, Equatable, Sendable {
@@ -486,6 +487,8 @@ enum VoiceReminderSpeech {
                 return "第\(item.ringCount)次提醒，\(item.label)。"
             }
             return "时间到了，提醒你：\(item.label)。"
+        case .action:
+            return "定时任务：\(item.label)。"
         }
     }
 }

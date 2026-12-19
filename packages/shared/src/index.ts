@@ -481,14 +481,28 @@ export interface VoiceTurnPresentation {
   scrollCommand?: "pause" | "resume" | "back";
 }
 
-export type VoiceReminderKind = "alarm" | "reminder";
+export type VoiceReminderKind = "alarm" | "reminder" | "action";
 
 export type VoiceReminderStatus =
   | "scheduled"
   | "ringing"
+  | "executing"
+  | "executed"
+  | "failed"
   | "acknowledged"
   | "expired"
   | "cancelled";
+
+export type VoiceReminderAction =
+  | {
+      type: "smart_home_control";
+      request: HomeActionRequest;
+      deviceName?: string;
+    }
+  | {
+      type: "smart_home_scene";
+      scene: HomeSceneId;
+    };
 
 export interface VoiceReminderRecord {
   id: string;
@@ -503,6 +517,8 @@ export interface VoiceReminderRecord {
   lastRingAt: string | null;
   acknowledgedAt: string | null;
   ackReason: string | null;
+  action?: VoiceReminderAction | null;
+  executionSummary?: string | null;
   source: "voice" | "console";
   originTerminalId?: TerminalId | null;
   createdAt: string;
@@ -519,6 +535,7 @@ export interface VoiceReminderSummary {
   maxRepeats: number;
   repeatIntervalSec: number;
   nextRingAt: string | null;
+  action?: VoiceReminderAction | null;
   originTerminalId?: TerminalId | null;
 }
 
@@ -529,6 +546,7 @@ export interface VoiceReminderCreateRequest {
   delaySeconds?: number;
   repeatIntervalSec?: number;
   maxRepeats?: number;
+  action?: VoiceReminderAction;
   source?: "voice" | "console";
   originTerminalId?: TerminalId | null;
 }
