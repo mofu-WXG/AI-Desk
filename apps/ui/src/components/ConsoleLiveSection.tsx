@@ -27,8 +27,9 @@ import {
   Wallet,
   Wrench,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isLanTlsOrigin } from "../lib/api";
+import { mergeLiveStatusSnapshot } from "../lib/client-state";
 import { formatDateTimeWithSeconds, formatDuration, formatTimeWithSeconds } from "../lib/format";
 import {
   GeminiLiveClient,
@@ -449,40 +450,78 @@ export function ConsoleLiveSection({
   onRefresh,
   sectionMode = "all",
 }: ConsoleLiveSectionProps) {
-  const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(null);
+  const [liveStatusState, setLiveStatusState] = useState<{
+    status: LiveStatusSnapshot | null;
+    retiredEpochs: readonly string[];
+  }>(() => ({ status: propLiveStatus, retiredEpochs: [] }));
+  const liveStatusEpochSeqRef = useRef(0);
   const [refreshingLive, setRefreshingLive] = useState(false);
-  const liveStatus = polledLiveStatus ?? propLiveStatus;
+  const liveStatus = useMemo(() => {
+    if (!propLiveStatus) return liveStatusState.status;
+    if (!liveStatusState.status) return propLiveStatus;
+    return mergeLiveStatusSnapshot(
+      liveStatusState.status,
+      propLiveStatus,
+      liveStatusState.retiredEpochs,
+    ).status;
+  }, [liveStatusState, propLiveStatus]);
+
+  const applyIncomingLiveStatus = useCallback(
+    (incoming: LiveStatusSnapshot, requestEpochSeq?: number) => {
+      setLiveStatusState((prev) => {
+        if (
+          requestEpochSeq !== undefined &&
+          requestEpochSeq !== liveStatusEpochSeqRef.current &&
+          prev.status?.statusEpoch &&
+          incoming.statusEpoch &&
+          prev.status.statusEpoch !== incoming.statusEpoch
+        ) {
+          return prev;
+        }
+        const merged = mergeLiveStatusSnapshot(prev.status, incoming, prev.retiredEpochs);
+        if (merged.status !== prev.status && merged.status.statusEpoch !== prev.status?.statusEpoch) {
+          liveStatusEpochSeqRef.current += 1;
+        }
+        return merged.status === prev.status && merged.retiredEpochs === prev.retiredEpochs
+          ? prev
+          : { status: merged.status, retiredEpochs: merged.retiredEpochs };
+      });
+    },
+    [],
+  );
 
   useEffect(() => {
     if (propLiveStatus) {
-      setPolledLiveStatus(propLiveStatus);
+      applyIncomingLiveStatus(propLiveStatus);
     }
-  }, [propLiveStatus]);
+  }, [propLiveStatus, applyIncomingLiveStatus]);
 
   const handleRefreshLiveStatus = useCallback(async () => {
     setRefreshingLive(true);
+    const requestEpochSeq = liveStatusEpochSeqRef.current;
     try {
       const res = await fetchLiveStatus(adminToken.trim());
       if (res.ok && res.status) {
-        setPolledLiveStatus(res.status);
+        applyIncomingLiveStatus(res.status, requestEpochSeq);
       }
     } finally {
       setRefreshingLive(false);
       onRefresh?.();
     }
-  }, [adminToken, onRefresh]);
+  }, [adminToken, onRefresh, applyIncomingLiveStatus]);
 
   useEffect(() => {
     let active = true;
+    const requestEpochSeq = liveStatusEpochSeqRef.current;
     void fetchLiveStatus(adminToken.trim()).then((res) => {
       if (active && res.ok && res.status) {
-        setPolledLiveStatus(res.status);
+        applyIncomingLiveStatus(res.status, requestEpochSeq);
       }
     });
     return () => {
       active = false;
     };
-  }, [adminToken]);
+  }, [adminToken, applyIncomingLiveStatus]);
 
   const [draft, setDraft] = useState<SettingsDraft>(() =>
     toSettingsDraft(liveStatus?.settings ?? DEFAULT_LIVE_SETTINGS),
@@ -1294,7 +1333,7 @@ export function ConsoleLiveSection({
     try {
       const result = await updateLiveSettings(parsed.patch, token);
       if (result.ok) {
-        if (result.status) setPolledLiveStatus(result.status);
+        if (result.status) applyIncomingLiveStatus(result.status);
         setSettingsFeedback({
           ok: true,
           text: result.message ? `设置已保存：${result.message}` : "Gemini Live 设置已保存并即时生效。",

@@ -622,3 +622,13 @@ test("client-state retains live_status even when snapshot is null in terminalOnl
   assert.deepEqual(next.liveStatus, live);
   assert.equal(next.liveStatus.configured, true);
 });
+
+test("isLiveStatusSnapshot requires valid UUIDv4 format for statusEpoch (LIVE-07 R5 P2)", () => {
+  assert.equal(
+    isLiveStatusSnapshot(makeSnapshot({ statusEpoch: "11111111-1111-4111-8111-111111111111", statusVersion: 1 })),
+    true,
+  );
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusEpoch: "not-a-uuid", statusVersion: 1 })), false);
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusEpoch: "", statusVersion: 1 })), false);
+  assert.equal(isLiveStatusSnapshot(makeSnapshot({ statusVersion: -1 })), false);
+});

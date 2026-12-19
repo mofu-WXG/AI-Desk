@@ -53,6 +53,8 @@ export interface DeskClientState {
   terminalReminder: TerminalReminderEvent | null;
   /** Latest Gemini Live status snapshot (persists even in terminalOnly /pad mode when desk snapshot is null). */
   liveStatus: LiveStatusSnapshot | null;
+  /** Superseded Gemini Live gateway epochs (prevents late A/v7 from clobbering restarted B/v1). */
+  retiredLiveEpochs: readonly string[];
   /** Last targeted Gemini Live stream event (transcript/tool/warning/closed). */
   latestLiveEvent: { terminalId: TerminalId; liveSessionId: string; event: LiveStreamEvent } | null;
   events: StoredEvent[];
@@ -84,27 +86,48 @@ export const DEFAULT_TIMELINE_LIMIT = 120;
 export const MAX_EXPANDED_TIMELINE_LIMIT = 1_000;
 const TERMINAL_HIGHLIGHT_MS = 15_000;
 
-export function pickFresherLiveStatus(
+const MAX_RETIRED_LIVE_EPOCHS = 32;
+
+export interface LiveStatusMergeResult {
+  status: LiveStatusSnapshot;
+  retiredEpochs: readonly string[];
+}
+
+export function mergeLiveStatusSnapshot(
   prev: LiveStatusSnapshot | null,
   incoming: LiveStatusSnapshot,
-): LiveStatusSnapshot {
-  if (!prev) return incoming;
-  if (
-    typeof prev.statusEpoch === "string" &&
-    typeof incoming.statusEpoch === "string" &&
-    prev.statusEpoch !== incoming.statusEpoch
-  ) {
-    // Server restarted (new gateway epoch): accept the new process's snapshot even when statusVersion resets.
-    return incoming;
+  retiredEpochs: readonly string[] = [],
+): LiveStatusMergeResult {
+  const nextEpoch = typeof incoming.statusEpoch === "string" ? incoming.statusEpoch : null;
+  if (!prev) {
+    return { status: incoming, retiredEpochs };
+  }
+  const prevEpoch = typeof prev.statusEpoch === "string" ? prev.statusEpoch : null;
+  if (prevEpoch && nextEpoch && prevEpoch !== nextEpoch) {
+    if (retiredEpochs.includes(nextEpoch)) {
+      return { status: prev, retiredEpochs };
+    }
+    const nextRetired = retiredEpochs.includes(prevEpoch)
+      ? retiredEpochs
+      : [...retiredEpochs.slice(-(MAX_RETIRED_LIVE_EPOCHS - 1)), prevEpoch];
+    return { status: incoming, retiredEpochs: nextRetired };
   }
   if (
     typeof prev.statusVersion === "number" &&
     typeof incoming.statusVersion === "number" &&
     incoming.statusVersion < prev.statusVersion
   ) {
-    return prev;
+    return { status: prev, retiredEpochs };
   }
-  return incoming;
+  return { status: incoming, retiredEpochs };
+}
+
+export function pickFresherLiveStatus(
+  prev: LiveStatusSnapshot | null,
+  incoming: LiveStatusSnapshot,
+  retiredEpochs: readonly string[] = [],
+): LiveStatusSnapshot {
+  return mergeLiveStatusSnapshot(prev, incoming, retiredEpochs).status;
 }
 
 export function createInitialDeskClientState(): DeskClientState {
@@ -115,6 +138,7 @@ export function createInitialDeskClientState(): DeskClientState {
     terminalEviction: null,
     terminalReminder: null,
     liveStatus: null,
+    retiredLiveEpochs: [],
     latestLiveEvent: null,
     events: [],
     timelineLimit: DEFAULT_TIMELINE_LIMIT,
@@ -488,9 +512,11 @@ export function applyDeskSnapshot(
   if (settledVision && settledVision.vision !== effectiveSnapshot.vision) {
     effectiveSnapshot = { ...effectiveSnapshot, vision: settledVision.vision };
   }
-  const nextLiveStatus = effectiveSnapshot.live
-    ? pickFresherLiveStatus(state.liveStatus, effectiveSnapshot.live)
-    : state.liveStatus;
+  const mergedLive = effectiveSnapshot.live
+    ? mergeLiveStatusSnapshot(state.liveStatus, effectiveSnapshot.live, state.retiredLiveEpochs)
+    : null;
+  const nextLiveStatus = mergedLive ? mergedLive.status : state.liveStatus;
+  const nextRetiredLiveEpochs = mergedLive ? mergedLive.retiredEpochs : state.retiredLiveEpochs;
   if (nextLiveStatus && effectiveSnapshot.live !== nextLiveStatus) {
     effectiveSnapshot = { ...effectiveSnapshot, live: nextLiveStatus };
   }
@@ -507,6 +533,7 @@ export function applyDeskSnapshot(
     // field keeps the last known overview instead of clearing it.
     terminals: effectiveSnapshot.terminals ?? state.terminals,
     liveStatus: nextLiveStatus,
+    retiredLiveEpochs: nextRetiredLiveEpochs,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
       : state.deskVoice,
@@ -666,7 +693,12 @@ export function applyStreamMessage(
       return { ...state, terminalReminder: message.event };
     }
     if (message.kind === "live_status") {
-      return { ...state, liveStatus: pickFresherLiveStatus(state.liveStatus, message.live) };
+      const merged = mergeLiveStatusSnapshot(state.liveStatus, message.live, state.retiredLiveEpochs);
+      return {
+        ...state,
+        liveStatus: merged.status,
+        retiredLiveEpochs: merged.retiredEpochs,
+      };
     }
     if (message.kind === "live_event") {
       return {
@@ -808,13 +840,14 @@ export function applyStreamMessage(
   }
 
   if (message.kind === "live_status") {
-    const nextLive = pickFresherLiveStatus(state.liveStatus, message.live);
+    const merged = mergeLiveStatusSnapshot(state.liveStatus, message.live, state.retiredLiveEpochs);
     return {
       ...state,
-      liveStatus: nextLive,
+      liveStatus: merged.status,
+      retiredLiveEpochs: merged.retiredEpochs,
       snapshot: {
         ...state.snapshot,
-        live: nextLive,
+        live: merged.status,
       },
     };
   }

@@ -17,8 +17,8 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { pickFresherLiveStatus } from "../lib/client-state";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { mergeLiveStatusSnapshot } from "../lib/client-state";
 import {
   GeminiLiveClient,
   LIVE_MAX_VIDEO_FRAME_BYTES,
@@ -150,10 +150,21 @@ export function PadLivePanel({
   onLiveSessionActiveChange,
   onRefresh,
 }: PadLivePanelProps) {
-  const [polledLiveStatus, setPolledLiveStatus] = useState<LiveStatusSnapshot | null>(null);
+  const [liveStatusState, setLiveStatusState] = useState<{
+    status: LiveStatusSnapshot | null;
+    retiredEpochs: readonly string[];
+  }>(() => ({ status: propLiveStatus, retiredEpochs: [] }));
+  const liveStatusEpochSeqRef = useRef(0);
   const [statusLoading, setStatusLoading] = useState(false);
-  // Prefer the latest polled status (e.g. manual refresh after Keychain entry) over a stale WS prop (P1-1).
-  const liveStatus = polledLiveStatus ?? propLiveStatus;
+  const liveStatus = useMemo(() => {
+    if (!propLiveStatus) return liveStatusState.status;
+    if (!liveStatusState.status) return propLiveStatus;
+    return mergeLiveStatusSnapshot(
+      liveStatusState.status,
+      propLiveStatus,
+      liveStatusState.retiredEpochs,
+    ).status;
+  }, [liveStatusState, propLiveStatus]);
 
   const [clientState, setClientState] = useState<LiveClientState>("idle");
   const [activeProfile, setActiveProfile] = useState<LiveProfile | null>(null);
@@ -203,18 +214,42 @@ export function PadLivePanel({
   const liveCameraReportedRef = useRef(false);
   const startingRef = useRef(false);
 
+  const applyIncomingLiveStatus = useCallback(
+    (incoming: LiveStatusSnapshot, requestEpochSeq?: number) => {
+      setLiveStatusState((prev) => {
+        if (
+          requestEpochSeq !== undefined &&
+          requestEpochSeq !== liveStatusEpochSeqRef.current &&
+          prev.status?.statusEpoch &&
+          incoming.statusEpoch &&
+          prev.status.statusEpoch !== incoming.statusEpoch
+        ) {
+          return prev;
+        }
+        const merged = mergeLiveStatusSnapshot(prev.status, incoming, prev.retiredEpochs);
+        if (merged.status !== prev.status && merged.status.statusEpoch !== prev.status?.statusEpoch) {
+          liveStatusEpochSeqRef.current += 1;
+        }
+        return merged.status === prev.status && merged.retiredEpochs === prev.retiredEpochs
+          ? prev
+          : { status: merged.status, retiredEpochs: merged.retiredEpochs };
+      });
+    },
+    [],
+  );
+
   const refreshLiveStatus = useCallback(async () => {
     setStatusLoading(true);
+    const requestEpochSeq = liveStatusEpochSeqRef.current;
     try {
       const res = await fetchLiveStatus(adminTokenRef.current.trim());
       if (mountedRef.current && res.ok && res.status) {
-        const nextStatus = res.status;
-        setPolledLiveStatus((prev) => pickFresherLiveStatus(prev, nextStatus));
+        applyIncomingLiveStatus(res.status, requestEpochSeq);
       }
     } finally {
       if (mountedRef.current) setStatusLoading(false);
     }
-  }, []);
+  }, [applyIncomingLiveStatus]);
 
   // P0-1: Load authoritative Live status on mount even before claiming a terminal lease.
   useEffect(() => {
@@ -223,9 +258,9 @@ export function PadLivePanel({
 
   useEffect(() => {
     if (propLiveStatus) {
-      setPolledLiveStatus((prev) => pickFresherLiveStatus(prev, propLiveStatus));
+      applyIncomingLiveStatus(propLiveStatus);
     }
-  }, [propLiveStatus]);
+  }, [propLiveStatus, applyIncomingLiveStatus]);
 
   const stopCameraResources = useCallback((options: { keepVisionPaused?: boolean } = {}) => {
     cameraGenRef.current += 1;
