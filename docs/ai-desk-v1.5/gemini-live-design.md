@@ -4,7 +4,7 @@
 > **设计日期**：2026-12-19（由原 GPT-Live-1.2 方案修订切换为 Gemini Live）  
 > **前置基线**：`bad09ff`（V1.4 多终端独立隔离 + `QUOTA-AGY` 分组配额 + 视觉四档护姿）  
 > **实施路线（已确认）**：**Step 0 模型发现与 WSS 线协议探针 → Phase 1（统一 `LiveGateway` 服务端 WSS 代理底座 + `/pad` 移动全双工语音/看题伴学 + `/console` 桌面单窗看屏研发副驾驶，Swift 零改动）→ Phase 2（Mac mini 主桌面双轨自适应语音引擎，Swift 6 原生 `URLSessionWebSocketTask` + `AVAudioEngine` VoiceProcessingIO 零第三方依赖直连）**  
-> **工程规范**：遵守 [AGENTS.md](../../AGENTS.md)、[SPEC.md §15](../../SPEC.md#15-v15-草案--gemini-live-全双工实时多模态网关契约) 与 [TASKS.md](../../TASKS.md)。
+> **工程规范**：遵守 [AGENTS.md](../../AGENTS.md)、[SPEC.md §15](../../SPEC.md#15-v15--gemini-live-全双工实时多模态网关契约phase-1-线协议已锁定) 与 [TASKS.md](../../TASKS.md)。
 
 ---
 
@@ -206,7 +206,7 @@ sequenceDiagram
   - `/desk` 5 英寸副屏同步亮起醒目红色 **`LIVE 看屏中 · 02:14`** 胶囊与一键停止入口。
 
 ### 4.6 SQLite Schema 与 HTTP / WS 契约概览
-> 完整规范见 [SPEC.md §15](../../SPEC.md#15-v15-草案--gemini-live-全双工实时多模态网关契约)。
+> 完整规范见 [SPEC.md §15](../../SPEC.md#15-v15--gemini-live-全双工实时多模态网关契约phase-1-线协议已锁定)。
 
 - **3 张新表**：`live_settings`、`live_sessions`（保留 30 天）、`live_usage_ledger`（按北京时间自然日记录音频/视频/文本 Token、总 Token 与估算美元，保留 90 天）。
 - **端点**：

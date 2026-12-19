@@ -336,18 +336,18 @@
 
 ---
 
-### V1.5 · Gemini Live 全双工实时多模态网关（`LIVE` · 两阶段演进 · 2026-12-19 已切为 Gemini Live）
+### V1.5 · Gemini Live 全双工实时多模态网关（`LIVE` · 两阶段演进 · 2026-12-19 线协议已实测锁定）
 
-> 详细设计：[docs/ai-desk-v1.5/gemini-live-design.md](docs/ai-desk-v1.5/gemini-live-design.md) · 契约草案：[SPEC.md §15](SPEC.md#15-v15-草案--gemini-live-全双工实时多模态网关契约)。  
-> 实施路线（利用 Google 每月赠送 Gemini API 额度）：**Step 0 模型枚举与 `BidiGenerateContent` WSS 线协议探针 → Phase 1（统一 `GeminiLiveGateway` 服务端 WSS 代理 + `/pad` 移动全双工语音/看题伴学 + `/console` 桌面单窗看屏排障副驾驶，Swift 零改动）→ Phase 2（待 `P0-AEC` Apple `VoiceProcessingIO` 实测与 `VOICE-MIC` 就绪后，扩展 Mac mini 原生 Swift `URLSessionWebSocketTask` 零依赖桌面双轨语音）**。  
+> 详细设计：[docs/ai-desk-v1.5/gemini-live-design.md](docs/ai-desk-v1.5/gemini-live-design.md) · 契约：[SPEC.md §15](SPEC.md#15-v15--gemini-live-全双工实时多模态网关契约phase-1-线协议已锁定) · Step 0 探针证据：[docs/evidence/v1.5-live-probe.md](docs/evidence/v1.5-live-probe.md)。  
+> 实施路线（利用 Google 每月赠送 Gemini API 额度）：**Step 0 模型枚举与 `BidiGenerateContent` WSS 线协议探针（已通过 ✅，锁定默认 `models/gemini-4-live`）→ Phase 1（统一 `GeminiLiveGateway` 服务端 WSS 代理 + `/pad` 移动全双工语音/看题伴学 + `/console` 桌面单窗看屏排障副驾驶，Swift 零改动）→ Phase 2（待 `P0-AEC` Apple `VoiceProcessingIO` 实测与 `VOICE-MIC` 就绪后，扩展 Mac mini 原生 Swift `URLSessionWebSocketTask` 零依赖桌面双轨语音）**。  
 > 安全与额度铁律：Gemini API Key 仅存 macOS Keychain（`com.ai-desk.gemini-live`）经 `x-goog-api-key` 头出站；客户端 WS 断开即刻关闭上游 WSS 零假死漏耗；服务端原位拦截 `toolCall`/`toolCallCancellation` 复用 `VoiceEngine` L0～L2 白名单与脱敏防线；静默 60s / 单次 10min / 日 Token 与美元上限 / 并发上限 1 硬熔断；日常护姿保持 100% Apple `Vision` 本地零上传，云端视频帧严格显式 Opt-in。
 
 #### Phase 1（`LIVE-00` ～ `LIVE-08` · 统一 WSS 代理底座 + `/pad` + `/console` 看屏，Swift 零改动）
 
 | 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
 | --- | --- | --- | --- | --- |
-| `LIVE-00` | Wave 0 | 完成 Gemini Live 设计文档 [gemini-live-design.md](docs/ai-desk-v1.5/gemini-live-design.md)、[SPEC.md §15](SPEC.md#15-v15-草案--gemini-live-全双工实时多模态网关契约) 与本排期；待 `LIVE-01` 锁定可用模型与协议后补齐 `@ai-desk/shared` 共享类型 | Antigravity · Gemini 4 Neon（主控） | 设计与草案已完成（待 `LIVE-01` 探针后锁共享类型） |
-| `LIVE-01` | Step 0 探针 | 录入 Gemini API Key 至 `com.ai-desk.gemini-live` Keychain，实机执行 `P0-MODEL`（枚举账号可用 `bidiGenerateContent` 模型）、`P0-WIRE`（`setupComplete` / `toolCall` / `usageMetadata`）、`P0-PAD`（iPad/手机 16k/24k PCM 与 1fps 拍题），落盘 `docs/evidence/v1.5-live-probe.md` 并转正 `SPEC.md §15` | 主控 + 项目负责人（Key 与真机） | 待启动 |
+| `LIVE-00` | Wave 0 | 完成 Gemini Live 设计文档 [gemini-live-design.md](docs/ai-desk-v1.5/gemini-live-design.md)、[SPEC.md §15](SPEC.md#15-v15--gemini-live-全双工实时多模态网关契约phase-1-线协议已锁定) 与本排期；补齐 `@ai-desk/shared` 共享类型 | Antigravity · Gemini 4 Neon（主控） | 设计与线协议契约已锁定 ✅（待补 `@ai-desk/shared` 类型即进 Wave 1） |
+| `LIVE-01` | Step 0 探针 | 录入 Gemini API Key 至 `com.ai-desk.gemini-live` Keychain，实机执行 `P0-MODEL`（枚举账号可用 `bidiGenerateContent` 模型）、`P0-WIRE`（`setupComplete` / `toolCall` / `usageMetadata` / 24kHz PCM 音频与中文字幕）、`P0-PAD`（随 Phase 1 `/pad` 真机验收），落盘 [v1.5-live-probe.md](docs/evidence/v1.5-live-probe.md) 并锁定 `SPEC.md §15` | 主控 + 项目负责人（Key 与真机） | `P0-MODEL` + `P0-WIRE` 已通过 ✅（锁定 `models/gemini-4-live`，首音频 `538ms`） |
 | `LIVE-02` | Wave 1 | `apps/server` 凭据与账本切片：`live-keychain.ts`、`live-keychain-cli.ts`（`security -i` stdin）、SQLite 3 表迁移（`live_settings` / `live_sessions` / `live_usage_ledger` Token + 美元双口径）与单测 | OpenCode · Qwen4-35B-A3B 128K（模式 A）/ DeepSeek Flash（模式 B），微切片 ≤3 文件 | 待启动 |
 | `LIVE-03` | Wave 1 | `apps/server` 核心网关：`gemini-live-gateway.ts`（`BidiGenerateContent` 出站 WSS 代理、原位 `toolCall`/`toolCallCancellation` 接 `VoiceEngine`、`contextWindowCompression`、`usageMetadata` 实时记账、并发/静默/时长/日额度熔断、`/api/v1/live/*` 与 `WS /api/v1/live/ws`、`lan-gateway.ts` `256 KiB` 帧放行）+ Mock WSS 全套单测 | Codex 6.2 Sol（Cloud，独立 worktree） | 待启动 |
 | `LIVE-04` | Wave 2 | `apps/ui/src/lib`：新增 `gemini-live-client.ts` 与 `AudioWorklet` PCM 处理器（16kHz 采集 / 24kHz 播放 / `interrupted` 毫秒清缓冲 / 1fps JPEG 抽帧与静止降频 / `visibilitychange` 止损断连）+ `api.ts` 客户端与单测 | OpenCode · Qwen4-35B-A3B 128K（Local 串行）/ DeepSeek Flash | 待启动 |

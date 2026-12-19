@@ -408,24 +408,26 @@
 
 ---
 
-## 15. V1.5 草案 · Gemini Live 全双工实时多模态网关契约
+## 15. V1.5 · Gemini Live 全双工实时多模态网关契约（Phase 1 线协议已锁定）
 
-> **状态**：草案（Draft，待 `LIVE-01` Step 0 探针枚举当前账号可用 `bidiGenerateContent` 模型并实测锁定 `setup`/`toolCall`/`usageMetadata` 精确字段后转正）。  
+> **状态**：`P0-MODEL` 与 `P0-WIRE` 实机探针已通过（2026-12-19，证据见 [docs/evidence/v1.5-live-probe.md](docs/evidence/v1.5-live-probe.md)），Phase 1 核心线协议与默认模型已锁定；`P0-PAD` 随 Phase 1 `/pad` UI 落地一并真机验收。  
 > **完整架构设计与两阶段排期见**：[docs/ai-desk-v1.5/gemini-live-design.md](docs/ai-desk-v1.5/gemini-live-design.md)。  
 > **实施顺位**：Phase 1 先交付服务端 `GeminiLiveGateway`（WSS 双向代理）+ `/pad` 移动全双工语音/看题伴学 + `/console` 桌面单窗看屏排障副驾驶（Swift 零改动）；Phase 2 在 `P0-AEC`（Apple `VoiceProcessingIO`）实测与 `VOICE-MIC` 就绪后再交付 Mac mini 原生 Swift 桌面双轨语音引擎。
 
 ### 15.1 凭据安全、全链路服务端代理与并发/额度红线
-- **独立 Keychain 凭据**：Google Gemini Live API 凭据仅存 macOS Keychain（service `com.ai-desk.gemini-live`，accounts `api-key`、`base-url`、`model`；默认 `https://generativelanguage.googleapis.com`，默认模型由 `LIVE-01` 探针按账号实际可用 `bidiGenerateContent` 原生音频模型锁定），通过 `pnpm --filter @ai-desk/server live:keychain` 经 stdin `security -i` 写入；拒绝公网明文 HTTP、`userinfo` 与重定向（`redirect: "error"`）；严禁将 `api-key` 下发给浏览器、SQLite、WS 或日志。
+- **独立 Keychain 凭据**：Google Gemini Live API 凭据仅存 macOS Keychain（service `com.ai-desk.gemini-live`，accounts `api-key`、`base-url`、`model`；默认 `https://generativelanguage.googleapis.com`，默认主选模型已锁定为 **`models/gemini-4-live`**，控制台允许切换同账号已验证备选模型如 `models/gemini-3.8-live`、`models/gemini-2.5-flash-native-audio-latest`，并拒绝纯转写/翻译专用模型如 `*-transcribe-*`），通过 `pnpm --filter @ai-desk/server live:keychain` 经 stdin `security -i`（`-X` hex）写入；拒绝公网明文 HTTP、`userinfo` 与重定向（`redirect: "error"`）；严禁将 `api-key` 下发给浏览器、SQLite、WS 或日志。
 - **全链路服务端 WSS 代理（In-Path Control Plane）**：
-  - 浏览器与原生终端仅连接 AI Desk 内部鉴权通道 `WS /api/v1/live/ws?sessionId=<id>`；`apps/server` 代理建立出站 `wss://<host>/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`（通过 `x-goog-api-key` 请求头鉴权），严禁浏览器直连暴露主 Key，亦严禁 24×7 保持空闲连接替代本地免费唤醒。
+  - 浏览器与原生终端仅连接 AI Desk 内部鉴权通道 `WS /api/v1/live/ws?sessionId=<id>`；`apps/server` 代理建立出站 `wss://<host>/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`（**已实测锁定使用 `x-goog-api-key` HTTP 升级头鉴权，严禁将密钥拼入 URL query**），严禁浏览器直连暴露主 Key，亦严禁 24×7 保持空闲连接替代本地免费唤醒。
+  - 建连首帧 `setup` 默认启用 `generationConfig.responseModalities: ["AUDIO"]`、`speechConfig`、`outputAudioTranscription: {}`、`inputAudioTranscription: {}` 与 `contextWindowCompression: { slidingWindow: {} }`。
   - 终端 WS 断开或超过 `25s` 无心跳时，服务端必须立即关闭上游 Gemini WSS 并落账，防止任何假死漏耗额度。
 - **并发、时长与每日额度硬熔断**：
   - 全局活跃 Live 会话上限由 `AI_DESK_MAX_LIVE_SESSIONS` 控制（默认 **`1`**，范围 `1..2`），满额返回 HTTP **`409`**（`reason: "live_capacity_full"`）及当前占用脱敏终端概览，绝不静默踢掉在途会话；
-  - 默认单次会话硬上限 `maxSessionSeconds = 600`（范围 `60..900`）、静默自动断开 `idleTimeoutSeconds = 60`（范围 `20..180`）、默认开启 `contextWindowCompression`（防上下文滚雪球耗 Token）；
-  - 按北京时间自然日实时累加来自上游 `usageMetadata` 的音频/视频/文本 Token 与估算美元至 `live_usage_ledger`，支持同时设置日估算美元上限 `dailyBudgetUsd`（默认 `1.50`，范围 `0.10..20.00`）或日 Token 上限 `dailyMaxTokens`；超限后新建连返回 HTTP **`429`**（`reason: "live_budget_exceeded"`），在途会话触顶时温和收尾断开，原有 V0.5～V1.4 免费/低成本语音与护姿链路不受影响。
+  - 默认单次会话硬上限 `maxSessionSeconds = 600`（范围 `60..900`）、静默自动断开 `idleTimeoutSeconds = 60`（范围 `20..180`）；
+  - **实测锁定的 `usageMetadata` 记账口径**：上游按单次模型回合上报 `usageMetadata`（含 `promptTokenCount`、`responseTokenCount`、`thoughtsTokenCount`、`totalTokenCount` 及 `promptTokensDetails`/`responseTokensDetails` 模态拆分），服务端必须**逐次累加**每回合 Token（绝不简单覆盖），按北京时间自然日写入 SQLite `live_usage_ledger`，支持同时设置日估算美元上限 `dailyBudgetUsd`（默认 `1.50`，范围 `0.10..20.00`）或日 Token 上限 `dailyMaxTokens`；超限后新建连返回 HTTP **`429`**（`reason: "live_budget_exceeded"`），在途会话触顶时温和收尾断开，原有 V0.5～V1.4 免费/低成本语音与护姿链路不受影响。
 
-### 15.2 原位 `toolCall` 工具边界与防幻觉规则
+### 15.2 原位 `toolCall` 工具边界、两段回合守卫与防幻觉规则
 - 在 `BidiGenerateContentSetup.tools` 中仅注册脱敏安全白名单函数；当上游下发 `toolCall` 时，**由 `apps/server` 原位拦截并路由至现有 `VoiceEngine` 确定性执行（单次超时 `12s`）**，脱敏结果以 `BidiGenerateContentToolResponse` 回传上游，绝不交由浏览器执行或伪造。
+- **实测锁定的两段回合与空字幕守卫**：模型发出 `toolCall` 后会紧接着下发一次第一回合 `turnComplete`（与 `toolResponse` 后的最终音频回复 `turnComplete` 相互独立），网关与前端状态机必须区分在途工具等待态，不得误将首次 `turnComplete` 当作整轮结束；对 `serverContent.outputTranscription` / `inputTranscription` 必须判空对象 `{}`（仅在 `typeof text === "string" && text.length > 0` 时推送字幕）。
 - 收到上游 `toolCallCancellation` 时立即取消尚未回传的对应 `toolResponse`（已受理的不可逆家居动作仍保持本地审计完整）。
 - **允许声明域**：L0 研发/主机/模型用量/天气/北京时间只读查询、L0～L2 智能家居目录查询/白名单设备控制/工作睡眠场景（强制复用三阶段回读与确定性事实文案，严禁模型猜测空调模式或伪造回执）、闹钟增删查应答、长期记忆增删查、`MEM-01` 备忘**待确认草稿**写入、`/desk` 右侧面板切换。
 - **严禁声明域**：L3 电脑关机、L4 门锁/安防/燃气/电热、家居控制白名单语音增删（仍限本机原生麦克风 3 位数字确认，见 §9.8）、直接写入 Obsidian Vault 终稿、直接修改源码或向 T3 Code 下发执行指令、修改管理凭据。
