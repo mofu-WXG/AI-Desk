@@ -2392,10 +2392,19 @@ export function resumeVision(
   adminToken: string,
   terminalId?: TerminalId,
   leaseId?: string,
+  options?: { expectedPauseVersion?: number | null; expectedPauseUntil?: string | null },
 ): Promise<VisionWriteResult> {
+  const payload: Record<string, unknown> = {};
+  if (terminalId) payload.terminalId = terminalId;
+  if (typeof options?.expectedPauseVersion === "number" && Number.isInteger(options.expectedPauseVersion) && options.expectedPauseVersion >= 1) {
+    payload.expectedPauseVersion = options.expectedPauseVersion;
+  }
+  if (typeof options?.expectedPauseUntil === "string" && options.expectedPauseUntil.trim()) {
+    payload.expectedPauseUntil = options.expectedPauseUntil;
+  }
   return postVision(
     "/api/v1/vision/resume",
-    terminalId ? { terminalId } : {},
+    payload,
     adminToken,
     "POST",
     leaseId,

@@ -288,6 +288,7 @@ export class GeminiLiveGateway {
   #lastOkAt: string | null = null;
   #lastError: string | null = null;
   #historyDay?: string;
+  #statusVersion = 0;
   #closed = false;
   #refresh?: Promise<Credential | undefined>;
   #maintenance?: NodeJS.Timeout;
@@ -330,11 +331,13 @@ export class GeminiLiveGateway {
     const settings = this.options.store.readLiveSettings();
     if (!settings.updatedAt && this.#credentialModel) settings.model = this.#credentialModel;
     const todayUsage = this.options.store.readLiveDailyUsage(time);
+    this.#statusVersion += 1;
     return {
       configured: this.#configured, enabled: settings.enabled, settings, todayUsage,
       activeSessions: [...this.#sessions.values()].map(({ summary }) => ({ ...summary })),
       ...this.options.store.readLiveHistory(time),
       ...this.#remaining(settings, todayUsage),
+      statusVersion: this.#statusVersion,
       lastError: this.#lastError,
     };
   }

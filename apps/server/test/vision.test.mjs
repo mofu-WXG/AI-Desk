@@ -2622,3 +2622,50 @@ test("spoken calibration variants, calibration status queries, and LLM phantom-c
   equal(llmCalls, 4);
   equal(negatedReply.replyText, "我没有开始坐姿校准。");
 });
+
+test("POST /api/v1/vision/resume with expectedPauseVersion preserves a newer independent pause (LIVE-07 P1-3)", async (t) => {
+  const fixture = setup(t);
+  let now = Date.parse("2026-12-19T08:00:00.000Z");
+  const { app } = await startApp(fixture, { now: () => now });
+
+  const modeRes = await post(app, "/api/v1/vision/mode", { mode: "homework" });
+  equal(modeRes.statusCode, 200, modeRes.body);
+
+  // Live session pauses posture -> gets pauseVersion 1
+  const pause1 = await post(app, "/api/v1/vision/pause", { minutes: 15 });
+  equal(pause1.statusCode, 200, pause1.body);
+  const v1 = pause1.json().snapshot.pauseVersion;
+  const until1 = pause1.json().snapshot.pauseUntil;
+  equal(v1, 1);
+  ok(until1);
+
+  // User independently pauses posture for 30 min -> gets pauseVersion 2
+  now += 5_000;
+  const pause2 = await post(app, "/api/v1/vision/pause", { minutes: 30 });
+  equal(pause2.statusCode, 200, pause2.body);
+  const v2 = pause2.json().snapshot.pauseVersion;
+  const until2 = pause2.json().snapshot.pauseUntil;
+  equal(v2, 2);
+  ok(until2 && until2 !== until1);
+
+  // Live hangup tries to resume expecting v1/until1 -> must NOT clear user's v2 pause
+  const staleResume = await post(app, "/api/v1/vision/resume", {
+    expectedPauseVersion: v1,
+    expectedPauseUntil: until1,
+  });
+  equal(staleResume.statusCode, 200, staleResume.body);
+  equal(staleResume.json().ok, true);
+  equal(staleResume.json().snapshot.runtimeState, "paused");
+  equal(staleResume.json().snapshot.pauseUntil, until2);
+  equal(staleResume.json().snapshot.pauseVersion, v2);
+
+  // Resume with matching v2/until2 clears pause cleanly
+  const matchingResume = await post(app, "/api/v1/vision/resume", {
+    expectedPauseVersion: v2,
+    expectedPauseUntil: until2,
+  });
+  equal(matchingResume.statusCode, 200, matchingResume.body);
+  equal(matchingResume.json().ok, true);
+  equal(matchingResume.json().snapshot.runtimeState, "active");
+  equal(matchingResume.json().snapshot.pauseUntil, null);
+});

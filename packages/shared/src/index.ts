@@ -1078,6 +1078,8 @@ export interface VisionSnapshot {
   customSigns?: VisionCustomSignPhrase[];
   signRecording?: VisionSignRecordingProgress | null;
   pauseUntil: string | null;
+  /** Monotonic pause counter incremented on each pause() so automatic resume can perform atomic compare-and-resume. */
+  pauseVersion?: number;
   settings: VisionSettings;
   todayStats: Partial<Record<VisionActiveMode, VisionDailySummary>>;
   lastUpdatedAt: string | null;
@@ -1579,6 +1581,8 @@ export interface LiveStatusSnapshot {
   recentDays: LiveDailyUsage[];
   remainingBudgetUsd: number;
   remainingTokens: number | null;
+  /** Monotonic server snapshot version shared by HTTP /api/v1/live/status and WS live_status so older frames never overwrite fresher state. */
+  statusVersion?: number;
   lastError?: string | null;
 }
 

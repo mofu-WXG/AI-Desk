@@ -18,6 +18,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { pickFresherLiveStatus } from "../lib/client-state";
 import {
   GeminiLiveClient,
   LIVE_MAX_VIDEO_FRAME_BYTES,
@@ -207,7 +208,8 @@ export function PadLivePanel({
     try {
       const res = await fetchLiveStatus(adminTokenRef.current.trim());
       if (mountedRef.current && res.ok && res.status) {
-        setPolledLiveStatus(res.status);
+        const nextStatus = res.status;
+        setPolledLiveStatus((prev) => pickFresherLiveStatus(prev, nextStatus));
       }
     } finally {
       if (mountedRef.current) setStatusLoading(false);
@@ -221,7 +223,7 @@ export function PadLivePanel({
 
   useEffect(() => {
     if (propLiveStatus) {
-      setPolledLiveStatus(propLiveStatus);
+      setPolledLiveStatus((prev) => pickFresherLiveStatus(prev, propLiveStatus));
     }
   }, [propLiveStatus]);
 

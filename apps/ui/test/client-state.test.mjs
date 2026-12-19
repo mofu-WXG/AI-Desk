@@ -33,6 +33,7 @@ import {
   applyConnectionState,
   applyDeskSnapshot,
   applyEventsPage,
+  pickFresherLiveStatus,
   applyStreamMessage,
   computeDeskPresentation,
   computeDisplayElapsedSec,
@@ -2402,4 +2403,64 @@ test("an expired historical result never opens a detail on snapshot and stream r
   state = applyStreamMessage(state, { kind: "voice", voice }, Date.parse(T2));
   assert.equal(state.deskVoice.bubble, null);
   assert.equal(state.deskVoice.detail, null);
+});
+
+test("pickFresherLiveStatus and terminalOnly stream ignore stale live_status snapshots by statusVersion (LIVE-07 P1-1)", () => {
+  const baseLive = {
+    configured: false,
+    enabled: true,
+    settings: {
+      enabled: true,
+      model: "models/gemini-4-live",
+      voiceName: "Aoede",
+      dailyBudgetUsd: 5,
+      dailyTokenLimit: 1_000_000,
+      maxSessionSeconds: 600,
+      idleTimeoutSeconds: 60,
+      maxConcurrent: 1,
+      updatedAt: null,
+    },
+    activeSessions: [],
+    todayUsage: {
+      date: "2026-12-19",
+      sessionsCount: 0,
+      audioSeconds: 0,
+      videoFrames: 0,
+      inputAudioTokens: 0,
+      inputVideoTokens: 0,
+      inputTextTokens: 0,
+      outputAudioTokens: 0,
+      outputTextTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      updatedAt: null,
+    },
+    recentSessions: [],
+    recentDays: [],
+    remainingBudgetUsd: 5,
+    remainingTokens: 1_000_000,
+    lastError: null,
+  };
+
+  const staleWs = { ...baseLive, configured: false, statusVersion: 2 };
+  const fresherHttp = { ...baseLive, configured: true, statusVersion: 3 };
+  const newerWs = { ...baseLive, configured: true, enabled: false, statusVersion: 4 };
+
+  assert.equal(pickFresherLiveStatus(fresherHttp, staleWs), fresherHttp);
+  assert.equal(pickFresherLiveStatus(fresherHttp, newerWs), newerWs);
+
+  let state = createInitialDeskClientState();
+  state = applyStreamMessage(state, { kind: "live_status", live: fresherHttp }, Date.parse(T1));
+  assert.equal(state.liveStatus?.configured, true);
+  assert.equal(state.liveStatus?.statusVersion, 3);
+
+  // Delayed WS frame with older statusVersion must not clobber fresher configured:true state
+  state = applyStreamMessage(state, { kind: "live_status", live: staleWs }, Date.parse(T2));
+  assert.equal(state.liveStatus?.configured, true);
+  assert.equal(state.liveStatus?.statusVersion, 3);
+
+  // Newer WS frame advances state
+  state = applyStreamMessage(state, { kind: "live_status", live: newerWs }, Date.parse(T2) + 1_000);
+  assert.equal(state.liveStatus?.enabled, false);
+  assert.equal(state.liveStatus?.statusVersion, 4);
 });

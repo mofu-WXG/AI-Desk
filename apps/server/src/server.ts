@@ -1554,7 +1554,7 @@ export function createServer(
       runVisionAction(request, reply, (engine, body) => engine.pause(body)));
 
     routes.post("/api/v1/vision/resume", { onRequest: guardVisionWrite }, (request, reply) =>
-      runVisionAction(request, reply, (engine) => engine.resume()));
+      runVisionAction(request, reply, (engine, body) => engine.resume(body)));
 
     routes.post("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) =>
       runVisionAction(request, reply, (engine, body) => engine.updateSettings(body)));

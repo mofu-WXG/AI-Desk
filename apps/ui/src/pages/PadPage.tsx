@@ -417,6 +417,7 @@ function PadTerminalWorkspace({
   });
   const liveCameraActiveRef = useRef(false);
   const livePausedVisionLeaseRef = useRef<string | null>(null);
+  const livePausedVisionVersionRef = useRef<number | null>(null);
   const livePausedVisionUntilRef = useRef<string | null>(null);
   const liveVisionHandoffChainRef = useRef<Promise<void>>(Promise.resolve());
   const [muted, setMuted] = useState(false);
@@ -705,7 +706,7 @@ function PadTerminalWorkspace({
   recommendedIntervalRef.current = serverSession?.recommendedIntervalMs;
 
   const ensureCameraStreaming = useCallback(async () => {
-    if (liveCameraActiveRef.current) {
+    if (liveCameraActiveRef.current || (typeof document !== "undefined" && document.hidden)) {
       stopCameraTracks();
       return;
     }
@@ -719,7 +720,13 @@ function PadTerminalWorkspace({
     if (!streamerRef.current) {
       streamerRef.current = new PadCameraStreamer({
         getIntervalMs: () => {
-          if (!myLeaseIdRef.current) return null;
+          if (
+            !myLeaseIdRef.current ||
+            liveCameraActiveRef.current ||
+            (typeof document !== "undefined" && document.hidden)
+          ) {
+            return null;
+          }
           return resolvePadFrameIntervalMs(
             runtimeStateRef.current as Parameters<typeof resolvePadFrameIntervalMs>[0],
             recommendedIntervalRef.current,
@@ -1956,29 +1963,31 @@ function PadTerminalWorkspace({
                     );
                     if (paused.ok) {
                       livePausedVisionLeaseRef.current = currentLease;
+                      livePausedVisionVersionRef.current = paused.snapshot.pauseVersion ?? null;
                       livePausedVisionUntilRef.current = paused.snapshot.pauseUntil ?? null;
                     }
                   }
                 } else {
                   const pausedLease = livePausedVisionLeaseRef.current;
+                  const expectedVersion = livePausedVisionVersionRef.current;
                   const expectedUntil = livePausedVisionUntilRef.current;
                   livePausedVisionLeaseRef.current = null;
+                  livePausedVisionVersionRef.current = null;
                   livePausedVisionUntilRef.current = null;
-                  const currentPauseUntil = ownVisionPauseUntilRef.current;
-                  const stillOurPause =
-                    pausedLease !== null &&
-                    pausedLease === currentLease &&
-                    (expectedUntil === null || currentPauseUntil === null || currentPauseUntil === expectedUntil);
-                  if (stillOurPause && currentLease) {
+                  if (pausedLease !== null && pausedLease === currentLease && currentLease) {
                     const resumed = await resumeVision(
                       adminTokenRef.current,
                       currentTid,
                       currentLease,
+                      {
+                        expectedPauseVersion: expectedVersion,
+                        expectedPauseUntil: expectedUntil,
+                      },
                     );
-                    if (resumed.ok && !document.hidden && !liveCameraActiveRef.current) {
+                    if (resumed.ok && resumed.snapshot.runtimeState !== "paused") {
                       await ensureCameraStreaming();
                     }
-                  } else if (!document.hidden && !liveCameraActiveRef.current) {
+                  } else {
                     await ensureCameraStreaming();
                   }
                 }

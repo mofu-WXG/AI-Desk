@@ -84,6 +84,21 @@ export const DEFAULT_TIMELINE_LIMIT = 120;
 export const MAX_EXPANDED_TIMELINE_LIMIT = 1_000;
 const TERMINAL_HIGHLIGHT_MS = 15_000;
 
+export function pickFresherLiveStatus(
+  prev: LiveStatusSnapshot | null,
+  incoming: LiveStatusSnapshot,
+): LiveStatusSnapshot {
+  if (!prev) return incoming;
+  if (
+    typeof prev.statusVersion === "number" &&
+    typeof incoming.statusVersion === "number" &&
+    incoming.statusVersion < prev.statusVersion
+  ) {
+    return prev;
+  }
+  return incoming;
+}
+
 export function createInitialDeskClientState(): DeskClientState {
   return {
     snapshot: null,
@@ -477,7 +492,9 @@ export function applyDeskSnapshot(
     // HTTP snapshots carry the terminals overview (optional field); a missing
     // field keeps the last known overview instead of clearing it.
     terminals: effectiveSnapshot.terminals ?? state.terminals,
-    liveStatus: effectiveSnapshot.live ?? state.liveStatus,
+    liveStatus: effectiveSnapshot.live
+      ? pickFresherLiveStatus(state.liveStatus, effectiveSnapshot.live)
+      : state.liveStatus,
     deskVoice: effectiveSnapshot.voice && effectiveSnapshot.voice !== state.snapshot?.voice
       ? applyDeskVoiceSnapshot(state, effectiveSnapshot.voice, nowMs, state.connectionStatus === "live")
       : state.deskVoice,
@@ -637,7 +654,7 @@ export function applyStreamMessage(
       return { ...state, terminalReminder: message.event };
     }
     if (message.kind === "live_status") {
-      return { ...state, liveStatus: message.live };
+      return { ...state, liveStatus: pickFresherLiveStatus(state.liveStatus, message.live) };
     }
     if (message.kind === "live_event") {
       return {
@@ -779,12 +796,13 @@ export function applyStreamMessage(
   }
 
   if (message.kind === "live_status") {
+    const nextLive = pickFresherLiveStatus(state.liveStatus, message.live);
     return {
       ...state,
-      liveStatus: message.live,
+      liveStatus: nextLive,
       snapshot: {
         ...state.snapshot,
-        live: message.live,
+        live: nextLive,
       },
     };
   }
