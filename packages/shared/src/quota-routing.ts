@@ -177,12 +177,12 @@ export function classifyModelBillingCategory(
 
 const PUBLIC_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,63}$/i;
 const IPV4_PATTERN = /(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/;
-// 凭据形态须逐 `/` 分段检查（命名空间后的 strata/sk-xxx 同样拒绝）。
+// 凭据形态须逐 `/` 分段检查（命名空间后的 strata/sk-xxx、strata/ghr_xxx 同样拒绝）。
 const CREDENTIAL_SEGMENT_PATTERN =
-  /(?:^|\/)(?:sk-|ghp_|gho_|ghu_|ghs_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i;
-// 主机名形态：内网后缀与常见公网 TLD（含 desk.local / strata.lan）。
+  /(?:^|\/)(?:sk-|gh[pousr]_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i;
+// 主机名形态：任意 `/` 分段内出现点号接两位及以上字母后缀（如 desk.local / desk.cloud / strata.lan）即拒绝；数字版本如 gpt-6.3 不受影响。
 const HOSTNAME_SEGMENT_PATTERN =
-  /(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home|arpa|com|net|org|io|dev|app|ai|cn|co)(?:\/|$)/i;
+  /(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:\/|$)/i;
 
 /**
  * 公开模型 ID 脱敏：仅允许 1..64 位安全字符；拒绝路径穿越、URL、凭据、IP、主机名端口形态。

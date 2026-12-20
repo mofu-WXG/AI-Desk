@@ -1071,6 +1071,8 @@ test("FX-R2 P0-01: credential shapes after a namespace and hostnames are rejecte
     "x.arpa",
     "example.com",
     "api.example.io/model",
+    "strata/desk.cloud/qwen4",
+    "strata/ghr_EXAMPLE",
   ]) {
     assert.equal(sanitizePublicModelId(bad), null, `must reject ${bad}`);
   }

@@ -80,9 +80,9 @@ function safeToken(value) {
  * 任何不合法值一律返回 null，绝不把含 IP/路径/密钥的原始键拼入输出。
  */
 const CREDENTIAL_SEGMENT_PATTERN =
-  /(?:^|\/)(?:sk-|ghp_|gho_|ghu_|ghs_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i;
+  /(?:^|\/)(?:sk-|gh[pousr]_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i;
 const HOSTNAME_SEGMENT_PATTERN =
-  /(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home|arpa|com|net|org|io|dev|app|ai|cn|co)(?:\/|$)/i;
+  /(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:\/|$)/i;
 
 function cleanSafeModelId(value) {
   if (typeof value !== "string") return null;
@@ -267,16 +267,19 @@ function readProviderCache({ instanceId, displayName, brand, cachesDir, disabled
   if (limits && limits.unavailable) {
     return unavailableSummary(instanceId, displayName, brand, "quota_unavailable");
   }
-  const windowsById = new Map();
+  const windowsByKey = new Map();
   if (limits && Array.isArray(limits.windows)) {
     for (const raw of limits.windows) {
       const window = normalizeCacheWindow(raw, nowMs);
       if (!window) continue;
-      windowsById.set(window.id, window);
+      // 按 (groupId, id) 去重而非仅按 id 覆盖，确保重复窗口含冲突/缺失 groupId 时
+      // 无论输入先后顺序都保留冲突证据交由共享引擎保守处理。
+      const dedupKey = `${window.groupId ?? "__nogroup__"}:${window.id}`;
+      windowsByKey.set(dedupKey, window);
     }
   }
   const observedAt = isoTime(limits?.checkedAt);
-  const windows = [...windowsById.values()];
+  const windows = [...windowsByKey.values()];
   if (observedAt && windows.length > 0) {
     const age = nowMs - Date.parse(observedAt);
     const timed = windows.filter((window) => window.resetAt !== null);

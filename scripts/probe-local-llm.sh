@@ -68,8 +68,8 @@ function cleanModelId(value) {
   if (token.includes("@") || token.includes(":")) return null;
   // FX-R2 P0-01: credential shapes are rejected on EVERY "/" segment, and
   // hostname-shaped segments (desk.local, strata.lan, example.com ...) are rejected.
-  if (/(?:^|\/)(?:sk-|ghp_|gho_|ghu_|ghs_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i.test(token)) return null;
-  if (/(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home|arpa|com|net|org|io|dev|app|ai|cn|co)(?:\/|$)/i.test(token)) return null;
+  if (/(?:^|\/)(?:sk-|gh[pousr]_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i.test(token)) return null;
+  if (/(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:\/|$)/i.test(token)) return null;
   if (/(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/.test(token)) return null;
   return token;
 }

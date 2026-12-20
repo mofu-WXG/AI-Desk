@@ -669,10 +669,10 @@ test("report FX-R2 P0-01/#7: injected strata-json rejects namespaced credentials
     "--strata-json", JSON.stringify({ status: "online", checkedAt: NOW, ...strata }),
     "--json",
   ]));
-  for (const model of ["strata/sk-EXAMPLE", "opencode/ghp_xxx", "desk.local", "strata.local", "strata/desk.local"]) {
+  for (const model of ["strata/sk-EXAMPLE", "strata/ghr_EXAMPLE", "strata/desk.cloud/qwen4", "opencode/ghp_xxx", "desk.local", "strata.local", "strata/desk.local"]) {
     const advice = run({ model });
     assert.equal(advice.local.model, null, `must reject ${model}`);
-    assert.doesNotMatch(JSON.stringify(advice), /sk-EXAMPLE|ghp_xxx|desk\.local|strata\.local/);
+    assert.doesNotMatch(JSON.stringify(advice), /sk-EXAMPLE|ghr_EXAMPLE|desk\.cloud|ghp_xxx|desk\.local|strata\.local/);
   }
   assert.equal(run({ model: "strata/qwen4-35b-a3b-ud-iq4_xs" }).local.model, "strata/qwen4-35b-a3b-ud-iq4_xs");
   assert.equal(run({ images: "false" }).local.images, false);
@@ -687,7 +687,7 @@ test("probe FX-R2: namespaced credentials, hostnames and images:\"false\" are sa
     baseURL: "http://127.0.0.1:9",
     models: { "qwen4-35b-a3b-ud-iq4_xs": {}, "strata/sk-EXAMPLE": {}, "desk.local": {} },
   });
-  for (const model of ["strata/sk-EXAMPLE", "desk.local", "opencode/ghp_xxx", "strata.local"]) {
+  for (const model of ["strata/sk-EXAMPLE", "strata/ghr_EXAMPLE", "strata/desk.cloud/qwen4", "desk.local", "opencode/ghp_xxx", "strata.local"]) {
     const run = runProbeWithStub(t, {
       dir, jsPath, harnessPath, configPath: config, scenario: "health",
       healthBody: JSON.stringify({ status: "ok", loaded: true, model, max_context: 131072, images: "false" }),
@@ -698,11 +698,25 @@ test("probe FX-R2: namespaced credentials, hostnames and images:\"false\" are sa
     assert.equal(obj.images, false);
     assert.equal(obj.visionReady, false);
     assert.equal(obj.recommendedOpencodeModel, "strata/qwen4-35b-a3b-ud-iq4_xs");
-    assert.doesNotMatch(run.stdout, /sk-EXAMPLE|ghp_xxx|desk\.local|strata\.local/);
+    assert.doesNotMatch(run.stdout, /sk-EXAMPLE|ghr_EXAMPLE|desk\.cloud|ghp_xxx|desk\.local|strata\.local/);
   }
   const ok = runProbeWithStub(t, {
     dir, jsPath, harnessPath, configPath: config, scenario: "health",
     healthBody: JSON.stringify({ status: "ok", loaded: true, model: "qwen4-35b-a3b-ud-iq4_xs", images: true }),
   });
   assert.equal(JSON.parse(ok.stdout).images, true);
+});
+
+test("report FX-R3 P0-03: duplicate gemini-5h with conflict stays conservative regardless of order", (t) => {
+  const conflictWin = cacheWindow("gemini-5h", 90, { windowMinutes: 300, resetsAt: minutes(90), groupId: "claude-gpt" });
+  const validWin = cacheWindow("gemini-5h", 90, { windowMinutes: 300, resetsAt: minutes(90), groupId: "gemini" });
+  const weeklyWin = cacheWindow("gemini-7d", 90, { windowMinutes: 10080, resetsAt: minutes(2880), groupId: "gemini" });
+  for (const windows of [[conflictWin, validWin, weeklyWin], [validWin, conflictWin, weeklyWin]]) {
+    const dir = makeTempDir(t);
+    const dirs = writeAntigravityWindows(dir, windows);
+    const advice = adviceFor(t, dirs);
+    const gemini = poolOf(advice, "antigravity_gemini");
+    assert.equal(gemini.sharedPool, true);
+    assert.equal(gemini.effectiveWaterline, "conserve");
+  }
 });
