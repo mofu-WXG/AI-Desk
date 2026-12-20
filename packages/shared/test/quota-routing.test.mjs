@@ -4,7 +4,10 @@ import { test } from "node:test";
 import {
   CODEX_63_PROMO_NOTE,
   DEFAULT_CNY_PER_USD,
+  classifyModelBillingCategory,
   evaluateQuotaRouting,
+  normalizePaidChannelPolicy,
+  sanitizePublicModelId,
   summarizeComputeCosts,
 } from "../dist/quota-routing.js";
 
@@ -470,5 +473,558 @@ test("advice envelope: advisoryOnly, fixed pool order, five roles, promo note an
   for (const warning of advice.warnings) {
     assert.ok(!/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/.test(warning), `warning leaks IP: ${warning}`);
     assert.ok(!warning.includes("/Users/"), `warning leaks path: ${warning}`);
+  }
+});
+
+// ===========================================================================
+// FX-01 · 异厂审查 P0/P1 反例回归
+// ===========================================================================
+
+/** Antigravity 分组窗口辅助：gemini / claude-gpt 各自 5h + 7d 双窗口。 */
+function groupedAntigravity({ gemini, claude }) {
+  const windows = [];
+  if (gemini !== undefined) {
+    windows.push(
+      quotaWindow("gemini-5h", { remaining: gemini, minutes: 300, groupId: "gemini" }),
+      quotaWindow("gemini-7d", { remaining: gemini, minutes: 10_080, groupId: "gemini" }),
+    );
+  }
+  if (claude !== undefined) {
+    windows.push(
+      quotaWindow("3p-claude-5h", { remaining: claude, minutes: 300, groupId: "claude-gpt" }),
+      quotaWindow("3p-claude-7d", { remaining: claude, minutes: 10_080, groupId: "claude-gpt" }),
+    );
+  }
+  return providerSummary("antigravity", "gemini", "ok", windows);
+}
+
+const roleOf = (advice, roleId) => advice.recommendations.find((rec) => rec.roleId === roleId);
+
+// --- P0-01：sanitizePublicModelId 与本地算力白名单投影 ---------------------
+
+test("sanitizePublicModelId accepts safe ids and rejects traversal, URLs, credentials, IPs and host forms", () => {
+  assert.equal(sanitizePublicModelId("  qwen4-35b-a3b-ud-iq4_xs  "), "qwen4-35b-a3b-ud-iq4_xs");
+  assert.equal(sanitizePublicModelId("deepseek/deepseek-flash"), "deepseek/deepseek-flash");
+  const rejected = [
+    "",
+    "   ",
+    "a".repeat(65),
+    "-leading-dash",
+    "/Users/wxg/models/x",
+    "a/../b",
+    "a//b",
+    "http://example.com/m",
+    "https://x",
+    "http/foo",
+    "user@host",
+    "host:8080",
+    "model:latest",
+    "192.168.1.10",
+    "gpt-10.0.0.1-x",
+    "sk-abcdef123456",
+    "ghp_abcdef",
+    "gho_abcdef",
+    "Bearer-token",
+    "localhost",
+    "my-localhost-model",
+    "name with space",
+    "模型",
+  ];
+  for (const value of rejected) {
+    assert.equal(sanitizePublicModelId(value), null, `should reject ${JSON.stringify(value)}`);
+  }
+  for (const value of [null, undefined, 42, {}, [], true]) {
+    assert.equal(sanitizePublicModelId(value), null);
+  }
+});
+
+test("local compute status is an explicit whitelist projection: extra fields, IPs and paths are dropped", () => {
+  const advice = evaluateQuotaRouting({
+    quotas: [],
+    local: {
+      status: "online",
+      checkedAt: NOW_ISO,
+      model: "qwen4-35b-a3b-ud-iq4_xs",
+      maxContext: 131_072,
+      images: 1,
+      maxConcurrency: 99,
+      reason: "ok",
+      baseUrl: "http://192.168.1.50:8080",
+      path: "/Users/wxg/secret",
+      apiKey: "sk-leak",
+    },
+    nowMs: NOW_MS,
+  });
+  assert.deepEqual(advice.local, {
+    status: "online",
+    checkedAt: NOW_ISO,
+    model: "qwen4-35b-a3b-ud-iq4_xs",
+    maxContext: 131_072,
+    images: true,
+    maxConcurrency: 1,
+    reason: "ok",
+  });
+  const serialized = JSON.stringify(advice);
+  for (const leak of ["192.168", "/Users/wxg", "sk-leak", "baseUrl", "apiKey"]) {
+    assert.ok(!serialized.includes(leak), `advice leaks ${leak}`);
+  }
+});
+
+test("local compute status degrades invalid fields instead of passing them through", () => {
+  const bad = evaluateQuotaRouting({
+    quotas: [],
+    local: {
+      status: "hacked",
+      checkedAt: "yesterday",
+      model: "http://10.0.0.1:8080/v1",
+      maxContext: 1.5,
+      images: 0,
+      reason: "/Users/wxg/log.txt",
+    },
+    nowMs: NOW_MS,
+  }).local;
+  assert.deepEqual(bad, {
+    status: "unknown",
+    checkedAt: null,
+    model: null,
+    maxContext: null,
+    images: false,
+    maxConcurrency: 1,
+  });
+  assert.ok(!("reason" in bad));
+
+  for (const maxContext of [0, -1, 10_000_001, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 60, "4096"]) {
+    const local = evaluateQuotaRouting({ quotas: [], local: { maxContext }, nowMs: NOW_MS }).local;
+    assert.equal(local.maxContext, null, `maxContext ${String(maxContext)}`);
+  }
+  assert.equal(evaluateQuotaRouting({ quotas: [], local: { maxContext: 1 }, nowMs: NOW_MS }).local.maxContext, 1);
+  assert.equal(
+    evaluateQuotaRouting({ quotas: [], local: { maxContext: 10_000_000 }, nowMs: NOW_MS }).local.maxContext,
+    10_000_000,
+  );
+  assert.equal(
+    evaluateQuotaRouting({ quotas: [], local: { checkedAt: "2026-12-20" }, nowMs: NOW_MS }).local.checkedAt,
+    null,
+  );
+
+  // 缺失输入默认 unprobed；空对象则省略 reason。
+  assert.equal(evaluateQuotaRouting({ quotas: [], nowMs: NOW_MS }).local.reason, "unprobed");
+  assert.equal(evaluateQuotaRouting({ quotas: [], local: null, nowMs: NOW_MS }).local.reason, "unprobed");
+  assert.ok(!("reason" in evaluateQuotaRouting({ quotas: [], local: {}, nowMs: NOW_MS }).local));
+});
+
+// --- P0-02：计费分类与成本摘要 -----------------------------------------------
+
+test("classifyModelBillingCategory: only trusted prefixes are local, only codex/antigravity are subscription", () => {
+  assert.equal(classifyModelBillingCategory("strata/qwen4-35b", "opencode"), "local");
+  assert.equal(classifyModelBillingCategory("local/x", ""), "local");
+  assert.equal(classifyModelBillingCategory("ollama/llama", null), "local");
+  assert.equal(classifyModelBillingCategory("lmstudio/x", undefined), "local");
+  // 第三方云端 qwen4 不得误归本地。
+  assert.equal(classifyModelBillingCategory("openrouter/qwen4", "openrouter"), "unknown");
+  assert.equal(classifyModelBillingCategory("qwen4-35b", "opencode"), "unknown");
+
+  assert.equal(classifyModelBillingCategory("deepseek/deepseek-flash", "opencode"), "payg");
+  assert.equal(classifyModelBillingCategory("deepseek-chat", ""), "payg");
+  assert.equal(classifyModelBillingCategory("x", "deepseek"), "payg");
+
+  assert.equal(classifyModelBillingCategory("gpt-6.3-astra", "codex"), "subscription");
+  assert.equal(classifyModelBillingCategory("gemini-4-neon", "antigravity"), "subscription");
+  for (const [modelId, provider] of [
+    ["openrouter/gpt-6", "openrouter"],
+    ["claude-sonnet-5-5", "anthropic"],
+    ["gpt-6", "openai"],
+    ["gemini-4-neon", "azure"],
+    ["gpt-6.2-sol", ""],
+    ["claude-opus", null],
+  ]) {
+    assert.equal(classifyModelBillingCategory(modelId, provider), "unknown", `${modelId} @ ${provider}`);
+  }
+});
+
+test("cost summary: third-party and unknown-category consumption never yields a fake zero", () => {
+  const thirdParty = [
+    { ...LOCAL_ENTRY, weekTokens: 100 },
+    usageEntry("openrouter/qwen4", "openrouter", { weekTokens: 900, weekCostUsd: 3, costKind: "reported" }),
+  ];
+  const complete = summarizeComputeCosts(thirdParty, "complete");
+  assert.equal(complete.actualExtraSpendUsd, null);
+  assert.equal(complete.actualExtraSpendCny, null);
+  assert.equal(complete.actualExtraSpendStatus, "unknown");
+  // openrouter/qwen4 不计入本地分流：100 / 1000 = 10%。
+  assert.equal(complete.localWeekTokens, 100);
+  assert.equal(complete.localOffloadSharePercent, 10);
+
+  // 零消耗的未知条目不影响 zero 判定。
+  const idleUnknown = summarizeComputeCosts(
+    [{ ...LOCAL_ENTRY, weekTokens: 10 }, usageEntry("openrouter/gpt-6", "openrouter")],
+    "complete",
+  );
+  assert.equal(idleUnknown.actualExtraSpendStatus, "zero");
+  assert.equal(idleUnknown.actualExtraSpendUsd, 0);
+  assert.equal(idleUnknown.actualExtraSpendCny, 0);
+
+  // 仅有费用无 token 的未知条目同样视为活跃。
+  const costOnly = summarizeComputeCosts([usageEntry("openrouter/gpt-6", "openrouter", { weekCostUsd: 1, costKind: "reported" })], "complete");
+  assert.equal(costOnly.actualExtraSpendStatus, "unknown");
+});
+
+test("cost summary: partial coverage cannot claim zero spend or zero subscription equivalent", () => {
+  const partial = summarizeComputeCosts([{ ...LOCAL_ENTRY, weekTokens: 100 }], "partial");
+  assert.equal(partial.actualExtraSpendUsd, null);
+  assert.equal(partial.actualExtraSpendCny, null);
+  assert.equal(partial.actualExtraSpendStatus, "unknown");
+  assert.equal(partial.subscriptionApiEquivalentUsd, null);
+  assert.equal(partial.subscriptionApiEquivalentCny, null);
+
+  const complete = summarizeComputeCosts([{ ...LOCAL_ENTRY, weekTokens: 100 }], "complete");
+  assert.equal(complete.actualExtraSpendStatus, "zero");
+  assert.equal(complete.subscriptionApiEquivalentUsd, 0);
+});
+
+test("cost summary: sums raw floats first and rounds once at the end; paygModels are sanitized", () => {
+  const summary = summarizeComputeCosts(
+    [
+      usageEntry("deepseek/a", "deepseek", { weekTokens: 1, weekCostUsd: 0.1, costKind: "reported" }),
+      usageEntry("deepseek/b", "deepseek", { weekTokens: 1, weekCostUsd: 0.2, costKind: "reported" }),
+      usageEntry("deepseek/http://10.0.0.1/leak", "deepseek", { weekTokens: 0 }),
+    ],
+    "complete",
+  );
+  assert.equal(summary.actualExtraSpendUsd, 0.3);
+  // 先舍入再乘汇率会得到 2.17；原始累加后再舍入为 2.18。
+  assert.equal(summary.actualExtraSpendCny, 2.18);
+  assert.equal(summary.actualExtraSpendStatus, "measured");
+  assert.deepEqual(summary.paygModels, ["deepseek/a", "deepseek/b"]);
+
+  const sub = summarizeComputeCosts(
+    [
+      { ...CODEX_ENTRY, weekTokens: 1, weekCostUsd: 0.1, costKind: "reported" },
+      { ...GEMINI_ENTRY, weekTokens: 1, weekCostUsd: 0.2, costKind: "estimated" },
+    ],
+    "complete",
+  );
+  assert.equal(sub.subscriptionApiEquivalentUsd, 0.3);
+  assert.equal(sub.subscriptionApiEquivalentCny, 2.18);
+
+  // 活跃 payg 缺费率 -> null；idle payg 不影响。
+  const unknownPayg = summarizeComputeCosts(
+    [{ ...DEEPSEEK_ENTRY, weekTokens: 5, weekCostUsd: 1, costKind: "unknown" }],
+    "complete",
+  );
+  assert.equal(unknownPayg.actualExtraSpendUsd, null);
+  assert.equal(unknownPayg.actualExtraSpendStatus, "unknown");
+  const idlePayg = summarizeComputeCosts([{ ...DEEPSEEK_ENTRY }], "complete");
+  assert.equal(idlePayg.actualExtraSpendStatus, "zero");
+});
+
+// --- P0-03：Antigravity 共享池与跨组冲突 ---------------------------------------
+
+test("conflicting groupId/id windows are unattributed and never feed Gemini or Claude pools", () => {
+  const claudeIdInGemini = evaluateQuotaRouting({
+    quotas: [
+      providerSummary("antigravity", "gemini", "ok", [
+        quotaWindow("3p-claude-5h", { remaining: 95, minutes: 300, groupId: "gemini" }),
+        quotaWindow("3p-claude-7d", { remaining: 95, minutes: 10_080, groupId: "gemini" }),
+      ]),
+    ],
+    nowMs: NOW_MS,
+  });
+  for (const pool of claudeIdInGemini.pools.slice(1)) {
+    assert.equal(pool.shortWindow, null, `${pool.poolId} must not receive conflicting window`);
+    assert.equal(pool.effectiveWaterline, "unknown");
+    assert.equal(pool.sharedPool, true);
+  }
+
+  const geminiIdInClaude = evaluateQuotaRouting({
+    quotas: [
+      providerSummary("antigravity", "gemini", "ok", [
+        quotaWindow("gemini-5h", { remaining: 95, minutes: 300, groupId: "claude-gpt" }),
+        quotaWindow("gemini-7d", { remaining: 95, minutes: 10_080, groupId: "claude-gpt" }),
+      ]),
+    ],
+    nowMs: NOW_MS,
+  });
+  const [, geminiPool, claudePool] = geminiIdInClaude.pools;
+  assert.equal(geminiPool.shortWindow, null);
+  assert.equal(geminiPool.effectiveWaterline, "unknown");
+  assert.equal(geminiPool.sharedPool, true);
+  assert.equal(claudePool.shortWindow, null);
+  assert.equal(claudePool.effectiveWaterline, "unknown");
+  assert.equal(claudePool.sharedPool, true);
+
+  // 冲突窗口与正常分组窗口并存：正常池也被共享池封顶，冲突窗口数值不被采纳。
+  const mixed = evaluateQuotaRouting({
+    quotas: [
+      providerSummary("antigravity", "gemini", "ok", [
+        quotaWindow("gemini-5h", { remaining: 90, minutes: 300, groupId: "gemini" }),
+        quotaWindow("gemini-7d", { remaining: 90, minutes: 10_080, groupId: "gemini" }),
+        quotaWindow("gemini-5h-spoof", { remaining: 100, minutes: 300, groupId: "claude-gpt" }),
+      ]),
+    ],
+    nowMs: NOW_MS,
+  });
+  assert.equal(mixed.pools[1].sharedPool, true);
+  assert.equal(mixed.pools[1].effectiveWaterline, "conserve");
+  assert.equal(mixed.pools[1].shortWindow.remainingPercent, 90);
+  assert.equal(mixed.pools[2].shortWindow, null);
+});
+
+test("windows without groupId always trigger the shared-pool conservative cap, even when the id prefix is recognizable", () => {
+  const gemini = evaluateQuotaRouting({
+    quotas: [
+      providerSummary("antigravity", "gemini", "ok", [
+        quotaWindow("gemini-5h", { remaining: 90, minutes: 300 }),
+        quotaWindow("gemini-7d", { remaining: 90, minutes: 10_080 }),
+      ]),
+    ],
+    nowMs: NOW_MS,
+  });
+  assert.equal(gemini.pools[1].sharedPool, true);
+  assert.equal(gemini.pools[1].sourceReason, "shared_pool_conservative");
+  assert.equal(gemini.pools[1].effectiveWaterline, "conserve");
+  assert.equal(gemini.pools[1].rawWaterline, "abundant");
+  assert.equal(gemini.pools[1].shortWindow.remainingPercent, 90);
+
+  const claude = evaluateQuotaRouting({
+    quotas: [
+      providerSummary("antigravity", "gemini", "ok", [
+        quotaWindow("claude-5h", { remaining: 90, minutes: 300 }),
+        quotaWindow("claude-7d", { remaining: 90, minutes: 10_080 }),
+      ]),
+    ],
+    nowMs: NOW_MS,
+  });
+  assert.equal(claude.pools[2].sharedPool, true);
+  assert.equal(claude.pools[2].sourceReason, "shared_pool_conservative");
+  assert.equal(claude.pools[2].effectiveWaterline, "conserve");
+  assert.equal(claude.pools[1].shortWindow, null);
+
+  // 未知 groupId 与不可识别前缀：两池均共享池封顶。
+  const unknownGroup = evaluateQuotaRouting({
+    quotas: [
+      providerSummary("antigravity", "gemini", "ok", [
+        quotaWindow("gemini-5h", { remaining: 90, minutes: 300, groupId: "mystery" }),
+        quotaWindow("gemini-7d", { remaining: 90, minutes: 10_080, groupId: "mystery" }),
+        quotaWindow("opaque-5h", { remaining: 90, minutes: 300 }),
+        quotaWindow("3p-claude-5h", { remaining: 90, minutes: 300, groupId: "" }),
+        quotaWindow("3p-claude-7d", { remaining: 90, minutes: 10_080, groupId: "" }),
+      ]),
+    ],
+    nowMs: NOW_MS,
+  });
+  assert.equal(unknownGroup.pools[1].sharedPool, true);
+  assert.equal(unknownGroup.pools[1].effectiveWaterline, "conserve");
+  assert.equal(unknownGroup.pools[2].sharedPool, true);
+  assert.equal(unknownGroup.pools[2].effectiveWaterline, "conserve");
+
+  const opaqueOnly = evaluateQuotaRouting({
+    quotas: [providerSummary("antigravity", "gemini", "ok", [quotaWindow("opaque", { remaining: 90, minutes: 300 })])],
+    nowMs: NOW_MS,
+  });
+  assert.equal(opaqueOnly.pools[1].sharedPool, true);
+  assert.equal(opaqueOnly.pools[2].sharedPool, true);
+});
+
+// --- P1-01：毫秒级临近刷新边界 -------------------------------------------------
+
+test("near-reset relaxation uses exact milliseconds: 1801s does not relax, 10s relaxes, 30min exactly relaxes", () => {
+  const evaluate = (resetOffsetMs) =>
+    evaluateQuotaRouting({
+      quotas: [
+        providerSummary("codex", "codex", "ok", [
+          quotaWindow("codex-short", {
+            remaining: 20,
+            minutes: 300,
+            resetAt: new Date(NOW_MS + resetOffsetMs).toISOString(),
+          }),
+          quotaWindow("codex-weekly", { remaining: 70, minutes: 10_080 }),
+        ]),
+      ],
+      nowMs: NOW_MS,
+    }).pools[0];
+
+  const justOver = evaluate(1_801_000);
+  assert.equal(justOver.nearResetRelaxed, false);
+  assert.equal(justOver.effectiveWaterline, "conserve");
+  assert.equal(justOver.shortWindow.minutesToReset, 31);
+
+  const exactly = evaluate(1_800_000);
+  assert.equal(exactly.nearResetRelaxed, true);
+  assert.equal(exactly.effectiveWaterline, "balanced");
+  assert.equal(exactly.shortWindow.minutesToReset, 30);
+
+  const tenSeconds = evaluate(10_000);
+  assert.equal(tenSeconds.nearResetRelaxed, true);
+  assert.equal(tenSeconds.effectiveWaterline, "balanced");
+  assert.equal(tenSeconds.shortWindow.minutesToReset, 1);
+
+  const expiredNow = evaluate(0);
+  assert.equal(expiredNow.shortWindow.expired, true);
+  assert.equal(expiredNow.shortWindow.minutesToReset, 0);
+  assert.equal(expiredNow.nearResetRelaxed, false);
+});
+
+test("waterline uses raw unrounded percentages at 60/30/10 boundaries", () => {
+  const cases = [
+    [59.999, "balanced"],
+    [29.999, "conserve"],
+    [9.999, "protect"],
+    [60.0001, "abundant"],
+  ];
+  for (const [percent, expected] of cases) {
+    const pool = evaluateQuotaRouting({
+      quotas: [dualWindowSummary("codex", "codex", percent)],
+      nowMs: NOW_MS,
+    }).pools[0];
+    assert.equal(pool.effectiveWaterline, expected, `${percent}%`);
+  }
+});
+
+// --- P1-02：保护池绝不出现在主选/备选，模式与建议一致 ----------------------------
+
+test("codex=protect + gemini=unknown + claude=protect: WAIT_FOR_RESET and no protect pool is ever recommended", () => {
+  const advice = evaluateQuotaRouting({
+    quotas: [
+      dualWindowSummary("codex", "codex", 3),
+      groupedAntigravity({ claude: 3 }),
+    ],
+    local: { status: "offline", reason: "timeout" },
+    nowMs: NOW_MS,
+  });
+  assert.equal(advice.pools[0].effectiveWaterline, "protect");
+  assert.equal(advice.pools[1].effectiveWaterline, "unknown");
+  assert.equal(advice.pools[2].effectiveWaterline, "protect");
+  assert.equal(advice.mode, "WAIT_FOR_RESET");
+  for (const roleId of ["routine_dev", "core_dev", "cross_vendor_review"]) {
+    const rec = roleOf(advice, roleId);
+    assert.equal(rec.action, "wait_for_reset", roleId);
+    assert.equal(rec.recommendedModel, null, roleId);
+    assert.equal(rec.fallbackModel, null, roleId);
+  }
+  for (const rec of advice.recommendations) {
+    assert.equal(rec.action, "wait_for_reset", `${rec.roleId} consistent with mode`);
+    assert.ok(!(rec.recommendedModel ?? "").includes("codex"));
+    assert.ok(!(rec.fallbackModel ?? "").includes("claude"));
+  }
+  assert.ok(advice.warnings.some((warning) => warning.includes("等待配额刷新")));
+});
+
+test("protect pools are stripped from every fallback in mixed-waterline scenarios", () => {
+  // Claude 保护：任何建议都不得含 claude。
+  const claudeProtect = evaluateQuotaRouting({
+    quotas: [dualWindowSummary("codex", "codex", 80), groupedAntigravity({ gemini: 80, claude: 3 })],
+    local: { status: "offline", reason: "timeout" },
+    nowMs: NOW_MS,
+  });
+  assert.equal(claudeProtect.mode, "B_DUAL_SUBSCRIPTION");
+  for (const rec of claudeProtect.recommendations) {
+    assert.ok(!(rec.recommendedModel ?? "").includes("claude"), `${rec.roleId} recommended`);
+    assert.ok(!(rec.fallbackModel ?? "").includes("claude"), `${rec.roleId} fallback`);
+  }
+  assert.ok(roleOf(claudeProtect, "orchestrator").recommendedModel.includes("gemini-4-neon"));
+
+  // Codex 保护：任何建议都不得含 codex。
+  const codexProtect = evaluateQuotaRouting({
+    quotas: [dualWindowSummary("codex", "codex", 3), groupedAntigravity({ gemini: 80, claude: 80 })],
+    local: { status: "online", checkedAt: NOW_ISO, reason: "ok" },
+    nowMs: NOW_MS,
+  });
+  for (const rec of codexProtect.recommendations) {
+    assert.ok(!(rec.recommendedModel ?? "").includes("codex /"), `${rec.roleId} recommended`);
+    assert.ok(!(rec.fallbackModel ?? "").includes("codex /"), `${rec.roleId} fallback`);
+  }
+  // 本地在线时 routine_dev 的备选只取未保护的云端池。
+  assert.equal(roleOf(codexProtect, "routine_dev").fallbackModel, "antigravity / gemini-4-neon (high)");
+
+  // Gemini 保护：任何建议都不得含 gemini。
+  const geminiProtect = evaluateQuotaRouting({
+    quotas: [dualWindowSummary("codex", "codex", 80), groupedAntigravity({ gemini: 3, claude: 80 })],
+    local: { status: "offline", reason: "timeout" },
+    nowMs: NOW_MS,
+  });
+  for (const rec of geminiProtect.recommendations) {
+    assert.ok(!(rec.recommendedModel ?? "").includes("gemini"), `${rec.roleId} recommended`);
+    assert.ok(!(rec.fallbackModel ?? "").includes("gemini"), `${rec.roleId} fallback`);
+  }
+});
+
+// --- P1-03：付费通道 5 项条件 -----------------------------------------------------
+
+const PAID_PROTECT_QUOTAS = [
+  dualWindowSummary("codex", "codex", 3),
+  groupedAntigravity({ gemini: 3, claude: 3 }),
+];
+const FULL_PAID_POLICY = {
+  deepseekEnabled: true,
+  explicitAuthorization: true,
+  dailyExtraBudgetCny: 10,
+  urgentCannotWait: true,
+};
+
+test("normalizePaidChannelPolicy rejects budgets that round to zero or are not finite positive numbers", () => {
+  for (const dailyExtraBudgetCny of [0.001, 0.004, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, "10", null]) {
+    const policy = normalizePaidChannelPolicy({
+      deepseekEnabled: true,
+      explicitAuthorization: true,
+      dailyExtraBudgetCny,
+    });
+    assert.equal(policy.deepseekEnabled, false, `budget ${String(dailyExtraBudgetCny)}`);
+    assert.equal(policy.dailyExtraBudgetCny, 0);
+    assert.equal(policy.blockedReason, "default_budget_zero");
+  }
+  const ok = normalizePaidChannelPolicy({ deepseekEnabled: true, explicitAuthorization: true, dailyExtraBudgetCny: 0.01 });
+  assert.equal(ok.deepseekEnabled, true);
+  assert.equal(ok.dailyExtraBudgetCny, 0.01);
+  assert.equal(
+    normalizePaidChannelPolicy({ deepseekEnabled: true, dailyExtraBudgetCny: 5 }).deepseekEnabled,
+    false,
+    "missing explicitAuthorization",
+  );
+});
+
+test("DeepSeek routine_dev is refused unless all 5 conditions hold", () => {
+  const evaluate = ({ local = { status: "offline", reason: "timeout" }, paidPolicy = FULL_PAID_POLICY, quotas = PAID_PROTECT_QUOTAS } = {}) =>
+    evaluateQuotaRouting({ quotas, local, paidPolicy, nowMs: NOW_MS });
+  const assertRefused = (advice, label) => {
+    const routine = roleOf(advice, "routine_dev");
+    assert.equal(routine.action, "wait_for_reset", label);
+    assert.equal(routine.recommendedModel, null, label);
+    assert.equal(advice.mode, "WAIT_FOR_RESET", label);
+  };
+
+  assertRefused(evaluate({ paidPolicy: { ...FULL_PAID_POLICY, dailyExtraBudgetCny: 0.001 } }), "budget 0.001");
+  assertRefused(evaluate({ local: { status: "unknown", reason: "unprobed" } }), "local unknown");
+  assertRefused(evaluate({ local: null }), "local missing");
+  const { urgentCannotWait: _omit, ...withoutUrgent } = FULL_PAID_POLICY;
+  assertRefused(evaluate({ paidPolicy: withoutUrgent }), "urgentCannotWait missing");
+  assertRefused(evaluate({ paidPolicy: { ...FULL_PAID_POLICY, urgentCannotWait: false } }), "urgentCannotWait false");
+  assertRefused(evaluate({ paidPolicy: { ...FULL_PAID_POLICY, explicitAuthorization: false } }), "no authorization");
+  assertRefused(evaluate({ paidPolicy: { ...FULL_PAID_POLICY, deepseekEnabled: false } }), "deepseek disabled");
+
+  // 任一云端池可用（条件 ② 不满足）：即便其余 4 项齐备也不得推荐 DeepSeek。
+  const cloudUsable = evaluate({ quotas: [dualWindowSummary("codex", "codex", 80), groupedAntigravity({ gemini: 3, claude: 3 })] });
+  assert.equal(roleOf(cloudUsable, "routine_dev").recommendedModel, "codex / gpt-6.2-sol");
+  // 本地在线（条件 ① 不满足）。
+  const localOnline = evaluate({ local: { status: "online", checkedAt: NOW_ISO, reason: "ok" } });
+  assert.equal(roleOf(localOnline, "routine_dev").recommendedModel, "opencode / strata/qwen4-35b-a3b-ud-iq4_xs");
+  assert.equal(localOnline.mode, "A_LOCAL_FIRST");
+
+  // 5 项全部满足：解锁，模式与建议自洽。
+  const unlocked = evaluate();
+  const routine = roleOf(unlocked, "routine_dev");
+  assert.equal(unlocked.mode, "B_DUAL_SUBSCRIPTION");
+  assert.equal(routine.action, "dispatch");
+  assert.equal(routine.recommendedModel, "opencode / deepseek/deepseek-flash");
+  assert.equal(routine.fallbackModel, null);
+  assert.ok(routine.reason.includes("授权"));
+  assert.equal(unlocked.paidPolicy.deepseekEnabled, true);
+  assert.ok(unlocked.warnings.some((warning) => warning.includes("已授权按量应急")));
+  // 其余角色（含核心与审查）仍不得使用按量通道，且不推荐保护池。
+  for (const rec of unlocked.recommendations) {
+    if (rec.roleId === "routine_dev") continue;
+    assert.ok(!(rec.recommendedModel ?? "").includes("deepseek"), rec.roleId);
+    assert.equal(rec.recommendedModel, null, `${rec.roleId} must not use protect pools`);
+    assert.equal(rec.action, "wait_for_reset", rec.roleId);
   }
 });

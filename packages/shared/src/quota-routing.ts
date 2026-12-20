@@ -132,6 +132,8 @@ export interface EvaluateQuotaRoutingInput {
     deepseekEnabled?: boolean;
     dailyExtraBudgetCny?: number;
     explicitAuthorization?: boolean;
+    /** 任务紧急且不可等待配额刷新（付费通道 5 项条件之 ③，缺省视为 false）。 */
+    urgentCannotWait?: boolean;
   };
 }
 
@@ -163,23 +165,51 @@ export function classifyModelBillingCategory(
 ): ModelBillingCategory {
   const m = (modelId || "").trim().toLowerCase();
   const p = (provider || "").trim().toLowerCase();
-  if (m.startsWith("strata/") || m.startsWith("local/") || m.startsWith("ollama/") || m.startsWith("lmstudio/") || m.includes("qwen4")) {
+  // 仅可信本地前缀；绝不凭 qwen4 等子串把云端第三方模型误归本地。
+  if (m.startsWith("strata/") || m.startsWith("local/") || m.startsWith("ollama/") || m.startsWith("lmstudio/")) {
     return "local";
   }
-  if (m.includes("deepseek") || p === "deepseek") return "payg";
-  if (p === "codex" || p === "antigravity" || m.includes("gemini") || m.includes("claude") || m.includes("gpt-")) {
-    return "subscription";
-  }
+  if (p === "deepseek" || m.startsWith("deepseek/") || m.startsWith("deepseek-")) return "payg";
+  // 仅可信套餐提供方计入套餐内；第三方 provider 绝不凭 gpt-/claude/gemini 子串猜测。
+  if (p === "codex" || p === "antigravity") return "subscription";
   return "unknown";
+}
+
+const PUBLIC_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,63}$/i;
+const IPV4_PATTERN = /(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/;
+const CREDENTIAL_PREFIX_PATTERN = /^(?:sk-|ghp_|gho_|bearer)/i;
+
+/**
+ * 公开模型 ID 脱敏：仅允许 1..64 位安全字符；拒绝路径穿越、URL、凭据、IP、主机名端口形态。
+ * 不合法一律返回 null。
+ */
+export function sanitizePublicModelId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const v = value.trim();
+  if (v.length < 1 || v.length > 64) return null;
+  if (!PUBLIC_MODEL_ID_PATTERN.test(v)) return null;
+  if (v.includes("..") || v.includes("//") || v.includes("://") || v.includes("@") || v.includes(":")) return null;
+  if (IPV4_PATTERN.test(v)) return null;
+  if (CREDENTIAL_PREFIX_PATTERN.test(v)) return null;
+  if (/^https?(?:$|\/)/i.test(v)) return null;
+  if (/localhost/i.test(v)) return null;
+  return v;
 }
 
 export function normalizePaidChannelPolicy(
   input?: EvaluateQuotaRoutingInput["paidPolicy"],
 ): PaidChannelPolicy {
-  const authorized = Boolean(input?.explicitAuthorization && input?.deepseekEnabled && (input?.dailyExtraBudgetCny ?? 0) > 0);
+  const rawBudget = input?.dailyExtraBudgetCny;
+  const roundedBudget =
+    typeof rawBudget === "number" && Number.isFinite(rawBudget) && rawBudget > 0
+      ? Math.round(rawBudget * 100) / 100
+      : 0;
+  // 预算四舍五入到分后须 >= 0.01（0.001 舍入为 0 必须拒绝）。
+  const authorized =
+    input?.explicitAuthorization === true && input?.deepseekEnabled === true && roundedBudget >= 0.01;
   return {
     deepseekEnabled: authorized,
-    dailyExtraBudgetCny: authorized ? Math.round((input!.dailyExtraBudgetCny!) * 100) / 100 : 0,
+    dailyExtraBudgetCny: authorized ? roundedBudget : 0,
     authorizationRequired: true,
     autoBillingMutationAllowed: false,
     blockedReason: authorized ? "authorized" : "default_budget_zero",
@@ -224,15 +254,69 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+const LOCAL_COMPUTE_REASONS: readonly LocalComputeReason[] = [
+  "ok",
+  "offline",
+  "timeout",
+  "not_configured",
+  "model_not_loaded",
+  "unprobed",
+];
+
+const STRICT_ISO_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * 逐字段显式白名单投影：严禁对象展开，未知/多余字段（IP、路径、令牌等）一律丢弃。
+ */
 function normalizeLocalComputeStatus(
   input?: Partial<LocalComputeStatus> | null,
 ): LocalComputeStatus {
-  const merged: LocalComputeStatus = { ...DEFAULT_LOCAL_COMPUTE_STATUS, ...(input ?? {}) };
+  const raw: Record<string, unknown> | null =
+    input !== null && input !== undefined && typeof input === "object"
+      ? (input as unknown as Record<string, unknown>)
+      : null;
+
+  const rawStatus = raw?.["status"];
   const status: LocalComputeState =
-    merged.status === "online" || merged.status === "offline" || merged.status === "unknown"
-      ? merged.status
-      : "unknown";
-  return { ...merged, status, maxConcurrency: 1 };
+    rawStatus === "online" || rawStatus === "offline" || rawStatus === "unknown" ? rawStatus : "unknown";
+
+  const rawCheckedAt = raw?.["checkedAt"];
+  const checkedAt =
+    typeof rawCheckedAt === "string" &&
+    STRICT_ISO_PATTERN.test(rawCheckedAt) &&
+    Number.isFinite(Date.parse(rawCheckedAt))
+      ? rawCheckedAt
+      : null;
+
+  const model = sanitizePublicModelId(raw?.["model"]);
+
+  const rawMaxContext = raw?.["maxContext"];
+  const maxContext =
+    typeof rawMaxContext === "number" &&
+    Number.isSafeInteger(rawMaxContext) &&
+    rawMaxContext >= 1 &&
+    rawMaxContext <= 10_000_000
+      ? rawMaxContext
+      : null;
+
+  const rawReason = raw?.["reason"];
+  const reason: LocalComputeReason | undefined =
+    raw === null
+      ? "unprobed"
+      : typeof rawReason === "string" && (LOCAL_COMPUTE_REASONS as readonly string[]).includes(rawReason)
+        ? (rawReason as LocalComputeReason)
+        : undefined;
+
+  return {
+    status,
+    checkedAt,
+    model,
+    maxContext,
+    images: Boolean(raw?.["images"]),
+    maxConcurrency: 1,
+    ...(reason ? { reason } : {}),
+  };
 }
 
 export function summarizeComputeCosts(
@@ -245,81 +329,106 @@ export function summarizeComputeCosts(
   let localWeekTokens = 0;
   let totalWeekTokens = 0;
   const paygModels = new Set<string>();
-  const paygEntries: ModelUsageEntry[] = [];
-  const subscriptionEntries: ModelUsageEntry[] = [];
+  const activePayg: ModelUsageEntry[] = [];
+  const activeSub: ModelUsageEntry[] = [];
+  const activeUnknown: ModelUsageEntry[] = [];
 
   for (const entry of usage) {
     const category = classifyModelBillingCategory(entry.modelId, entry.provider);
     const weekTokens = finiteNumber(entry.weekTokens) ?? 0;
+    const weekCost = finiteNumber(entry.weekCostUsd);
     totalWeekTokens += weekTokens;
     if (category === "local") localWeekTokens += weekTokens;
     if (category === "payg") {
-      paygModels.add(entry.modelId);
-      paygEntries.push(entry);
+      const safeName = sanitizePublicModelId(entry.modelId);
+      if (safeName !== null) paygModels.add(safeName);
     }
-    if (category === "subscription") subscriptionEntries.push(entry);
+    const active = weekTokens > 0 || (weekCost !== null && weekCost > 0);
+    if (!active) continue;
+    if (category === "payg") activePayg.push(entry);
+    else if (category === "subscription") activeSub.push(entry);
+    else if (category === "unknown") activeUnknown.push(entry);
+  }
+
+  const emptySummary = (
+    extra: Pick<
+      ComputeCostSummary,
+      | "actualExtraSpendUsd"
+      | "actualExtraSpendCny"
+      | "actualExtraSpendStatus"
+      | "subscriptionApiEquivalentUsd"
+      | "subscriptionApiEquivalentCny"
+      | "localOffloadSharePercent"
+    >,
+  ): ComputeCostSummary => ({
+    currencyCnyRate: rate,
+    ...extra,
+    localWeekTokens,
+    totalWeekTokens,
+    paygModels: [...paygModels].sort((a, b) => a.localeCompare(b)),
+  });
+
+  if (coverage === "unavailable") {
+    return emptySummary({
+      actualExtraSpendUsd: null,
+      actualExtraSpendCny: null,
+      actualExtraSpendStatus: "unknown",
+      subscriptionApiEquivalentUsd: null,
+      subscriptionApiEquivalentCny: null,
+      localOffloadSharePercent: null,
+    });
   }
 
   const localOffloadSharePercent =
-    coverage !== "unavailable" && totalWeekTokens > 0
-      ? Math.round((localWeekTokens / totalWeekTokens) * 1000) / 10
-      : null;
+    totalWeekTokens > 0 ? Math.round((localWeekTokens / totalWeekTokens) * 1000) / 10 : null;
 
-  // 实际额外现金支出：仅按量付费（payg）条目；缺证据必须为 null，绝不伪造 0。
+  // 实际额外现金支出：仅按量付费条目；缺证据必须为 null，绝不伪造 ¥0。
   let actualExtraSpendUsd: number | null = null;
+  let actualExtraSpendCny: number | null = null;
   let actualExtraSpendStatus: ActualExtraSpendStatus = "unknown";
-  if (coverage !== "unavailable") {
-    const activePayg = paygEntries.filter(
-      (entry) => (finiteNumber(entry.weekTokens) ?? 0) > 0 || (entry.weekCostUsd !== null && entry.weekCostUsd > 0),
+  if (activePayg.length > 0) {
+    const missing = activePayg.some(
+      (entry) => finiteNumber(entry.weekCostUsd) === null || entry.costKind === "unknown",
     );
-    if (activePayg.length === 0) {
-      actualExtraSpendUsd = 0;
-      actualExtraSpendStatus = "zero";
-    } else if (activePayg.some((entry) => entry.weekCostUsd === null || entry.costKind === "unknown")) {
-      actualExtraSpendStatus = "unknown";
-    } else {
-      const summedUsd = activePayg.reduce((acc, entry) => acc + (entry.weekCostUsd ?? 0), 0);
-      actualExtraSpendUsd = roundUsd4(summedUsd);
+    if (!missing) {
+      const rawUsd = activePayg.reduce((acc, entry) => acc + (finiteNumber(entry.weekCostUsd) ?? 0), 0);
+      actualExtraSpendUsd = roundUsd4(rawUsd);
+      actualExtraSpendCny = round2(rawUsd * rate);
       actualExtraSpendStatus = activePayg.every((entry) => entry.costKind === "reported")
         ? "measured"
         : "estimated_payg";
     }
+  } else if (coverage === "complete" && activeUnknown.length === 0) {
+    actualExtraSpendUsd = 0;
+    actualExtraSpendCny = 0;
+    actualExtraSpendStatus = "zero";
   }
 
   // 套餐内 API 等值参考：仅 subscription 条目，与实际现金支出严格分列。
   let subscriptionApiEquivalentUsd: number | null;
-  if (coverage === "unavailable") {
+  let subscriptionApiEquivalentCny: number | null;
+  if (activeSub.length === 0) {
+    subscriptionApiEquivalentUsd = coverage === "complete" ? 0 : null;
+    subscriptionApiEquivalentCny = coverage === "complete" ? 0 : null;
+  } else if (
+    activeSub.some((entry) => finiteNumber(entry.weekCostUsd) === null || entry.costKind === "unknown")
+  ) {
     subscriptionApiEquivalentUsd = null;
-  } else if (subscriptionEntries.length === 0) {
-    subscriptionApiEquivalentUsd = 0;
+    subscriptionApiEquivalentCny = null;
   } else {
-    const hasMissingRate = subscriptionEntries.some((entry) => entry.weekCostUsd === null);
-    const hasUnknownNonZero = subscriptionEntries.some(
-      (entry) => entry.costKind === "unknown" && (finiteNumber(entry.weekTokens) ?? 0) > 0,
-    );
-    if (hasMissingRate || hasUnknownNonZero) {
-      subscriptionApiEquivalentUsd = null;
-    } else {
-      subscriptionApiEquivalentUsd = round2(
-        subscriptionEntries.reduce((acc, entry) => acc + (entry.weekCostUsd ?? 0), 0),
-      );
-    }
+    const rawSubUsd = activeSub.reduce((acc, entry) => acc + (finiteNumber(entry.weekCostUsd) ?? 0), 0);
+    subscriptionApiEquivalentUsd = round2(rawSubUsd);
+    subscriptionApiEquivalentCny = round2(rawSubUsd * rate);
   }
 
-  return {
-    currencyCnyRate: rate,
+  return emptySummary({
     actualExtraSpendUsd,
-    actualExtraSpendCny:
-      actualExtraSpendUsd === null ? null : round2(actualExtraSpendUsd * rate),
+    actualExtraSpendCny,
     actualExtraSpendStatus,
     subscriptionApiEquivalentUsd,
-    subscriptionApiEquivalentCny:
-      subscriptionApiEquivalentUsd === null ? null : round2(subscriptionApiEquivalentUsd * rate),
-    localWeekTokens,
-    totalWeekTokens,
+    subscriptionApiEquivalentCny,
     localOffloadSharePercent,
-    paygModels: [...paygModels].sort((a, b) => a.localeCompare(b)),
-  };
+  });
 }
 
 interface QuotaPoolSpec {
@@ -347,15 +456,51 @@ function isWhitelistedPoolReason(value: unknown): value is QuotaPoolReason {
   return typeof value === "string" && (POOL_SOURCE_REASONS as readonly string[]).includes(value);
 }
 
-function isGeminiWindow(window: ModelQuotaWindow): boolean {
-  if (window.groupId === "gemini") return true;
-  return (window.id ?? "").toLowerCase().startsWith("gemini");
+const GEMINI_ID_PATTERN = /^gemini(?:[-_.]|$)/i;
+const THIRD_PARTY_ID_PATTERN = /^(?:3p|claude|gpt)(?:[-_.]|$)/i;
+
+interface AntigravityWindowBuckets {
+  gemini: ModelQuotaWindow[];
+  claudeGpt: ModelQuotaWindow[];
+  unattributed: ModelQuotaWindow[];
+  /** 无显式 groupId 但前缀可识别为 Gemini：展示数值，但 Gemini 池强制共享池保守态。 */
+  implicitGemini: number;
+  /** 无显式 groupId 但前缀可识别为 3p/claude/gpt。 */
+  implicitClaudeGpt: number;
 }
 
-function isClaudeGptWindow(window: ModelQuotaWindow): boolean {
-  if (window.groupId === "claude-gpt") return true;
-  const id = (window.id ?? "").toLowerCase();
-  return id.startsWith("3p-") || id.startsWith("claude") || id.startsWith("gpt");
+/**
+ * Antigravity 窗口归属：显式 groupId 优先，与 window.id 冲突即判未归属（触发两池共享池）；
+ * 缺失/未知 groupId 一律视为未拆分共享池，绝不凭 id 前缀升级为可信拆分。
+ */
+function bucketAntigravityWindows(windows: readonly ModelQuotaWindow[]): AntigravityWindowBuckets {
+  const buckets: AntigravityWindowBuckets = {
+    gemini: [],
+    claudeGpt: [],
+    unattributed: [],
+    implicitGemini: 0,
+    implicitClaudeGpt: 0,
+  };
+  for (const window of windows) {
+    const id = typeof window.id === "string" ? window.id.trim() : "";
+    const groupId = typeof window.groupId === "string" ? window.groupId.trim() : "";
+    if (groupId === "gemini") {
+      if (THIRD_PARTY_ID_PATTERN.test(id)) buckets.unattributed.push(window);
+      else buckets.gemini.push(window);
+    } else if (groupId === "claude-gpt") {
+      if (GEMINI_ID_PATTERN.test(id)) buckets.unattributed.push(window);
+      else buckets.claudeGpt.push(window);
+    } else if (GEMINI_ID_PATTERN.test(id)) {
+      buckets.gemini.push(window);
+      buckets.implicitGemini += 1;
+    } else if (THIRD_PARTY_ID_PATTERN.test(id)) {
+      buckets.claudeGpt.push(window);
+      buckets.implicitClaudeGpt += 1;
+    } else {
+      buckets.unattributed.push(window);
+    }
+  }
+  return buckets;
 }
 
 function isValidQuotaWindow(window: ModelQuotaWindow): boolean {
@@ -364,22 +509,19 @@ function isValidQuotaWindow(window: ModelQuotaWindow): boolean {
   return remaining !== null && minutes !== null && minutes > 0;
 }
 
+/** 内部保留精确毫秒差（不对外暴露），供临近刷新放宽严格按毫秒判定。 */
+const WINDOW_REMAINING_MS = new WeakMap<QuotaWindowAssessment, number | null>();
+
 function assessQuotaWindow(
   window: ModelQuotaWindow,
   nowMs: number,
 ): QuotaWindowAssessment {
-  const resetMs = window.resetAt !== null ? Date.parse(window.resetAt) : Number.NaN;
-  let expired = window.expired === true;
-  let minutesToReset: number | null = null;
-  if (Number.isFinite(resetMs)) {
-    if (resetMs <= nowMs) {
-      expired = true;
-      minutesToReset = 0;
-    } else {
-      minutesToReset = Math.round((resetMs - nowMs) / 60_000);
-    }
-  }
-  return {
+  const resetMs = typeof window.resetAt === "string" ? Date.parse(window.resetAt) : Number.NaN;
+  const remainingMs = Number.isFinite(resetMs) ? resetMs - nowMs : null;
+  const expired = window.expired === true || (remainingMs !== null && remainingMs <= 0);
+  const minutesToReset =
+    remainingMs === null ? null : remainingMs <= 0 ? 0 : Math.ceil(remainingMs / 60_000);
+  const assessment: QuotaWindowAssessment = {
     remainingPercent: finiteNumber(window.remainingPercent) ?? 0,
     usedPercent: finiteNumber(window.usedPercent) ?? 0,
     windowMinutes: finiteNumber(window.windowMinutes) ?? 0,
@@ -387,6 +529,8 @@ function assessQuotaWindow(
     minutesToReset,
     expired,
   };
+  WINDOW_REMAINING_MS.set(assessment, remainingMs);
+  return assessment;
 }
 
 function pickShortestWindow(assessments: readonly QuotaWindowAssessment[]): QuotaWindowAssessment | null {
@@ -450,11 +594,12 @@ function evaluateQuotaPool(
       const shortLevel = waterlineFromPercent(activeShort.remainingPercent);
       const weeklyLevel = waterlineFromPercent(activeWeekly.remainingPercent);
       rawWaterline = stricterWaterline(shortLevel, weeklyLevel);
+      const shortRemainingMs = WINDOW_REMAINING_MS.get(activeShort) ?? null;
       const canRelax =
         shortLevel === "conserve" &&
-        activeShort.minutesToReset !== null &&
-        activeShort.minutesToReset > 0 &&
-        activeShort.minutesToReset <= QUOTA_WATERLINE_THRESHOLDS.nearResetMinutes &&
+        shortRemainingMs !== null &&
+        shortRemainingMs > 0 &&
+        shortRemainingMs <= QUOTA_WATERLINE_THRESHOLDS.nearResetMinutes * 60_000 &&
         activeWeekly.remainingPercent >= QUOTA_WATERLINE_THRESHOLDS.balancedMin;
       nearResetRelaxed = canRelax;
       effectiveWaterline = stricterWaterline(canRelax ? "balanced" : shortLevel, weeklyLevel);
@@ -519,6 +664,32 @@ function evaluateQuotaPool(
   };
 }
 
+const ROLE_LABELS: Record<RoutingRoleId, string> = {
+  orchestrator: "云端主控与架构设计",
+  core_dev: "核心后端 / SQLite / 并发 / Swift",
+  routine_dev: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
+  visual_ui: "副屏视觉交互与视口验收",
+  cross_vendor_review: "异厂只读审查（预留审查额度）",
+};
+
+const MODEL_NEON = "antigravity / gemini-4-neon (high)";
+const MODEL_SONNET = "antigravity / claude-sonnet-5-5";
+const MODEL_OPUS = "antigravity / claude-opus-5-5";
+const MODEL_ASTRA = "codex / gpt-6.3-astra (high)";
+const MODEL_SOL_HIGH = "codex / gpt-6.2-sol (high)";
+const MODEL_SOL = "codex / gpt-6.2-sol";
+const MODEL_LOCAL = "opencode / strata/qwen4-35b-a3b-ud-iq4_xs";
+const MODEL_DEEPSEEK = "opencode / deepseek/deepseek-flash";
+
+/** 推荐字符串所涉及的套餐池（复合串如 "A ⇄ B" 同时涉及多个池）。 */
+function poolsReferencedByModel(model: string): QuotaPoolId[] {
+  const pools: QuotaPoolId[] = [];
+  if (/\bcodex\s*\//i.test(model)) pools.push("codex");
+  if (/gemini/i.test(model)) pools.push("antigravity_gemini");
+  if (/claude/i.test(model)) pools.push("antigravity_claude_gpt");
+  return pools;
+}
+
 export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRoutingAdvice {
   const nowMs =
     typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
@@ -540,14 +711,11 @@ export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRou
     antigravitySummaries.find((quota) => quota.observedAt !== null)?.observedAt ?? null;
   const antigravityWindows = antigravitySummaries.flatMap((quota) => quota.windows ?? []);
 
-  const geminiWindows = antigravityWindows.filter(isGeminiWindow);
-  const claudeGptWindows = antigravityWindows.filter(
-    (window) => !isGeminiWindow(window) && isClaudeGptWindow(window),
-  );
-  const unattributedWindows = antigravityWindows.filter(
-    (window) => !isGeminiWindow(window) && !isClaudeGptWindow(window),
-  );
-  const sharedPoolActive = antigravityStatus === "ok" && unattributedWindows.length > 0;
+  const buckets = bucketAntigravityWindows(antigravityWindows);
+  const unattributedActive = antigravityStatus === "ok" && buckets.unattributed.length > 0;
+  // 未归属 / 冲突窗口 → 两池共享池保守态；无 groupId 但前缀可识别 → 仅对应池共享池保守态。
+  const geminiShared = unattributedActive || (antigravityStatus === "ok" && buckets.implicitGemini > 0);
+  const claudeShared = unattributedActive || (antigravityStatus === "ok" && buckets.implicitClaudeGpt > 0);
 
   const antigravitySummaryForReason: ProviderQuotaSummary | undefined =
     antigravitySummaries.length === 1
@@ -576,314 +744,185 @@ export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRou
   const geminiPool = evaluateQuotaPool(
     QUOTA_POOL_SPECS[1]!,
     antigravitySummaryForReason,
-    geminiWindows,
+    buckets.gemini,
     nowMs,
-    sharedPoolActive,
+    geminiShared,
   );
   const claudeGptPool = evaluateQuotaPool(
     QUOTA_POOL_SPECS[2]!,
     antigravitySummaryForReason,
-    claudeGptWindows,
+    buckets.claudeGpt,
     nowMs,
-    sharedPoolActive,
+    claudeShared,
   );
   const pools: QuotaPoolAssessment[] = [codexPool, geminiPool, claudeGptPool];
   const codex = codexPool.effectiveWaterline;
   const gemini = geminiPool.effectiveWaterline;
   const claude = claudeGptPool.effectiveWaterline;
+  const levels: Record<QuotaPoolId, QuotaWaterline> = {
+    codex,
+    antigravity_gemini: gemini,
+    antigravity_claude_gpt: claude,
+  };
 
-  const codexUsable = codex === "abundant" || codex === "balanced" || codex === "conserve";
-  const geminiUsable = gemini === "abundant" || gemini === "balanced" || gemini === "conserve";
-  const claudeUsable = claude === "abundant" || claude === "balanced" || claude === "conserve";
+  const isUsable = (level: QuotaWaterline): boolean =>
+    level === "abundant" || level === "balanced" || level === "conserve";
+  const codexUsable = isUsable(codex);
+  const geminiUsable = isUsable(gemini);
+  const claudeUsable = isUsable(claude);
   const anyCloudUsable = codexUsable || geminiUsable || claudeUsable;
-  const bothSubscriptionsProtect =
-    codex === "protect" && gemini === "protect" && (claude === "protect" || claude === "unknown");
+
+  const localOnline = local.status === "online";
+
+  // 付费通道 5 项条件（缺一不可）：① 本地确认离线 ② 双套餐均不可用 ③ 紧急不可等待
+  // ④ 非禁区 routine_dev ⑤ 已单独授权且预算 >= ¥0.01。
+  const paidUnlock =
+    local.status === "offline" &&
+    !anyCloudUsable &&
+    input.paidPolicy?.urgentCannotWait === true &&
+    paidPolicy.deepseekEnabled &&
+    paidPolicy.dailyExtraBudgetCny >= 0.01;
 
   let mode: RoutingMode;
   let modeLabel: string;
-  if (local.status === "online") {
+  if (localOnline) {
     mode = "A_LOCAL_FIRST";
     modeLabel = "模式 A · 本地优先 + 双套餐均衡";
-  } else if (bothSubscriptionsProtect) {
+  } else if (!anyCloudUsable && !paidUnlock) {
     mode = "WAIT_FOR_RESET";
-    modeLabel = "等待配额刷新（保护态 · 禁用额外付费）";
+    modeLabel = "等待配额刷新（无已确认可用云端池 · 禁用额外付费）";
+  } else if (paidUnlock) {
+    mode = "B_DUAL_SUBSCRIPTION";
+    modeLabel = "模式 B · 已授权按量应急（仅限非禁区常规切片）";
   } else {
     mode = "B_DUAL_SUBSCRIPTION";
     modeLabel = "模式 B · 离线双套餐均衡（¥0 额外预算）";
   }
 
-  const localOnline = local.status === "online";
   const recommendations: RoleRoutingRecommendation[] = [];
+  const add = (
+    roleId: RoutingRoleId,
+    action: RoleRoutingAction,
+    recommendedModel: string | null,
+    fallbackModel: string | null,
+    reason: string,
+  ): void => {
+    recommendations.push({
+      roleId,
+      roleLabel: ROLE_LABELS[roleId],
+      action,
+      recommendedModel,
+      fallbackModel,
+      reason,
+      requiresApproval: false,
+    });
+  };
 
   // 1. 云端主控与架构设计
-  {
-    if (gemini === "abundant" || gemini === "balanced") {
-      recommendations.push({
-        roleId: "orchestrator",
-        roleLabel: "云端主控与架构设计",
-        action: "dispatch",
-        recommendedModel: "antigravity / gemini-4-neon (high)",
-        fallbackModel: "antigravity / claude-sonnet-5-5",
-        reason: "Gemini 套餐水位充裕，维持默认主控 Neon (high)",
-        requiresApproval: false,
-      });
-    } else if (gemini === "conserve") {
-      if (claude === "abundant" || claude === "balanced") {
-        recommendations.push({
-          roleId: "orchestrator",
-          roleLabel: "云端主控与架构设计",
-          action: "dispatch",
-          recommendedModel: "antigravity / claude-sonnet-5-5",
-          fallbackModel: "antigravity / gemini-4-neon (high)",
-          reason: "Gemini 保额档：主控切换至更充裕的 Claude Sonnet 5.5",
-          requiresApproval: false,
-        });
-      } else {
-        recommendations.push({
-          roleId: "orchestrator",
-          roleLabel: "云端主控与架构设计",
-          action: "conserve",
-          recommendedModel: "antigravity / gemini-4-neon (high)",
-          fallbackModel: "antigravity / claude-sonnet-5-5",
-          reason: "Gemini 保额档且 Claude 不更充裕：保留 Neon 并压缩上下文规模",
-          requiresApproval: false,
-        });
-      }
-    } else if (gemini === "protect") {
-      if (claude === "abundant" || claude === "balanced" || claude === "conserve") {
-        recommendations.push({
-          roleId: "orchestrator",
-          roleLabel: "云端主控与架构设计",
-          action: "conserve",
-          recommendedModel: "antigravity / claude-sonnet-5-5",
-          fallbackModel: null,
-          reason: "Gemini 保护态：主控切换 Claude Sonnet 5.5 并保留应急额度",
-          requiresApproval: false,
-        });
-      } else {
-        recommendations.push({
-          roleId: "orchestrator",
-          roleLabel: "云端主控与架构设计",
-          action: "wait_for_reset",
-          recommendedModel: null,
-          fallbackModel: null,
-          reason: "Gemini 与 Claude 均保护/耗尽：等待配额刷新",
-          requiresApproval: false,
-        });
-      }
+  if (gemini === "abundant" || gemini === "balanced") {
+    add("orchestrator", "dispatch", MODEL_NEON, MODEL_SONNET, "Gemini 套餐水位充裕，维持默认主控 Neon (high)");
+  } else if (gemini === "conserve") {
+    if (claude === "abundant" || claude === "balanced") {
+      add("orchestrator", "dispatch", MODEL_SONNET, MODEL_NEON, "Gemini 保额档：主控切换至更充裕的 Claude Sonnet 5.5");
     } else {
-      recommendations.push({
-        roleId: "orchestrator",
-        roleLabel: "云端主控与架构设计",
-        action: "conserve",
-        recommendedModel: "antigravity / gemini-4-neon (high)",
-        fallbackModel: "antigravity / claude-sonnet-5-5",
-        reason: "Gemini 余量未知：按保守口径控制上下文规模",
-        requiresApproval: false,
-      });
+      add("orchestrator", "conserve", MODEL_NEON, MODEL_SONNET, "Gemini 保额档且 Claude 不更充裕：保留 Neon 并压缩上下文规模");
     }
+  } else if (gemini === "protect") {
+    if (claudeUsable) {
+      add("orchestrator", "conserve", MODEL_SONNET, null, "Gemini 保护态：主控切换 Claude Sonnet 5.5 并保留应急额度");
+    } else {
+      add("orchestrator", "wait_for_reset", null, null, "Gemini 与 Claude 均保护/耗尽：等待配额刷新");
+    }
+  } else {
+    add("orchestrator", "conserve", MODEL_NEON, MODEL_SONNET, "Gemini 余量未知：按保守口径控制上下文规模");
   }
 
   // 2. 核心后端 / SQLite / 并发 / Swift
-  {
-    if (codex === "abundant" || codex === "balanced") {
-      recommendations.push({
-        roleId: "core_dev",
-        roleLabel: "核心后端 / SQLite / 并发 / Swift",
-        action: "dispatch",
-        recommendedModel: "codex / gpt-6.3-astra (high)",
-        fallbackModel: "codex / gpt-6.2-sol (high)",
-        reason:
-          codex === "abundant"
-            ? "Codex 水位充裕：核心开发主力 6.3 Astra (high)"
-            : "Codex 平衡档：核心保留 6.3 Astra，常规任务降 6.2 Sol",
-        requiresApproval: false,
-      });
-    } else if (codex === "conserve") {
-      recommendations.push({
-        roleId: "core_dev",
-        roleLabel: "核心后端 / SQLite / 并发 / Swift",
-        action: "conserve",
-        recommendedModel: "codex / gpt-6.2-sol (high)",
-        fallbackModel: "codex / gpt-6.3-astra (high)",
-        reason: "Codex 保额档：6.3 仅用于关键任务，常规核心工作降级 6.2 Sol",
-        requiresApproval: false,
-      });
-    } else if (codex === "protect") {
-      if (gemini === "abundant" || gemini === "balanced" || claude === "abundant" || claude === "balanced") {
-        const preferGemini = gemini === "abundant" || gemini === "balanced";
-        recommendations.push({
-          roleId: "core_dev",
-          roleLabel: "核心后端 / SQLite / 并发 / Swift",
-          action: "conserve",
-          recommendedModel: preferGemini ? "antigravity / gemini-4-neon (high)" : "antigravity / claude-opus-5-5",
-          fallbackModel: preferGemini ? "antigravity / claude-opus-5-5" : "antigravity / gemini-4-neon (high)",
-          reason: "Codex 保护态：核心开发临时转向 Antigravity 充裕池",
-          requiresApproval: false,
-        });
-      } else {
-        recommendations.push({
-          roleId: "core_dev",
-          roleLabel: "核心后端 / SQLite / 并发 / Swift",
-          action: "wait_for_reset",
-          recommendedModel: null,
-          fallbackModel: null,
-          reason: "Codex 耗尽且 Antigravity 无充裕池：等待配额刷新",
-          requiresApproval: false,
-        });
-      }
+  if (codex === "abundant" || codex === "balanced") {
+    add(
+      "core_dev",
+      "dispatch",
+      MODEL_ASTRA,
+      MODEL_SOL_HIGH,
+      codex === "abundant"
+        ? "Codex 水位充裕：核心开发主力 6.3 Astra (high)"
+        : "Codex 平衡档：核心保留 6.3 Astra，常规任务降 6.2 Sol",
+    );
+  } else if (codex === "conserve") {
+    add("core_dev", "conserve", MODEL_SOL_HIGH, MODEL_ASTRA, "Codex 保额档：6.3 仅用于关键任务，常规核心工作降级 6.2 Sol");
+  } else if (codex === "protect") {
+    if (gemini === "abundant" || gemini === "balanced" || claude === "abundant" || claude === "balanced") {
+      const preferGemini = gemini === "abundant" || gemini === "balanced";
+      add(
+        "core_dev",
+        "conserve",
+        preferGemini ? MODEL_NEON : MODEL_OPUS,
+        preferGemini ? MODEL_OPUS : MODEL_NEON,
+        "Codex 保护态：核心开发临时转向 Antigravity 充裕池",
+      );
     } else {
-      recommendations.push({
-        roleId: "core_dev",
-        roleLabel: "核心后端 / SQLite / 并发 / Swift",
-        action: "conserve",
-        recommendedModel: "codex / gpt-6.2-sol (high)",
-        fallbackModel: "codex / gpt-6.3-astra (high)",
-        reason: "Codex 余量未知：按保守口径以 6.2 Sol 承接并控制规模",
-        requiresApproval: false,
-      });
+      add("core_dev", "wait_for_reset", null, null, "Codex 耗尽且 Antigravity 无充裕池：等待配额刷新");
     }
+  } else {
+    add("core_dev", "conserve", MODEL_SOL_HIGH, MODEL_ASTRA, "Codex 余量未知：按保守口径以 6.2 Sol 承接并控制规模");
   }
 
   // 3. 常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）
-  {
-    if (localOnline) {
-      recommendations.push({
-        roleId: "routine_dev",
-        roleLabel: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
-        action: "dispatch",
-        recommendedModel: "opencode / strata/qwen4-35b-a3b-ud-iq4_xs",
-        fallbackModel: codexUsable ? "codex / gpt-6.2-sol" : "antigravity / gemini-4-neon (high)",
-        reason: "Strata 在线：本地 Qwen4 128K 串行承接非禁区切片（max=1），额外现金 ¥0",
-        requiresApproval: false,
-      });
-    } else if (codex === "abundant" || codex === "balanced") {
-      recommendations.push({
-        roleId: "routine_dev",
-        roleLabel: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
-        action: "dispatch",
-        recommendedModel: "codex / gpt-6.2-sol",
-        fallbackModel: "antigravity / gemini-4-neon (high)",
-        reason: "本地离线：Codex 水位可用，常规编码优先 6.2 Sol 保额档",
-        requiresApproval: false,
-      });
-    } else if (
-      gemini !== "protect" &&
-      gemini !== "unknown" &&
-      WATERLINE_RANK[gemini] > WATERLINE_RANK[codex]
-    ) {
-      recommendations.push({
-        roleId: "routine_dev",
-        roleLabel: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
-        action: "dispatch",
-        recommendedModel: "antigravity / gemini-4-neon (high)",
-        fallbackModel: "antigravity / claude-sonnet-5-5",
-        reason: "本地离线：Gemini 套餐水位高于 Codex，切换 Gemini 承接",
-        requiresApproval: false,
-      });
-    } else if (claudeUsable) {
-      recommendations.push({
-        roleId: "routine_dev",
-        roleLabel: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
-        action: "dispatch",
-        recommendedModel: "antigravity / claude-sonnet-5-5",
-        fallbackModel: null,
-        reason: "本地离线：Claude & GPT 套餐可用，承接常规微切片",
-        requiresApproval: false,
-      });
-    } else if (codex === "conserve") {
-      recommendations.push({
-        roleId: "routine_dev",
-        roleLabel: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
-        action: "conserve",
-        recommendedModel: "codex / gpt-6.2-sol",
-        fallbackModel: null,
-        reason: "Codex 保额档：常规任务降级 6.2 Sol 并压缩切片规模",
-        requiresApproval: false,
-      });
-    } else if (codex === "protect" && gemini === "protect" && (claude === "protect" || claude === "unknown")) {
-      if (paidPolicy.deepseekEnabled) {
-        recommendations.push({
-          roleId: "routine_dev",
-          roleLabel: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
-          action: "dispatch",
-          recommendedModel: "opencode / deepseek/deepseek-flash",
-          fallbackModel: null,
-          reason: `双套餐均保护态：已获项目负责人单独授权启用按量通道（日额外预算 ¥${paidPolicy.dailyExtraBudgetCny}）`,
-          requiresApproval: false,
-        });
-      } else {
-        recommendations.push({
-          roleId: "routine_dev",
-          roleLabel: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
-          action: "wait_for_reset",
-          recommendedModel: null,
-          fallbackModel: null,
-          reason: "双套餐均保护/耗尽：DeepSeek 默认关闭且日额外预算 ¥0，等待配额刷新",
-          requiresApproval: false,
-        });
-      }
-    } else {
-      recommendations.push({
-        roleId: "routine_dev",
-        roleLabel: "常规编码 / 单测 / 表单 UI / 文档（非禁区 L0-L4）",
-        action: "conserve",
-        recommendedModel: "codex / gpt-6.2-sol",
-        fallbackModel: null,
-        reason: "额度余量未知或整体保守：以 6.2 Sol 保守承接并控制切片规模",
-        requiresApproval: false,
-      });
-    }
+  if (localOnline) {
+    add(
+      "routine_dev",
+      "dispatch",
+      MODEL_LOCAL,
+      codexUsable ? MODEL_SOL : geminiUsable ? MODEL_NEON : claudeUsable ? MODEL_SONNET : null,
+      "Strata 在线：本地 Qwen4 128K 串行承接非禁区切片（max=1），额外现金 ¥0",
+    );
+  } else if (paidUnlock) {
+    add(
+      "routine_dev",
+      "dispatch",
+      MODEL_DEEPSEEK,
+      null,
+      `双套餐均不可用且 Strata 确认离线：已获项目负责人单独授权的按量应急通道（日额外预算 ¥${paidPolicy.dailyExtraBudgetCny}），仅限非禁区常规切片`,
+    );
+  } else if (!anyCloudUsable) {
+    add(
+      "routine_dev",
+      "wait_for_reset",
+      null,
+      null,
+      "无已确认可用云端池：DeepSeek 默认关闭且日额外预算 ¥0，等待配额刷新",
+    );
+  } else if (codex === "abundant" || codex === "balanced") {
+    add("routine_dev", "dispatch", MODEL_SOL, geminiUsable ? MODEL_NEON : null, "本地未在线：Codex 水位可用，常规编码优先 6.2 Sol 保额档");
+  } else if (geminiUsable && WATERLINE_RANK[gemini] > WATERLINE_RANK[codex]) {
+    add("routine_dev", "dispatch", MODEL_NEON, claudeUsable ? MODEL_SONNET : null, "本地未在线：Gemini 套餐水位高于 Codex，切换 Gemini 承接");
+  } else if (claudeUsable) {
+    add("routine_dev", "dispatch", MODEL_SONNET, null, "本地未在线：Claude & GPT 套餐可用，承接常规微切片");
+  } else if (codex === "conserve") {
+    add("routine_dev", "conserve", MODEL_SOL, null, "Codex 保额档：常规任务降级 6.2 Sol 并压缩切片规模");
+  } else {
+    add("routine_dev", "conserve", MODEL_NEON, null, "额度余量整体保守：以 Gemini 承接并控制切片规模");
   }
 
   // 4. 副屏视觉交互与视口验收
-  {
-    if (gemini === "abundant" || gemini === "balanced" || gemini === "conserve") {
-      recommendations.push({
-        roleId: "visual_ui",
-        roleLabel: "副屏视觉交互与视口验收",
-        action: gemini === "conserve" ? "conserve" : "dispatch",
-        recommendedModel: "antigravity / gemini-4-neon (high)",
-        fallbackModel: "antigravity / claude-sonnet-5-5",
-        reason:
-          gemini === "conserve"
-            ? "Gemini 保额档：视觉验收降级派发并控制上下文"
-            : "Gemini 水位可用：视觉交互与视口验收默认 Neon (high)",
-        requiresApproval: false,
-      });
-    } else if (gemini === "protect") {
-      if (claude === "abundant" || claude === "balanced" || claude === "conserve") {
-        recommendations.push({
-          roleId: "visual_ui",
-          roleLabel: "副屏视觉交互与视口验收",
-          action: "conserve",
-          recommendedModel: "antigravity / claude-sonnet-5-5",
-          fallbackModel: null,
-          reason: "Gemini 保护态：视觉验收切换 Claude Sonnet 5.5",
-          requiresApproval: false,
-        });
-      } else {
-        recommendations.push({
-          roleId: "visual_ui",
-          roleLabel: "副屏视觉交互与视口验收",
-          action: "wait_for_reset",
-          recommendedModel: null,
-          fallbackModel: null,
-          reason: "Gemini 与 Claude 均不可用：等待配额刷新",
-          requiresApproval: false,
-        });
-      }
+  if (gemini === "abundant" || gemini === "balanced" || gemini === "conserve") {
+    add(
+      "visual_ui",
+      gemini === "conserve" ? "conserve" : "dispatch",
+      MODEL_NEON,
+      MODEL_SONNET,
+      gemini === "conserve"
+        ? "Gemini 保额档：视觉验收降级派发并控制上下文"
+        : "Gemini 水位可用：视觉交互与视口验收默认 Neon (high)",
+    );
+  } else if (gemini === "protect") {
+    if (claudeUsable) {
+      add("visual_ui", "conserve", MODEL_SONNET, null, "Gemini 保护态：视觉验收切换 Claude Sonnet 5.5");
     } else {
-      recommendations.push({
-        roleId: "visual_ui",
-        roleLabel: "副屏视觉交互与视口验收",
-        action: "conserve",
-        recommendedModel: "antigravity / gemini-4-neon (high)",
-        fallbackModel: "antigravity / claude-sonnet-5-5",
-        reason: "Gemini 余量未知：保守派发并预留审查额度",
-        requiresApproval: false,
-      });
+      add("visual_ui", "wait_for_reset", null, null, "Gemini 与 Claude 均不可用：等待配额刷新");
     }
+  } else {
+    add("visual_ui", "conserve", MODEL_NEON, MODEL_SONNET, "Gemini 余量未知：保守派发并预留审查额度");
   }
 
   // 5. 异厂只读审查（预留审查额度）
@@ -891,61 +930,69 @@ export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRou
     const codexHigh = codex === "abundant" || codex === "balanced";
     const geminiHigh = gemini === "abundant" || gemini === "balanced";
     const claudeHigh = claude === "abundant" || claude === "balanced";
-    if (codexHigh && geminiHigh) {
-      recommendations.push({
-        roleId: "cross_vendor_review",
-        roleLabel: "异厂只读审查（预留审查额度）",
-        action: "dispatch",
-        recommendedModel: "codex / gpt-6.3-astra (high) ⇄ antigravity / gemini-4-neon",
-        fallbackModel: "codex / gpt-6.2-sol ⇄ antigravity / claude-sonnet-5-5",
-        reason: "双套餐水位充裕：异厂配对审查（Codex ⇄ Gemini），≤ 3 轮收敛",
-        requiresApproval: false,
-      });
+    if (!anyCloudUsable) {
+      add("cross_vendor_review", "wait_for_reset", null, null, "无已确认可用云端池：预留应急审查额度，等待配额刷新");
+    } else if (codexHigh && geminiHigh) {
+      add(
+        "cross_vendor_review",
+        "dispatch",
+        `${MODEL_ASTRA} ⇄ antigravity / gemini-4-neon`,
+        claudeUsable ? `${MODEL_SOL} ⇄ ${MODEL_SONNET}` : MODEL_SOL,
+        "双套餐水位充裕：异厂配对审查（Codex ⇄ Gemini），≤ 3 轮收敛",
+      );
     } else if ((codex === "conserve" || codex === "protect") && claudeHigh) {
-      recommendations.push({
-        roleId: "cross_vendor_review",
-        roleLabel: "异厂只读审查（预留审查额度）",
-        action: "conserve",
-        recommendedModel: "antigravity / claude-sonnet-5-5",
-        fallbackModel: null,
-        reason: "Codex 紧张：Claude 对 Google Neon 异厂接力审查，预留 Codex 审查额度",
-        requiresApproval: false,
-      });
-    } else if (codex === "protect" && gemini === "protect" && (claude === "protect" || claude === "unknown")) {
-      recommendations.push({
-        roleId: "cross_vendor_review",
-        roleLabel: "异厂只读审查（预留审查额度）",
+      add("cross_vendor_review", "conserve", MODEL_SONNET, null, "Codex 紧张：Claude 对 Google Neon 异厂接力审查，预留 Codex 审查额度");
+    } else {
+      const recommendedModel = geminiHigh
+        ? MODEL_NEON
+        : codexHigh
+          ? MODEL_ASTRA
+          : claudeUsable
+            ? MODEL_SONNET
+            : codexUsable && geminiUsable
+              ? `${MODEL_SOL} ⇄ antigravity / gemini-4-neon`
+              : codexUsable
+                ? MODEL_SOL
+                : MODEL_NEON;
+      add("cross_vendor_review", "conserve", recommendedModel, null, "额度存在 conserve/unknown 档：保守派发异厂审查并始终预留审查额度");
+    }
+  }
+
+  // 统一过滤保护池：protect 池绝不得出现在任何角色的主选或备选中；
+  // WAIT_FOR_RESET 模式下所有角色一律等待，保证模式/建议/备选/告警完全一致。
+  const isModelAllowed = (model: string | null): model is string =>
+    model !== null && poolsReferencedByModel(model).every((poolId) => levels[poolId] !== "protect");
+  const finalized: RoleRoutingRecommendation[] = recommendations.map((rec) => {
+    if (mode === "WAIT_FOR_RESET") {
+      return {
+        ...rec,
         action: "wait_for_reset",
         recommendedModel: null,
         fallbackModel: null,
-        reason: "双套餐均保护/耗尽：预留应急审查额度，等待配额刷新",
-        requiresApproval: false,
-      });
-    } else {
-      const recommendedModel = geminiHigh
-        ? "antigravity / gemini-4-neon (high)"
-        : codexHigh
-          ? "codex / gpt-6.3-astra (high)"
-          : claudeUsable
-            ? "antigravity / claude-sonnet-5-5"
-            : codexUsable && geminiUsable
-              ? "codex / gpt-6.2-sol ⇄ antigravity / gemini-4-neon"
-              : codexUsable
-                ? "codex / gpt-6.2-sol"
-                : geminiUsable
-                  ? "antigravity / gemini-4-neon (high)"
-                  : "codex / gpt-6.2-sol ⇄ antigravity / claude-sonnet-5-5";
-      recommendations.push({
-        roleId: "cross_vendor_review",
-        roleLabel: "异厂只读审查（预留审查额度）",
-        action: "conserve",
-        recommendedModel,
-        fallbackModel: null,
-        reason: "额度存在 conserve/unknown 档：保守派发异厂审查并始终预留审查额度",
-        requiresApproval: false,
-      });
+        reason: "等待配额刷新：无已确认可用云端池且未满足按量付费授权，期间不派发云端任务",
+      };
     }
-  }
+    const fallbackModel = isModelAllowed(rec.fallbackModel) ? rec.fallbackModel : null;
+    if (rec.recommendedModel === null || isModelAllowed(rec.recommendedModel)) {
+      return { ...rec, fallbackModel };
+    }
+    if (fallbackModel !== null) {
+      return {
+        ...rec,
+        action: rec.action === "dispatch" ? "conserve" : rec.action,
+        recommendedModel: fallbackModel,
+        fallbackModel: null,
+        reason: `${rec.reason}；原主选池处于保护态，已改用备选`,
+      };
+    }
+    return {
+      ...rec,
+      action: "wait_for_reset",
+      recommendedModel: null,
+      fallbackModel: null,
+      reason: `${rec.reason}；对应套餐池处于保护态：等待配额刷新`,
+    };
+  });
 
   // warnings：仅含脱敏观测提示，绝不含 IP / 路径 / 密钥。
   const warnings: string[] = [];
@@ -963,9 +1010,14 @@ export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRou
     }
   }
   if (mode === "WAIT_FOR_RESET") {
-    pushWarning("双套餐均进入保护/耗尽态：等待配额刷新，期间不派发云端任务");
-  } else if (!anyCloudUsable) {
+    pushWarning("无已确认可用云端池：等待配额刷新，期间不派发云端任务");
+  } else if (!anyCloudUsable && !paidUnlock) {
     pushWarning("云端套餐均不可用或处于保护/未知态：优先本地算力或等待配额刷新");
+  }
+  if (paidUnlock) {
+    pushWarning(
+      `已授权按量应急：仅限非禁区常规切片，日额外预算 ¥${paidPolicy.dailyExtraBudgetCny}；用后须复核实际额外现金支出`,
+    );
   }
   if (!paidPolicy.deepseekEnabled) {
     pushWarning("DeepSeek 及额外按量付费通道默认关闭（日额外预算 ¥0），须项目负责人单独授权方可启用");
@@ -980,7 +1032,7 @@ export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRou
     local,
     paidPolicy,
     pools,
-    recommendations,
+    recommendations: finalized,
     warnings,
   };
 }
