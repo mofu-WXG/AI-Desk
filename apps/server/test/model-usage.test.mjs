@@ -1,5 +1,9 @@
 import { deepEqual, equal, ok } from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import WebSocket from "ws";
+import { createServer } from "node:http";
+import Database from "better-sqlite3";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,7 +15,7 @@ import {
 } from "../dist/antigravity-quota.js";
 import { createT3ModelUsageProvider } from "../dist/model-usage.js";
 import { safeModelUsage } from "../dist/safe-data.js";
-import { until } from "./support.mjs";
+import { json, setup, until } from "./support.mjs";
 
 const now = Date.parse("2026-12-02T17:30:00.000Z");
 const minute = 60_000;
@@ -208,13 +212,13 @@ test("coverage becomes complete only with evidence for all sources and degrades 
 const liveCaches = join(homedir(), ".t3", "caches");
 const liveScan = join(homedir(), ".t3", "userdata", scanName);
 test("local T3 caches can be sampled read-only", {
-  skip: !existsSync(liveCaches) || !existsSync(liveScan),
+  skip: !existsSync(liveCaches) || (!existsSync(liveScan) && !existsSync(join(homedir(), ".t3", "userdata", "statev2.sqlite"))),
 }, async (t) => {
   const started = Date.now();
-  const snapshot = await readSample(start(t, { now: () => started }), started);
-  ok(snapshot.cacheObservedAt);
+  const snapshot = await readSample(start(t, { now: () => started, localComputeEnabled: false }), started);
+  if (existsSync(liveScan) || snapshot.usage.length) ok(snapshot.cacheObservedAt);
   ok(snapshot.quotas.some(({ providerInstanceId }) => providerInstanceId === "codex"));
-  ok(snapshot.usage.length <= 8);
+  ok(snapshot.usage.length <= 16);
   const serialized = JSON.stringify(snapshot);
   for (const value of [homedir(), "volumeId", "dedupeKey", "sessionId", "filePath"]) ok(!serialized.includes(value));
 });
@@ -857,4 +861,264 @@ test("probeAntigravityQuotaCli kills SIGTERM-ignoring children via SIGKILL watch
   equal(probeCalls, 1);
   equal(agy(merged).status, "ok");
   equal(agy(merged).windows[0].remainingPercent, 96);
+});
+
+test("production sampling ignores AI_DESK_AGY_BIN and the legacy CLI switch on absent and stale caches", async (t) => {
+  const dirs = directories(t);
+  const executable = join(dirs.root, "agy");
+  writeFileSync(executable, '#!/bin/sh\ntouch "$0.invoked"\n', { mode: 0o700 });
+  const original = process.env.AI_DESK_AGY_BIN;
+  process.env.AI_DESK_AGY_BIN = executable;
+  t.after(() => {
+    if (original === undefined) delete process.env.AI_DESK_AGY_BIN;
+    else process.env.AI_DESK_AGY_BIN = original;
+  });
+  let current = now;
+  const provider = start(t, { ...dirs, now: () => current, antigravityEnabled: true, pollMs: 10, antigravityPollMs: 5 });
+  const first = await readSample(provider);
+  equal(first.localCompute.reason, "unprobed");
+  writeJson(dirs.cachesDir, "antigravity.json", {
+    usageLimits: { checkedAt: iso(now - 30 * minute), windows: [{ id: "gemini-5h", windowDurationMins: 300, usedPercent: 1 }] },
+  });
+  current += minute;
+  const stale = await readSample(provider, current);
+  equal(stale.quotas.find((q) => q.providerInstanceId === "antigravity").reason, "snapshot_stale");
+  equal(existsSync(executable + ".invoked"), false);
+});
+
+test("native Antigravity sorts groups and reports only evidenced unavailable reasons", async (t) => {
+  const dirs = directories(t);
+  let current = now;
+  const limits = {
+    checkedAt: iso(now),
+    windows: [["3p-week", 10080], ["Gemini-week", 10080], ["claude-day", 1440], ["gemini-short", 300], ["gpt-short", 300]]
+      .map(([id, windowDurationMins]) => ({ id, windowDurationMins, usedPercent: 25, groupLabel: markerPath })),
+  };
+  const write = (usageLimits) => writeJson(dirs.cachesDir, "antigravity.json", { enabled: true, usageLimits });
+  write(limits);
+  const provider = start(t, { ...dirs, now: () => current, pollMs: 10 });
+  const sample = async () => safeModelUsage(await readSample(provider, current)).quotas.find((q) => q.providerInstanceId === "antigravity");
+  deepEqual((await sample()).windows.map((w) => [w.id, w.groupId, w.groupLabel, w.groupBrand]), [
+    ["gemini-short", "gemini", "Gemini", "gemini"], ["Gemini-week", "gemini", "Gemini", "gemini"],
+    ["gpt-short", "claude-gpt", "Claude & GPT", "claude"], ["claude-day", "claude-gpt", "Claude & GPT", "claude"],
+    ["3p-week", "claude-gpt", "Claude & GPT", "claude"],
+  ]);
+  for (const [input, reason] of [
+    [{ needsUsageAccess: true, windows: [{}] }, "usage_access_required"],
+    [{ windows: [] }, "quota_pending"],
+    [{ ...limits, unavailable: { message: markerToken }, needsUsageAccess: true }, "quota_unavailable"],
+  ]) {
+    write(input);
+    current += minute;
+    const quota = await sample();
+    deepEqual([quota.reason, quota.status, quota.observedAt, quota.windows], [reason, "unavailable", null, []]);
+    ok(!JSON.stringify(quota).includes(markerToken));
+  }
+});
+
+test("settings disable providers and probes, while only superseded orphan caches are discarded", async (t) => {
+  const dirs = directories(t);
+  writeJson(dirs.userdataDir, "settings.json", { providerInstances: {
+    antigravity: { enabled: false }, grok: { enabled: false }, saved: { driver: "codex", enabled: true },
+  } });
+  for (const id of ["codex", "orphan", "saved", "grok", "antigravity", "sole"]) {
+    writeJson(dirs.cachesDir, id + ".json", {
+      driver: id === "sole" ? "other" : "codex", enabled: true,
+      usageLimits: { checkedAt: iso(id === "codex" ? now : now - 25 * 60 * minute),
+        windows: [{ id: "primary", windowDurationMins: 300, usedPercent: 42 }] },
+    });
+  }
+  let calls = 0;
+  const sample = await readSample(start(t, { ...dirs, now: () => now, antigravityProbe: async () => { calls++; return null; } }));
+  equal(calls, 0);
+  const ids = sample.quotas.map((q) => q.providerInstanceId);
+  for (const id of ["antigravity", "grok", "orphan"]) ok(!ids.includes(id));
+  for (const id of ["codex", "saved", "sole"]) ok(ids.includes(id));
+});
+
+test("SQLite turns supersede matching v17 providers, split cached input and preserve independent fallback", async (t) => {
+  const dirs = directories(t);
+  const sqlite = join(dirs.userdataDir, "statev2.sqlite");
+  const db = new Database(sqlite);
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_provider_turns(thread_id, run_attempt_id, started_at, payload_json);
+    CREATE TABLE orchestration_v2_projection_threads(thread_id, default_provider, payload_json);
+    CREATE TABLE orchestration_v2_projection_run_attempts(attempt_id, provider, provider_instance_id);
+  `);
+  function turn(id, provider, model, usage, stamp = now) {
+    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)").run(id, "other",
+      JSON.stringify({ modelSelection: { model }, title: markerPath }));
+    db.prepare("INSERT INTO orchestration_v2_projection_run_attempts VALUES (?, ?, ?)").run(id, provider, provider);
+    db.prepare("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?)").run(id, id, iso(stamp),
+      JSON.stringify({ turnTokenUsage: usage, tokenUsage: { inputTokens: 999999 }, secret: markerToken }));
+  }
+  turn("a", "codex", "gpt-6.3-astra", { inputTokens: 100, cachedInputTokens: 60, outputTokens: 10, reasoningTokens: 3 });
+  turn("b", "opencode", "strata/qwen4-test", { inputTokens: 20, cachedInputTokens: 50, outputTokens: 5 });
+  turn("c", "antigravity", "gemini-4-neon", { inputTokens: 0, outputTokens: 0 });
+  turn("d", "grok", "grok-old", { inputTokens: 500 }, now - 8 * 1440 * minute);
+  turn("e", "disabled", "gpt-hidden", { inputTokens: 100 });
+  db.close();
+  const original = readFileSync(sqlite);
+  writeJson(dirs.userdataDir, "settings.json", { providerInstances: { disabled: { enabled: false } } });
+  writeJson(dirs.userdataDir, "usage-model-rates.json", { document: {
+    "openai/gpt-6.3-astra": { input_cost_per_token: 1, cache_read_input_token_cost: 0.5, output_cost_per_token: 2 },
+    "gemini/gemini-4-neon": { input_cost_per_token: 2, output_cost_per_token: 3 },
+  } });
+  let current = now;
+  const provider = start(t, { ...dirs, now: () => current, pollMs: 10 });
+  const initial = await readSample(provider);
+  equal(initial.coverage, "partial");
+  equal(initial.usage.length, 2);
+  writeJson(dirs.userdataDir, scanName, {
+    version: 17, models: ["gpt-redundant", "gemini-4-neon"], sessions: [markerPath], files: {
+      a: { p: "codex", r: [row(iso(now), 0, 0, [999, 0, 0, 0, 0])], t: [] },
+      b: { p: "antigravity", r: [row(iso(now), 1, 0, [2, 0, 0, 1, 0])], t: [] },
+    },
+  });
+  current += minute;
+  const sample = await readSample(provider, current);
+  deepEqual(sample.usage.map((e) => [e.provider, e.modelId, e.weekTokens, e.weekCostUsd]), [
+    ["codex", "gpt-6.3-astra", 110, 90], ["opencode", "strata/qwen4-test", 25, 0], ["antigravity", "gemini-4-neon", 3, 7],
+  ]);
+  ok(sample.usage.every((e) => e.costKind !== "unknown" && e.weekSessions === 1));
+  for (const marker of [markerPath, markerToken]) ok(!JSON.stringify(sample).includes(marker));
+  deepEqual(readFileSync(sqlite), original);
+
+  const legacy = new Database(sqlite);
+  legacy.exec(`
+    ALTER TABLE orchestration_v2_projection_run_attempts DROP COLUMN provider_instance_id;
+    ALTER TABLE orchestration_v2_projection_threads DROP COLUMN default_provider;
+  `);
+  legacy.close();
+  current += minute;
+  deepEqual((await readSample(provider, current)).usage, sample.usage);
+  rmSync(sqlite);
+  current += minute;
+  const fallback = await readSample(provider, current);
+  equal(fallback.usage[0].modelId, "gpt-redundant");
+  equal(existsSync(sqlite), false);
+});
+
+test("Strata uses only GET health, rejects redirects, times out and publishes safe status without waiting for cache ticks", async (t) => {
+  const dirs = directories(t);
+  const requests = [];
+  let aborted = false;
+  let mode = "ok";
+  const server = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers.authorization]);
+    if (mode === "stop") {
+      req.on("close", () => { aborted = true; });
+      return;
+    }
+    if (mode === "timeout") return;
+    if (mode === "redirect") return res.writeHead(302, { location: "/forbidden" }).end();
+    res.end(JSON.stringify({
+      status: "ok", loaded: mode !== "unloaded", model: "qwen4-test", max_context: 131072, images: true,
+      apiKey: markerToken, path: markerPath, ip: "127.0.0.1",
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const baseURL = "http://127.0.0.1:" + server.address().port + "/v1/";
+  const opencodeConfigPath = writeJson(dirs.root, "opencode.json", {
+    providers: { strata: { settings: { baseURL, apiKey: markerToken } } },
+  });
+  const provider = start(t, { ...dirs, opencodeConfigPath, now: () => now, localComputePollMs: 40 });
+  const observed = [];
+  provider.onUpdate((snapshot) => observed.push(snapshot));
+  for (const [next, reason] of [["ok", "ok"], ["unloaded", "model_not_loaded"], ["redirect", "offline"], ["timeout", "timeout"]]) {
+    mode = next;
+    const snapshot = await until(() => observed.at(-1), (s) => s?.localCompute?.reason === reason);
+    const local = snapshot.localCompute;
+    equal(local.status, reason === "ok" ? "online" : "offline");
+    equal(local.maxConcurrency, 1);
+    deepEqual(snapshot.routing.local, local);
+    if (reason === "ok") deepEqual([local.model, local.maxContext, local.images], ["qwen4-test", 131072, true]);
+    else deepEqual([local.model, local.maxContext, local.images], [null, null, false]);
+  }
+  rmSync(opencodeConfigPath);
+  await until(() => observed.at(-1)?.localCompute?.reason === "not_configured");
+  mode = "stop";
+  const count = requests.length;
+  writeJson(dirs.root, "opencode.json", { providers: { strata: { settings: { baseURL } } } });
+  await until(() => requests.length > count);
+  provider.stop();
+  const published = observed.length;
+  await until(() => aborted);
+  equal(observed.length, published);
+  for (const request of requests) deepEqual(request, ["GET", "/health", undefined]);
+  for (const secret of [markerPath, markerToken, "http://", "127.0.0.1", dirs.root]) ok(!JSON.stringify(observed).includes(secret));
+});
+
+test("safeModelUsage rebuilds derived views from evidence and ignores forged policies, addresses, amounts and text", () => {
+  const url = "https://host.invalid:9000/path";
+  const forged = {
+    sampledAt: iso(now), cacheObservedAt: iso(now), coverage: "partial",
+    quotas: [{ providerInstanceId: "codex", status: "unavailable", reason: "quota_pending" }],
+    usage: Array.from({ length: 20 }, (_, n) => ({
+      provider: "codex", modelId: "gpt-test-" + n, todayTokens: 1, weekTokens: 2, todaySessions: 1, weekSessions: 1,
+      costKind: "reported", weekCostUsd: 1,
+    })),
+    localCompute: { status: "online", checkedAt: markerPath, maxContext: Infinity, images: "true", maxConcurrency: 100, apiKey: markerToken },
+    costSummary: { paygModels: [markerPath, markerToken, url], actualExtraSpendStatus: "fake", localOffloadSharePercent: 999 },
+    routing: {
+      mode: "fake", modeLabel: markerPath, advisoryOnly: false, warnings: [markerPath, markerToken, url],
+      paidPolicy: { dailyExtraBudgetCny: 999, deepseekEnabled: true, authorizationRequired: false, autoBillingMutationAllowed: true },
+      pools: [{ poolId: "fake", summary: markerPath }], recommendations: [{ roleId: "fake", reason: markerToken }],
+    },
+  };
+  for (const value of [url, markerToken, markerPath, "192.168.0.50", "host.invalid", "localhost:9000", "private/file", "x".repeat(200)]) {
+    const safe = safeModelUsage({ ...forged, localCompute: { ...forged.localCompute, model: value } });
+    equal(safe.usage.length, 16);
+    equal(safe.quotas[0].reason, "quota_unavailable");
+    deepEqual(safe.localCompute, {
+      status: "online", model: null, maxContext: null, images: false, checkedAt: null, maxConcurrency: 1, reason: "ok",
+    });
+    equal(safe.routing.advisoryOnly, true);
+    deepEqual(safe.routing.paidPolicy, {
+      dailyExtraBudgetCny: 0, deepseekEnabled: false, authorizationRequired: true,
+      autoBillingMutationAllowed: false, blockedReason: "default_budget_zero",
+    });
+    for (const secret of [url, value, markerToken, markerPath, "fake", "apiKey"]) ok(!JSON.stringify(safe).includes(secret));
+    ok(safe.costSummary.localOffloadSharePercent === null || safe.costSummary.localOffloadSharePercent <= 100);
+  }
+});
+
+test("GET model-routing has a safe unprobed fallback and follows desk updates without mutations", async (t) => {
+  const path = "/api/v1/model-routing";
+  const f = setup(t);
+  const empty = await f.start();
+  const fallback = await json(empty, path);
+  equal(fallback.coverage, "unavailable");
+  equal(fallback.localCompute.status, "unknown");
+  equal(fallback.costSummary.actualExtraSpendStatus, "unknown");
+  equal(fallback.routing.advisoryOnly, true);
+  equal(fallback.routing.paidPolicy.dailyExtraBudgetCny, 0);
+  await empty.close();
+
+  let release;
+  const provider = createT3ModelUsageProvider({
+    ...directories(t), now: () => now, localComputeProbe: () => new Promise((resolve) => { release = resolve; }),
+  });
+  const app = await f.start({ modelUsageProvider: provider });
+  await readSample(provider);
+  const origin = "http://127.0.0.1:" + app.server.address().port;
+  const socket = new WebSocket(origin.replace("http:", "ws:") + "/api/v1/stream?after=0", { origin });
+  t.after(() => socket.terminate());
+  const messages = [];
+  socket.on("message", (data) => messages.push(JSON.parse(data)));
+  await once(socket, "open");
+  release({ status: "online", model: "qwen4-test", checkedAt: iso(now), images: true, maxConcurrency: 42, url: markerToken });
+  const response = await until(() => json(app, path), (s) => s.localCompute.status === "online");
+  const desk = await json(app, "/api/v1/desk");
+  const streamed = await until(() => messages.find((m) => m.kind === "model_usage" && m.modelUsage.localCompute?.status === "online"));
+  deepEqual(streamed.modelUsage, desk.modelUsage);
+  deepEqual(response.localCompute, desk.modelUsage.localCompute);
+  deepEqual(response.routing.local, response.localCompute);
+  equal(response.localCompute.maxConcurrency, 1);
+  equal(response.routing.advisoryOnly, true);
+  equal(response.routing.paidPolicy.dailyExtraBudgetCny, 0);
+  equal(desk.seq, 0);
+  ok(!JSON.stringify(response).includes(markerToken));
+  equal((await app.inject({ url: path, headers: { host: "invalid.example" } })).statusCode, 403);
 });

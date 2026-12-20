@@ -57,7 +57,7 @@ import {
 } from "./pad-terminal.js";
 import {
   emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isSensitiveReminderContent, isDigest, isTimestamp, runKeyPattern, safeHomeActionResponse,
-  safeHomeSnapshot, safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
+  safeHomeSnapshot, safeMetrics, safeModelRoutingResponse, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
 import { validateScheduledAction } from "./scheduled-home-action.js";
 import { streamEvents, streamTerminal } from "./stream.js";
@@ -1491,6 +1491,9 @@ export function createServer(
         return store.readEvents(after, limit);
       },
     );
+
+    routes.get("/api/v1/model-routing", () =>
+      safeModelRoutingResponse(modelUsage ?? emptyModelUsage, new Date(now()).toISOString()));
 
     routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
 

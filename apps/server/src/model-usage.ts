@@ -1,19 +1,17 @@
 import { EventEmitter } from "node:events";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
-import type { ModelQuotaWindow, ModelUsageProvider, ModelUsageSnapshot, ProviderQuotaSummary } from "@ai-desk/shared";
-import {
-  probeAntigravityQuotaCli,
-  readAntigravityCacheStatus,
-  type AntigravityQuotaObservation,
-} from "./antigravity-quota.js";
+import { DEFAULT_LOCAL_COMPUTE_STATUS, evaluateQuotaRouting, summarizeComputeCosts } from "@ai-desk/shared";
+import type { LocalComputeStatus, ModelQuotaWindow, ModelUsageProvider, ModelUsageSnapshot, ProviderQuotaSummary } from "@ai-desk/shared";
+import type { AntigravityQuotaObservation } from "./antigravity-quota.js";
 import type { ModelUsageSampleInput, ModelUsageSampleOutput } from "./model-usage-source.js";
-import { emptyModelUsage } from "./safe-data.js";
+import { emptyModelUsage, safeLocalCompute } from "./safe-data.js";
 
 const quotaFreshMs = 30 * 60_000;
 const defaultAntigravityPollMs = 300_000;
-const defaultAntigravityTimeoutMs = 15_000;
 
 export interface ModelUsageSamplerOptions {
   cachesDir?: string;
@@ -22,8 +20,71 @@ export interface ModelUsageSamplerOptions {
   now?: () => number;
   antigravityPollMs?: number;
   antigravityEnabled?: boolean;
-  antigravityBinaryPath?: string;
+  opencodeConfigPath?: string;
+  localComputeEnabled?: boolean;
+  localComputePollMs?: number;
+  localComputeProbe?: (nowMs: number) => Promise<LocalComputeStatus>;
   antigravityProbe?: (nowMs: number) => Promise<AntigravityQuotaObservation | null>;
+}
+
+async function healthEndpoint(path: string): Promise<URL | undefined> {
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > 1024 * 1024) return;
+      const base = JSON.parse(await file.readFile("utf8"))?.providers?.strata?.settings?.baseURL;
+      if (typeof base !== "string") return;
+      const url = new URL(base);
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) return;
+      const host = url.hostname;
+      if (!/^(?:localhost|\[::1\]|[a-z0-9-]+\.local)$/.test(host)
+        && !/^(?:127|10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.[\d.]+$/.test(host)) return;
+      url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/v1$/, "") + "/health";
+      return url;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return;
+  }
+}
+
+function offline(nowMs: number, reason: LocalComputeStatus["reason"]): LocalComputeStatus {
+  return { ...DEFAULT_LOCAL_COMPUTE_STATUS, status: "offline", checkedAt: new Date(nowMs).toISOString(), reason };
+}
+
+async function probeLocalCompute(path: string, nowMs: number, stop: AbortSignal): Promise<LocalComputeStatus> {
+  const endpoint = await healthEndpoint(path);
+  if (!endpoint) return offline(nowMs, "not_configured");
+  const timeout = AbortSignal.timeout(1500);
+  const signal = AbortSignal.any([stop, timeout]);
+  try {
+    const response = await fetch(endpoint, { signal, redirect: "error" });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      return offline(nowMs, "offline");
+    }
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.length;
+      if (bytes > 65_536) return offline(nowMs, "offline");
+      chunks.push(chunk);
+    }
+    const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (data?.loaded === false) return offline(nowMs, "model_not_loaded");
+    if (data?.status !== "ok") return offline(nowMs, "offline");
+    if (data.loaded !== true && (data.loaded !== undefined || typeof data.model !== "string" || !data.model.trim())) {
+      return offline(nowMs, "model_not_loaded");
+    }
+    return safeLocalCompute({
+      status: "online", checkedAt: new Date(nowMs).toISOString(), model: data.model,
+      maxContext: data.max_context, images: data.images, maxConcurrency: 1, reason: "ok",
+    });
+  } catch {
+    return offline(nowMs, timeout.aborted ? "timeout" : "offline");
+  }
 }
 
 function evaluateAntigravityQuota(cache: AntigravityQuotaObservation, nowMs: number): ProviderQuotaSummary {
@@ -66,8 +127,11 @@ export class ModelUsageSampler implements ModelUsageProvider {
   readonly #userdataDir: string;
   readonly #pollMs: number;
   readonly #antigravityPollMs: number;
-  readonly #antigravityEnabled: boolean;
-  readonly #antigravityBinaryPath?: string;
+  readonly #localComputePollMs: number;
+  readonly #localComputeProbe?: (nowMs: number, signal: AbortSignal) => Promise<LocalComputeStatus>;
+  #localCompute: LocalComputeStatus = { ...DEFAULT_LOCAL_COMPUTE_STATUS };
+  #localComputeTimer?: NodeJS.Timeout;
+  #localComputeAbort?: AbortController;
   readonly #antigravityProbe?: (nowMs: number) => Promise<AntigravityQuotaObservation | null>;
   readonly #now: () => number;
   #baseSnapshot = emptyModelUsage;
@@ -78,7 +142,6 @@ export class ModelUsageSampler implements ModelUsageProvider {
   #antigravityTimer?: NodeJS.Timeout;
   #worker?: Worker;
   #antigravityInFlight = false;
-  #antigravityAbort?: AbortController;
   #running = false;
   #generation = 0;
 
@@ -87,11 +150,17 @@ export class ModelUsageSampler implements ModelUsageProvider {
     this.#userdataDir = resolve(options.userdataDir ?? resolve(homedir(), ".t3", "userdata"));
     this.#pollMs = options.pollMs ?? 60_000;
     this.#antigravityPollMs = options.antigravityPollMs ?? defaultAntigravityPollMs;
-    this.#antigravityEnabled = options.antigravityEnabled
-      ?? (options.antigravityProbe !== undefined
-        || (options.cachesDir === undefined && options.userdataDir === undefined));
-    this.#antigravityBinaryPath = options.antigravityBinaryPath;
-    this.#antigravityProbe = options.antigravityProbe;
+    this.#antigravityProbe = options.antigravityEnabled === false ? undefined : options.antigravityProbe;
+    this.#localComputePollMs = options.localComputePollMs ?? 60_000;
+    const localEnabled = options.localComputeEnabled ?? (options.localComputeProbe !== undefined
+      || options.opencodeConfigPath !== undefined || (options.cachesDir === undefined && options.userdataDir === undefined));
+    if (localEnabled) {
+      const path = options.opencodeConfigPath ?? resolve(homedir(), ".config", "opencode", "opencode.json");
+      this.#localComputeProbe = options.localComputeProbe ?? ((nowMs, signal) => probeLocalCompute(path, nowMs, signal));
+    }
+    if (!Number.isSafeInteger(this.#localComputePollMs) || this.#localComputePollMs < 1 || this.#localComputePollMs > 2_147_483_647) {
+      throw new RangeError("invalid_local_compute_poll_interval");
+    }
     this.#now = options.now ?? Date.now;
     if (!Number.isSafeInteger(this.#pollMs) || this.#pollMs < 1 || this.#pollMs > 2_147_483_647) {
       throw new RangeError("invalid_model_usage_poll_interval");
@@ -104,8 +173,9 @@ export class ModelUsageSampler implements ModelUsageProvider {
   start(): void {
     if (this.#running) return;
     this.#running = true;
+    this.#localCompute = { ...DEFAULT_LOCAL_COMPUTE_STATUS };
     this.#sample();
-    if (this.#antigravityEnabled) void this.#sampleAntigravity();
+    void this.#sampleLocalCompute();
   }
 
   stop(): void {
@@ -113,8 +183,10 @@ export class ModelUsageSampler implements ModelUsageProvider {
     this.#generation++;
     clearTimeout(this.#timer);
     clearTimeout(this.#antigravityTimer);
-    this.#antigravityAbort?.abort();
-    this.#antigravityAbort = undefined;
+    this.#antigravityTimer = undefined;
+    clearTimeout(this.#localComputeTimer);
+    this.#localComputeAbort?.abort();
+    this.#localComputeAbort = undefined;
     void this.#worker?.terminate();
   }
 
@@ -131,34 +203,55 @@ export class ModelUsageSampler implements ModelUsageProvider {
     if (this.#running) this.#timer = setTimeout(() => this.#sample(), this.#pollMs).unref();
   }
 
-  #scheduleAntigravity(): void {
-    if (this.#running && this.#antigravityEnabled) {
-      this.#antigravityTimer = setTimeout(() => void this.#sampleAntigravity(), this.#antigravityPollMs).unref();
+  async #sampleLocalCompute(): Promise<void> {
+    if (!this.#localComputeProbe || !this.#running || this.#localComputeAbort) return;
+    const abort = new AbortController();
+    this.#localComputeAbort = abort;
+    const nowMs = this.#now();
+    let local: LocalComputeStatus;
+    try {
+      local = safeLocalCompute(await this.#localComputeProbe(nowMs, abort.signal));
+    } catch (error) {
+      local = offline(nowMs, error instanceof Error && error.name === "TimeoutError" ? "timeout" : "offline");
     }
+    if (abort.signal.aborted) return;
+    this.#localComputeAbort = undefined;
+    this.#localCompute = local;
+    this.#localComputeTimer = setTimeout(() => void this.#sampleLocalCompute(), this.#localComputePollMs).unref();
+    this.#publish(this.#composeSnapshot(this.#now()));
   }
 
   #composeSnapshot(nowMs: number): ModelUsageSnapshot {
     const base = this.#baseSnapshot;
+    const quotas = this.#mergedQuotas(base, nowMs);
+    const localCompute = this.#localCompute;
+    return {
+      ...base, quotas, localCompute,
+      costSummary: summarizeComputeCosts(base.usage, base.coverage),
+      routing: evaluateQuotaRouting({ quotas, local: localCompute, nowMs }),
+    };
+  }
+
+  #mergedQuotas(base: ModelUsageSnapshot, nowMs: number): ProviderQuotaSummary[] {
     const existingIndex = base.quotas.findIndex((quota) => quota.providerInstanceId === "antigravity");
     const existing = existingIndex >= 0 ? base.quotas[existingIndex] : undefined;
     if (existing && existing.status === "ok" && existing.windows.length > 0) {
-      return base;
+      return base.quotas;
     }
     if (this.#antigravityDisabled || !this.#antigravityCache) {
-      return base;
+      return base.quotas;
     }
     const evaluated = evaluateAntigravityQuota(this.#antigravityCache, nowMs);
     if (existing && existing.status === "stale" && existing.windows.length > 0 && evaluated.status === "stale") {
       const existingMs = existing.observedAt ? Date.parse(existing.observedAt) : -Infinity;
       const evaluatedMs = evaluated.observedAt ? Date.parse(evaluated.observedAt) : -Infinity;
       if (Number.isFinite(existingMs) && (!Number.isFinite(evaluatedMs) || existingMs >= evaluatedMs)) {
-        return base;
+        return base.quotas;
       }
     }
-    const quotas = existingIndex >= 0
+    return existingIndex >= 0
       ? base.quotas.map((quota, index) => (index === existingIndex ? evaluated : quota))
       : [...base.quotas, evaluated];
-    return { ...base, quotas };
   }
 
   #publish(snapshot: ModelUsageSnapshot): void {
@@ -191,6 +284,7 @@ export class ModelUsageSampler implements ModelUsageProvider {
       this.#baseSnapshot = output.snapshot;
       this.#antigravityDisabled = output.antigravityDisabled;
       if (output.antigravityDisabled) this.#antigravityCache = null;
+      if (!this.#antigravityTimer) void this.#sampleAntigravity();
       this.#publish(this.#composeSnapshot(sampleNowMs));
     });
     worker.once("exit", () => {
@@ -209,58 +303,32 @@ export class ModelUsageSampler implements ModelUsageProvider {
   }
 
   async #sampleAntigravity(): Promise<void> {
-    if (!this.#running || !this.#antigravityEnabled || this.#antigravityInFlight) return;
+    // Only explicitly injected probes run, after the worker has checked both settings and cache.
+    if (!this.#running || !this.#antigravityProbe || this.#antigravityInFlight || this.#antigravityDisabled) return;
+    const native = this.#baseSnapshot.quotas.find((quota) => quota.providerInstanceId === "antigravity");
+    if (native?.status === "ok") return;
     const generation = this.#generation;
     this.#antigravityInFlight = true;
-    const abort = new AbortController();
-    this.#antigravityAbort = abort;
+    let observation: AntigravityQuotaObservation | null;
     try {
-      const status = await readAntigravityCacheStatus(this.#cachesDir, this.#now());
-      if (generation !== this.#generation || !this.#running) return;
-      if (status === "disabled") {
-        const hadCache = this.#antigravityCache !== null;
-        this.#antigravityDisabled = true;
-        this.#antigravityCache = null;
-        if (hadCache) this.#publish(this.#composeSnapshot(this.#now()));
-        return;
-      }
-      if (status === "native") {
-        this.#antigravityDisabled = false;
-        return;
-      }
-      this.#antigravityDisabled = false;
-      const probeNowMs = this.#now();
-      let rawResult: AntigravityQuotaObservation | null = null;
-      try {
-        rawResult = this.#antigravityProbe
-          ? await this.#antigravityProbe(probeNowMs)
-          : await probeAntigravityQuotaCli({
-              binaryPath: this.#antigravityBinaryPath,
-              timeoutMs: defaultAntigravityTimeoutMs,
-              nowMs: probeNowMs,
-              signal: abort.signal,
-            });
-      } catch {
-        rawResult = null;
-      }
-      if (generation !== this.#generation || !this.#running) return;
-      if (this.#antigravityDisabled) return;
-      const observation = validObservation(rawResult);
-      if (observation) {
-        this.#antigravityCache = observation;
-        this.#publish(this.#composeSnapshot(this.#now()));
-      } else if (this.#antigravityCache) {
-        this.#publish(this.#composeSnapshot(this.#now()));
-      }
+      observation = validObservation(await this.#antigravityProbe(this.#now()));
+    } catch {
+      observation = null;
     } finally {
-      if (this.#antigravityAbort === abort) this.#antigravityAbort = undefined;
       this.#antigravityInFlight = false;
-      if (generation !== this.#generation) {
-        if (this.#running) void this.#sampleAntigravity();
-      } else {
-        this.#scheduleAntigravity();
-      }
     }
+    if (!this.#running || this.#antigravityDisabled) return;
+    if (generation !== this.#generation) {
+      void this.#sampleAntigravity();
+      return;
+    }
+    if (observation) this.#antigravityCache = observation;
+    const delay = this.#antigravityCache ? this.#antigravityPollMs : Math.min(this.#antigravityPollMs, 15_000);
+    this.#antigravityTimer = setTimeout(() => {
+      this.#antigravityTimer = undefined;
+      void this.#sampleAntigravity();
+    }, delay).unref();
+    if (this.#antigravityCache) this.#publish(this.#composeSnapshot(this.#now()));
   }
 }
 
