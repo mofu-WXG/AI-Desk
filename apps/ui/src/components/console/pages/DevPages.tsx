@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Activity, AlertTriangle, CheckCheck, CheckCircle2, Clock3, Cpu, RefreshCw } from "lucide-react";
 
-import type { DeskRunCard } from "@ai-desk/shared";
+import type { DeskRunCard, ModelBillingCategory } from "@ai-desk/shared";
 
 import { acknowledgeRun } from "../../../lib/api";
 import type { ConsoleSharedActionContext } from "../../../lib/console-types";
@@ -27,9 +27,23 @@ import {
   modelUsageCoverageLabel,
   runStateLabel,
 } from "../../../lib/format";
-import { formatModelShortName, hasModelMetadata } from "../../../lib/model-brand";
-import { groupProviderWindows, sortReadableQuotas } from "../../../lib/quota-groups";
+import {
+  billingCategoryBadgeLabel,
+  formatModelShortName,
+  formatProviderDisplayName,
+  formatUsageCostLabel,
+  hasModelMetadata,
+  sortModelUsageEntries,
+  summarizeModelUsage,
+  type ModelUsageSortMode,
+} from "../../../lib/model-brand";
+import {
+  formatQuotaUnavailableReason,
+  groupProviderWindows,
+  sortReadableQuotas,
+} from "../../../lib/quota-groups";
 import { useDeskStream } from "../../../lib/useDeskStream";
+import { ConsoleComputeQuotaPanel } from "../ConsoleComputeQuotaPanel";
 import { ModelBrandBadge, ModelBrandIcon } from "../../ModelBrandIcon";
 
 type DeskStream = ReturnType<typeof useDeskStream>;
@@ -64,6 +78,20 @@ function runStateChipClass(state: DeskRunCard["state"]): string {
   if (state === "failed") return "bg-[#fff0e4] text-[#8a3f19]";
   if (state === "running" || state === "pending") return "bg-[#eaf1e6] text-[#28482f]";
   return "bg-[#edf1f1] text-[#355255]";
+}
+
+/** dev/usage 用量列表排序切换（QR-05）。 */
+const USAGE_SORT_LABELS: Array<{ id: ModelUsageSortMode; label: string }> = [
+  { id: "week", label: "按 7 日" },
+  { id: "today", label: "按今日" },
+];
+
+/** 计费归类徽章配色：本地绿 / 套餐内中性青 / 按量琥珀 / 未知灰。 */
+function billingChipClass(category: ModelBillingCategory): string {
+  if (category === "local") return "bg-[#eaf1e6] text-[#29492f]";
+  if (category === "subscription") return "bg-[#edf1f1] text-[#355255]";
+  if (category === "payg") return "bg-[#fff0e4] text-[#8a3f19]";
+  return "bg-[#eef1ee] text-[#5b6864]";
 }
 
 /**
@@ -350,11 +378,12 @@ export function DevRunsPage({
 }
 
 /**
- * dev/usage —— 模型配额与近 7 日已观测用量（snapshot.modelUsage）。
+ * dev/usage —— 算力与额度面板 + 模型配额与近 7 日已观测用量（snapshot.modelUsage）。
  */
 export function DevUsagePage({ stream }: { stream: DeskStream }) {
   const { nowMs } = stream;
   const modelUsage = stream.state.snapshot?.modelUsage ?? null;
+  const [usageSort, setUsageSort] = useState<ModelUsageSortMode>("week");
 
   const readableQuotas = useMemo(
     () => sortReadableQuotas(modelUsage?.quotas ?? []),
@@ -369,15 +398,19 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
     [modelUsage],
   );
 
-  const sortedUsage = useMemo(() => {
-    return [...(modelUsage?.usage ?? [])].sort((a, b) => {
-      if (b.weekTokens !== a.weekTokens) return b.weekTokens - a.weekTokens;
-      return b.todayTokens - a.todayTokens;
-    });
-  }, [modelUsage]);
+  const sortedUsage = useMemo(
+    () => sortModelUsageEntries(modelUsage?.usage ?? [], usageSort),
+    [modelUsage, usageSort],
+  );
+
+  const usageTotals = useMemo(
+    () => summarizeModelUsage(modelUsage?.usage ?? []),
+    [modelUsage],
+  );
 
   return (
     <div className="space-y-4">
+      <ConsoleComputeQuotaPanel modelUsage={modelUsage} nowMs={nowMs} />
       {!modelUsage ? (
         <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-4">
           <p className="text-xs text-[#5b6864] py-2">
@@ -508,7 +541,7 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
                 {unavailableQuotas.map((provider) => (
                   <span
                     key={provider.providerInstanceId}
-                    title={provider.reason ?? "该提供方无本地余量缓存"}
+                    title={formatQuotaUnavailableReason(provider.reason)}
                     className="inline-flex items-center gap-1 rounded-md border border-[#d9ded5] bg-[#fffefa] px-2 py-0.5 text-[11px] text-[#55655d]"
                   >
                     <ModelBrandIcon
@@ -518,7 +551,9 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
                       className="w-3.5 h-3.5 shrink-0"
                     />
                     <span>{provider.displayName}</span>
-                    <span className="text-[#7c8c83]">· 余量不可读</span>
+                    <span className="text-[#7c8c83]">
+                      · {formatQuotaUnavailableReason(provider.reason)}
+                    </span>
                   </span>
                 ))}
               </div>
@@ -526,54 +561,98 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
           </section>
 
           <section className="rounded-2xl border border-[#d6dbd3] bg-[#fffefa] p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold">本地已观测用量（今日 / 近 7 日）</h3>
-              <span className="text-[11px] font-mono-tabular text-[#6a7970]">
-                共 {sortedUsage.length} 个模型
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-mono-tabular text-[#6a7970]">
+                  共 {sortedUsage.length} 个模型
+                </span>
+                <div
+                  className="flex items-center gap-1"
+                  role="group"
+                  aria-label="用量排序方式"
+                >
+                  {USAGE_SORT_LABELS.map(({ id, label }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setUsageSort(id)}
+                      className={`rounded-lg border px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                        usageSort === id
+                          ? "border-[#4a6154] bg-[#4a6154] text-white"
+                          : "border-[#d6dbd3] bg-[#fffefa] text-[#4a6154] hover:bg-[#f2f4ef]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[#e6e9e1] bg-[#fafbf7] px-2.5 py-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono-tabular text-[#45554d]">
+              <span>今日合计 {formatCompactTokens(usageTotals.todayTokens)}</span>
+              <span>近 7 日合计 {formatCompactTokens(usageTotals.weekTokens)}</span>
+              <span>
+                本地分流 {usageTotals.localSharePercent}%（
+                {formatCompactTokens(usageTotals.localWeekTokens)}）
               </span>
             </div>
 
             {sortedUsage.length > 0 ? (
               <div className="divide-y divide-[#e6e9e1] max-h-[420px] overflow-auto">
-                {sortedUsage.map((entry) => (
-                  <div
-                    key={`${entry.provider}:${entry.modelId}`}
-                    className="py-2 flex items-center justify-between gap-3 text-xs"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <ModelBrandIcon
-                        brand={entry.brand}
-                        modelId={entry.modelId}
-                        modelProvider={entry.provider}
-                        tone="light"
-                        className="w-4 h-4 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="font-medium text-[#202928] truncate">
-                          {formatModelShortName(entry.modelId, entry.provider)}
-                        </div>
-                        <div className="text-[11px] font-mono-tabular text-[#66756d]">
-                          今日 {entry.todaySessions} 次 · 近7日 {entry.weekSessions} 次
+                {sortedUsage.map((entry) => {
+                  const billing = billingCategoryBadgeLabel(entry.modelId, entry.provider);
+                  const providerLabel = formatProviderDisplayName(entry.provider);
+                  return (
+                    <div
+                      key={`${entry.provider}:${entry.modelId}`}
+                      className="py-2 flex items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <ModelBrandIcon
+                          brand={entry.brand}
+                          modelId={entry.modelId}
+                          modelProvider={entry.provider}
+                          tone="light"
+                          className="w-4 h-4 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="font-medium text-[#202928] break-all">
+                              {formatModelShortName(entry.modelId, entry.provider)}
+                            </span>
+                            {providerLabel !== "" && (
+                              <span className="shrink-0 rounded border border-[#d6dbd3] bg-[#f6f7f2] px-1 py-px text-[10px] text-[#55655d]">
+                                {providerLabel}
+                              </span>
+                            )}
+                            <span
+                              className={`shrink-0 rounded px-1 py-px text-[10px] ${billingChipClass(billing.category)}`}
+                            >
+                              {billing.label}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono-tabular text-[#66756d]">
+                            今日 {entry.todaySessions} 次 · 近7日 {entry.weekSessions} 次
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <div className="font-mono-tabular text-right shrink-0">
-                      <div className="font-semibold text-[#202928]">
-                        7日 {formatCompactTokens(entry.weekTokens)}
-                        <span className="font-normal text-[#5b6864] ml-2">
-                          今日 {formatCompactTokens(entry.todayTokens)}
-                        </span>
-                      </div>
-                      {entry.weekCostUsd !== null && (
-                        <div className="text-[11px] text-[#66756d]">
-                          {formatUsd(entry.weekCostUsd)}
-                          {entry.costKind === "estimated" ? "（估算）" : ""}
+                      <div className="font-mono-tabular text-right shrink-0">
+                        <div className="font-semibold text-[#202928]">
+                          7日 {formatCompactTokens(entry.weekTokens)}
+                          <span className="font-normal text-[#5b6864] ml-2">
+                            今日 {formatCompactTokens(entry.todayTokens)}
+                          </span>
                         </div>
-                      )}
+                        <div className="text-[11px] text-[#66756d]">
+                          {formatUsageCostLabel(entry, formatUsd)}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <p className="text-xs text-[#5b6864] py-2">暂无近 7 日本地模型用量记录</p>

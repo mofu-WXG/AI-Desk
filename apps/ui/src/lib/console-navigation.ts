@@ -60,9 +60,9 @@ export const CONSOLE_NAV_GROUPS: readonly ConsoleNavGroup[] = [
       },
       {
         id: "dev/usage",
-        label: "模型配额与用量",
+        label: "算力与额度",
         hash: "#/dev/usage",
-        description: "模型调用配额、用量统计与趋势",
+        description: "双套餐剩余与刷新、本地算力、路由建议与用量统计",
       },
       {
         id: "dev/timeline",
