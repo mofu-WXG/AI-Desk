@@ -203,8 +203,22 @@ export interface ModelUsageSnapshot {
   cacheObservedAt: string | null;
   quotas: ProviderQuotaSummary[];
   usage: ModelUsageEntry[];
+  localCompute?: import("./quota-routing.js").LocalComputeStatus;
+  costSummary?: import("./quota-routing.js").ComputeCostSummary;
+  routing?: import("./quota-routing.js").QuotaRoutingAdvice;
   reason?: string;
 }
+
+export interface ModelRoutingResponse {
+  generatedAt: string;
+  coverage: ModelUsageSnapshot["coverage"];
+  quotas: ProviderQuotaSummary[];
+  localCompute: import("./quota-routing.js").LocalComputeStatus;
+  costSummary: import("./quota-routing.js").ComputeCostSummary;
+  routing: import("./quota-routing.js").QuotaRoutingAdvice;
+}
+
+export * from "./quota-routing.js";
 
 export interface ModelUsageProvider {
   start(): void;
