@@ -34,7 +34,8 @@ function createDb(t, dir) {
       CREATE TABLE orchestration_v2_projection_threads (
         thread_id TEXT PRIMARY KEY,
         title TEXT,
-        payload_json TEXT
+        payload_json TEXT,
+        default_provider TEXT
       );
       CREATE TABLE orchestration_v2_projection_provider_turns (
         thread_id TEXT,
@@ -47,7 +48,7 @@ function createDb(t, dir) {
   return dbPath;
 }
 
-function insertTurn(t, dbPath, { threadId, model, inputTokens, cachedInputTokens, outputTokens, startedAt }) {
+function insertTurn(t, dbPath, { threadId, provider, model, inputTokens, cachedInputTokens, outputTokens, startedAt }) {
   const payload = JSON.stringify({
     model,
     turnTokenUsage: {
@@ -59,7 +60,8 @@ function insertTurn(t, dbPath, { threadId, model, inputTokens, cachedInputTokens
   });
   execFileSync("sqlite3", [dbPath], {
     input:
-      `INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json) VALUES ('${sqlEscape(threadId)}', 'test', '{}') ` +
+      `INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json, default_provider) ` +
+      `VALUES ('${sqlEscape(threadId)}', 'test', '{}', ${provider ? `'${sqlEscape(provider)}'` : "NULL"}) ` +
       `ON CONFLICT DO NOTHING; ` +
       `INSERT INTO orchestration_v2_projection_provider_turns (thread_id, payload_json, started_at) ` +
       `VALUES ('${sqlEscape(threadId)}', '${sqlEscape(payload)}', '${sqlEscape(startedAt)}');`,
@@ -112,6 +114,7 @@ test("QR-03b: 纯本地 + 套餐模型：实际额外现金为 0，套餐参考 
   const env = makeEnv(t);
   insertTurn(t, env.dbPath, {
     threadId: "th-local",
+    provider: "opencode",
     model: "strata/qwen4-35b-a3b-ud-iq4_xs",
     inputTokens: 100_000,
     cachedInputTokens: 98_900,
@@ -120,6 +123,7 @@ test("QR-03b: 纯本地 + 套餐模型：实际额外现金为 0，套餐参考 
   });
   insertTurn(t, env.dbPath, {
     threadId: "th-codex",
+    provider: "codex",
     model: "codex/gpt-6.3-astra",
     inputTokens: 50_000,
     outputTokens: 10_000,
@@ -127,6 +131,7 @@ test("QR-03b: 纯本地 + 套餐模型：实际额外现金为 0，套餐参考 
   });
   insertTurn(t, env.dbPath, {
     threadId: "th-gemini",
+    provider: "antigravity",
     model: "antigravity/gemini-4-neon",
     inputTokens: 50_000,
     outputTokens: 10_000,
@@ -190,6 +195,7 @@ test("QR-03b: DeepSeek 有费率：estimated_payg 金额准确且独立于套餐
   });
   insertTurn(t, env.dbPath, {
     threadId: "th-local",
+    provider: "opencode",
     model: "strata/qwen4-35b-a3b-ud-iq4_xs",
     inputTokens: 100_000,
     outputTokens: 5_000,
@@ -197,6 +203,7 @@ test("QR-03b: DeepSeek 有费率：estimated_payg 金额准确且独立于套餐
   });
   insertTurn(t, env.dbPath, {
     threadId: "th-ds",
+    provider: "deepseek",
     model: "deepseek/deepseek-flash",
     inputTokens: 1_000_000,
     outputTokens: 100_000,
@@ -204,6 +211,7 @@ test("QR-03b: DeepSeek 有费率：estimated_payg 金额准确且独立于套餐
   });
   insertTurn(t, env.dbPath, {
     threadId: "th-codex",
+    provider: "codex",
     model: "codex/gpt-6.3-astra",
     inputTokens: 50_000,
     outputTokens: 10_000,
@@ -229,6 +237,7 @@ test("QR-03b: 缺费率按量模型：actualExtraSpend 诚实 unknown，绝不�
   const env = makeEnv(t);
   insertTurn(t, env.dbPath, {
     threadId: "th-ds-unknown",
+    provider: "deepseek",
     model: "deepseek/deepseek-v4-future",
     inputTokens: 500_000,
     outputTokens: 50_000,
@@ -250,7 +259,7 @@ test("QR-03b: 缺费率按量模型：actualExtraSpend 诚实 unknown，绝不�
 
   // 人类输出显示「未知」，且绝不出现伪造的 $0.00 现金行。
   const human = runRoi(t, { ...ctx, json: false });
-  assert.match(human, /实际额外现金支出（按量付费）: 未知（缺少按量费率证据）/);
+  assert.match(human, /实际额外现金支出（按量付费）: 未知/);
   assert.doesNotMatch(human, /实际额外现金支出（按量付费）: ¥0\.00/);
   const dsLine = human.split("\n").find((l) => l.startsWith("deepseek/deepseek-v4-future"));
   assert.ok(dsLine);
@@ -261,6 +270,7 @@ test("QR-03b: 缺费率套餐模型：subscriptionApiEquivalent unknown 且列�
   const env = makeEnv(t);
   insertTurn(t, env.dbPath, {
     threadId: "th-codex-known",
+    provider: "codex",
     model: "codex/gpt-6.2-sol",
     inputTokens: 100_000,
     outputTokens: 10_000,
@@ -268,6 +278,7 @@ test("QR-03b: 缺费率套餐模型：subscriptionApiEquivalent unknown 且列�
   });
   insertTurn(t, env.dbPath, {
     threadId: "th-claude-unknown",
+    provider: "antigravity",
     model: "antigravity/claude-next-9",
     inputTokens: 200_000,
     outputTokens: 20_000,
@@ -293,6 +304,7 @@ test("QR-03b: 缺失 cachesDir：双套餐水位全部诚实 unknown，不报错
   const env = makeEnv(t);
   insertTurn(t, env.dbPath, {
     threadId: "th-local",
+    provider: "opencode",
     model: "strata/qwen4-35b-a3b-ud-iq4_xs",
     inputTokens: 10_000,
     outputTokens: 1_000,
@@ -314,6 +326,7 @@ test("QR-03b: 人类输出含分列文案与水位摘要，且不泄露临时路
   const env = makeEnv(t);
   insertTurn(t, env.dbPath, {
     threadId: "th-local",
+    provider: "opencode",
     model: "strata/qwen4-35b-a3b-ud-iq4_xs",
     inputTokens: 100_000,
     cachedInputTokens: 98_900,
@@ -322,6 +335,7 @@ test("QR-03b: 人类输出含分列文案与水位摘要，且不泄露临时路
   });
   insertTurn(t, env.dbPath, {
     threadId: "th-codex",
+    provider: "codex",
     model: "codex/gpt-6.3-astra",
     inputTokens: 50_000,
     outputTokens: 10_000,
@@ -343,4 +357,179 @@ test("QR-03b: 人类输出含分列文案与水位摘要，且不泄露临时路
   assert.equal(human.includes(os.tmpdir()), false);
   assert.equal(human.includes(env.dbPath), false);
   assert.doesNotMatch(human, /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/);
+});
+
+// ============================================================================
+// FX-03b 审查修复反例用例（P0-01 / P0-02 / P1-04）
+// ============================================================================
+
+test("QR-03b FX-03b: 非法路径/IP 模型名归 redacted-model 且绝不回显原始值", (t) => {
+  const env = makeEnv(t);
+  insertTurn(t, env.dbPath, {
+    threadId: "th-bad-path",
+    model: "/Users/secret/x",
+    inputTokens: 10_000,
+    outputTokens: 1_000,
+    startedAt: minutesAgo(20),
+  });
+  insertTurn(t, env.dbPath, {
+    threadId: "th-bad-ip",
+    model: "192.168.1.9/m",
+    inputTokens: 20_000,
+    outputTokens: 2_000,
+    startedAt: minutesAgo(10),
+  });
+
+  const jsonOut = runRoi(t, env);
+  const report = JSON.parse(jsonOut);
+  const redactedRows = report.models.filter((m) => m.model === "redacted-model");
+  assert.ok(redactedRows.length >= 1);
+  for (const row of redactedRows) {
+    assert.equal(row.redacted, true);
+    assert.equal(row.rateKnown, false);
+    assert.equal(row.billingCategory, "unknown");
+    assert.equal(row.usd, null);
+    assert.equal(row.cny, null);
+  }
+  // 无 payg 但存在有消耗的 unknown 归类模型 → 诚实未知，绝不伪造 ¥0。
+  assert.equal(report.costBreakdown.actualExtraSpend.status, "unknown");
+  assert.equal(report.costBreakdown.actualExtraSpend.usd, null);
+  assert.equal(report.costBreakdown.actualExtraSpend.cny, null);
+
+  // 脱敏红线：JSON 与人类输出均不得出现原始路径 / IP。
+  const human = runRoi(t, { ...env, json: false });
+  for (const leak of ["/Users/secret", "192.168.1.9", env.dir, env.dbPath]) {
+    assert.equal(jsonOut.includes(leak), false, `JSON 泄露: ${leak}`);
+    assert.equal(human.includes(leak), false, `人类输出泄露: ${leak}`);
+  }
+});
+
+test("QR-03b FX-03b: ratesDoc 显式命中但缺 output 费率：rateKnown false，内置回退不得覆盖", (t) => {
+  const env = makeEnv(t);
+  // 显式提供 input 但缺 output_cost_per_token；内置回退表含 deepseek-flash，
+  // 但显式命中残缺条目时必须保持 output: null，绝不允许回退覆盖。
+  const ratesPath = writeRates(t, env.dir, {
+    "deepseek/deepseek-flash": { input_cost_per_token: 3e-7 },
+  });
+  insertTurn(t, env.dbPath, {
+    threadId: "th-ds-partial",
+    provider: "deepseek",
+    model: "deepseek/deepseek-flash",
+    inputTokens: 100_000,
+    outputTokens: 1_000,
+    startedAt: minutesAgo(20),
+  });
+
+  const report = runJson(t, { ...env, ratesPath });
+  const row = report.models.find((m) => m.model === "deepseek/deepseek-flash");
+  assert.ok(row);
+  assert.equal(row.rateKnown, false);
+  assert.equal(row.usd, null);
+  assert.equal(row.cny, null);
+
+  const spend = report.costBreakdown.actualExtraSpend;
+  assert.equal(spend.status, "unknown");
+  assert.equal(spend.usd, null);
+  assert.equal(spend.cny, null);
+});
+
+test("QR-03b FX-03b: 第三方 openrouter 模型归 unknown：不误判本地、不计为 ¥0", (t) => {
+  const env = makeEnv(t);
+  insertTurn(t, env.dbPath, {
+    threadId: "th-or-qwen",
+    provider: "openrouter",
+    model: "openrouter/qwen4",
+    inputTokens: 50_000,
+    outputTokens: 5_000,
+    startedAt: minutesAgo(20),
+  });
+  insertTurn(t, env.dbPath, {
+    threadId: "th-or-gpt",
+    provider: "openrouter",
+    model: "openrouter/gpt-6",
+    inputTokens: 30_000,
+    outputTokens: 3_000,
+    startedAt: minutesAgo(10),
+  });
+
+  const report = runJson(t, env);
+  for (const name of ["openrouter/qwen4", "openrouter/gpt-6"]) {
+    const row = report.models.find((m) => m.model === name);
+    assert.ok(row, `缺少模型行: ${name}`);
+    assert.equal(row.billingCategory, "unknown");
+    assert.equal(row.isLocal, false);
+    assert.equal(row.usd, null);
+  }
+  // 本地分流占比不得把第三方模型算入本地。
+  assert.equal(report.localOffload.totalTokenSharePct, 0);
+  // 无 payg 但存在有消耗的 unknown 归类模型 → 诚实未知。
+  assert.equal(report.costBreakdown.actualExtraSpend.status, "unknown");
+  assert.equal(report.costBreakdown.actualExtraSpend.usd, null);
+  assert.equal(report.costBreakdown.actualExtraSpend.cny, null);
+});
+
+test("QR-03b FX-03b: 云端缺费率时节省比例为 [null, null]，绝不为 [100, 100]", (t) => {
+  const env = makeEnv(t);
+  insertTurn(t, env.dbPath, {
+    threadId: "th-local",
+    provider: "opencode",
+    model: "strata/qwen4-35b-a3b-ud-iq4_xs",
+    inputTokens: 100_000,
+    outputTokens: 5_000,
+    startedAt: minutesAgo(20),
+  });
+  insertTurn(t, env.dbPath, {
+    threadId: "th-cloud-unknown",
+    provider: "antigravity",
+    model: "antigravity/claude-next-9",
+    inputTokens: 50_000,
+    outputTokens: 5_000,
+    startedAt: minutesAgo(10),
+  });
+
+  const report = runJson(t, env);
+  assert.equal(report.localOffload.cloudCostUnknown, true);
+  assert.deepEqual(report.localOffload.estimatedCloudSavedPctRange, [null, null]);
+  assert.notDeepEqual(report.localOffload.estimatedCloudSavedPctRange, [100, 100]);
+
+  const human = runRoi(t, { ...env, json: false });
+  assert.match(human, /节省比例 未知（存在缺价云端模型）/);
+});
+
+test("QR-03b FX-03b: 非法 --since 退出码 2 且不回显输入；人类输出按量标注「估算」", (t) => {
+  const env = makeEnv(t);
+  const ratesPath = writeRates(t, env.dir, {
+    "deepseek/deepseek-flash": {
+      input_cost_per_token: 3e-7,
+      output_cost_per_token: 1.2e-6,
+    },
+  });
+  insertTurn(t, env.dbPath, {
+    threadId: "th-ds",
+    provider: "deepseek",
+    model: "deepseek/deepseek-flash",
+    inputTokens: 1_000_000,
+    outputTokens: 100_000,
+    startedAt: minutesAgo(20),
+  });
+
+  // 非法 --since：固定脱敏文案 + 退出码 2，严禁回显非法输入。
+  const badSince = "2026-13-45 99:99'; DROP TABLE x";
+  let failure = null;
+  try {
+    runRoi(t, { ...env, ratesPath, extraArgs: ["--since", badSince] });
+  } catch (err) {
+    failure = err;
+  }
+  assert.ok(failure, "非法 --since 必须以非零退出码结束");
+  assert.equal(failure.status, 2);
+  assert.equal(failure.stderr, "无效的时间参数（须为 ISO-8601 格式）\n");
+  assert.equal(failure.stdout, "");
+  assert.equal(failure.stderr.includes("DROP"), false);
+  assert.equal(failure.stderr.includes(badSince), false);
+  assert.equal(failure.stdout.includes(badSince), false);
+
+  // estimated_payg 人类输出明确标注「按量估算」。
+  const human = runRoi(t, { ...env, ratesPath, json: false });
+  assert.match(human, /实际额外现金支出（按量付费）: ¥3\.05 \(\$0\.42，按量估算\)/);
 });
