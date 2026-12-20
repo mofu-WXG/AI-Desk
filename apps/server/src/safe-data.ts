@@ -212,6 +212,7 @@ function safeUsageEntry(entry: ModelUsageEntry): ModelUsageEntry[] {
 }
 
 export function safeLocalCompute(value?: LocalComputeStatus): LocalComputeStatus {
+  if (value?.status === "unknown") return { ...DEFAULT_LOCAL_COMPUTE_STATUS, checkedAt: metricTime(value.checkedAt) };
   if (!value || (value.status !== "online" && value.status !== "offline")) return { ...DEFAULT_LOCAL_COMPUTE_STATUS };
   const online = value.status === "online";
   const model = online ? publicUsageToken(value.model, true) : undefined;
@@ -229,47 +230,59 @@ export function safeLocalCompute(value?: LocalComputeStatus): LocalComputeStatus
 
 // Derive all prose, enums, amounts and policy from the allowlisted evidence. Never copy
 // provider-supplied advice, free text, billing settings or totals into a public response.
-function derivedCosts({ usage, coverage }: ModelUsageSnapshot) {
+export function derivedCosts({ usage, coverage }: Pick<ModelUsageSnapshot, "usage" | "coverage">) {
   const summary = summarizeComputeCosts(usage, coverage);
+  // Older shared builds report zero when a partial scan has no visible pay-as-you-go rows.
+  if (coverage !== "complete" && summary.actualExtraSpendStatus === "zero") {
+    summary.actualExtraSpendStatus = "unknown";
+    summary.actualExtraSpendUsd = null;
+    summary.actualExtraSpendCny = null;
+  }
   return {
     ...summary,
     paygModels: summary.paygModels.flatMap((model) => publicUsageToken(model, true) ?? []),
   };
 }
 
-function derivedRouting(quotas: ProviderQuotaSummary[], local: LocalComputeStatus, generatedAt: string) {
-  const advice = evaluateQuotaRouting({ quotas, local, nowMs: Date.parse(generatedAt) });
+function derivedRouting(quotas: ProviderQuotaSummary[], local: LocalComputeStatus, nowMs: number) {
+  const advice = evaluateQuotaRouting({ quotas, local, nowMs });
   return { ...advice, advisoryOnly: true as const, paidPolicy: normalizePaidChannelPolicy() };
 }
 
-export function safeModelUsage(snapshot: ModelUsageSnapshot): ModelUsageSnapshot {
+export function safeModelUsage(snapshot: ModelUsageSnapshot, nowMs?: number): ModelUsageSnapshot {
   const cacheObservedAt = metricTime(snapshot.cacheObservedAt);
-  const coverage = cacheObservedAt && (snapshot.coverage === "complete" || snapshot.coverage === "partial")
+  let coverage: ModelUsageSnapshot["coverage"] = cacheObservedAt && (snapshot.coverage === "complete" || snapshot.coverage === "partial")
     ? snapshot.coverage : "unavailable";
+  const usage = coverage !== "unavailable" && Array.isArray(snapshot.usage)
+    ? snapshot.usage.slice(0, maxUsageEntries).flatMap(safeUsageEntry) : [];
+  if (coverage === "complete" && (!Array.isArray(snapshot.usage) || usage.length !== snapshot.usage.length)) {
+    coverage = "partial";
+  }
   const safe: ModelUsageSnapshot = {
     sampledAt: metricTime(snapshot.sampledAt), timezone: emptyModelUsage.timezone, coverage,
     cacheObservedAt: coverage === "unavailable" ? null : cacheObservedAt,
     quotas: Array.isArray(snapshot.quotas) ? snapshot.quotas.slice(0, 64).flatMap(safeQuota) : [],
-    usage: coverage !== "unavailable" && Array.isArray(snapshot.usage) ? snapshot.usage.slice(0, maxUsageEntries).flatMap(safeUsageEntry) : [],
+    usage, costSummary: derivedCosts({ usage, coverage }),
     ...(coverage === "unavailable" ? { reason: "usage_cache_unavailable" } : {}),
   };
   if (snapshot.localCompute) safe.localCompute = safeLocalCompute(snapshot.localCompute);
-  if (snapshot.costSummary) safe.costSummary = derivedCosts(safe);
   if (snapshot.routing) {
-    const generatedAt = metricTime(snapshot.routing.generatedAt) ?? safe.sampledAt ?? new Date().toISOString();
-    safe.routing = derivedRouting(safe.quotas, safe.localCompute ?? safeLocalCompute(), generatedAt);
+    const stamp = safe.sampledAt ?? metricTime(snapshot.routing.generatedAt);
+    const time = nowMs ?? (stamp ? Date.parse(stamp) : Date.now());
+    safe.routing = derivedRouting(safe.quotas, safe.localCompute ?? safeLocalCompute(), time);
   }
   return safe;
 }
 
 export function safeModelRoutingResponse(snapshot: ModelUsageSnapshot, nowIso: string): ModelRoutingResponse {
   const generatedAt = metricTime(nowIso) ?? new Date().toISOString();
-  const safe = safeModelUsage({ ...snapshot, routing: undefined });
+  const nowMs = Date.parse(generatedAt);
+  const safe = safeModelUsage(snapshot, nowMs);
   const localCompute = safe.localCompute ?? safeLocalCompute();
   return {
     generatedAt, coverage: safe.coverage, quotas: safe.quotas, localCompute,
     costSummary: safe.costSummary ?? derivedCosts(safe),
-    routing: derivedRouting(safe.quotas, localCompute, generatedAt),
+    routing: safe.routing ?? derivedRouting(safe.quotas, localCompute, nowMs),
   };
 }
 

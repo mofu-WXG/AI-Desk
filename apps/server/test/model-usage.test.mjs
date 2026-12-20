@@ -14,7 +14,7 @@ import {
   resolveAntigravityCliBinary,
 } from "../dist/antigravity-quota.js";
 import { createT3ModelUsageProvider } from "../dist/model-usage.js";
-import { safeModelUsage } from "../dist/safe-data.js";
+import { safeModelRoutingResponse, safeModelUsage } from "../dist/safe-data.js";
 import { json, setup, until } from "./support.mjs";
 
 const now = Date.parse("2026-12-02T17:30:00.000Z");
@@ -180,6 +180,20 @@ test("v17 usage honors Shanghai day boundaries, tail deduplication, session coun
   }
 });
 
+function completeScan() {
+  const ids = ["codex", "grok", "opencode", "antigravity"].map((id) => `${id}\0${markerPath}`);
+  const sources = Object.fromEntries(ids.map((id) => [id, { dir: markerPath, volumeId: "private-volume" }]));
+  const coveredSince = Object.fromEntries(ids.map((id) => [id, Date.parse("2026-11-20T00:00:00.000Z")]));
+  return { version: 17, models: [], sessions: [], files: {}, sources, coveredSince };
+}
+
+function assertIncomplete(snapshot) {
+  equal(snapshot.coverage, "partial");
+  equal(snapshot.costSummary.actualExtraSpendStatus, "unknown");
+  equal(snapshot.costSummary.actualExtraSpendUsd, null);
+  equal(snapshot.costSummary.actualExtraSpendCny, null);
+}
+
 test("coverage becomes complete only with evidence for all sources and degrades on damaged or missing files", async (t) => {
   const dirs = directories(t);
   let current = now;
@@ -187,18 +201,17 @@ test("coverage becomes complete only with evidence for all sources and degrades 
   const first = await readSample(provider);
   equal(first.coverage, "unavailable");
   equal(first.reason, "usage_cache_unavailable");
-  const ids = ["codex", "grok", "opencode", "antigravity"].map((id) => `${id}\0${markerPath}`);
-  const sources = Object.fromEntries(ids.map((id) => [id, { dir: markerPath, volumeId: "private-volume" }]));
-  const coveredSince = Object.fromEntries(ids.map((id) => [id, Date.parse("2026-11-20T00:00:00.000Z")]));
-  const scan = { version: 17, models: [], sessions: [], files: {}, sources, coveredSince };
+  const scan = completeScan();
   const path = writeJson(dirs.userdataDir, scanName, scan);
   current += minute;
-  equal((await readSample(provider, current)).coverage, "complete");
+  const complete = await readSample(provider, current);
+  equal(complete.coverage, "complete");
+  equal(complete.costSummary.actualExtraSpendStatus, "zero");
 
-  coveredSince[ids[0]] = now;
+  scan.coveredSince[`codex\0${markerPath}`] = now;
   writeJson(dirs.userdataDir, scanName, scan);
   current += minute;
-  equal((await readSample(provider, current)).coverage, "partial");
+  assertIncomplete(await readSample(provider, current));
 
   writeFileSync(path, `{${markerToken}`);
   current += minute;
@@ -207,6 +220,44 @@ test("coverage becomes complete only with evidence for all sources and degrades 
   equal(broken.cacheObservedAt, null);
   deepEqual(broken.usage, []);
   ok(!JSON.stringify(broken).includes(markerToken));
+});
+
+test("the 17th model contributes to full costs and cannot turn into zero after public truncation", async (t) => {
+  const dirs = directories(t);
+  const scan = completeScan();
+  scan.models = Array.from({ length: 16 }, (_, i) => "gpt-test-" + i);
+  scan.files.main = {
+    p: "codex", t: [], r: scan.models.map((_, i) => row(iso(now), i, 0, [10, 0, 0, 0, 0], null, 1)),
+  };
+  scan.models.push("deepseek/chat");
+  scan.files.paid = { p: "opencode", t: [], r: [row(iso(now), 16, 0, [1, 0, 0, 0, 0], null, 0.01)] };
+  writeJson(dirs.userdataDir, scanName, scan);
+  const snapshot = await readSample(start(t, { ...dirs, now: () => now }));
+  equal(snapshot.usage.length, 16);
+  ok(snapshot.usage.every((entry) => entry.provider === "codex"));
+  equal(snapshot.coverage, "partial");
+  equal(snapshot.costSummary.totalWeekTokens, 161);
+  equal(snapshot.costSummary.actualExtraSpendStatus, "measured");
+  equal(snapshot.costSummary.actualExtraSpendUsd, 0.01);
+  assertIncomplete(safeModelUsage(snapshot));
+  assertIncomplete(safeModelRoutingResponse(snapshot, iso(now)));
+
+  const raw = { ...snapshot, coverage: "complete" };
+  equal(safeModelUsage(raw).coverage, "complete");
+  const paid = { ...raw.usage[0], provider: "opencode", modelId: "deepseek/chat", weekCostUsd: 0.01 };
+  assertIncomplete(safeModelUsage({ ...raw, usage: [...raw.usage, paid] }));
+  assertIncomplete(safeModelUsage({ ...raw, usage: [raw.usage[0], { ...paid, modelId: "deepseek/chat.abc" }] }));
+});
+
+test("v17 rejected pay-as-you-go model IDs degrade otherwise complete coverage", async (t) => {
+  const dirs = directories(t);
+  const scan = completeScan();
+  scan.models = ["deepseek/chat:private"];
+  scan.files.paid = { p: "opencode", t: [], r: [row(iso(now), 0, 0, [1, 0, 0, 0, 0], null, 0.01)] };
+  writeJson(dirs.userdataDir, scanName, scan);
+  const snapshot = await readSample(start(t, { ...dirs, now: () => now }));
+  deepEqual(snapshot.usage, []);
+  assertIncomplete(snapshot);
 });
 
 const liveCaches = join(homedir(), ".t3", "caches");
@@ -936,9 +987,7 @@ test("settings disable providers and probes, while only superseded orphan caches
   for (const id of ["codex", "saved", "sole"]) ok(ids.includes(id));
 });
 
-test("SQLite turns supersede matching v17 providers, split cached input and preserve independent fallback", async (t) => {
-  const dirs = directories(t);
-  const sqlite = join(dirs.userdataDir, "statev2.sqlite");
+function createTurns(sqlite) {
   const db = new Database(sqlite);
   db.exec(`
     CREATE TABLE orchestration_v2_projection_provider_turns(thread_id, run_attempt_id, started_at, payload_json);
@@ -952,6 +1001,39 @@ test("SQLite turns supersede matching v17 providers, split cached input and pres
     db.prepare("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?)").run(id, id, iso(stamp),
       JSON.stringify({ turnTokenUsage: usage, tokenUsage: { inputTokens: 999999 }, secret: markerToken }));
   }
+  return { db, turn };
+}
+
+test("SQLite rejected model or provider with tokens prevents a complete zero-spend report", async (t) => {
+  for (const [provider, model] of [["opencode", "deepseek/chat.abc"], ["bad:provider", "deepseek/chat"]]) {
+    const dirs = directories(t);
+    const { db, turn } = createTurns(join(dirs.userdataDir, "statev2.sqlite"));
+    turn("paid", provider, model, { outputTokens: 1 });
+    db.close();
+    writeJson(dirs.userdataDir, scanName, completeScan());
+    const snapshot = await readSample(start(t, { ...dirs, now: () => now }));
+    deepEqual(snapshot.usage, []);
+    assertIncomplete(snapshot);
+  }
+});
+
+test("SQLite ignores a symlink to a readable projection and retains the independent v17 scan", async (t) => {
+  const dirs = directories(t);
+  const target = join(dirs.root, "real.sqlite");
+  const { db, turn } = createTurns(target);
+  turn("hidden", "opencode", "deepseek/chat", { inputTokens: 100 });
+  db.close();
+  symlinkSync(target, join(dirs.userdataDir, "statev2.sqlite"));
+  writeJson(dirs.userdataDir, scanName, completeScan());
+  const snapshot = await readSample(start(t, { ...dirs, now: () => now }));
+  deepEqual(snapshot.usage, []);
+  equal(snapshot.coverage, "complete");
+});
+
+test("SQLite turns supersede matching v17 providers, split cached input and preserve independent fallback", async (t) => {
+  const dirs = directories(t);
+  const sqlite = join(dirs.userdataDir, "statev2.sqlite");
+  const { db, turn } = createTurns(sqlite);
   turn("a", "codex", "gpt-6.3-astra", { inputTokens: 100, cachedInputTokens: 60, outputTokens: 10, reasoningTokens: 3 });
   turn("b", "opencode", "strata/qwen4-test", { inputTokens: 20, cachedInputTokens: 50, outputTokens: 5 });
   turn("c", "antigravity", "gemini-4-neon", { inputTokens: 0, outputTokens: 0 });
@@ -999,6 +1081,53 @@ test("SQLite turns supersede matching v17 providers, split cached input and pres
   equal(existsSync(sqlite), false);
 });
 
+test("Strata honors trimmed OPENCODE_CONFIG but never fetches public hosts or follows config symlinks", async (t) => {
+  const dirs = directories(t);
+  const previous = process.env.OPENCODE_CONFIG;
+  t.after(() => {
+    if (previous === undefined) delete process.env.OPENCODE_CONFIG;
+    else process.env.OPENCODE_CONFIG = previous;
+  });
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ status: "ok", loaded: true }));
+  const config = (baseURL) => ({ providers: { strata: { settings: { baseURL } } } });
+  const path = writeJson(dirs.root, "opencode.json", config("https://example.com"));
+  const target = writeJson(dirs.root, "real.json", config("http://localhost/v1"));
+  process.env.OPENCODE_CONFIG = "  " + path + "  ";
+  async function check(reason) {
+    const provider = start(t, { ...dirs, now: () => now, localComputeEnabled: true });
+    const local = await until(() => provider.getSnapshot().localCompute, (s) => s?.checkedAt === iso(now));
+    provider.stop();
+    equal(local.reason, reason);
+  }
+  await check("not_configured");
+  rmSync(path);
+  symlinkSync(target, path);
+  await check("not_configured");
+  equal(fetch.mock.callCount(), 0);
+  process.env.OPENCODE_CONFIG = "  " + target + "  ";
+  await check("ok");
+  equal(fetch.mock.callCount(), 1);
+  equal(fetch.mock.calls[0].arguments[0].pathname, "/health");
+});
+
+test("Strata ages out a stalled online probe and rejects a reversed clock", async (t) => {
+  let current = now;
+  const provider = start(t, {
+    ...directories(t), now: () => current, pollMs: 10, localComputePollMs: 60_000,
+    localComputeProbe: async () => ({ status: "online", checkedAt: iso(now), model: "qwen4-test", images: true }),
+  });
+  equal((await readSample(provider)).localCompute.status, "online");
+  for (const stamp of [now + 31 * minute, now - 1]) {
+    current = stamp;
+    const snapshot = await readSample(provider, current);
+    deepEqual(snapshot.localCompute, {
+      status: "unknown", checkedAt: iso(now), model: null, maxContext: null, images: false, maxConcurrency: 1, reason: "unprobed",
+    });
+    deepEqual(snapshot.routing.local, snapshot.localCompute);
+    deepEqual(safeModelUsage(snapshot).localCompute, snapshot.localCompute);
+  }
+});
+
 test("Strata uses only GET health, rejects redirects, times out and publishes safe status without waiting for cache ticks", async (t) => {
   const dirs = directories(t);
   const requests = [];
@@ -1011,6 +1140,8 @@ test("Strata uses only GET health, rejects redirects, times out and publishes sa
       return;
     }
     if (mode === "timeout") return;
+    if (mode === "non-json") return res.end("<html>ok</html>");
+    if (mode === "oversize") return res.end(JSON.stringify({ status: "ok", loaded: true }).padEnd(65_537));
     if (mode === "redirect") return res.writeHead(302, { location: "/forbidden" }).end();
     res.end(JSON.stringify({
       status: "ok", loaded: mode !== "unloaded", model: "qwen4-test", max_context: 131072, images: true,
@@ -1026,7 +1157,10 @@ test("Strata uses only GET health, rejects redirects, times out and publishes sa
   const provider = start(t, { ...dirs, opencodeConfigPath, now: () => now, localComputePollMs: 40 });
   const observed = [];
   provider.onUpdate((snapshot) => observed.push(snapshot));
-  for (const [next, reason] of [["ok", "ok"], ["unloaded", "model_not_loaded"], ["redirect", "offline"], ["timeout", "timeout"]]) {
+  for (const [next, reason] of [
+    ["ok", "ok"], ["oversize", "offline"], ["ok", "ok"], ["non-json", "offline"],
+    ["unloaded", "model_not_loaded"], ["redirect", "offline"], ["timeout", "timeout"],
+  ]) {
     mode = next;
     const snapshot = await until(() => observed.at(-1), (s) => s?.localCompute?.reason === reason);
     const local = snapshot.localCompute;
@@ -1084,6 +1218,22 @@ test("safeModelUsage rebuilds derived views from evidence and ignores forged pol
   }
 });
 
+test("routing checks window expiry against server time even when the snapshot predates reset", () => {
+  const snapshot = {
+    sampledAt: iso(now), cacheObservedAt: iso(now), coverage: "complete", usage: [],
+    routing: { generatedAt: iso(now - minute) },
+    quotas: [{
+      providerInstanceId: "codex", status: "ok", observedAt: iso(now),
+      windows: [{ id: "short", usedPercent: 25, windowMinutes: 300, resetAt: iso(now + minute), expired: false }],
+    }],
+  };
+  const short = (view) => view.routing.pools.find((pool) => pool.providerInstanceId === "codex").shortWindow;
+  equal(short(safeModelUsage(snapshot)).minutesToReset, 1);
+  equal(short(safeModelUsage({ ...snapshot, sampledAt: null })).minutesToReset, 2);
+  equal(short(safeModelUsage(snapshot, now + minute)).expired, true);
+  equal(short(safeModelRoutingResponse(snapshot, iso(now + minute))).expired, true);
+});
+
 test("GET model-routing has a safe unprobed fallback and follows desk updates without mutations", async (t) => {
   const path = "/api/v1/model-routing";
   const f = setup(t);
@@ -1100,7 +1250,8 @@ test("GET model-routing has a safe unprobed fallback and follows desk updates wi
   const provider = createT3ModelUsageProvider({
     ...directories(t), now: () => now, localComputeProbe: () => new Promise((resolve) => { release = resolve; }),
   });
-  const app = await f.start({ modelUsageProvider: provider });
+  let serverNow = now + minute;
+  const app = await f.start({ modelUsageProvider: provider, now: () => serverNow });
   await readSample(provider);
   const origin = "http://127.0.0.1:" + app.server.address().port;
   const socket = new WebSocket(origin.replace("http:", "ws:") + "/api/v1/stream?after=0", { origin });
@@ -1113,6 +1264,11 @@ test("GET model-routing has a safe unprobed fallback and follows desk updates wi
   const desk = await json(app, "/api/v1/desk");
   const streamed = await until(() => messages.find((m) => m.kind === "model_usage" && m.modelUsage.localCompute?.status === "online"));
   deepEqual(streamed.modelUsage, desk.modelUsage);
+  equal(desk.modelUsage.routing.generatedAt, iso(serverNow));
+  serverNow += minute;
+  const refreshed = await json(app, path);
+  equal(refreshed.generatedAt, iso(serverNow));
+  equal(refreshed.routing.generatedAt, iso(serverNow));
   deepEqual(response.localCompute, desk.modelUsage.localCompute);
   deepEqual(response.routing.local, response.localCompute);
   equal(response.localCompute.maxConcurrency, 1);

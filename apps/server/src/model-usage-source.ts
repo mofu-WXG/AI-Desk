@@ -5,7 +5,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { cleanModelToken, resolveModelBrand } from "@ai-desk/shared";
 import type { ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary } from "@ai-desk/shared";
-import { maxUsageEntries, modelQuotaLabel, publicUsageToken } from "./safe-data.js";
+import { derivedCosts, maxUsageEntries, modelQuotaLabel, publicUsageToken } from "./safe-data.js";
 
 const MiB = 1024 * 1024;
 const dayMs = 86_400_000;
@@ -27,6 +27,7 @@ export interface ModelUsageSampleInput {
 
 export interface ModelUsageSampleOutput {
   snapshot: ModelUsageSnapshot;
+  truncated: boolean;
   antigravityDisabled: boolean;
 }
 
@@ -314,7 +315,7 @@ function aggregate(rows: Iterable<UsageRow>, rates: JsonObject, today: number): 
   return [...totals.values()].map(({ entry, todaySessions, weekSessions }) => ({
     ...entry, todaySessions: todaySessions.size, weekSessions: weekSessions.size,
   })).sort((a, b) => b.weekTokens - a.weekTokens
-    || a.provider.localeCompare(b.provider) || a.modelId.localeCompare(b.modelId)).slice(0, maxUsageEntries);
+    || a.provider.localeCompare(b.provider) || a.modelId.localeCompare(b.modelId));
 }
 
 function usageCoverage(scan: JsonObject, configured: Set<string>, start: number, damaged: boolean) {
@@ -333,11 +334,13 @@ function usageCoverage(scan: JsonObject, configured: Set<string>, start: number,
 }
 
 // Only turnTokenUsage is per-turn. tokenUsage can be a cumulative thread counter.
-async function readTurns(userdataDir: string, start: number, end: number, disabled: Set<string>): Promise<UsageRow[]> {
+async function readTurns(userdataDir: string, start: number, end: number, disabled: Set<string>) {
   const path = join(userdataDir, "statev2.sqlite");
+  const rows: UsageRow[] = [];
+  let droppedRows = false;
   let db: Database.Database | undefined;
   try {
-    if (!(await lstat(path)).isFile()) return [];
+    if (!(await lstat(path)).isFile()) return { rows, droppedRows };
     db = new Database(path, { readonly: true, fileMustExist: true, timeout: 1000 });
     db.pragma("query_only = ON");
     // Some T3 projection versions predate the optional provider instance columns.
@@ -346,7 +349,6 @@ async function readTurns(userdataDir: string, start: number, end: number, disabl
     const driver = attempts.some((column) => column.name === "provider") ? "a.provider" : "NULL";
     const instance = attempts.some((column) => column.name === "provider_instance_id") ? "a.provider_instance_id" : "NULL";
     const fallback = threads.some((column) => column.name === "default_provider") ? "t.default_provider" : "NULL";
-    const rows: UsageRow[] = [];
     const statement = db.prepare<[string, string], JsonObject>(`
       SELECT pt.started_at AS stamp, pt.thread_id AS session,
         COALESCE(NULLIF(${driver}, ''), json_extract(pt.payload_json, '$.nativeTurnRef.driver'),
@@ -368,10 +370,14 @@ async function readTurns(userdataDir: string, start: number, end: number, disabl
       const provider = publicUsageToken(raw.provider);
       const modelId = publicUsageToken(raw.model, true);
       const time = isoTime(raw.stamp);
-      if (!provider || !modelId || !time || disabled.has(provider) || disabled.has(publicUsageToken(raw.instance) ?? "")) continue;
+      if ((provider && disabled.has(provider)) || disabled.has(publicUsageToken(raw.instance) ?? "")) continue;
       const input = raw.input ?? 0, cached = raw.cached ?? 0, output = raw.output ?? 0, reasoning = raw.reasoning ?? 0;
-      if (!nonnegativeInteger(input) || !nonnegativeInteger(cached) || !nonnegativeInteger(output)
-        || !nonnegativeInteger(reasoning) || !(input || output || reasoning)) continue;
+      if (!(input || cached || output || reasoning)) continue;
+      if (!provider || !modelId || !time || !nonnegativeInteger(input) || !nonnegativeInteger(cached)
+        || !nonnegativeInteger(output) || !nonnegativeInteger(reasoning) || !(input || output || reasoning)) {
+        droppedRows = true;
+        continue;
+      }
       const cacheRead = Math.min(input, cached);
       rows.push({
         provider, modelId, stamp: Date.parse(time), session: typeof raw.session === "string" ? raw.session : undefined,
@@ -379,10 +385,10 @@ async function readTurns(userdataDir: string, start: number, end: number, disabl
         key: undefined, rateModel: undefined, reportedCost: undefined,
       });
     }
-    return rows;
+    return { rows, droppedRows };
   } catch {
     // Missing or incompatible projections must not suppress the independent v17 source.
-    return [];
+    return { rows: [], droppedRows: droppedRows || rows.length > 0 };
   } finally {
     db?.close();
   }
@@ -402,7 +408,7 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
   const dayPart = (type: "year" | "month" | "day") => parts.find((part) => part.type === type)?.value;
   const today = Date.parse(`${dayPart("year")}-${dayPart("month")}-${dayPart("day")}T00:00:00+08:00`);
   const start = today - 6 * dayMs;
-  const turns = await readTurns(userdataDir, start, nowMs, quotaResult.disabled);
+  const { rows: turns, droppedRows } = await readTurns(userdataDir, start, nowMs, quotaResult.disabled);
   const authoritative = new Set(turns.map((row) => providerFamily(row.provider)));
   const scan = cache?.document;
   const models = Array.isArray(scan?.models) ? scan.models : undefined;
@@ -411,8 +417,7 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
   const keyed = new Map<string, UsageRow>();
   const unkeyed: UsageRow[] = [];
   const tails: UsageRow[] = [];
-  let damaged = false;
-  let readable = false;
+  let damaged = droppedRows;
   for (const value of Object.values(files ?? {})) {
     const file = object(value);
     const provider = publicUsageToken(file?.p);
@@ -421,7 +426,6 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
       continue;
     }
     if (quotaResult.disabled.has(provider) || authoritative.has(providerFamily(provider))) continue;
-    if (!file.r.length && !file.t.length) readable = true;
     if (typeof file.mr === "number" && file.mr > 0) damaged = true;
     for (const [batch, tail] of [[file.r, false], [file.t, true]] as const) {
       for (const raw of batch) {
@@ -429,16 +433,12 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
           damaged = true;
           continue;
         }
-        if (raw[0] < start || raw[0] > nowMs) {
-          readable = true;
-          continue;
-        }
+        if (raw[0] < start || raw[0] > nowMs) continue;
         const row = decodeRow(raw, provider, models ?? [], sessions ?? []);
         if (!row) {
           damaged = true;
           continue;
         }
-        readable = true;
         if (tail) tails.push(row);
         else if (row.key) {
           const key = `${row.provider}\0${row.key}`;
@@ -448,8 +448,8 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
       }
     }
   }
-  if (!turns.length && (!files || (damaged && !readable))) {
-    return { snapshot: unavailable, antigravityDisabled: quotaResult.antigravityDisabled };
+  if (!turns.length && !files && !droppedRows) {
+    return { snapshot: unavailable, truncated: false, antigravityDisabled: quotaResult.antigravityDisabled };
   }
   for (const row of tails) {
     if (!row.key) unkeyed.push(row);
@@ -460,12 +460,16 @@ async function sample({ cachesDir, userdataDir, nowMs }: ModelUsageSampleInput):
   }
   const rates = ratesFile?.document;
   const rateTable = object(rates?.document) ?? object(rates?.models) ?? rates ?? {};
+  const usage = aggregate([...turns, ...keyed.values(), ...unkeyed], rateTable, today);
+  const truncated = usage.length > maxUsageEntries;
+  const coverage = files && scan ? usageCoverage(scan, quotaResult.configured, start, damaged || truncated) : "partial";
   return {
+    truncated,
     snapshot: {
-      ...common,
-      coverage: files && scan ? usageCoverage(scan, quotaResult.configured, start, damaged) : "partial",
+      ...common, coverage,
       cacheObservedAt: files && cache ? cache.observedAt : common.sampledAt,
-      usage: aggregate([...turns, ...keyed.values(), ...unkeyed], rateTable, today),
+      costSummary: derivedCosts({ usage, coverage }),
+      usage: usage.slice(0, maxUsageEntries),
     },
     antigravityDisabled: quotaResult.antigravityDisabled,
   };

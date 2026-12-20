@@ -1147,7 +1147,7 @@ export function createServer(
   function updateModelUsage(snapshot: ModelUsageSnapshot) {
     let safe = emptyModelUsage;
     try {
-      safe = safeModelUsage(snapshot);
+      safe = safeModelUsage(snapshot, now());
     } catch {
       // An invalid provider snapshot should not affect collecting runs or serving the desk.
     }

@@ -4,11 +4,11 @@ import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
-import { DEFAULT_LOCAL_COMPUTE_STATUS, evaluateQuotaRouting, summarizeComputeCosts } from "@ai-desk/shared";
+import { DEFAULT_LOCAL_COMPUTE_STATUS, evaluateQuotaRouting } from "@ai-desk/shared";
 import type { LocalComputeStatus, ModelQuotaWindow, ModelUsageProvider, ModelUsageSnapshot, ProviderQuotaSummary } from "@ai-desk/shared";
 import type { AntigravityQuotaObservation } from "./antigravity-quota.js";
 import type { ModelUsageSampleInput, ModelUsageSampleOutput } from "./model-usage-source.js";
-import { emptyModelUsage, safeLocalCompute } from "./safe-data.js";
+import { derivedCosts, emptyModelUsage, safeLocalCompute } from "./safe-data.js";
 
 const quotaFreshMs = 30 * 60_000;
 const defaultAntigravityPollMs = 300_000;
@@ -155,7 +155,8 @@ export class ModelUsageSampler implements ModelUsageProvider {
     const localEnabled = options.localComputeEnabled ?? (options.localComputeProbe !== undefined
       || options.opencodeConfigPath !== undefined || (options.cachesDir === undefined && options.userdataDir === undefined));
     if (localEnabled) {
-      const path = options.opencodeConfigPath ?? resolve(homedir(), ".config", "opencode", "opencode.json");
+      const path = options.opencodeConfigPath
+        ?? (process.env.OPENCODE_CONFIG?.trim() || resolve(homedir(), ".config", "opencode", "opencode.json"));
       this.#localComputeProbe = options.localComputeProbe ?? ((nowMs, signal) => probeLocalCompute(path, nowMs, signal));
     }
     if (!Number.isSafeInteger(this.#localComputePollMs) || this.#localComputePollMs < 1 || this.#localComputePollMs > 2_147_483_647) {
@@ -175,7 +176,7 @@ export class ModelUsageSampler implements ModelUsageProvider {
     this.#running = true;
     this.#localCompute = { ...DEFAULT_LOCAL_COMPUTE_STATUS };
     this.#sample();
-    void this.#sampleLocalCompute();
+    void this.#sampleLocalCompute().catch(() => {});
   }
 
   stop(): void {
@@ -187,7 +188,7 @@ export class ModelUsageSampler implements ModelUsageProvider {
     clearTimeout(this.#localComputeTimer);
     this.#localComputeAbort?.abort();
     this.#localComputeAbort = undefined;
-    void this.#worker?.terminate();
+    void this.#worker?.terminate().catch(() => {});
   }
 
   getSnapshot(): ModelUsageSnapshot {
@@ -217,17 +218,22 @@ export class ModelUsageSampler implements ModelUsageProvider {
     if (abort.signal.aborted) return;
     this.#localComputeAbort = undefined;
     this.#localCompute = local;
-    this.#localComputeTimer = setTimeout(() => void this.#sampleLocalCompute(), this.#localComputePollMs).unref();
+    this.#localComputeTimer = setTimeout(() => {
+      void this.#sampleLocalCompute().catch(() => {});
+    }, this.#localComputePollMs).unref();
     this.#publish(this.#composeSnapshot(this.#now()));
   }
 
   #composeSnapshot(nowMs: number): ModelUsageSnapshot {
     const base = this.#baseSnapshot;
     const quotas = this.#mergedQuotas(base, nowMs);
-    const localCompute = this.#localCompute;
+    const { checkedAt, status } = this.#localCompute;
+    const age = checkedAt ? nowMs - Date.parse(checkedAt) : NaN;
+    const localCompute = status === "online" && !(age >= 0 && age < quotaFreshMs)
+      ? { ...DEFAULT_LOCAL_COMPUTE_STATUS, checkedAt } : this.#localCompute;
     return {
       ...base, quotas, localCompute,
-      costSummary: summarizeComputeCosts(base.usage, base.coverage),
+      costSummary: base.costSummary ?? derivedCosts(base),
       routing: evaluateQuotaRouting({ quotas, local: localCompute, nowMs }),
     };
   }
@@ -284,8 +290,8 @@ export class ModelUsageSampler implements ModelUsageProvider {
       this.#baseSnapshot = output.snapshot;
       this.#antigravityDisabled = output.antigravityDisabled;
       if (output.antigravityDisabled) this.#antigravityCache = null;
-      if (!this.#antigravityTimer) void this.#sampleAntigravity();
-      this.#publish(this.#composeSnapshot(sampleNowMs));
+      if (!this.#antigravityTimer) void this.#sampleAntigravity().catch(() => {});
+      this.#publish(this.#composeSnapshot(this.#now()));
     });
     worker.once("exit", () => {
       this.#worker = undefined;
@@ -295,7 +301,7 @@ export class ModelUsageSampler implements ModelUsageProvider {
       }
       if (!received) {
         this.#baseSnapshot = emptyModelUsage;
-        this.#publish(this.#composeSnapshot(sampleNowMs));
+        this.#publish(this.#composeSnapshot(this.#now()));
       }
       this.#schedule();
     });
@@ -319,14 +325,14 @@ export class ModelUsageSampler implements ModelUsageProvider {
     }
     if (!this.#running || this.#antigravityDisabled) return;
     if (generation !== this.#generation) {
-      void this.#sampleAntigravity();
+      void this.#sampleAntigravity().catch(() => {});
       return;
     }
     if (observation) this.#antigravityCache = observation;
     const delay = this.#antigravityCache ? this.#antigravityPollMs : Math.min(this.#antigravityPollMs, 15_000);
     this.#antigravityTimer = setTimeout(() => {
       this.#antigravityTimer = undefined;
-      void this.#sampleAntigravity();
+      void this.#sampleAntigravity().catch(() => {});
     }, delay).unref();
     if (this.#antigravityCache) this.#publish(this.#composeSnapshot(this.#now()));
   }
