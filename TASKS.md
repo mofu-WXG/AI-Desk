@@ -392,7 +392,7 @@
 | `QR-03` | Wave 2 | `scripts/`：更新 `probe-local-llm.sh`（离线禁 DeepSeek + 禁重定向/清洗）、新增 `quota-routing-report.mjs` 开工前可读报告、升级 `ai-usage-roi.mjs` 分列实际额外支出/套餐 API 等值与真实水位 + 单测 | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，串行，`c466333`、`de6e3eb`、`1a2c3f7` + `FX-03b`） | 已完成 ✅（21/21 脚本单测，已纳入根 `pnpm test`） |
 | `QR-04` | Wave 2 | `apps/ui/src/lib`：补齐 `model-brand.ts` 排序/本地分流/计费分类、`api.ts` 运行时校验与 `quota-groups.ts` 实时 `nowMs` 降级及单测 | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（首轮 `e000665`）+ Claude Sonnet 5.5（`FX-04` 补齐 `api.ts` 与时效降级 `2d4fe3a`） | 已完成 ✅（171/171 前端单测） |
 | `QR-05` | Wave 3 | `apps/ui`：新增 `ConsoleComputeQuotaPanel.tsx` 并接入 `DevPages.tsx`（双套餐余量与刷新、本地可用性、推荐路由与理由、实际额外支出与 API 等值分列、仅建议标识） | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，串行，`b58dbc6`）+ Claude Sonnet 5.5（`2d4fe3a` 空值一致性） | 已完成 ✅（`800×480` / `1280×720` / `1440×900` 三视口零溢出通过） |
-| `QR-06` | Wave 4 | 集成合并 + 全仓门禁 + 视口验收 + 双路异厂只读审查（R1 `CHANGES_REQUESTED` 全部 P0/P1/P2 已成组修复 → R2 复审中）+ 推送与 ROI 审计单 | Antigravity · Gemini 4 Neon + Codex 6.3 Astra ⇄ Claude Sonnet 5.5（异厂只读） | R2 复审中 |
+| `QR-06` | Wave 4 | 集成合并 + 全仓门禁 + 三视口验收 + 双路异厂只读审查（Claude Sonnet 5.5 R2 `APPROVE` 服务端；Codex 6.3 Astra R1→R3 闭环 10/12 项，R3 末两项细化边界 `ghr_`/任意 `.tld` 与重复窗口冲突顺序无关性已收口并补反例单测，按门禁 ③ 满 3 轮停止自动乒乓提交负责人确认）+ 推送分支与 ROI 审计单 | Antigravity · Gemini 4 Neon + Codex 6.3 Astra ⇄ Claude Sonnet 5.5（异厂只读） | 已完成待合入 `main` ✅ |
 
 - **模型升级日志（`QUOTA-ROUTE`）**：`FX-01`（`packages/shared/src/quota-routing.ts` 978 行多点审查重构）在 Local Qwen4 128K 连续 2 轮提前结束未落盘，按 `AGENTS.md §4.2` 熔断释放本地槽位并升级交由 Anthropic Claude Sonnet 5.5 一次修透（33/33 绿，同时保持 Codex 6.3 Astra 异厂复审资格）；其余 `QR-01` / `QR-03a` / `QR-03b` / `QR-04` / `QR-05` / `FX-03a` / `FX-03b` 均由 Local Qwen4 128K 成功交付。
 
