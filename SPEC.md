@@ -385,22 +385,23 @@
 
 ---
 
-## 14. Antigravity CLI 分组配额采集与副屏大字轮播契约（`QUOTA-AGY`）
+## 14. Antigravity 分组配额采集与副屏大字轮播契约（`QUOTA-AGY`）
 
 ### 14.1 数据模型扩展（向后兼容）
 - `ModelQuotaWindow` 新增 3 个可选、严格白名单脱敏字段：
   - `groupId?: string`：公开安全分组标识（如 `"gemini"`、`"claude-gpt"`），仅允许 `cleanPublicModelToken` 字符集。
   - `groupLabel?: string`：严格白名单分组展示名（当前仅允许 `"Gemini"`、`"Claude & GPT"`），严禁透传 CLI 原始描述或错误文本。
   - `groupBrand?: ModelBrand`：分组品牌图标标识（`"gemini"` / `"claude"` 等），归属 `modelBrands` 白名单。
-- `ProviderQuotaSummary` 保持原有常驻 Provider 列表（`codex` / `antigravity` / `grok` / `opencode`），不新增伪造 Provider ID；Antigravity CLI 采样成功时更新 `providerInstanceId === "antigravity"` 条目。
+- `ProviderQuotaSummary` 保持原有常驻 Provider 列表（`codex` / `antigravity` / `grok` / `opencode`），不新增伪造 Provider ID。
 
-### 14.2 Antigravity CLI 低频异步探针与安全边界
-- **只读零 Token 采集**：在 `ModelUsageSampler` 内以独立低频单飞任务（默认 `5 分钟`，超时 `15s`，`maxBuffer = 256 KiB`，严禁 `shell: true`）通过 `execFile` 调用本机 Antigravity CLI（`-p "/usage" --output-format json --print-timeout 15s`，兼容 `v1.5.18+` 及未来 `agy usage --json`）。
-- **二进制定位与禁用守卫**：依次按 `AI_DESK_AGY_BIN`（若配置）→ `~/.t3/tools/antigravity-cli/antigravity` → `PATH` 中 `agy` 解析；若 `~/.t3/caches/antigravity.json` 明确标记 `enabled === false` 或 `installed === false`，则不触发探测；若 T3 缓存原生已提供有效 `usageLimits`，则优先使用原生缓存。
-- **归一化与诚实降级**：
+### 14.2 Antigravity 后台只读采集与安全边界
+- 生产环境的 `ModelUsageSampler` 只读取 T3 本地缓存中的 `usageLimits`。服务启动、周期采样、缓存缺失或过期、读取失败时均禁止启动 `agy` 或触发交互式登录。设置 `AI_DESK_AGY_BIN` 或旧开关不能开启后台 CLI。
+- 有效观测保留原始时间，满 30 分钟或全部定时窗口到期时标记 `stale`（`snapshot_stale`）。无可用观测时标记 `unavailable`（`quota_unavailable`），禁止伪造余量或泄露本地路径和命令输出。
+- **显式注入测试探针与 CLI 解析器的兼容规则**（生产后台不注入）：
   - 按分组归一化为 `Gemini`（`gemini`）与 `Claude & GPT`（`claude-gpt`），组内按窗口时长升序排列（`5小时窗口` 在前、`7天窗口` 在后）。
   - `remaining_fraction` 钳位至 `[0, 1]`，推导 `usedPercent` 与 `remainingPercent`；`reset_time` 为 Unix 零点（`<= 0`，如未消耗满额窗口的 `1970-01-01T00:00:00Z`）时归一化为 `resetAt: null, expired: false`，UI 展示为“未触发窗口”而非“已过期”。
   - 探测失败、超时或解析异常时**保留上次成功观测**，按 30 分钟新鲜度与定时窗口到期规则自然降级为 `stale`（`reason: "snapshot_stale"`）；从未成功时保持 `unavailable`（`reason: "quota_unavailable"`），绝不伪造余量，绝不泄露 CLI stderr/stdout/路径。
+- Antigravity 原生窗口按 Gemini、Claude & GPT 顺序分组，组内按窗口时长升序。明确不可用保留 `quota_unavailable`。仅启用且无明确错误时允许返回 `usage_access_required`（需授权）或 `quota_pending`（等待同步），均不携带额度值。
 
 ### 14.3 分组展示与 `/desk` 副屏大字轮播
 - **控制台 `/console`**（首页看板、开发用量详情页、经典视图）：保持各 Provider 卡片结构；对含 `groupId` 的 Provider（如 Antigravity）按分组渲染清晰子区块（品牌图标 + 分组名 + `5小时窗口` / `7天窗口` 进度条与重置倒计时），与 Codex 风格完全一致且不截断任一分组。
@@ -484,6 +485,38 @@
 - **双语音入口与控制台**：
   - 离线「你好小桌」（`parseLocalReminder` 本地确定性解析 + `VoiceEngine` `set_reminder` 工具）与 Gemini Live（复用 `liveVoiceToolDeclarations` 中的 `set_reminder`，`dev_screen_copilot` 只读模式除外）均支持定时设备控制（如「十点半关闭客厅空调」「半小时后打开书房灯」）、查询与取消；
   - `/console#/voice/reminders` 支持按「时间提醒 / 闹钟 / 设备执行」三类创建、查看执行结果摘要与一键取消。
+
+---
+
+## 17. 双套餐动态额度路由建议、算力与额度面板与 ROI 审计契约（`QUOTA-ROUTE`）
+
+### 17.1 范围、只读安全边界与「建议 vs 执行」分离
+- **纯只读数据与严格脱敏**：所有配额、用量与本地算力状态仅读取获授权的本地只读缓存（`~/.t3/caches/*.json`、`~/.t3/userdata/statev2.sqlite` 只读 + `usage-scan-cache-v17.json` + `usage-model-rates.json` + `settings.json`）以及本地 OpenCode 配置对应的 Strata `/health` 只读端点（超时 `1.5s`，`redirect: "error"`）；**严禁向浏览器响应、WS 消息、CLI 报告或日志输出局域网 IP、主机名、端口、原始路径、API Key、凭据或原始错误栈**。
+- **仅路由建议，不擅改执行或计费**：所有模型推荐结果均显式标注 `advisoryOnly: true`（仅作开工前路由建议与控制台展示），不自动修改 T3 Code 的实际执行模型，亦严禁修改任何外部账号计费或 AI Credits 设置。
+- **零额外付费通道护栏**：DeepSeek 及一切按量付费通道默认关闭，日额外预算固定默认 **`¥0`**（`deepseekEnabled: false`, `dailyExtraBudgetCny: 0`, `authorizationRequired: true`），未经项目负责人明确单独授权严禁自动启用或推荐。
+
+### 17.2 纯函数动态水位与路由建议契约（`@ai-desk/shared/quota-routing`）
+- **初始水位分界**：`abundant`（`60%～100%`）、`balanced`（`30%～<60%`）、`conserve`（`10%～<30%`）、`protect`（`0%～<10%`）、`unknown`（缺失 / 过期 / 未授权 / 等待同步）。
+- **独立评估池**：`codex`（Codex 套餐）、`antigravity_gemini`（Antigravity · Gemini）、`antigravity_claude_gpt`（Antigravity · Claude & GPT）。
+- **临近刷新放宽与周限优先**：
+  - 仅当短周期（`≤ 1440m`）剩余处于 `10%～<30%`、距刷新 `0 < minutesToReset ≤ 30` 且对应周周期（`> 1440m`）未过期且剩余 `≥ 30%` 时，才允许放宽一档（`conserve -> balanced`，标记 `nearResetRelaxed: true`）；
+  - 只要周周期缺失、已过期或 `< 30%`，严禁放宽且按周限水位封顶（`weeklyConstrained: true`）；
+  - 未触发满额窗口（`resetAt === null && expired === false`）按其实测余量计入，不触发临近刷新放宽；已过期定时窗口（`expired === true`）不得按旧余量判为充裕。
+- **未知、陈旧与共享池保守原则**：
+  - `stale` / `unavailable` / `usage_access_required` / `quota_pending` 或缺少有效非过期窗口时，一律判 `unknown` 并激活 `reviewReserveActive: true`；
+  - 若提供方存在未拆分分组的共享窗口（如 Antigravity 无 `groupId` 窗口），标记 `sharedPool: true` 并保守封顶（最高 `conserve`），绝不跨组借用他组余量。
+- **角色建议（`RoleRoutingRecommendation`）**：覆盖 `orchestrator`、`core_dev`、`routine_dev`、`visual_ui`、`cross_vendor_review` 五类角色；保留 `Gemini 4 Neon` 主控、`Codex 6.3 Astra (high)` 核心开发、`Codex 6.2 Sol` 常规保额、本地 `Qwen4 128K` 在线串行承担非禁区（`max_concurrency = 1`）、异厂审查与审查额度预留、高耗能审批锁；离线优先双套餐，双套餐均保护/耗尽时输出 `wait_for_reset`；6.3 优惠文案严格限定在官方可核实范围（Standard 速度下相较 6.2 Astra 约 3× 套餐可用量，不直接套用 6.2 Sol，不以 API 标价推断套餐倍数）。
+
+### 17.3 成本分列、快照扩展与接口契约
+- **`ComputeCostSummary` 严格分列**：
+  - `actualExtraSpendUsd` / `actualExtraSpendCny` / `actualExtraSpendStatus`（`"zero" | "measured" | "estimated_payg" | "unknown"`）：仅统计按量付费额外现金通道（如 DeepSeek）；若存在按量付费记录但缺费率/金额证据，或覆盖度不可用，必须为 `null`（前端/CLI 展示「未知」），绝不伪造 `¥0`；
+  - `subscriptionApiEquivalentUsd` / `subscriptionApiEquivalentCny`：仅统计套餐内模型（Codex / Antigravity）的 API 等值参考，与实际现金支出分列展示，无证据时为 `null`（展示「未知」）；
+  - `localOffloadSharePercent`：本地免费算力（`strata/`、`local/`、`ollama/`、`lmstudio/`）近 7 日 Token 占比，无用量时为 `null`。
+- **数据流与端点**：
+  - `ModelUsageSnapshot` 向后兼容新增可选字段 `localCompute?: LocalComputeStatus`、`costSummary?: ComputeCostSummary`、`routing?: QuotaRoutingAdvice`（经 `safeModelUsage` 严格白名单脱敏后随 `GET /api/v1/desk` 与 `WS /api/v1/stream` 下发）；
+  - 新增只读端点 `GET /api/v1/model-routing`（遵循现有回环/局域网只读鉴权边界），返回脱敏后的 `{ generatedAt, localCompute, costSummary, routing, quotas, coverage }`；
+  - 控制台 `/console#/dev/usage` 展示「算力与额度调度面板（仅建议）」，支持 `800×480`、`1280×720` 与桌面宽屏无横向溢出；
+  - CLI 工具 `scripts/quota-routing-report.mjs` 与升级版 `scripts/ai-usage-roi.mjs`、`scripts/probe-local-llm.sh` 复用同一纯函数规则与分列口径。
 
 
 

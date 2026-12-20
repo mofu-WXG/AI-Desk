@@ -378,5 +378,21 @@
 | `SCHED-02` | Wave 1 | `apps/ui`：`/console#/voice/reminders` 三类任务创建器（白名单设备/能力联动 + 场景选择器 + 自动标题 + 显式取消/删除 409 冲突保护与 `executionSummary` 展示） | Antigravity · Gemini 4 Neon（Cloud UI） | 已完成 ✅（`2dc8538`、`7895615`，前端 149/149 通过） |
 | `SCHED-03` | Wave 2 | 异厂交叉只读终审（Codex 6.2 Sol R1～R6 + R7 边界捕获 → Codex 配额上限后由 Anthropic Claude Sonnet 5.5 R8 接力终审 `APPROVE`）、全仓验证与 Mac mini 热部署 | Codex 6.2 Sol + Claude Sonnet 5.5（异厂只读） | **APPROVE 已签收 ✅**（最终签收提交 `9d3fe2f`，0 P0 / 0 P1 / 0 P2） |
 
+---
+
+### V1.5 治理与算力调度升级 · 双套餐动态额度路由与控制台面板（`QUOTA-ROUTE` · 2026-12-20）
+
+> 规范：[AGENTS.md v1.3](AGENTS.md) · 契约：[SPEC.md §17](SPEC.md#17-双套餐动态额度路由建议算力与额度面板与-roi-审计契约quota-route)。目标：升级至双套餐动态均衡 + 本地优先 + 零额外付费（DeepSeek 默认关闭、日预算 ¥0）体系；落地可测试的纯函数路由建议引擎、开工前可读报告、升级版分列 ROI 脚本与 `/console#/dev/usage` 算力与额度面板。
+
+| 编号 | 波次 | 任务 | 负责模型 / 并发约束 | 状态 |
+| --- | --- | --- | --- | --- |
+| `QR-00` | Wave 0 | 更新 `AGENTS.md` v1.3、`SPEC.md` §14.2/§17、`TASKS.md` 与 `@ai-desk/shared/quota-routing` 类型契约 | Antigravity · Gemini 4 Neon（主控） | 进行中 |
+| `QR-01` | Wave 1 | `packages/shared`：纯函数动态水位路由与成本分列引擎实现 + 边界单测（60/30/10%、刷新放宽 vs 周限优先、缺失/过期/共享池保守、付费禁用） | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，worktree） | 待执行 |
+| `QR-02` | Wave 1 | `apps/server`：对齐原生只读配额采样（禁后台 `agy` + `statev2.sqlite`/v17 互补 + 安全 Strata `/health` 探针）、`safe-data.ts` 脱敏、`GET /api/v1/model-routing` 与服务端单测 | Codex 6.3 Astra（`high`，Cloud，worktree，与 `QR-01` 并行） | 待执行 |
+| `QR-03` | Wave 2 | `scripts/`：更新 `probe-local-llm.sh`（离线禁 DeepSeek）、新增 `quota-routing-report.mjs` 开工前可读报告、升级 `ai-usage-roi.mjs` 分列实际额外支出/套餐 API 等值与真实水位 + 单测 | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，串行，worktree） | 待执行 |
+| `QR-04` | Wave 2 | `apps/ui/src/lib`：补齐 `model-brand.ts` 排序/本地分流/计费分类、`api.ts` 校验与 `quota-groups.ts` 状态文案及单测 | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，串行，worktree） | 待执行 |
+| `QR-05` | Wave 3 | `apps/ui`：新增 `ConsoleComputeQuotaPanel.tsx` 并接入 `DevPages.tsx`（双套餐余量与刷新、本地可用性、推荐路由与理由、实际额外支出与 API 等值分列、仅建议标识） | OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K（Local `max=1`，串行，worktree） | 待执行 |
+| `QR-06` | Wave 4 | 集成合并 + 全仓门禁 + 视口验收（`800×480` / `1280×720` / 桌面宽屏）+ 异厂只读审查（≤ 3 轮）+ 推送与 ROI 审计单 | Antigravity · Gemini 4 Neon + Codex 6.3 Astra / Claude Sonnet 5.5（异厂审查） | 待执行 |
+
 
 
