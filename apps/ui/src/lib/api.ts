@@ -14,6 +14,11 @@ import type {
   HomeSceneResult,
   LiveStatusSnapshot,
   LiveStreamEvent,
+  ModelBrand,
+  ModelQuotaWindow,
+  ModelRoutingResponse,
+  ModelUsageEntry,
+  ModelUsageSnapshot,
   NotifyTestResponse,
   PadLeaseActionRequest,
   PadLeaseSnapshot,
@@ -22,6 +27,7 @@ import type {
   PadVoiceTurnResponse,
   PermissionLevel,
   PostureIssueKind,
+  ProviderQuotaSummary,
   RemoteTerminalId,
   SmartHomeDevice,
   SmartHomeSnapshot,
@@ -100,6 +106,13 @@ import type {
   homeInventoryStates,
   homeInventoryUnits,
 } from "@ai-desk/shared";
+import type {
+  ActualExtraSpendStatus,
+  ComputeCostSummary,
+  LocalComputeReason,
+  LocalComputeStatus,
+  QuotaRoutingAdvice,
+} from "@ai-desk/shared/quota-routing";
 import {
   deskAvatarPath,
   isDeskRoleVoice,
@@ -200,6 +213,295 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   return res;
 }
 
+// ============================================================================
+// FX-04 · model_usage / model-routing 运行时校验
+// 浏览器侧仅 `import type`，不引入 shared 运行时代码；所有字段逐项白名单重建，
+// 可选扩展字段（localCompute / costSummary / routing）非法时单独剔除，不拖垮有效主体。
+// ============================================================================
+
+const MODEL_USAGE_COVERAGES: ReadonlySet<string> = new Set(["complete", "partial", "unavailable"]);
+const MODEL_QUOTA_STATUSES: ReadonlySet<string> = new Set(["ok", "stale", "unavailable"]);
+const MODEL_BRAND_IDS: ReadonlySet<string> = new Set([
+  "gemini",
+  "claude",
+  "codex",
+  "grok",
+  "deepseek",
+  "unknown",
+]);
+const LOCAL_COMPUTE_STATES: ReadonlySet<string> = new Set(["online", "offline", "unknown"]);
+const LOCAL_COMPUTE_REASON_IDS: ReadonlySet<string> = new Set([
+  "ok",
+  "offline",
+  "timeout",
+  "not_configured",
+  "model_not_loaded",
+  "unprobed",
+]);
+const ACTUAL_EXTRA_SPEND_STATUSES: ReadonlySet<string> = new Set([
+  "zero",
+  "measured",
+  "estimated_payg",
+  "unknown",
+]);
+const ROUTING_MODE_IDS: ReadonlySet<string> = new Set([
+  "A_LOCAL_FIRST",
+  "B_DUAL_SUBSCRIPTION",
+  "WAIT_FOR_RESET",
+]);
+const MODEL_USAGE_COST_KINDS: ReadonlySet<string> = new Set(["reported", "estimated", "unknown"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isNullableFiniteNumber(value: unknown): value is number | null {
+  return value === null || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseLocalComputeStatus(value: unknown): LocalComputeStatus | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.status !== "string" || !LOCAL_COMPUTE_STATES.has(value.status)) return null;
+  if (value.maxConcurrency !== 1) return null;
+  if (typeof value.images !== "boolean") return null;
+  if (!isNullableString(value.model)) return null;
+  if (!isNullableFiniteNumber(value.maxContext)) return null;
+  if (!isNullableString(value.checkedAt)) return null;
+  if (
+    value.reason !== undefined &&
+    (typeof value.reason !== "string" || !LOCAL_COMPUTE_REASON_IDS.has(value.reason))
+  ) {
+    return null;
+  }
+  return {
+    status: value.status as LocalComputeStatus["status"],
+    checkedAt: value.checkedAt,
+    model: value.model,
+    maxContext: value.maxContext,
+    images: value.images,
+    maxConcurrency: 1,
+    ...(value.reason !== undefined ? { reason: value.reason as LocalComputeReason } : {}),
+  };
+}
+
+function parseComputeCostSummary(value: unknown): ComputeCostSummary | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.currencyCnyRate !== "number" || !Number.isFinite(value.currencyCnyRate)) {
+    return null;
+  }
+  if (
+    typeof value.actualExtraSpendStatus !== "string" ||
+    !ACTUAL_EXTRA_SPEND_STATUSES.has(value.actualExtraSpendStatus)
+  ) {
+    return null;
+  }
+  if (
+    !isNullableFiniteNumber(value.actualExtraSpendUsd) ||
+    !isNullableFiniteNumber(value.actualExtraSpendCny) ||
+    !isNullableFiniteNumber(value.subscriptionApiEquivalentUsd) ||
+    !isNullableFiniteNumber(value.subscriptionApiEquivalentCny) ||
+    !isNullableFiniteNumber(value.localOffloadSharePercent)
+  ) {
+    return null;
+  }
+  if (!isNonNegativeInteger(value.localWeekTokens) || !isNonNegativeInteger(value.totalWeekTokens)) {
+    return null;
+  }
+  if (
+    !Array.isArray(value.paygModels) ||
+    !value.paygModels.every((model): model is string => typeof model === "string")
+  ) {
+    return null;
+  }
+  return {
+    currencyCnyRate: value.currencyCnyRate,
+    actualExtraSpendUsd: value.actualExtraSpendUsd,
+    actualExtraSpendCny: value.actualExtraSpendCny,
+    actualExtraSpendStatus: value.actualExtraSpendStatus as ActualExtraSpendStatus,
+    subscriptionApiEquivalentUsd: value.subscriptionApiEquivalentUsd,
+    subscriptionApiEquivalentCny: value.subscriptionApiEquivalentCny,
+    localWeekTokens: value.localWeekTokens,
+    totalWeekTokens: value.totalWeekTokens,
+    localOffloadSharePercent: value.localOffloadSharePercent,
+    paygModels: [...value.paygModels],
+  };
+}
+
+function parseQuotaRoutingAdvice(value: unknown): QuotaRoutingAdvice | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.advisoryOnly !== true) return null;
+  if (typeof value.mode !== "string" || !ROUTING_MODE_IDS.has(value.mode)) return null;
+  if (
+    typeof value.generatedAt !== "string" ||
+    typeof value.modeLabel !== "string" ||
+    typeof value.codex63PromoNote !== "string"
+  ) {
+    return null;
+  }
+  const policy = value.paidPolicy;
+  if (
+    !isPlainRecord(policy) ||
+    policy.authorizationRequired !== true ||
+    policy.autoBillingMutationAllowed !== false ||
+    typeof policy.deepseekEnabled !== "boolean" ||
+    typeof policy.dailyExtraBudgetCny !== "number" ||
+    !Number.isFinite(policy.dailyExtraBudgetCny)
+  ) {
+    return null;
+  }
+  if (!Array.isArray(value.pools) || !value.pools.every(isPlainRecord)) return null;
+  if (!Array.isArray(value.recommendations) || !value.recommendations.every(isPlainRecord)) {
+    return null;
+  }
+  if (
+    !Array.isArray(value.warnings) ||
+    !value.warnings.every((warning): warning is string => typeof warning === "string")
+  ) {
+    return null;
+  }
+  const local = parseLocalComputeStatus(value.local);
+  if (local === null) return null;
+  return { ...(value as unknown as QuotaRoutingAdvice), local };
+}
+
+function parseModelQuotaWindow(value: unknown): ModelQuotaWindow | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.id !== "string" || typeof value.label !== "string") return null;
+  if (
+    typeof value.usedPercent !== "number" ||
+    !Number.isFinite(value.usedPercent) ||
+    typeof value.remainingPercent !== "number" ||
+    !Number.isFinite(value.remainingPercent) ||
+    typeof value.windowMinutes !== "number" ||
+    !Number.isFinite(value.windowMinutes) ||
+    value.windowMinutes <= 0
+  ) {
+    return null;
+  }
+  if (!isNullableString(value.resetAt) || typeof value.expired !== "boolean") return null;
+  const groupId = typeof value.groupId === "string" ? value.groupId : undefined;
+  const groupLabel = typeof value.groupLabel === "string" ? value.groupLabel : undefined;
+  const groupBrand =
+    typeof value.groupBrand === "string" && MODEL_BRAND_IDS.has(value.groupBrand)
+      ? (value.groupBrand as ModelBrand)
+      : undefined;
+  return {
+    id: value.id,
+    label: value.label,
+    usedPercent: value.usedPercent,
+    remainingPercent: value.remainingPercent,
+    windowMinutes: value.windowMinutes,
+    resetAt: value.resetAt,
+    expired: value.expired,
+    ...(groupId !== undefined ? { groupId } : {}),
+    ...(groupLabel !== undefined ? { groupLabel } : {}),
+    ...(groupBrand !== undefined ? { groupBrand } : {}),
+  };
+}
+
+function parseProviderQuotaSummary(value: unknown): ProviderQuotaSummary | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.providerInstanceId !== "string" || typeof value.displayName !== "string") {
+    return null;
+  }
+  if (typeof value.status !== "string" || !MODEL_QUOTA_STATUSES.has(value.status)) return null;
+  if (!isNullableString(value.observedAt) || !Array.isArray(value.windows)) return null;
+  const windows = value.windows.flatMap((win) => parseModelQuotaWindow(win) ?? []);
+  const brand =
+    typeof value.brand === "string" && MODEL_BRAND_IDS.has(value.brand)
+      ? (value.brand as ModelBrand)
+      : "unknown";
+  return {
+    providerInstanceId: value.providerInstanceId,
+    displayName: value.displayName,
+    brand,
+    status: value.status as ProviderQuotaSummary["status"],
+    observedAt: value.observedAt,
+    windows,
+    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+  };
+}
+
+function parseModelUsageEntry(value: unknown): ModelUsageEntry | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.provider !== "string" || typeof value.modelId !== "string") return null;
+  if (
+    !isNonNegativeInteger(value.todayTokens) ||
+    !isNonNegativeInteger(value.weekTokens) ||
+    !isNonNegativeInteger(value.todaySessions) ||
+    !isNonNegativeInteger(value.weekSessions)
+  ) {
+    return null;
+  }
+  if (!isNullableFiniteNumber(value.weekCostUsd)) return null;
+  if (typeof value.costKind !== "string" || !MODEL_USAGE_COST_KINDS.has(value.costKind)) {
+    return null;
+  }
+  const brand =
+    typeof value.brand === "string" && MODEL_BRAND_IDS.has(value.brand)
+      ? (value.brand as ModelBrand)
+      : "unknown";
+  return {
+    provider: value.provider,
+    modelId: value.modelId,
+    brand,
+    todayTokens: value.todayTokens,
+    weekTokens: value.weekTokens,
+    todaySessions: value.todaySessions,
+    weekSessions: value.weekSessions,
+    weekCostUsd: value.weekCostUsd,
+    costKind: value.costKind as ModelUsageEntry["costKind"],
+  };
+}
+
+/**
+ * 校验并重建 `ModelUsageSnapshot`：主体（timezone / coverage / quotas / usage）不合法返回 null；
+ * 可选 `localCompute` / `costSummary` / `routing` 非法时仅剔除该字段（控制台会由共享纯函数
+ * 就地重新派生）。被剔除的非法条目会让 `complete` 覆盖度诚实降为 `partial`。
+ */
+export function parseModelUsageSnapshot(value: unknown): ModelUsageSnapshot | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.timezone !== "string") return null;
+  if (typeof value.coverage !== "string" || !MODEL_USAGE_COVERAGES.has(value.coverage)) return null;
+  if (!Array.isArray(value.quotas) || !Array.isArray(value.usage)) return null;
+
+  const quotas = value.quotas.flatMap((quota) => parseProviderQuotaSummary(quota) ?? []);
+  const usage = value.usage.flatMap((entry) => parseModelUsageEntry(entry) ?? []);
+  let coverage = value.coverage as ModelUsageSnapshot["coverage"];
+  if (coverage === "complete" && usage.length !== value.usage.length) coverage = "partial";
+
+  const snapshot: ModelUsageSnapshot = {
+    sampledAt: typeof value.sampledAt === "string" ? value.sampledAt : null,
+    timezone: value.timezone,
+    coverage,
+    cacheObservedAt: typeof value.cacheObservedAt === "string" ? value.cacheObservedAt : null,
+    quotas,
+    usage,
+    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+  };
+  if (value.localCompute !== undefined) {
+    const localCompute = parseLocalComputeStatus(value.localCompute);
+    if (localCompute) snapshot.localCompute = localCompute;
+  }
+  if (value.costSummary !== undefined) {
+    const costSummary = parseComputeCostSummary(value.costSummary);
+    if (costSummary) snapshot.costSummary = costSummary;
+  }
+  if (value.routing !== undefined) {
+    const routing = parseQuotaRoutingAdvice(value.routing);
+    if (routing) snapshot.routing = routing;
+  }
+  return snapshot;
+}
+
 export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotResponse> {
   const res = await apiFetch("/api/v1/desk", { cache: "no-store", signal });
   if (!res.ok) {
@@ -232,6 +534,11 @@ export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotRespo
       delete snapshot.live;
     }
   }
+  if (snapshot.modelUsage !== undefined) {
+    const modelUsage = parseModelUsageSnapshot(snapshot.modelUsage);
+    if (modelUsage) snapshot.modelUsage = modelUsage;
+    else delete snapshot.modelUsage;
+  }
   return snapshot;
 }
 
@@ -255,6 +562,39 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
     throw new Error(`health_http_${res.status}`);
   }
   return (await res.json()) as HealthResponse;
+}
+
+export async function fetchModelRouting(signal?: AbortSignal): Promise<ModelRoutingResponse> {
+  const res = await apiFetch("/api/v1/model-routing", { cache: "no-store", signal });
+  if (!res.ok) {
+    await throwIfLanSessionExpired(res);
+    throw new Error(`model_routing_http_${res.status}`);
+  }
+  const body: unknown = await res.json();
+  if (!isPlainRecord(body) || typeof body.generatedAt !== "string") {
+    throw new Error("model_routing_invalid");
+  }
+  const localCompute = parseLocalComputeStatus(body.localCompute);
+  const costSummary = parseComputeCostSummary(body.costSummary);
+  const routing = parseQuotaRoutingAdvice(body.routing);
+  // 复用快照校验保证 coverage / quotas 结构同口径；该响应不含 usage，补空数组仅用于通过主体校验。
+  const base = parseModelUsageSnapshot({
+    timezone: "",
+    coverage: body.coverage,
+    quotas: body.quotas,
+    usage: [],
+  });
+  if (!localCompute || !costSummary || !routing || !base) {
+    throw new Error("model_routing_invalid");
+  }
+  return {
+    generatedAt: body.generatedAt,
+    coverage: base.coverage,
+    quotas: base.quotas,
+    localCompute,
+    costSummary,
+    routing,
+  };
 }
 
 export async function acknowledgeRun(
@@ -2683,13 +3023,11 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "resync" ||
       kind === "heartbeat"
     ) {
-      if (
-        kind === "model_usage" &&
-        (!("modelUsage" in parsed) ||
-          typeof (parsed as { modelUsage: unknown }).modelUsage !== "object" ||
-          (parsed as { modelUsage: unknown }).modelUsage === null)
-      ) {
-        return null;
+      if (kind === "model_usage") {
+        const modelUsage = parseModelUsageSnapshot(
+          "modelUsage" in parsed ? parsed.modelUsage : undefined,
+        );
+        return modelUsage ? { kind, modelUsage } : null;
       }
       if (kind === "home") {
         const home = parseSmartHomeSnapshot("home" in parsed ? parsed.home : undefined);

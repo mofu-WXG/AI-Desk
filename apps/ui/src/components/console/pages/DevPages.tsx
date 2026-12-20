@@ -404,7 +404,7 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
   );
 
   const usageTotals = useMemo(
-    () => summarizeModelUsage(modelUsage?.usage ?? []),
+    () => summarizeModelUsage(modelUsage?.usage ?? [], modelUsage?.coverage),
     [modelUsage],
   );
 
@@ -594,8 +594,9 @@ export function DevUsagePage({ stream }: { stream: DeskStream }) {
               <span>今日合计 {formatCompactTokens(usageTotals.todayTokens)}</span>
               <span>近 7 日合计 {formatCompactTokens(usageTotals.weekTokens)}</span>
               <span>
-                本地分流 {usageTotals.localSharePercent}%（
-                {formatCompactTokens(usageTotals.localWeekTokens)}）
+                {usageTotals.localSharePercent === null
+                  ? "本地分流：未知"
+                  : `本地分流 ${usageTotals.localSharePercent}%（${formatCompactTokens(usageTotals.localWeekTokens)}）`}
               </span>
             </div>
 

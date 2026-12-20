@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  parseModelUsageSnapshot,
+  parseStreamMessage,
+} from "../dist-test/src/lib/api.js";
+import {
   formatQuotaWindowResetText,
 } from "../dist-test/src/lib/format.js";
 import {
@@ -367,14 +371,17 @@ function makeUsageSnapshot(overrides = {}) {
 
 const formatUsdLike = (value) => `$${value.toFixed(2)}`;
 
-test("isLocalModelId recognizes local prefixes and qwen4 case-insensitively", () => {
+test("isLocalModelId recognizes only trusted local prefixes case-insensitively", () => {
   assert.equal(isLocalModelId("strata/qwen4-35b-a3b-ud-iq4_xs"), true);
   assert.equal(isLocalModelId("local/some-model"), true);
   assert.equal(isLocalModelId("ollama/llama3.2"), true);
   assert.equal(isLocalModelId("lmstudio/mixtral-8x7b"), true);
   assert.equal(isLocalModelId("STRATA/QWEN4-35B-A3B"), true);
   assert.equal(isLocalModelId("  strata/qwen4  "), true);
-  assert.equal(isLocalModelId("qwen4-generic"), true);
+  // P0-02 对齐：绝不凭 qwen4 子串把第三方模型误标「本地」
+  assert.equal(isLocalModelId("qwen4-generic"), false);
+  assert.equal(isLocalModelId("openrouter/qwen4"), false);
+  assert.equal(isLocalModelId("openrouter/qwen4-35b"), false);
   assert.equal(isLocalModelId("codex/gpt-6.3-astra"), false);
   assert.equal(isLocalModelId("antigravity/gemini-4-neon"), false);
   assert.equal(isLocalModelId("deepseek/deepseek-flash"), false);
@@ -566,13 +573,35 @@ test("summarizeModelUsage totals tokens and rounds local share to one decimal", 
   assert.equal(rounded.weekTokens, 3);
   assert.equal(rounded.localSharePercent, 33.3);
 
-  // 空快照：全 0，占比绝不除零
+  // 空快照：token 全 0，占比为 null（展示「未知」），绝不除零也不伪造 0%
   assert.deepEqual(summarizeModelUsage([]), {
     todayTokens: 0,
     weekTokens: 0,
     localWeekTokens: 0,
-    localSharePercent: 0,
+    localSharePercent: null,
   });
+});
+
+test("summarizeModelUsage reports null local share without usage or when coverage is unavailable", () => {
+  const entries = [
+    makeUsageEntry({ provider: "opencode", modelId: "strata/qwen4-35b-a3b-ud-iq4_xs", brand: "unknown", todayTokens: 5, weekTokens: 10 }),
+    makeUsageEntry({ provider: "codex", modelId: "codex/gpt-6.3-astra", todayTokens: 5, weekTokens: 30 }),
+  ];
+  // 覆盖度不可用：即便条目残留，也不得给出百分比
+  assert.equal(summarizeModelUsage(entries, "unavailable").localSharePercent, null);
+  // 零用量：任何 coverage 下都为 null
+  assert.equal(summarizeModelUsage([], "complete").localSharePercent, null);
+  assert.equal(summarizeModelUsage([makeUsageEntry()], "partial").localSharePercent, null);
+  // 向后兼容：未传 coverage 或 complete/partial 且有用量时照常计算
+  assert.equal(summarizeModelUsage(entries).localSharePercent, 25);
+  assert.equal(summarizeModelUsage(entries, "complete").localSharePercent, 25);
+  assert.equal(summarizeModelUsage(entries, "partial").localSharePercent, 25);
+  // 第三方 openrouter/qwen4 不计入本地
+  const thirdParty = summarizeModelUsage([
+    makeUsageEntry({ provider: "openrouter", modelId: "openrouter/qwen4", brand: "unknown", weekTokens: 100 }),
+  ]);
+  assert.equal(thirdParty.localWeekTokens, 0);
+  assert.equal(thirdParty.localSharePercent, 0);
 });
 
 test("formatQuotaUnavailableReason maps pool reasons to console copy", () => {
@@ -626,7 +655,7 @@ test("resolveConsoleModelRouting returns null for a null snapshot", () => {
   assert.equal(resolveConsoleModelRouting(null, NOW), null);
 });
 
-test("resolveConsoleModelRouting reuses server-sanitized fields by reference when present", () => {
+test("resolveConsoleModelRouting reuses server cost summary but re-derives local/routing from nowMs", () => {
   const serverLocal = {
     status: "online",
     checkedAt: "2026-12-01T09:59:00.000Z",
@@ -674,10 +703,14 @@ test("resolveConsoleModelRouting reuses server-sanitized fields by reference whe
 
   const resolved = resolveConsoleModelRouting(snapshot, NOW);
   assert.ok(resolved);
-  // 服务端字段直传：引用复用，不在客户端重算
-  assert.equal(resolved.localCompute, serverLocal);
+  // 合法 costSummary 直接复用；localCompute 为新鲜副本；routing 始终按 nowMs 重新派生
   assert.equal(resolved.costSummary, serverCostSummary);
-  assert.equal(resolved.routing, serverRouting);
+  assert.deepEqual(resolved.localCompute, serverLocal);
+  assert.notEqual(resolved.localCompute, serverLocal);
+  assert.notEqual(resolved.routing, serverRouting);
+  assert.equal(resolved.routing.generatedAt, new Date(NOW).toISOString());
+  assert.equal(resolved.routing.local.status, "online");
+  assert.equal(resolved.routing.advisoryOnly, true);
 });
 
 test("resolveConsoleModelRouting derives missing fields from shared pure functions", () => {
@@ -719,7 +752,7 @@ test("resolveConsoleModelRouting derives missing fields from shared pure functio
   assert.equal(resolved.routing.local.status, "unknown");
 });
 
-test("resolveConsoleModelRouting mixes server routing with derived local/cost fallbacks", () => {
+test("resolveConsoleModelRouting ignores stale server routing and derives local/cost fallbacks", () => {
   const serverRouting = {
     advisoryOnly: true,
     generatedAt: "2026-12-01T09:00:00.000Z",
@@ -753,11 +786,326 @@ test("resolveConsoleModelRouting mixes server routing with derived local/cost fa
 
   const resolved = resolveConsoleModelRouting(snapshot, NOW);
   assert.ok(resolved);
-  // 服务端 routing 直传；localCompute/costSummary 缺失时分别兜底
-  assert.equal(resolved.routing, serverRouting);
+  // 服务端旧 routing 不再透传：始终按 nowMs 重新派生；localCompute/costSummary 缺失时分别兜底
+  assert.notEqual(resolved.routing, serverRouting);
+  assert.equal(resolved.routing.generatedAt, new Date(NOW).toISOString());
+  assert.equal(resolved.routing.local.status, "unknown");
   assert.equal(resolved.localCompute.status, "unknown");
   assert.equal(resolved.localCompute.reason, "unprobed");
   assert.equal(resolved.costSummary.localWeekTokens, 10);
   assert.equal(resolved.costSummary.totalWeekTokens, 10);
   assert.equal(resolved.costSummary.localOffloadSharePercent, 100);
+});
+
+const MINUTE = 60_000;
+
+function makeCodexWeeklyQuota(overrides = {}) {
+  return makeQuota({
+    observedAt: "2026-12-01T10:00:00.000Z",
+    windows: [
+      makeWindow({ resetAt: "2026-12-01T12:15:00.000Z", remainingPercent: 82 }),
+      makeWindow({
+        id: "week",
+        label: "7天窗口",
+        windowMinutes: 10_080,
+        resetAt: "2026-12-05T10:00:00.000Z",
+        remainingPercent: 71,
+        usedPercent: 29,
+      }),
+    ],
+    ...overrides,
+  });
+}
+
+function makeFreshLocal(overrides = {}) {
+  return {
+    status: "online",
+    checkedAt: "2026-12-01T10:00:00.000Z",
+    model: "strata/qwen4-35b-a3b-ud-iq4_xs",
+    maxContext: 131072,
+    images: false,
+    maxConcurrency: 1,
+    reason: "ok",
+    ...overrides,
+  };
+}
+
+test("resolveConsoleModelRouting advances reset countdown with nowMs even when the snapshot carries routing", () => {
+  const baseline = resolveConsoleModelRouting(
+    makeUsageSnapshot({ quotas: [makeCodexWeeklyQuota()], localCompute: makeFreshLocal() }),
+    NOW,
+  );
+  assert.ok(baseline);
+  // 把基线 routing 当作「服务端旧快照」塞回去，验证不会被直接透传
+  const snapshot = makeUsageSnapshot({
+    quotas: [makeCodexWeeklyQuota()],
+    localCompute: makeFreshLocal(),
+    routing: baseline.routing,
+  });
+
+  const codexAt = (nowMs) => {
+    const resolved = resolveConsoleModelRouting(snapshot, nowMs);
+    assert.ok(resolved);
+    const pool = resolved.routing.pools.find((entry) => entry.poolId === "codex");
+    assert.ok(pool);
+    return { resolved, pool };
+  };
+
+  const t0 = codexAt(NOW);
+  assert.equal(t0.pool.status, "ok");
+  assert.equal(t0.pool.shortWindow.minutesToReset, 135);
+  assert.equal(t0.resolved.routing.generatedAt, new Date(NOW).toISOString());
+
+  const t10 = codexAt(NOW + 10 * MINUTE);
+  assert.equal(t10.pool.status, "ok");
+  assert.equal(t10.pool.shortWindow.minutesToReset, 125);
+  assert.equal(t10.resolved.routing.generatedAt, new Date(NOW + 10 * MINUTE).toISOString());
+  assert.equal(t10.resolved.localCompute.status, "online");
+  assert.notEqual(t10.resolved.routing, baseline.routing);
+});
+
+test("resolveConsoleModelRouting honestly degrades old ok quotas and online Strata after 30 minutes", () => {
+  const stale = makeUsageSnapshot({
+    quotas: [makeCodexWeeklyQuota()],
+    localCompute: makeFreshLocal(),
+  });
+  // 服务端旧快照带着「充裕 + 在线」的 routing
+  const serverAdvice = resolveConsoleModelRouting(stale, NOW).routing;
+  assert.equal(serverAdvice.local.status, "online");
+  const withRouting = { ...stale, routing: serverAdvice };
+
+  const later = resolveConsoleModelRouting(withRouting, NOW + 31 * MINUTE);
+  assert.ok(later);
+  assert.equal(later.localCompute.status, "unknown");
+  assert.equal(later.localCompute.reason, "unprobed");
+  assert.equal(later.localCompute.checkedAt, "2026-12-01T10:00:00.000Z");
+  assert.equal(later.localCompute.model, null);
+  assert.equal(later.routing.local.status, "unknown");
+  const codexPool = later.routing.pools.find((entry) => entry.poolId === "codex");
+  assert.equal(codexPool.status, "stale");
+  assert.equal(codexPool.sourceReason, "snapshot_stale");
+  assert.equal(codexPool.effectiveWaterline, "unknown");
+  // 输入快照不被就地改写
+  assert.equal(withRouting.quotas[0].status, "ok");
+  assert.equal(withRouting.localCompute.status, "online");
+
+  // 恰好 30 分钟边界：配额按「满 30 分钟」降级，Strata「超过 30 分钟」才降级
+  const edge = resolveConsoleModelRouting(withRouting, NOW + 30 * MINUTE);
+  assert.equal(edge.localCompute.status, "online");
+  assert.equal(edge.routing.pools.find((entry) => entry.poolId === "codex").status, "stale");
+
+  // 本地探活时间逆序（checkedAt 晚于 nowMs）同样降级
+  const reversed = resolveConsoleModelRouting(
+    makeUsageSnapshot({
+      localCompute: makeFreshLocal({ checkedAt: "2026-12-01T11:00:00.000Z" }),
+    }),
+    NOW,
+  );
+  assert.equal(reversed.localCompute.status, "unknown");
+
+  // 离线 / 未知状态不被「降级」改写
+  const offline = resolveConsoleModelRouting(
+    makeUsageSnapshot({
+      localCompute: makeFreshLocal({ status: "offline", reason: "offline", model: null, maxContext: null }),
+    }),
+    NOW + 120 * MINUTE,
+  );
+  assert.equal(offline.localCompute.status, "offline");
+});
+
+test("resolveConsoleModelRouting treats quotas whose timed windows all reached reset as stale and refreshes expired flags", () => {
+  const quota = makeQuota({
+    windows: [makeWindow({ resetAt: "2026-12-01T10:05:00.000Z" })],
+  });
+  const snapshot = makeUsageSnapshot({ quotas: [quota] });
+
+  const before = resolveConsoleModelRouting(snapshot, NOW + 4 * MINUTE);
+  assert.equal(before.routing.pools.find((entry) => entry.poolId === "codex").status, "ok");
+
+  const after = resolveConsoleModelRouting(snapshot, NOW + 6 * MINUTE);
+  const pool = after.routing.pools.find((entry) => entry.poolId === "codex");
+  assert.equal(pool.status, "stale");
+  assert.equal(pool.effectiveWaterline, "unknown");
+  assert.equal(quota.windows[0].expired, false);
+});
+
+function makeValidRouting() {
+  const resolved = resolveConsoleModelRouting(
+    makeUsageSnapshot({ quotas: [makeCodexWeeklyQuota()], localCompute: makeFreshLocal() }),
+    NOW,
+  );
+  assert.ok(resolved);
+  return JSON.parse(JSON.stringify(resolved.routing));
+}
+
+function makeValidCostSummary() {
+  return {
+    currencyCnyRate: 7.25,
+    actualExtraSpendUsd: 0,
+    actualExtraSpendCny: 0,
+    actualExtraSpendStatus: "zero",
+    subscriptionApiEquivalentUsd: 1.5,
+    subscriptionApiEquivalentCny: 10.88,
+    localWeekTokens: 100,
+    totalWeekTokens: 400,
+    localOffloadSharePercent: 25,
+    paygModels: [],
+  };
+}
+
+function makeExtendedSnapshot() {
+  return makeUsageSnapshot({
+    quotas: [makeCodexWeeklyQuota()],
+    usage: [
+      makeUsageEntry({ provider: "opencode", modelId: "strata/qwen4-35b-a3b-ud-iq4_xs", brand: "unknown", todayTokens: 50, weekTokens: 100 }),
+      makeUsageEntry({ provider: "codex", modelId: "codex/gpt-6.3-astra", todayTokens: 100, weekTokens: 300 }),
+    ],
+    localCompute: makeFreshLocal(),
+    costSummary: makeValidCostSummary(),
+    routing: makeValidRouting(),
+  });
+}
+
+test("parseModelUsageSnapshot accepts a valid extended snapshot", () => {
+  const raw = JSON.parse(JSON.stringify(makeExtendedSnapshot()));
+  const parsed = parseModelUsageSnapshot(raw);
+  assert.ok(parsed);
+  assert.equal(parsed.timezone, "Asia/Shanghai");
+  assert.equal(parsed.coverage, "complete");
+  assert.equal(parsed.quotas.length, 1);
+  assert.equal(parsed.quotas[0].windows.length, 2);
+  assert.equal(parsed.usage.length, 2);
+  assert.deepEqual(parsed.localCompute, makeFreshLocal());
+  assert.deepEqual(parsed.costSummary, makeValidCostSummary());
+  assert.equal(parsed.routing.advisoryOnly, true);
+  assert.equal(parsed.routing.paidPolicy.autoBillingMutationAllowed, false);
+  assert.equal(parsed.routing.pools.length, 3);
+
+  // 老快照（无扩展字段）同样合法
+  const legacy = parseModelUsageSnapshot(makeUsageSnapshot());
+  assert.ok(legacy);
+  assert.equal("localCompute" in legacy, false);
+  assert.equal("costSummary" in legacy, false);
+  assert.equal("routing" in legacy, false);
+});
+
+test("parseModelUsageSnapshot strips forged optional fields without breaking the valid body", () => {
+  const forgedRouting = makeValidRouting();
+  forgedRouting.advisoryOnly = false;
+  const parsedRouting = parseModelUsageSnapshot({ ...makeExtendedSnapshot(), routing: forgedRouting });
+  assert.ok(parsedRouting);
+  assert.equal("routing" in parsedRouting, false);
+  assert.equal(parsedRouting.quotas.length, 1);
+  assert.ok(parsedRouting.localCompute);
+  assert.ok(parsedRouting.costSummary);
+
+  for (const mutate of [
+    (policy) => { policy.autoBillingMutationAllowed = true; },
+    (policy) => { policy.authorizationRequired = false; },
+  ]) {
+    const routing = makeValidRouting();
+    mutate(routing.paidPolicy);
+    const parsed = parseModelUsageSnapshot({ ...makeExtendedSnapshot(), routing });
+    assert.ok(parsed);
+    assert.equal("routing" in parsed, false);
+  }
+  const badMode = makeValidRouting();
+  badMode.mode = "FREE_FOR_ALL";
+  assert.equal("routing" in parseModelUsageSnapshot({ ...makeExtendedSnapshot(), routing: badMode }), false);
+  const badPools = makeValidRouting();
+  badPools.pools = "nope";
+  assert.equal("routing" in parseModelUsageSnapshot({ ...makeExtendedSnapshot(), routing: badPools }), false);
+
+  for (const forgedLocal of [
+    makeFreshLocal({ maxConcurrency: 2 }),
+    makeFreshLocal({ status: "healthy" }),
+    makeFreshLocal({ images: "yes" }),
+    makeFreshLocal({ model: 42 }),
+    makeFreshLocal({ maxContext: "big" }),
+    makeFreshLocal({ checkedAt: 1234 }),
+    "online",
+  ]) {
+    const parsed = parseModelUsageSnapshot({ ...makeExtendedSnapshot(), localCompute: forgedLocal });
+    assert.ok(parsed);
+    assert.equal("localCompute" in parsed, false);
+    assert.equal(parsed.usage.length, 2);
+    assert.ok(parsed.routing);
+  }
+
+  for (const forgedCost of [
+    { ...makeValidCostSummary(), actualExtraSpendStatus: "free" },
+    { ...makeValidCostSummary(), actualExtraSpendCny: "0" },
+    { ...makeValidCostSummary(), paygModels: "deepseek" },
+    { ...makeValidCostSummary(), localWeekTokens: -1 },
+    null,
+  ]) {
+    const parsed = parseModelUsageSnapshot({ ...makeExtendedSnapshot(), costSummary: forgedCost });
+    assert.ok(parsed);
+    assert.equal("costSummary" in parsed, false);
+    assert.equal(parsed.quotas.length, 1);
+    assert.ok(parsed.localCompute);
+  }
+});
+
+test("parseModelUsageSnapshot rejects structurally broken snapshots", () => {
+  assert.equal(parseModelUsageSnapshot(null), null);
+  assert.equal(parseModelUsageSnapshot("snapshot"), null);
+  assert.equal(parseModelUsageSnapshot([]), null);
+  assert.equal(parseModelUsageSnapshot({}), null);
+  assert.equal(parseModelUsageSnapshot({ ...makeUsageSnapshot(), timezone: 8 }), null);
+  assert.equal(parseModelUsageSnapshot({ ...makeUsageSnapshot(), coverage: "everything" }), null);
+  assert.equal(parseModelUsageSnapshot({ ...makeUsageSnapshot(), quotas: "x" }), null);
+  assert.equal(parseModelUsageSnapshot({ ...makeUsageSnapshot(), usage: null }), null);
+});
+
+test("parseModelUsageSnapshot drops malformed entries and demotes complete coverage honestly", () => {
+  const parsed = parseModelUsageSnapshot({
+    ...makeUsageSnapshot({ usage: [makeUsageEntry({ weekTokens: 5 }), { provider: "codex" }] }),
+    quotas: [makeQuota(), { providerInstanceId: 7 }],
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.usage.length, 1);
+  assert.equal(parsed.quotas.length, 1);
+  assert.equal(parsed.coverage, "partial");
+});
+
+test("parseStreamMessage validates model_usage messages", () => {
+  const message = parseStreamMessage(
+    JSON.stringify({ kind: "model_usage", modelUsage: makeExtendedSnapshot() }),
+  );
+  assert.ok(message);
+  assert.equal(message.kind, "model_usage");
+  assert.ok(message.modelUsage.routing);
+  assert.ok(message.modelUsage.localCompute);
+
+  // 伪造扩展字段被剔除，主体保留
+  const forgedRouting = makeValidRouting();
+  forgedRouting.advisoryOnly = false;
+  const forged = parseStreamMessage(
+    JSON.stringify({
+      kind: "model_usage",
+      modelUsage: {
+        ...makeExtendedSnapshot(),
+        routing: forgedRouting,
+        localCompute: makeFreshLocal({ maxConcurrency: 4 }),
+        costSummary: { ...makeValidCostSummary(), actualExtraSpendStatus: "free" },
+      },
+    }),
+  );
+  assert.ok(forged);
+  assert.equal(forged.kind, "model_usage");
+  assert.equal("routing" in forged.modelUsage, false);
+  assert.equal("localCompute" in forged.modelUsage, false);
+  assert.equal("costSummary" in forged.modelUsage, false);
+  assert.equal(forged.modelUsage.quotas.length, 1);
+  assert.equal(forged.modelUsage.usage.length, 2);
+
+  // 彻底损坏：拒绝
+  for (const modelUsage of [undefined, null, "x", {}, { coverage: "complete" }, { ...makeUsageSnapshot(), quotas: 5 }]) {
+    assert.equal(
+      parseStreamMessage(JSON.stringify({ kind: "model_usage", modelUsage })),
+      null,
+    );
+  }
+  assert.equal(parseStreamMessage(JSON.stringify({ kind: "model_usage" })), null);
 });

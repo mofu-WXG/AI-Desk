@@ -1,4 +1,9 @@
-import type { ModelBrand, ModelBillingCategory, ModelUsageEntry } from "@ai-desk/shared";
+import type {
+  ModelBrand,
+  ModelBillingCategory,
+  ModelUsageEntry,
+  ModelUsageSnapshot,
+} from "@ai-desk/shared";
 import { classifyModelBillingCategory } from "@ai-desk/shared/quota-routing";
 
 export interface ModelBrandMeta {
@@ -93,10 +98,14 @@ export interface ModelUsageSummaryTotals {
   todayTokens: number;
   weekTokens: number;
   localWeekTokens: number;
-  localSharePercent: number;
+  /** 无用量或覆盖度不可用时为 null（展示「未知」），绝不伪造 0%。 */
+  localSharePercent: number | null;
 }
 
-/** 本地模型识别：与 `@ai-desk/shared/quota-routing` 的计费分类保持同一口径（仅看 modelId）。 */
+/**
+ * 本地模型识别：与 `@ai-desk/shared/quota-routing` 的 `classifyModelBillingCategory`
+ * 保持同一口径——仅认可信本地前缀，绝不凭 `qwen4` 等子串把第三方云端模型误标「本地」。
+ */
 export function isLocalModelId(modelId?: string | null): boolean {
   const id = typeof modelId === "string" ? modelId.trim().toLowerCase() : "";
   if (!id) return false;
@@ -104,8 +113,7 @@ export function isLocalModelId(modelId?: string | null): boolean {
     id.startsWith("strata/") ||
     id.startsWith("local/") ||
     id.startsWith("ollama/") ||
-    id.startsWith("lmstudio/") ||
-    id.includes("qwen4")
+    id.startsWith("lmstudio/")
   );
 }
 
@@ -192,9 +200,13 @@ export function sortModelUsageEntries(
   });
 }
 
-/** 汇总用量：本地占比保留 1 位小数；无总量时占比为 0（绝不除零）。 */
+/**
+ * 汇总用量：本地占比保留 1 位小数；覆盖度不可用或近 7 日无用量时占比为 null
+ * （调用方统一展示「未知」，绝不除零、不伪造 0%）。
+ */
 export function summarizeModelUsage(
   entries: readonly ModelUsageEntry[],
+  coverage?: ModelUsageSnapshot["coverage"],
 ): ModelUsageSummaryTotals {
   let todayTokens = 0;
   let weekTokens = 0;
@@ -207,6 +219,8 @@ export function summarizeModelUsage(
     if (isLocalModelId(entry.modelId)) localWeekTokens += week;
   }
   const localSharePercent =
-    weekTokens > 0 ? Math.round((localWeekTokens / weekTokens) * 1000) / 10 : 0;
+    coverage !== "unavailable" && weekTokens > 0
+      ? Math.round((localWeekTokens / weekTokens) * 1000) / 10
+      : null;
   return { todayTokens, weekTokens, localWeekTokens, localSharePercent };
 }

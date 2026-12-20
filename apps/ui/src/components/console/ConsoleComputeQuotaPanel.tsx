@@ -256,12 +256,15 @@ export function ConsoleComputeQuotaPanel({
   const spendUsd = costSummary.actualExtraSpendUsd;
   let spendValue: string;
   let spendSub: string;
-  if (spendStatus === "zero") {
+  // 覆盖度不完整时「零支出」缺乏证据：一律诚实渲染「未知」，与服务端 derivedCosts 同口径。
+  const usageEvidence = modelUsage?.coverage === "complete";
+  if (spendStatus === "zero" && usageEvidence) {
     spendValue = "¥0.00";
     spendSub = "近 7 日无按量额外消费 · 预算 ¥0";
   } else if (
     (spendStatus === "measured" || spendStatus === "estimated_payg") &&
-    spendCny !== null
+    spendCny !== null &&
+    Number.isFinite(spendCny)
   ) {
     spendValue = `¥${spendCny.toFixed(2)}`;
     spendSub = `${formatUsd(spendUsd)} · ${spendStatus === "measured" ? "按量实付" : "按量估算"}`;
@@ -270,9 +273,23 @@ export function ConsoleComputeQuotaPanel({
     spendSub = "缺少按量费率或覆盖度证据，不伪造 ¥0";
   }
 
-  const subEquivUsd = costSummary.subscriptionApiEquivalentUsd;
-  const subEquivCny = costSummary.subscriptionApiEquivalentCny;
-  const localShare = costSummary.localOffloadSharePercent;
+  const hasUsageCoverage = modelUsage?.coverage !== "unavailable";
+  const subEquivUsd =
+    hasUsageCoverage && Number.isFinite(costSummary.subscriptionApiEquivalentUsd)
+      ? costSummary.subscriptionApiEquivalentUsd
+      : null;
+  const subEquivCny =
+    hasUsageCoverage && Number.isFinite(costSummary.subscriptionApiEquivalentCny)
+      ? costSummary.subscriptionApiEquivalentCny
+      : null;
+  // 无近 7 日用量或覆盖度不可用时，本地分流与 DevPages 用量汇总条统一为「未知」，绝不 0%。
+  const localShare =
+    hasUsageCoverage &&
+    costSummary.totalWeekTokens > 0 &&
+    typeof costSummary.localOffloadSharePercent === "number" &&
+    Number.isFinite(costSummary.localOffloadSharePercent)
+      ? costSummary.localOffloadSharePercent
+      : null;
 
   const paidGuardText = routing.paidPolicy.deepseekEnabled
     ? `已获单独授权启用按量通道 · 日额外预算 ¥${routing.paidPolicy.dailyExtraBudgetCny}`

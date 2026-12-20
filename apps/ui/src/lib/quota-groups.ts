@@ -247,11 +247,68 @@ export function formatMinutesCountdown(minutes: number | null, expired: boolean)
   return `${Math.floor(minutes / 1440)}天 ${Math.floor((minutes % 1440) / 60)}h 后刷新`;
 }
 
+/** 配额快照 / 本地探活的新鲜度上限：满 30 分钟未刷新即诚实降级为「未知」。 */
+const CONSOLE_OBSERVATION_STALE_MS = 30 * 60_000;
+
+function parseIsoMs(value: string | null | undefined): number | null {
+  if (typeof value !== "string") return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** 本地 Strata 探活按 `nowMs` 实时判新鲜：在线结论过期或时间逆序时降级为未探测，绝不永驻「在线」。 */
+function deriveEffectiveLocalCompute(
+  local: LocalComputeStatus | undefined,
+  nowMs: number,
+): LocalComputeStatus {
+  if (!local) return { ...DEFAULT_LOCAL_COMPUTE_STATUS };
+  if (local.status === "online") {
+    const checkedMs = parseIsoMs(local.checkedAt);
+    if (
+      checkedMs === null ||
+      nowMs < checkedMs ||
+      nowMs - checkedMs > CONSOLE_OBSERVATION_STALE_MS
+    ) {
+      return {
+        ...DEFAULT_LOCAL_COMPUTE_STATUS,
+        checkedAt: local.checkedAt,
+        status: "unknown",
+        reason: "unprobed",
+      };
+    }
+  }
+  return { ...local };
+}
+
 /**
- * 解析控制台「算力与额度面板」所需数据：优先直接复用服务端脱敏下发的
- * `localCompute` / `costSummary` / `routing`；任一可选字段缺失时，用
- * `@ai-desk/shared/quota-routing` 纯函数就地派生（单一真源），确保向后兼容
- * 老快照。`modelUsage` 为 null 时返回 null，绝不编造数据。
+ * 以 `nowMs` 刷新窗口 `expired` 标志；`ok` 配额一旦观测满 30 分钟、或所有定时窗口均已到
+ * 刷新时间，则降级为 `stale / snapshot_stale`（与服务端共享纯函数口径配合，保证断流后
+ * 水位不再沿用旧余量）。`unavailable` / 已 `stale` 的配额仅刷新窗口标志。
+ */
+function deriveFreshQuota(quota: ProviderQuotaSummary, nowMs: number): ProviderQuotaSummary {
+  const windows = quota.windows.map((win) => {
+    const resetMs = parseIsoMs(win.resetAt);
+    const expired = win.expired === true || (resetMs !== null && resetMs <= nowMs);
+    return expired === win.expired ? win : { ...win, expired };
+  });
+  if (quota.status !== "ok") return { ...quota, windows };
+
+  const observedMs = parseIsoMs(quota.observedAt);
+  const aged = observedMs === null || nowMs - observedMs >= CONSOLE_OBSERVATION_STALE_MS;
+  const timed = windows.filter((win) => parseIsoMs(win.resetAt) !== null);
+  const allTimedWindowsPast = timed.length > 0 && timed.every((win) => win.expired);
+  if (aged || allTimedWindowsPast) {
+    return { ...quota, windows, status: "stale", reason: "snapshot_stale" };
+  }
+  return { ...quota, windows };
+}
+
+/**
+ * 解析控制台「算力与额度面板」所需数据。`localCompute` / `quotas` / `routing` 始终以传入的
+ * `nowMs` 经 `@ai-desk/shared/quota-routing` 纯函数（与服务端同一真源）实时重新派生，
+ * 因此 WS 断流或页面长时间停留时，倒计时、临近刷新放宽与过期降级仍随时间推进，
+ * 服务端下发的旧 `routing` 不会被直接透传。`costSummary` 优先复用快照中的合法值，
+ * 缺失时用 `usage + coverage` 派生。`modelUsage` 为 null 时返回 null，绝不编造数据。
  */
 export function resolveConsoleModelRouting(
   modelUsage: ModelUsageSnapshot | null,
@@ -263,15 +320,10 @@ export function resolveConsoleModelRouting(
 } | null {
   if (!modelUsage) return null;
 
-  const localCompute = modelUsage.localCompute ?? { ...DEFAULT_LOCAL_COMPUTE_STATUS };
+  const localCompute = deriveEffectiveLocalCompute(modelUsage.localCompute, nowMs);
+  const freshQuotas = modelUsage.quotas.map((quota) => deriveFreshQuota(quota, nowMs));
   const costSummary =
     modelUsage.costSummary ?? summarizeComputeCosts(modelUsage.usage, modelUsage.coverage);
-  const routing =
-    modelUsage.routing ??
-    evaluateQuotaRouting({
-      quotas: modelUsage.quotas,
-      local: modelUsage.localCompute ?? null,
-      nowMs,
-    });
+  const routing = evaluateQuotaRouting({ quotas: freshQuotas, local: localCompute, nowMs });
   return { localCompute, costSummary, routing };
 }
