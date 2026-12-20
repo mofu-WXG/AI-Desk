@@ -1,4 +1,4 @@
-# AI Desk · AGENTS.md（v1.1）
+# AI Desk · AGENTS.md（v1.2）
 
 > 本文件是 **AI Desk** 仓库的统一协作与研发规范，供项目负责人及 T3 Code 中所有 AI Agent 共同遵守。
 > 基线依据：[docs/ai-desk-v1.1/design.md](docs/ai-desk-v1.1/design.md)（《AI Desk 整体方案与第一阶段详细设计 V1.1》）与交互原型 [docs/ai-desk-v1.1/desk-demo.html](docs/ai-desk-v1.1/desk-demo.html)。
@@ -66,61 +66,69 @@
 
 ---
 
-## 4. T3 Code 多模型分工与协同体系（双态自适应 · Local + Cloud Hybrid）
+## 4. T3 Code 多模型分工与协同体系（双态自适应 · Local + Cloud Hybrid · Codex 6.3 主力版）
 
-本仓库在 T3 Code 中采用 **包月主力控质（Neon + Codex Sol）+ Strata 开机本地分流（UD-IQ4_XS 128K）+ Strata 关机云端保额（Sol 主力 + DeepSeek Flash 补位 + Neon 辅）+ 异厂独立审查 + Worktree 并行开发** 的双态混合协作模式。模型 ID 以当前 T3 Code 环境 `orchestrator_capabilities` 实际可用列表为准：
+本仓库在 T3 Code 中采用 **三厂互审（Gemini 4 Neon + Codex 6.3 Astra + Claude 5.5）+ Strata 开机本地硬分流（Qwen4 UD-IQ4_XS 128K）+ Strata 关机云端保额（Codex 6.3 Astra 主力 + DeepSeek Flash 补位 + Neon 辅）+ Worktree 隔离与四道硬门禁** 的混合协作模式。模型 ID 以当前 T3 Code 环境 `orchestrator_capabilities` 实际可用列表为准：
 
 | 角色 | 默认模型（T3 Code 配置） | 备选 / 升级模型 | 核心职责 | 写代码权限 |
 | --- | --- | --- | --- | --- |
-| **云端主控与架构师（Cloud Architect / Orchestrator）** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`，项目默认主控） | Neon 达上限时用 **Claude Sonnet 5.5**（常规）/ **Claude Opus 5.5**（复杂架构与终审）；**Gemini 4 Carbon**（`antigravity / gemini-4-carbon`）须经项目负责人确认后启用（负责人主动指定除外） | 需求拆解、顶层架构与 `SPEC.md` 契约锁定、维护 `TASKS.md`、任务前探活 Strata 并按双态路由派单、审查分歧仲裁（同厂分歧交项目负责人）、集成合并与阻塞上报；**保持轻父线程，不直接写大块常规代码** | 协调文档、契约与 ≤30 行微调；大块编码一律走独立 worktree 委派 |
-| **本地一线分流节点（Strata 开机主力）** | **OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K (Strata LAN)**（`opencode / strata/qwen4-35b-a3b-ud-iq4_xs`，RTX 4090 24GB，默认日常编码预设；旧 `Balanced 64K` 已退役） | **视觉专档 `UD-IQ4_XS 64K（有图）`**（仅在 Strata 已实测为 `images: true`，或**经项目负责人确认并手动切换 Strata 模型后**才可启用）；Strata 关机时转入 §4.1 模式 B，由 `DeepSeek V4.1 Flash`（`opencode / deepseek/deepseek-flash`）承接高 Token 常规体力活（不常规使用 `deepseek-v4-pro`） | **高 Token、边界清晰、可机械验真的一线分流（L0～L4）**：L0 只读全库检索索引、L1 纯函数/校验/API 封装、L2 常规 UI 组件与页面、L3 前后端单元测试补全、L4 文档更新与审查已指明行号的 P2/简单 P1 修复 | 限定在微切片指定目录/文件内（独立 worktree）；**严禁触碰核心架构契约、SQLite 破坏性 Schema、跨服务/租约并发状态机及安全脱敏红线** |
-| **云端核心开发与离线第一主力** | **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`） | 连续失败 ≥ 3 轮可申请升级 **Codex 6.2 Astra**（`codex / gpt-6.2-astra`），**须经项目负责人确认后启用（负责人主动指定除外）**；Codex 达配额上限时暂停待恢复 | **Strata 开机时**：专注 `apps/server` 核心服务、SQLite 四表事务、多终端并发/租约状态机、Swift 6 原生引擎、接管本地 2 轮熔断难题；**Strata 关机时**：升级为**第一开发主力**；**不担任仲裁者** | 完整写权限（独立 worktree） |
-| **图形交互与 UI 视觉验收** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`） | Neon 达上限时用 **Claude Opus 5.5** / **Claude Sonnet 5.5** 替代；视觉初筛可在 Strata 已切至 `UD-IQ4_XS 64K（有图）` 时由本地辅助，但最终视觉签收归云端 | `/desk` 副屏（800×480、1280×720、三态像素形象、远距可读性、断线/过期态）与 `/console` 核心视觉设计与复杂交互；使用 T3 Code `preview_*` / `html_preview` 做视觉验收与截图留证 | 前端 `apps/ui` 写权限 + 视觉验收签收 |
-| **云端独立审查（只读 Reviewer）** | **不同厂家模型交替只读审查**：**Antigravity**（`Gemini 4 Neon`，限额时 `Claude Opus 5.5` / `Sonnet 5.5`）与 **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high`），**Grok 已弃用** | 按 §4.2 提档复审（不打破不同厂家交替原则） | 独立审查代码质量、状态机与异步竞态边界、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
+| **云端主控与架构师（Cloud Architect / Orchestrator）** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`，项目默认主控） | Neon 达上限时用 **Claude Sonnet 5.5**（常规）/ **Claude Opus 5.5**（复杂架构与终审）；**Gemini 4 Carbon**（`antigravity / gemini-4-carbon`）须经项目负责人确认后启用（负责人主动指定除外） | 需求拆解、顶层架构与 `SPEC.md` 契约锁定、维护 `TASKS.md`、开工前探活 Strata 并公示路由账单、审查分歧仲裁（同厂分歧交项目负责人）、集成合并、热部署与 ROI 账单交付；**严守轻父线程，禁止在父线程顺手代写大块常规代码** | 协调文档、契约与 **≤ 80 行** 集成微调；超 80 行一律走独立 `worktree` 委派 |
+| **本地一线分流节点（Strata 开机主力 · 现金 ¥0）** | **OpenCode · Qwen4-35B-A3B UD-IQ4_XS 128K (Strata LAN)**（`opencode / strata/qwen4-35b-a3b-ud-iq4_xs`，RTX 4090 24GB，默认日常编码预设；旧 `Balanced 64K` 已退役） | **视觉专档 `UD-IQ4_XS 64K（有图）`**（仅在 Strata 已实测为 `images: true`，或**经项目负责人确认并手动切换 Strata 模型后**才可启用）；Strata 关机时转入 §4.1 模式 B，由 `DeepSeek V4.1 Flash`（`opencode / deepseek/deepseek-flash`）承接高 Token 体力活（不常规使用 `deepseek-v4-pro`） | **模式 A 强制承接非禁区 L0～L4 任务**：L0 只读全库检索索引、L1 纯函数/校验/API 封装与错误映射、L2 常规控制台表单/列表 UI 组件、L3 前后端单元测试补全、L4 文档更新（`TASKS.md` 等）与审查已指明行号的 P2/简单 P1 修复 | 限定在微切片指定目录/文件内（独立 worktree）；**严禁触碰核心架构契约、SQLite 破坏性 Schema、跨服务/租约并发状态机及安全脱敏红线** |
+| **云端核心开发与离线第一主力** | **Codex 6.3 Astra**（`codex / gpt-6.3-astra`, 默认 `reasoningEffort: high`，复杂并发/疑难排障可升 `xhigh`） | 轻量/保额可降级 **Codex 6.2 Sol**（`codex / gpt-6.2-sol`）；**`max` / `ultra` / `persistent`** 超高耗能档位须经项目负责人确认后启用；Codex 整体达配额上限时由 Antigravity（`Gemini 4 Neon` / `Claude Opus 5.5`）接力 | **Strata 开机时**：专注 `apps/server` 核心服务、SQLite 事务与崩溃恢复、多终端/Live 并发状态机、Swift 6 原生引擎、接管本地 2 轮熔断难题；**Strata 关机时**：升级为**第一开发主力**；**不担任仲裁者** | 完整写权限（独立 worktree） |
+| **图形交互与 UI 视觉验收** | **Antigravity · Gemini 4 Neon**（`antigravity / gemini-4-neon`, `thought_level: high`） | Neon 达上限时用 **Claude Opus 5.5** / **Claude Sonnet 5.5** 替代；视觉初筛可在 Strata 已切至 `UD-IQ4_XS 64K（有图）` 时由本地辅助，但最终视觉签收归云端 | `/desk` 副屏（800×480、1280×720、三态像素形象、远距可读性、断线/过期态）与高复杂度视觉交互设计；常规控制台表单/列表仍优先拆微切片交本地 Qwen4，主控负责视觉验收与签收 | 前端 `apps/ui` 写权限（复杂交互走独立 worktree）+ 视觉验收签收 |
+| **云端独立审查（只读 Reviewer · 三厂互审）** | **严格异厂只读审查**：**Codex 6.3 Astra**（`codex / gpt-6.3-astra`, `reasoningEffort: high`）、**Gemini 4 Neon**（`antigravity / gemini-4-neon`）与 **Claude Sonnet 5.5 / Opus 5.5**（`antigravity / claude-sonnet-5-5` / `claude-opus-5-5`）三厂交替，**Grok 已弃用** | Codex 达配额上限时由 **Anthropic `Claude Sonnet 5.5` / `Opus 5.5`** 无缝接力终审（对 Google Neon 实现天然异厂） | 独立审查代码质量、状态机与异步竞态边界、接口契约一致性、脱敏与回环安全红线、5 秒时延预算风险；单轮把同类边界问题成组指明，避免碎步乒乓 | **只读，不直接改业务代码**；输出分级审查意见（P0 阻塞 / P1 建议 / P2 备注） |
 
-### 4.1 双态自适应路由、微切片标准与硬件约束
+### 4.1 双态自适应路由、微切片标准与四道硬门禁
 
 1. **派单前 1 秒探活，自动切入双态模式**：
    - 主控在启动开发波次前先运行 `bash scripts/probe-local-llm.sh`（1 秒静默探测本地 Strata 可达性、上下文窗口与 `images` 状态，严禁输出明文 IP 或密钥）：
    - **模式 A（Strata 开机 · 本地优先，现金 ¥0）**：
-     - 本地 `UD-IQ4_XS 128K` 串行承接 `45%–55%` 的高 Token 常规任务（L0 只读调研 → L1 工具/API → L2 常规 UI → L3 全量单测 → L4 文档/简单小修）；
-     - `Codex 6.2 Sol` 并行负责核心后端/Swift/并发引擎与异厂审查；
+     - 本地 `UD-IQ4_XS 128K` 串行承接 **所有非禁区 L0～L4 微切片**（目标本地分流占非禁区输出 **≥ 30%–50%**）；
+     - `Codex 6.3 Astra`（`reasoningEffort: high`）并行负责核心后端/Swift/并发引擎与异厂审查；
      - `DeepSeek` 保持停用（零现金支出）。
-   - **模式 B（Strata 关机 · `Codex Sol` 主力，`DeepSeek Flash` 与 `Neon` 为辅）**：
-     - **`Codex 6.2 Sol`** 承担核心与主力编码（包月性价比最高）；
-     - **`DeepSeek V4.1 Flash`（`opencode / deepseek/deepseek-flash`）** 仅用于承接高 Token 体力活（大批量单测、常规 CRUD/表单组件、只读代码索引），用极低按量现金替包月 Sol/Neon 挡掉 `25%+` 杂活额度消耗；不常规使用高价 `deepseek-v4-pro`；
-     - **`Gemini 4 Neon`** 负责顶层架构、`SPEC.md`、视觉验收、审查 Sol 产出与集成上线（限额时自动切 `Sonnet 5.5` / `Opus 5.5`）。
-2. **契约先行，权限分级**：
+   - **模式 B（Strata 关机 · `Codex 6.3 Astra` 主力，`DeepSeek Flash` 与 `Neon` 为辅）**：
+     - **`Codex 6.3 Astra`**（`reasoningEffort: high`，轻量任务可降 `Codex 6.2 Sol`）承担核心与主力编码；
+     - **`DeepSeek V4.1 Flash`（`opencode / deepseek/deepseek-flash`）** 承接高 Token 体力活（大批量单测、常规 CRUD/表单组件、只读代码索引），保护包月额度；不常规使用高价 `deepseek-v4-pro`；
+     - **`Gemini 4 Neon`** 负责顶层架构、`SPEC.md`、视觉验收、审查 Codex 产出与集成上线（限额时自动切 `Claude Sonnet 5.5` / `Opus 5.5`）。
+2. **四道不可绕过的执行硬门禁（以机制替代口头自律）**：
+   - **门禁 ① · 开工前强制公示「路由账单」**：运行 `probe-local-llm.sh` 后、**动第一行代码之前**，主控必须在回复中先输出 4 列路由表（`切片 | 级别(L0–L4/禁区) | 指派模型 | 理由`）。模式 A 下凡属 L0–L4 非禁区任务，**默认强制派给 `strata/qwen4-35b-a3b-ud-iq4_xs`**；若由云端执行，必须显式注明命中的禁区条文。
+   - **门禁 ② · 主控「80 行代码红线」与「25 轮线程保鲜」**：
+     - 主控在父线程直接编写业务代码（不含 `SPEC.md`/`TASKS.md`）累计净改动 **严禁超过 80 行**；凡新页面、常规表单/列表组件或完整单测文件，一律通过 `delegate_task(..., isolation: "worktree")` 派发，杜绝「图快顺手代写」。
+     - 同一父线程达到 **~25 轮** 或切换独立大需求时，主控须主动建议执行 `/compact` 或新开干净父线程，防止在百兆级历史缓存上反复付费。
+   - **门禁 ③ · 异厂审查「3 轮收敛闸」**：
+     - 审查者第 1 轮应按边界类型成组给出全部 P0/P1；修复方须按根因彻底修透而非打点补丁；若同一特性审查 **第 3 轮仍未收敛**，暂停自动乒乓，由主控列出精确分歧与取舍方案请项目负责人拍板，避免 7～9 轮拉锯耗尽 Codex 配额。
+   - **门禁 ④ · 完工必交「ROI 审计单」**：
+     - 每个功能波次交付收尾**必须实跑** `node scripts/ai-usage-roi.mjs --hours 24`（或指定 `--since`），并在最终回复中附**本波次模型分流与本地占比摘要**；若模式 A 下本地分流为 `0%` 或明显偏低，须明确自查说明原因。
+3. **契约先行，权限分级**：
    - 先由云端主控锁定 `SPEC.md` 中的数据结构、SQLite Schema、API 协议与共享类型，再并行拆分任务下发。
-   - **本地 / Flash 禁区（须云端直接执行）**：`SPEC.md` 核心契约、SQLite 四表破坏性 Schema 或“四步同事务提交”、复杂跨终端并发/租约状态机、Keychain/Origin/脱敏安全边界。
-3. **本地节点单并发硬限制（`max_concurrency = 1`）与预设切换纪律**：
+   - **本地 / Flash 禁区（须云端直接执行）**：`SPEC.md` 核心契约、SQLite 四表破坏性 Schema 或“四步同事务提交”、复杂跨终端/Live 并发与租约状态机、Keychain/Origin/L0–L4 权限与脱敏安全边界。
+4. **本地节点单并发硬限制（`max_concurrency = 1`）与预设切换纪律**：
    - 本地 Strata 引擎对 `Qwen4-35B-A3B` 为单请求排队执行。T3 Code 编排器**同一时间只能向 `OpenCode (Strata LAN)` 派发 1 个活跃任务**，**严禁并发轰炸本地 Strata 端点**。
    - **默认日常预设**：**`UD-IQ4_XS 128K`**（`opencode / strata/qwen4-35b-a3b-ud-iq4_xs`，实测 50K 热命中 98.9% / `0.62s`、112K 稳跑 `316 tok/s`，远胜旧 `Balanced 64K`）。
    - **视觉专档 `UD-IQ4_XS 64K（有图）` 的人工确认约束**：因 Strata 侧无法由 Agent 远程自动切换模型预设，**严禁在未确认前擅自假定本地已开图形模式**；仅当 `probe-local-llm.sh` 实测返回 `images: true`，或**先向项目负责人申请确认、待其手动切至 `UD-IQ4_XS 64K（有图）` 后**，方可派发本地看图/UI 初检任务。
    - **混合并发模型**：全项目同时进行的写代码子任务总数建议不超过 **2～3 个**，即 **最多 `1 个 Local Worker + 1～2 个 Cloud Agent`**。
-4. **微切片派单硬标准（Local Qwen4 与 DeepSeek Flash 共用，目标一次通过率 ≥ 85%）**：
+5. **微切片派单硬标准（Local Qwen4 与 DeepSeek Flash 共用，目标一次通过率 ≥ 85%）**：
    - **规模上限**：单张任务 **≤ 3 个业务文件**、预计净改动 **≤ 300 行**、初始输入上下文 **≤ 20K tokens**；涉及 ≥ 3 个文件的功能拆为串行两单：`实现单（过 typecheck）` → `单测单（过 test）`。
    - **禁止盲扫，Brief 直喂坐标**：派单 Brief 必须直接给出精确文件路径 + 行号区间、粘贴已锁定的 TypeScript 接口签名、明确禁改文件列表；要求读取大文件（> 400 行）时按行号局部读取（每次 ≤ 250 行）。
    - **静默定向自测**：Brief 指定轻量单测命令（如 `pnpm --filter @ai-desk/ui typecheck && npx tsx --test <单测文件>`），冗长输出加 `| tail -n 40`，避免日志冲刷前缀缓存。
-5. **干净父线程纪律与 Worktree 隔离**：
-   - 每个独立大版本/大功能建议**新开干净父线程**（或阶段切换执行 `/compact`），避免主控在超长对话中重复支付高额历史缓存读取额度；超过 80 行的业务代码一律走独立 `worktree` 委派。
+6. **Worktree 隔离纪律**：
    - 所有**修改代码**的并行子任务一律使用 `delegate_task` 且设置 `isolation: "worktree"`；**调研与独立审查**使用 `isolation: "shared"`；严禁两个并发任务同时修改同一核心契约文件。
-6. **标准任务交付闭环**：
+7. **标准任务交付闭环**：
    ```text
-   探活 Strata（probe-local-llm.sh）→ 云端主控锁契约 & 拆微切片
+   探活 Strata（probe-local-llm.sh）→ 云端主控锁契约 & 公示路由账单（门禁 ①）
         ↓
-   双态执行（模式 A：1 路 Qwen4 128K 串行微切片 + Codex Sol 核心并行；模式 B：Codex Sol 主力 + DeepSeek Flash 补位 + Neon 辅）
+   双态执行（模式 A：1 路 Qwen4 128K 串行微切片 + Codex 6.3 Astra 核心并行；模式 B：Codex 6.3 Astra 主力 + DeepSeek Flash 补位 + Neon 辅；主控守 ≤ 80 行红线 门禁 ②）
         ↓
    本地门禁自测通过（typecheck + 定向 unit test 跑绿再回报）
         ↓
-   按 §7 分配云端异厂 Reviewer 只读审查 + Antigravity 副屏视口 UI 验收（前端变更）
+   三厂异厂只读审查（Codex 6.3 Astra / Gemini Neon / Claude 5.5）+ 视觉验收（前端变更）；≤ 3 轮收敛（门禁 ③）
         ↓
-   修复 P0/P1（明确小修可回本地/Flash 最多 2 轮，核心竞态直走云端；重大变更按 §7 新开 delegate_task 复审）
+   修复 P0/P1（明确行号小修可回本地/Flash 最多 2 轮，核心竞态直走云端；每次复审新开 delegate_task）
         ↓
-   云端主控集成合并 -> 提交 Git & 推送 GitHub -> 运行 scripts/ai-usage-roi.mjs 复盘省幅
+   云端主控集成合并 -> 提交 Git & 推送 GitHub -> 实跑 scripts/ai-usage-roi.mjs 并贴出 ROI 审计单（门禁 ④）
    ```
-7. **需要立刻询问项目负责人的情形**：
-   - 需要启用 **`Codex 6.2 Astra`（`gpt-6.2-astra`）** 或 **`Gemini 4 Carbon`（`gemini-4-carbon`）**（除非项目负责人本轮已主动指定使用它们）；
+8. **需要立刻询问项目负责人的情形**：
+   - 需要启用 **`Gemini 4 Carbon`（`antigravity / gemini-4-carbon`）** 或 Codex **`max` / `ultra` / `persistent`** 档位（除非项目负责人本轮已主动指定使用它们）；
    - 需要使用本地视觉专档 **`UD-IQ4_XS 64K（有图）`**（需请项目负责人在 Strata 手动切换模型后确认）；
    - 需要硬件实机操作（WOKYIS M5 副屏、外接麦克风、摄像头、手机真机收通知/多终端联调）；
    - 涉及外部凭据、付费通道变更、仓库远端历史改写、破坏性操作或安全边界变更。
@@ -134,18 +142,18 @@
      - 针对同一个编译/运行报错或测试用例连续修改 **2 次仍未通过**；
      - 连续 **2 轮** 偏离 `SPEC.md` 契约、遗漏约束或修复后引入同类回归。
      - 触发后立即停止重试、释放本地唯一并发槽位，保留完整报错日志与 `git diff`，移交云端接管修复。
-   - **Cloud 主力（`Codex 6.2 Sol` / `Gemini 4 Neon` / 独立审查）—— 3 轮失败强制升级/申请审批**：
+   - **Cloud 主力（`Codex 6.3 Astra` / `Gemini 4 Neon` / 独立审查）—— 3 轮失败强制收敛/申请审批**：
      - 同一任务、缺陷或审查意见连续 **≥ 3 轮** 出现需求偏差、修复失败或无法收敛。
-   - **提前升级（快速通道）**：涉及 SQLite 事务一致性、多终端租约竞态、崩溃恢复、5 秒时延瓶颈或安全红线问题，若第 1 轮已明显超出本地/Flash 能力边界，主控端直接升级至云端，不等满 2 轮。
+   - **提前升级（快速通道）**：涉及 SQLite 事务一致性、多终端/Live 并发竞态、崩溃恢复、5 秒时延瓶颈或安全红线问题，若第 1 轮已明显超出本地/Flash 能力边界，主控端直接升级至云端，不等满 2 轮。
 
 2. **升级路由表**：
 
 | 原执行模型 / 场景 | 触发条件 | 升级目标模型（T3 Code 配置） | 说明 |
 | --- | --- | --- | --- |
-| **Local Worker（`Qwen4-35B-A3B`）** 或 **DeepSeek Flash**（后端/逻辑/单测/常规报错） | 同一报错或契约偏差连续失败 **2 轮**（核心事务/安全问题 **1 轮**可直升） | **Codex 6.2 Sol**（`codex / gpt-6.2-sol`, `reasoningEffort: high` / `xhigh`）<br>或 **Antigravity**（`Gemini 4 Neon`，限额时 `Claude Sonnet 5.5` / `Opus 5.5`） | 立即停试并释放本地槽位；核心逻辑、并发与后端排障优先升 **Codex 6.2 Sol**，跨模块重梳或 Codex 限额时由 **Antigravity** 接管 |
+| **Local Worker（`Qwen4-35B-A3B`）** 或 **DeepSeek Flash**（后端/逻辑/单测/常规报错） | 同一报错或契约偏差连续失败 **2 轮**（核心事务/安全问题 **1 轮**可直升） | **Codex 6.3 Astra**（`codex / gpt-6.3-astra`, `reasoningEffort: high` / `xhigh`）<br>或 **Antigravity**（`Gemini 4 Neon`，限额时 `Claude Sonnet 5.5` / `Opus 5.5`） | 立即停试并释放本地槽位；核心逻辑、并发与后端排障优先升 **Codex 6.3 Astra**，跨模块重梳或 Codex 限额时由 **Antigravity** 接管 |
 | **Local Worker（`Qwen4-35B-A3B`）** 或 **DeepSeek Flash**（前端/样式/交互） | 连续失败 **2 轮** | **Antigravity**（`Gemini 4 Neon`, `thought_level: xhigh`；限额时 `Claude Opus 5.5` / `Sonnet 5.5`） | 结合 `preview_*` 在 `800×480`、`1280×720` 与桌面视口实测收口 |
-| **云端独立审查（Antigravity / Codex 6.2 Sol）** | 审查结论 **≥ 3 轮** 无法收敛 | 按 §7 保持**不同厂家模型交替**，优先提高审查侧推理档位；仍无法收敛时，由 **主控端（Antigravity）** 仲裁；**Codex 不作为仲裁者** | 若实现方与主控同属 Antigravity，或涉及核心架构/安全红线分歧，直接由**项目负责人仲裁** |
-| **Codex 6.2 Sol / Gemini 4 Neon**（顽固架构或系统级死锁） | 提高推理档位并做异厂交叉诊断后，仍连续 **≥ 3 轮** 未攻克 | **向项目负责人申请确认后**，按问题类型启用 **Codex 6.2 Astra**（`codex / gpt-6.2-astra`）或 **Gemini 4 Carbon**（`antigravity / gemini-4-carbon`） | **硬审批锁：严禁未经确认静默调用 Astra 或 Carbon**（项目负责人主动指定使用除外）；启用后若连续 2 轮仍未收敛，暂停自动迭代并上报精确现象 |
+| **云端独立审查（Codex 6.3 Astra / Antigravity / Claude 5.5）** | 审查结论 **≥ 3 轮** 无法收敛 | 按 §7 保持**不同厂家模型交替**，暂停自动乒乓；由 **主控端（Antigravity）** 整理分歧并仲裁（**Codex 不作为仲裁者**） | 若实现方与主控同属 Antigravity，或涉及核心架构/安全红线分歧，直接由**项目负责人仲裁** |
+| **Codex 6.3 Astra (`xhigh`) / Gemini 4 Neon (`xhigh`)**（顽固架构或系统级死锁） | 提高推理档位并做异厂交叉诊断后，仍连续 **≥ 3 轮** 未攻克 | **向项目负责人申请确认后**，按问题类型启用 **Gemini 4 Carbon**（`antigravity / gemini-4-carbon`）或 **Codex 6.3 Astra (`max` / `ultra`)** | **硬审批锁：严禁未经确认静默调用 Carbon 或 Codex `max`/`ultra`/`persistent`**（项目负责人主动指定使用除外）；启用后若连续 2 轮仍未收敛，暂停自动迭代并上报精确现象 |
 
 3. **升级交接规范（Handoff Packet）**：
    - 升级时须**新开一个 `delegate_task`**（不复用已陷入死循环的旧会话；如旧任务仍在跑先 `task_cancel` 释放槽位）。
@@ -182,7 +190,7 @@
 [可选正文：说明变更原因、关键设计取舍、测试与审查结果]
 
 Refs: <P1-xx / W1-xx>
-Reviewed-by: <Codex-6.2-Sol / Gemini-4-Neon / Claude-Opus-5.5 / Claude-Sonnet-5.5 / Human（如适用）>
+Reviewed-by: <Codex-6.3-Astra / Codex-6.2-Sol / Gemini-4-Neon / Claude-Opus-5.5 / Claude-Sonnet-5.5 / Human（如适用）>
 ```
 
 - **允许的 `<type>`**：
@@ -227,18 +235,19 @@ Reviewed-by: <Codex-6.2-Sol / Gemini-4-Neon / Claude-Opus-5.5 / Claude-Sonnet-5.
 
 - **规范文件命名**：固定采用 `AGENTS.md`（Codex / OpenCode / Antigravity / T3 Code 自动加载）。
 - **项目默认主控**：`Antigravity · Gemini 4 Neon`（`thought_level: high`），新建线程默认启用 `worktree` 隔离；环境后台调度为 `performance`，Source Control 风格为 `conventional_commits`。
-- **双态本地分流与离线保额基线**：
-  - 每次开发波次前运行 `bash scripts/probe-local-llm.sh` 探活：
-  - **Strata 开机（模式 A）**：默认路由至局域网 Strata 节点 **`Qwen4-35B-A3B UD-IQ4_XS 128K`**（`opencode / strata/qwen4-35b-a3b-ud-iq4_xs`，严格执行 `max_concurrency = 1`、微切片 ≤3 文件 / ≤300 行 / ≤20K 初始上下文、2 轮失败自动升级云端；旧 `Balanced 64K` 已退役）；**视觉专档 `UD-IQ4_XS 64K（有图）` 须经项目负责人确认并手动切换 Strata 后方可启用**（或探活已实测 `images: true`）；此模式下 DeepSeek 保持停用（零现金支出）。具体局域网端点见本地 OpenCode 配置，严禁以明文 IP 写入仓库。
-  - **Strata 关机（模式 B）**：以 **`Codex 6.2 Sol`** 为开发第一主力，**`DeepSeek V4.1 Flash`**（`opencode / deepseek/deepseek-flash`，按量低价，不常规使用 `deepseek-v4-pro`）承接高 Token 单测/样板/只读调研以保护包月额度，**`Gemini 4 Neon`** 负责架构、视觉验收与异厂审查。
-- **高额旗舰模型审批锁（Astra / Carbon）**：
-  - **Codex 6.2 Astra**（`codex / gpt-6.2-astra`）与 **Gemini 4 Carbon**（`antigravity / gemini-4-carbon`）默认禁用，仅在 Sol/Neon 连续 ≥ 3 轮未解顽固系统级死锁时，**经项目负责人确认后方可启用**；**项目负责人主动指定使用 Astra 或 Carbon 时除外**。
+- **双态本地分流与四道硬门禁基线（v1.2 · 2026-12-20 生效）**：
+  - 每次开发波次前运行 `bash scripts/probe-local-llm.sh` 探活，并先公示**路由账单**（门禁 ①）；主控父线程直接写业务代码严守 **≤ 80 行红线**、满 ~25 轮主动提示 `/compact` 或新开线程（门禁 ②）；异厂审查 **≤ 3 轮** 收敛或升级仲裁（门禁 ③）；波次交付必跑 `node scripts/ai-usage-roi.mjs` 并贴出分流占比审计单（门禁 ④）。
+  - **Strata 开机（模式 A）**：默认路由至局域网 Strata 节点 **`Qwen4-35B-A3B UD-IQ4_XS 128K`**（`opencode / strata/qwen4-35b-a3b-ud-iq4_xs`，严格执行 `max_concurrency = 1`、微切片 ≤3 文件 / ≤300 行 / ≤20K 初始上下文、2 轮失败自动升级云端；旧 `Balanced 64K` 已退役）；所有非禁区 L0–L4 切片默认强制交本地，此模式下 DeepSeek 保持停用（零现金支出）。**视觉专档 `UD-IQ4_XS 64K（有图）` 须经项目负责人确认并手动切换 Strata 后方可启用**（或探活已实测 `images: true`）。具体局域网端点见本地 OpenCode 配置，严禁以明文 IP 写入仓库。
+  - **Strata 关机（模式 B）**：以 **`Codex 6.3 Astra`**（`codex / gpt-6.3-astra`, `reasoningEffort: high`）为开发第一主力（轻量可降 `Codex 6.2 Sol`），**`DeepSeek V4.1 Flash`**（`opencode / deepseek/deepseek-flash`，按量低价，不常规使用 `deepseek-v4-pro`）承接高 Token 单测/样板/只读调研以保护包月额度，**`Gemini 4 Neon`** 负责架构、视觉验收与异厂审查。
+- **高耗能模型/档位审批锁**：
+  - **Codex 6.3 Astra**（`codex / gpt-6.3-astra`，`high` / `xhigh`）已由项目负责人正式升级为 Codex 默认主力；
+  - **Gemini 4 Carbon**（`antigravity / gemini-4-carbon`）以及 Codex **`max` / `ultra` / `persistent`** 超高耗能档位默认禁用，仅在连续 ≥ 3 轮未解顽固系统级死锁时，**经项目负责人确认后方可启用**（项目负责人主动指定时除外）。
 - **Codex / Antigravity 配额约束**：
-  - Codex 默认仅使用 **Codex 6.2 Sol**（`codex / gpt-6.2-sol`），**不作为仲裁者**；若 Codex 达配额上限，由 Codex 负责的开发/复审暂停待恢复。
+  - Codex 默认主力为 **Codex 6.3 Astra**（`codex / gpt-6.3-astra`, `reasoningEffort: high`），轻量保额备选为 **Codex 6.2 Sol**（`codex / gpt-6.2-sol`），**不作为仲裁者**；若 Codex 整体达配额上限，跨厂家终审由 **Anthropic `Claude Sonnet 5.5` / `Opus 5.5`** 无缝接力。
   - Antigravity 默认使用 **Gemini 4 Neon**（`antigravity / gemini-4-neon`）；达配额上限时无缝切换 **Claude Sonnet 5.5**（常规）与 **Claude Opus 5.5**（复杂架构/终审）。
 - **Grok 状态**：**Grok 已弃用**，不再参与任何开发或审查环节。
 - **GitHub 提交流程**：仓库绑定 `https://github.com/mofu-WXG/AI-Desk.git`，提交身份 `mofu-WXG <144998571+mofu-WXG@users.noreply.github.com>`；功能开发采用短生命周期分支 + PR（推荐 Squash Merge），合入前通过自动验证与独立审查。
-- **不同厂家模型交替开发与独立审查基线（重要原则）**：审查者必须来自与实现者**不同厂家**，严禁自审；Local Worker 与 DeepSeek 不担任最终 Reviewer，Codex 不担任仲裁者。
-  - **OpenCode Local（`Qwen4-35B-A3B`）或 DeepSeek Flash 实现** → 常规/前端/单测变更默认由 **Antigravity**（`Gemini 4 Neon` / `Claude Opus 5.5` / `Sonnet 5.5`）执行异厂只读审查（前端同步完成视口验收）；后端核心逻辑/SQLite/性能变更可指派 **Codex 6.2 Sol** 或 **Antigravity** 审查。
-  - **Codex 实现**（`codex / gpt-6.2-sol`，或经确认/指定启用后的 `gpt-6.2-astra`）→ **Antigravity 独立只读审查**（`Gemini 4 Neon` / `Claude Opus 5.5` / `Claude Sonnet 5.5`）。
-  - **Antigravity 实现**（`gemini-4-neon` / `claude-opus-5-5` / `claude-sonnet-5-5` / 经确认或指定后的 `gemini-4-carbon`）→ **Codex 6.2 Sol 独立只读审查**（`codex / gpt-6.2-sol`, `reasoningEffort: high`；若 Codex 达配额上限，待恢复后完成跨厂家复审）。
+- **三厂交替开发与独立审查基线（重要原则）**：审查者必须来自与实现者**不同厂家**（Google / OpenAI / Anthropic），严禁自审；Local Worker 与 DeepSeek 不担任最终 Reviewer，Codex 不担任仲裁者。
+  - **OpenCode Local（`Qwen4-35B-A3B`）或 DeepSeek Flash 实现** → 常规/前端/单测变更默认由 **Antigravity**（`Gemini 4 Neon` / `Claude Sonnet 5.5` / `Opus 5.5`）执行异厂只读审查（前端同步完成视口验收）；后端核心逻辑/SQLite/性能变更可指派 **Codex 6.3 Astra** 或 **Antigravity** 审查。
+  - **Codex 实现**（`codex / gpt-6.3-astra` 或 `gpt-6.2-sol`）→ **Antigravity 独立只读审查**（`Gemini 4 Neon` / `Claude Opus 5.5` / `Claude Sonnet 5.5`）。
+  - **Antigravity 实现**（`gemini-4-neon` / `claude-opus-5-5` / `claude-sonnet-5-5` / 经确认或指定后的 `gemini-4-carbon`）→ 优先 **Codex 6.3 Astra 独立只读审查**（`codex / gpt-6.3-astra`, `reasoningEffort: high`）；若 Codex 达配额上限，由 **Anthropic `Claude Sonnet 5.5` / `Opus 5.5`**（对 Gemini 异厂）或等待 Codex 恢复完成跨厂家复审。
