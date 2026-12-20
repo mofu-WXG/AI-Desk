@@ -1,4 +1,5 @@
-import type { ModelBrand } from "@ai-desk/shared";
+import type { ModelBrand, ModelBillingCategory, ModelUsageEntry } from "@ai-desk/shared";
+import { classifyModelBillingCategory } from "@ai-desk/shared/quota-routing";
 
 export interface ModelBrandMeta {
   brand: ModelBrand;
@@ -78,4 +79,134 @@ export function formatModelTooltip(
   if (id) return `${brandLabel} · ${id}`;
   if (provider) return `${brandLabel} (${provider})`;
   return brandLabel;
+}
+
+// ============================================================================
+// QR-04 · 模型用量 / 计费分类与水位展示纯函数（浏览器安全）
+// 运行时纯函数仅从浏览器安全的 `@ai-desk/shared/quota-routing` 子路径导入；
+// 根入口 `@ai-desk/shared` 只允许 `import type`（其运行时引入 node:crypto）。
+// ============================================================================
+
+export type ModelUsageSortMode = "week" | "today";
+
+export interface ModelUsageSummaryTotals {
+  todayTokens: number;
+  weekTokens: number;
+  localWeekTokens: number;
+  localSharePercent: number;
+}
+
+/** 本地模型识别：与 `@ai-desk/shared/quota-routing` 的计费分类保持同一口径（仅看 modelId）。 */
+export function isLocalModelId(modelId?: string | null): boolean {
+  const id = typeof modelId === "string" ? modelId.trim().toLowerCase() : "";
+  if (!id) return false;
+  return (
+    id.startsWith("strata/") ||
+    id.startsWith("local/") ||
+    id.startsWith("ollama/") ||
+    id.startsWith("lmstudio/") ||
+    id.includes("qwen4")
+  );
+}
+
+const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  antigravity: "Antigravity",
+  codex: "Codex",
+  opencode: "OpenCode",
+  grok: "Grok",
+  claude: "Claude",
+  claudeagent: "Claude",
+  deepseek: "DeepSeek",
+};
+
+/** 已知供应商映射为展示名；未命中返回原 trim 字符串（大小写不敏感匹配）。 */
+export function formatProviderDisplayName(provider?: string | null): string {
+  const raw = typeof provider === "string" ? provider.trim() : "";
+  if (!raw) return "";
+  return PROVIDER_DISPLAY_NAMES[raw.toLowerCase()] ?? raw;
+}
+
+const BILLING_CATEGORY_LABELS: Readonly<Record<ModelBillingCategory, string>> = {
+  local: "本地 ¥0",
+  subscription: "套餐内",
+  payg: "按量付费",
+  unknown: "归类未知",
+};
+
+export function billingCategoryBadgeLabel(
+  modelId: string,
+  provider?: string | null,
+): { category: ModelBillingCategory; label: string } {
+  const category = classifyModelBillingCategory(modelId, provider);
+  return { category, label: BILLING_CATEGORY_LABELS[category] ?? "归类未知" };
+}
+
+/**
+ * 用量成本标签：本地恒为 ¥0；套餐内只给 API 等值参考；按量分列实付/估算。
+ * 缺费率或成本类型未知时诚实返回「未知」，绝不伪造 $0。
+ */
+export function formatUsageCostLabel(
+  entry: Pick<ModelUsageEntry, "modelId" | "provider" | "weekCostUsd" | "costKind">,
+  formatUsdFn: (value: number) => string,
+): string {
+  const category = classifyModelBillingCategory(entry.modelId, entry.provider);
+  if (category === "local" && (entry.weekCostUsd === 0 || entry.weekCostUsd === null)) {
+    return "本地 ¥0";
+  }
+  if (entry.weekCostUsd === null || entry.costKind === "unknown") {
+    return "未知";
+  }
+  if (category === "subscription") {
+    return `${formatUsdFn(entry.weekCostUsd)}（套餐内 API 参考）`;
+  }
+  if (category === "payg") {
+    const kindLabel = entry.costKind === "estimated" ? "（按量估算）" : "（按量实付）";
+    return `${formatUsdFn(entry.weekCostUsd)}${kindLabel}`;
+  }
+  const estimatedLabel = entry.costKind === "estimated" ? "（估算）" : "";
+  return `${formatUsdFn(entry.weekCostUsd)}${estimatedLabel}`;
+}
+
+function finiteTokenValue(value: number): number {
+  return Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * 用量条目排序：`week` 按 7 日 token 优先（同值比今日），`today` 按今日优先
+ * （同值比周）；再按 provider、modelId 字典序保证确定性，且不改动入参数组。
+ */
+export function sortModelUsageEntries(
+  entries: readonly ModelUsageEntry[],
+  sortBy: ModelUsageSortMode,
+): ModelUsageEntry[] {
+  const primary = sortBy === "today" ? "todayTokens" : "weekTokens";
+  const secondary = sortBy === "today" ? "weekTokens" : "todayTokens";
+  return [...entries].sort((a, b) => {
+    const primaryDiff = finiteTokenValue(b[primary]) - finiteTokenValue(a[primary]);
+    if (primaryDiff !== 0) return primaryDiff;
+    const secondaryDiff = finiteTokenValue(b[secondary]) - finiteTokenValue(a[secondary]);
+    if (secondaryDiff !== 0) return secondaryDiff;
+    const providerDiff = (a.provider ?? "").localeCompare(b.provider ?? "");
+    if (providerDiff !== 0) return providerDiff;
+    return (a.modelId ?? "").localeCompare(b.modelId ?? "");
+  });
+}
+
+/** 汇总用量：本地占比保留 1 位小数；无总量时占比为 0（绝不除零）。 */
+export function summarizeModelUsage(
+  entries: readonly ModelUsageEntry[],
+): ModelUsageSummaryTotals {
+  let todayTokens = 0;
+  let weekTokens = 0;
+  let localWeekTokens = 0;
+  for (const entry of entries) {
+    const today = finiteTokenValue(entry.todayTokens);
+    const week = finiteTokenValue(entry.weekTokens);
+    todayTokens += today;
+    weekTokens += week;
+    if (isLocalModelId(entry.modelId)) localWeekTokens += week;
+  }
+  const localSharePercent =
+    weekTokens > 0 ? Math.round((localWeekTokens / weekTokens) * 1000) / 10 : 0;
+  return { todayTokens, weekTokens, localWeekTokens, localSharePercent };
 }
