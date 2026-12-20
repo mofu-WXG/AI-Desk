@@ -20,22 +20,45 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import {
-  CODEX_63_PROMO_NOTE,
-  evaluateQuotaRouting,
-} from "../packages/shared/dist/quota-routing.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const MiB = 1024 * 1024;
 /** 配额快照新鲜度窗口：checkedAt 超过 30 分钟即视为 stale（与 apps/server 口径一致）。 */
 const QUOTA_FRESH_MS = 30 * 60_000;
 const STRATA_HEALTH_TIMEOUT_MS = 1500;
+/** FX-03a P0-01：Strata /health 响应体上限，超限直接按离线处理（防超大响应拖垮探针）。 */
+const STRATA_HEALTH_MAX_BODY_BYTES = 65536;
 const LOCAL_COMPUTE_REASONS = new Set([
   "ok", "offline", "timeout", "not_configured", "model_not_loaded", "unprobed",
 ]);
 
 /** 固定安全文案错误：可安全打印，绝不携带路径 / URL / 原始异常。 */
 class SafeError extends Error {}
+
+/** FX-03a P2-dist：共享路由模块未构建时的固定脱敏提示（不含绝对路径与原始堆栈）。 */
+const SHARED_DIST_NOT_BUILT_MESSAGE =
+  "共享路由模块尚未构建，请先运行: pnpm --filter @ai-desk/shared build";
+class SharedDistNotBuiltError extends SafeError {}
+
+const SHARED_DIST_PATH = fileURLToPath(new URL("../packages/shared/dist/quota-routing.js", import.meta.url));
+let sharedRoutingModuleCache = null;
+
+/**
+ * FX-03a P2-dist：动态加载 @ai-desk/shared 路由引擎。dist 缺失或解析失败时
+ * 抛出固定脱敏的 SharedDistNotBuiltError（CLI 层转为退出码 2 + 友好提示），
+ * 绝不向外泄漏绝对路径或 Node 原始堆栈。
+ */
+async function loadSharedRoutingModule() {
+  if (sharedRoutingModuleCache !== null) return sharedRoutingModuleCache;
+  if (!fs.existsSync(SHARED_DIST_PATH)) throw new SharedDistNotBuiltError();
+  try {
+    sharedRoutingModuleCache = await import(pathToFileURL(SHARED_DIST_PATH).href);
+  } catch (err) {
+    if (err?.code === "ERR_MODULE_NOT_FOUND") throw new SharedDistNotBuiltError();
+    throw err;
+  }
+  return sharedRoutingModuleCache;
+}
 
 function plainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined;
@@ -46,6 +69,28 @@ function safeToken(value) {
   if (typeof value !== "string" || /[\u0000-\u001f\u007f]/.test(value)) return undefined;
   const token = value.trim();
   if (!token || token.length > 120 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(token)) return undefined;
+  return token;
+}
+
+/**
+ * FX-03a P0-01：模型名严格白名单清洗（对外透出唯一入口）。
+ * 仅接受 trim 后长度 1..64、字符集 [A-Za-z0-9._/-] 且首字符为字母/数字的令牌，
+ * 并额外拒绝：路径/遍历形态（..、//、://）、userinfo/端口（@、:）、IPv4 字面量、
+ * 凭据前缀（sk-/ghp_/bearer）以及点号主机名形态（如 strata.local、example.com）。
+ * 任何不合法值一律返回 null，绝不把含 IP/路径/密钥的原始键拼入输出。
+ */
+function cleanSafeModelId(value) {
+  if (typeof value !== "string") return null;
+  const token = value.trim();
+  if (token.length < 1 || token.length > 64) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(token)) return null;
+  if (token.includes("..") || token.includes("//") || token.includes("://")) return null;
+  if (token.includes("@") || token.includes(":")) return null;
+  if (/^(?:sk-|ghp_|bearer)/i.test(token)) return null;
+  if (/(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/.test(token)) return null;
+  // 点号主机名形态：点号后出现纯字母段（TLD 样式，如 .local/.com）即拒绝；
+  // 数字版本号形态（如 llama3.2）不受影响。
+  if (token.split(".").some((segment, index) => index > 0 && /^[A-Za-z]{2,}$/.test(segment))) return null;
   return token;
 }
 
@@ -99,6 +144,35 @@ function quotaWindowLabel(minutes) {
   return `${minutes}分钟窗口`;
 }
 
+/**
+ * FX-03a P0-01：以流式方式读取响应体并强制字节上限（缺省 64 KiB）。
+ * content-length 声明超限直接拒绝；流式读取累计超限立即取消，绝不缓冲超大响应。
+ * 任何失败（超限/非 JSON/空体）一律抛出，由调用方映射为脱敏离线 reason。
+ */
+async function readJsonBodyCapped(res, maxBytes) {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new SafeError("response body exceeds cap");
+  }
+  if (typeof res.body?.getReader !== "function") throw new SafeError("response body unavailable");
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new SafeError("response body exceeds cap");
+      chunks.push(value);
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* 取消失败无需上报 */ }
+  }
+  if (total === 0) throw new SafeError("empty response body");
+  return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+}
+
 /** 将 T3 缓存原始窗口（usedPercent/windowDurationMins/resetsAt）归一化为共享契约窗口。 */
 function normalizeCacheWindow(raw, nowMs) {
   const obj = plainObject(raw);
@@ -115,7 +189,10 @@ function normalizeCacheWindow(raw, nowMs) {
     id,
     label: quotaWindowLabel(minutes),
     usedPercent,
-    remainingPercent: Math.max(0, Math.min(100, Math.round(100 - usedPercent))),
+    // FX-03a P1-01：remainingPercent 必须保留原始精确值（严禁提前 Math.round，
+    // 否则 9.9%→10%、29.9%→30%、59.9%→60% 会把水位档位向上抬高）；
+    // 舍入仅允许发生在人类可读展示文本层。
+    remainingPercent: Math.max(0, Math.min(100, 100 - usedPercent)),
     windowMinutes: minutes,
     resetAt,
     expired: resetAt !== null && nowMs >= Date.parse(resetAt),
@@ -272,7 +349,8 @@ async function probeStrataHealth(opencodeConfigPath) {
       redirect: "error",
     });
     if (!res.ok) return offlineStatus("offline");
-    health = await res.json();
+    // FX-03a P0-01：响应体强制 <= 64 KiB；超限/非法 JSON 一律映射为脱敏离线态。
+    health = await readJsonBodyCapped(res, STRATA_HEALTH_MAX_BODY_BYTES);
   } catch (err) {
     if (err?.name === "TimeoutError" || err?.name === "AbortError") return offlineStatus("timeout");
     return offlineStatus("offline");
@@ -281,10 +359,11 @@ async function probeStrataHealth(opencodeConfigPath) {
   const obj = plainObject(health);
   if (!obj || obj.status !== "ok" || obj.loaded === false) return offlineStatus("model_not_loaded");
   const maxContextRaw = obj.max_context ?? obj.maxContext;
+  // FX-03a P0-01：仅逐字段投影白名单字段；model 经严格清洗，非法即 null。
   return {
     status: "online",
     checkedAt: isoTime(obj.checkedAt) ?? new Date().toISOString(),
-    model: safeToken(obj.model) ?? null,
+    model: cleanSafeModelId(obj.model),
     maxContext: finitePositiveInt(maxContextRaw),
     images: Boolean(obj.images),
     maxConcurrency: 1,
@@ -312,7 +391,9 @@ function sanitizeInjectedStrata(rawJson) {
   return {
     status,
     checkedAt: isoTime(obj.checkedAt),
-    model: safeToken(obj.model) ?? null,
+    // FX-03a P0-01：model 经严格白名单清洗（拒绝 IP/路径/凭据/主机名形态），
+    // 未知字段一律丢弃，绝不回显。
+    model: cleanSafeModelId(obj.model),
     maxContext: finitePositiveInt(maxContextRaw),
     images: Boolean(obj.images),
     maxConcurrency: 1,
@@ -333,6 +414,9 @@ export async function buildRoutingReport(options = {}) {
       return parsed;
     })()
     : Date.now();
+  // FX-03a P2-dist：共享路由引擎改为动态加载；未构建时抛 SharedDistNotBuiltError，
+  // 由 CLI 层转为退出码 2 + 固定脱敏提示（本模块被 import 时不再因 dist 缺失而崩溃）。
+  const { evaluateQuotaRouting } = await loadSharedRoutingModule();
   const quotas = readQuotasFromDir({
     cachesDir: options.cachesDir ?? path.join(os.homedir(), ".t3", "caches"),
     userdataDir: options.userdataDir ?? path.join(os.homedir(), ".t3", "userdata"),
@@ -392,8 +476,12 @@ function formatPoolLine(pool) {
   ].join(" | ");
 }
 
-/** 将 QuotaRoutingAdvice 渲染为开工前公示用的人类可读文本（仅建议，不含任何路径/IP）。 */
-export function formatRoutingReport(advice) {
+/**
+ * 将 QuotaRoutingAdvice 渲染为开工前公示用的人类可读文本（仅建议，不含任何路径/IP）。
+ * FX-03a P2-dist：CODEX_63_PROMO_NOTE 由调用方（main）从动态加载的共享模块传入，
+ * 本函数保持同步且不再依赖静态导入。
+ */
+export function formatRoutingReport(advice, codex63PromoNote = "") {
   const lines = [];
   lines.push("=== AI Desk 开工前动态路由建议（仅建议 · 不自动改执行/计费） ===");
   lines.push(`生成时间: ${advice.generatedAt}`);
@@ -412,7 +500,8 @@ export function formatRoutingReport(advice) {
   }
   lines.push("");
   lines.push("付费通道护栏: DeepSeek / 按量付费默认关闭（日预算 ¥0，须单独授权）");
-  lines.push(`Codex 6.3 优惠口径: ${advice.codex63PromoNote ?? CODEX_63_PROMO_NOTE}`);
+  const promoNote = advice.codex63PromoNote ?? codex63PromoNote;
+  if (promoNote) lines.push(`Codex 6.3 优惠口径: ${promoNote}`);
   for (const warning of advice.warnings) lines.push(`⚠ ${warning}`);
   return lines.join("\n");
 }
@@ -463,16 +552,21 @@ async function main() {
     return;
   }
   const advice = await buildRoutingReport(parsed);
+  const shared = await loadSharedRoutingModule();
   if (parsed.json) {
     console.log(JSON.stringify(advice, null, 2));
   } else {
-    console.log(formatRoutingReport(advice));
+    console.log(formatRoutingReport(advice, shared.CODEX_63_PROMO_NOTE));
   }
 }
 
 const invokedDirectly = (() => {
   try {
-    return process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+    if (process.argv[1] === undefined) return false;
+    // FX-03a：import.meta.url 经 realpath 解析（macOS TMPDIR 等存在 /var → /private/var
+    // 符号链接），argv[1] 必须做同样的解析再比较；否则经符号链接路径的直接调用会被
+    // 误判为“被 import”，main() 静默跳过并以退出码 0 结束（P2-dist 友好提示失效）。
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
   } catch {
     return false;
   }
@@ -480,6 +574,11 @@ const invokedDirectly = (() => {
 
 if (invokedDirectly) {
   main().catch((err) => {
+    // FX-03a P2-dist：共享模块未构建 → 固定脱敏提示 + 退出码 2（不含路径/堆栈）。
+    if (err instanceof SharedDistNotBuiltError) {
+      process.stderr.write(`${SHARED_DIST_NOT_BUILT_MESSAGE}\n`);
+      process.exit(2);
+    }
     // 仅打印固定安全文案；原始异常可能携带路径 / URL，一律抑制。
     process.stderr.write(err instanceof SafeError ? `quota-routing-report: ${err.message}\n`
       : "quota-routing-report: failed (error details suppressed by safety policy)\n");

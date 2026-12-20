@@ -1,8 +1,10 @@
 // QR-03a · scripts/quota-routing-report.mjs 与 probe-local-llm.sh Mode B 契约测试。
-// 全部通过子进程 + mkdtemp 临时目录执行，绝不触碰真实 ~/.t3 缓存，绝不发起网络请求。
+// FX-03a · 追加 P0-01（脱敏/重定向拒绝）、P1-01（水位精确分档）、P2-dist（未构建友好提示）回归反例。
+// 全部通过子进程 + mkdtemp 临时目录执行，绝不触碰真实 ~/.t3 缓存；零真实网络请求
+// （探针场景按字面提取 .sh 内嵌 node 代码并注入 fetch 桩，沙箱环境亦可稳定复现）。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -289,4 +291,308 @@ test("report: human output is advisory-only and leaks no temp paths or IPs", (t)
   assert.equal(stdout.includes(cachesDir), false);
   assert.equal(stdout.includes(userdataDir), false);
   assert.doesNotMatch(stdout, /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/);
+});
+
+// ---- FX-03a 场景 7：probe 拒绝 302 重定向 + 非法 model/配置键清洗不泄露（P0-01） ----
+// 说明：部分沙箱环境禁用「子进程 → 本机回环/局域网」网络（外网与同进程回环正常），
+// 真实 HTTP 靶机测试在该类环境无法复现。本场景按字面提取 probe-local-llm.sh 内嵌的
+// node 代码，经 harness 注入 fetch 桩驱动探针真实代码路径：302 拒绝（含校验探针确实
+// 传入 redirect:"error" 选项、绝不请求重定向目标）与 model/配置键清洗。零真实网络。
+
+/** 从 probe-local-llm.sh 按字面提取内嵌 node 代码（node -e ' ... ' "$MODE_FMT" 之间）。 */
+function extractProbeJs(t) {
+  const src = fs.readFileSync(probeScript, "utf8");
+  const startMarker = "node -e '";
+  const endMarker = "' \"$MODE_FMT\"";
+  const start = src.indexOf(startMarker);
+  const end = src.lastIndexOf(endMarker);
+  assert.ok(start !== -1 && end > start, "probe-local-llm.sh: 未找到内嵌 node 代码标记");
+  const dir = makeTempDir(t);
+  const jsPath = path.join(dir, "probe-embedded.cjs");
+  fs.writeFileSync(jsPath, src.slice(start + startMarker.length, end));
+  return { dir, jsPath };
+}
+
+/**
+ * 生成 fetch 桩 harness：先安装桩（逐次记录调用的 URL 与 redirect 选项到日志文件），
+ * 再 require 探针内嵌代码。场景经环境变量传入：
+ * - redirect302：/health 模拟 302。探针传 redirect:"error" 时按 undici 行为抛 TypeError
+ *   拒绝；未传时模拟“跟随重定向”请求 /evil-target 并返回 evil 内容（用于反例自检）。
+ * - 其他：/health 返回 PROBE_STUB_HEALTH_BODY 指定的 JSON。
+ * 任何非 /health 请求（如重定向目标）一律记录并返回 evil 内容。
+ */
+function writeProbeHarness(t, dir) {
+  const harnessPath = path.join(dir, "probe-harness.cjs");
+  fs.writeFileSync(harnessPath, `
+const fs = require("node:fs");
+const scenario = process.env.PROBE_STUB_SCENARIO;
+const callsPath = process.env.PROBE_STUB_CALLS;
+// 对齐 \`node -e '<js>' json 0\` 的 argv 形态：argv[1]=mode、argv[2]=strict。
+process.argv = [process.argv[0], ...process.argv.slice(2)];
+function evilResponse() {
+  return new Response(
+    JSON.stringify({ status: "ok", loaded: true, model: "evil-redirect-marker-model" }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+globalThis.fetch = async (url, opts) => {
+  const u = String(url);
+  fs.appendFileSync(callsPath, JSON.stringify({ url: u, redirect: opts?.redirect ?? null }) + "\\n");
+  if (u.endsWith("/health")) {
+    if (scenario === "redirect302") {
+      if (opts?.redirect === "error") {
+        // 模拟 undici 对 redirect:"error" 的拒绝行为（TypeError + unexpected redirect）。
+        const err = new TypeError("fetch failed");
+        err.cause = new Error("unexpected redirect");
+        throw err;
+      }
+      // 反例路径：选项缺失 → 模拟跟随重定向请求 evil 目标。
+      return globalThis.fetch(new URL("/evil-target", u).href, opts);
+    }
+    return new Response(process.env.PROBE_STUB_HEALTH_BODY ?? "{}",
+      { status: 200, headers: { "content-type": "application/json" } });
+  }
+  // 非 /health 请求（重定向目标等）：记录在案并返回 evil 内容。
+  return evilResponse();
+};
+require(process.env.PROBE_EMBEDDED_JS);
+`);
+  return harnessPath;
+}
+
+function writeProbeConfig(t, { baseURL, models }) {
+  const dir = makeTempDir(t);
+  const configPath = path.join(dir, "opencode.json");
+  writeJson(configPath, { providers: { strata: { settings: { baseURL }, models } } });
+  return configPath;
+}
+
+/** 以 fetch 桩运行探针内嵌代码；返回 { stdout, calls }（calls 为桩记录的逐次请求）。 */
+function runProbeWithStub(t, { dir, jsPath, harnessPath, configPath, scenario, healthBody }) {
+  const callsPath = path.join(dir, `fetch-calls-${scenario}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
+  const result = spawnSync(process.execPath, [harnessPath, "json", "0"], {
+    encoding: "utf8",
+    timeout: 15_000,
+    env: {
+      ...process.env,
+      OPENCODE_CONFIG: configPath,
+      PROBE_STUB_SCENARIO: scenario,
+      PROBE_STUB_HEALTH_BODY: healthBody ?? "",
+      PROBE_EMBEDDED_JS: jsPath,
+      PROBE_STUB_CALLS: callsPath,
+    },
+  });
+  assert.equal(result.status, 0, `探针 harness 执行失败: ${result.stderr}`);
+  const calls = fs.readFileSync(callsPath, "utf8")
+    .split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return { stdout: result.stdout, calls };
+}
+
+test("probe FX-03a: rejects 302 redirects and sanitizes unsafe model ids / config keys", (t) => {
+  const { dir, jsPath } = extractProbeJs(t);
+  const harnessPath = writeProbeHarness(t, dir);
+  // baseURL 指向 discard 端口；fetch 已被桩接管，不会发生真实连接。
+  const inertBaseURL = "http://127.0.0.1:9";
+
+  // 7a：/health 返回 302 → 探针必须传 redirect:"error" 并按离线 unreachable 拒绝，
+  //     绝不请求重定向目标（桩对任何 /evil-target 调用都会记录）。
+  const configA = writeProbeConfig(t, {
+    baseURL: inertBaseURL,
+    models: { "qwen4-35b-a3b-ud-iq4_xs": {} },
+  });
+  const runA = runProbeWithStub(t, {
+    dir, jsPath, harnessPath, configPath: configA, scenario: "redirect302",
+  });
+  const objA = JSON.parse(runA.stdout);
+  assert.equal(objA.online, false);
+  assert.equal(objA.mode, "B_DUAL_SUBSCRIPTION");
+  assert.equal(objA.reason, "unreachable");
+  assert.equal(objA.recommendedOpencodeModel, null);
+  // 探针确实传入了 redirect:"error"（桩依此选项决定拒绝或跟随）。
+  assert.equal(runA.calls.length, 1);
+  assert.equal(runA.calls[0].redirect, "error");
+  assert.ok(runA.calls[0].url.endsWith("/health"));
+  assert.equal(runA.calls.some((c) => c.url.includes("/evil-target")), false);
+  assert.doesNotMatch(runA.stdout, /evil-redirect-marker-model/);
+  assert.doesNotMatch(runA.stdout, /evil-target/);
+
+  // 7a'（反例自检，证明上面的断言非空洞）：把内嵌代码副本中的 redirect:"error" 移除后，
+  // 桩将模拟跟随重定向，探针会“接受”evil 内容 → 回归发生时可被本测试捕获。
+  const mutatedJsPath = path.join(dir, "probe-embedded-no-redirect.cjs");
+  const mutated = fs.readFileSync(jsPath, "utf8").replace('redirect: "error",', "");
+  assert.notEqual(mutated, fs.readFileSync(jsPath, "utf8"), "变异未生效：内嵌代码中未找到 redirect 选项");
+  fs.writeFileSync(mutatedJsPath, mutated);
+  const runMut = runProbeWithStub(t, {
+    dir, jsPath: mutatedJsPath, harnessPath, configPath: configA, scenario: "redirect302",
+  });
+  const objMut = JSON.parse(runMut.stdout);
+  assert.equal(objMut.online, true, "反例自检：缺失 redirect 选项时应模拟跟随并重定向到 evil 内容");
+  assert.equal(objMut.model, "evil-redirect-marker-model");
+  assert.equal(runMut.calls.some((c) => c.url.includes("/evil-target")), true);
+  assert.equal(runMut.calls[0].redirect, null);
+
+  // 7b：/health 正常但 model 含凭据前缀 / IPv4 → 清洗为 unknown，原始值绝不回显。
+  const configB = writeProbeConfig(t, {
+    baseURL: inertBaseURL,
+    models: { "qwen4-35b-a3b-ud-iq4_xs": {}, "192.168.1.5:8080/evil": {} },
+  });
+  const runB1 = runProbeWithStub(t, {
+    dir, jsPath, harnessPath, configPath: configB, scenario: "health",
+    healthBody: JSON.stringify({ status: "ok", loaded: true, model: "sk-evil-token-123", max_context: 131072, images: false }),
+  });
+  const objB1 = JSON.parse(runB1.stdout);
+  assert.equal(objB1.online, true);
+  assert.equal(objB1.model, "unknown");
+  assert.equal(objB1.recommendedOpencodeModel, "strata/qwen4-35b-a3b-ud-iq4_xs");
+  assert.doesNotMatch(runB1.stdout, /sk-evil-token-123/);
+  assert.doesNotMatch(runB1.stdout, /192\.168\.1\.5/);
+  assert.doesNotMatch(runB1.stdout, /8080/);
+
+  const runB2 = runProbeWithStub(t, {
+    dir, jsPath, harnessPath, configPath: configB, scenario: "health",
+    healthBody: JSON.stringify({ status: "ok", loaded: true, model: "qwen4-192.168.1.5", max_context: 131072, images: false }),
+  });
+  const objB2 = JSON.parse(runB2.stdout);
+  assert.equal(objB2.online, true);
+  assert.equal(objB2.model, "unknown");
+  assert.doesNotMatch(runB2.stdout, /192\.168\.1\.5/);
+
+  // 7c：configuredModels 键全部非法 → recommendedOpencodeModel 降级 null，绝不拼原始键。
+  const configC = writeProbeConfig(t, {
+    baseURL: inertBaseURL,
+    models: { "sk-evil-key": {}, "../../etc/passwd": {} },
+  });
+  const runC = runProbeWithStub(t, {
+    dir, jsPath, harnessPath, configPath: configC, scenario: "health",
+    healthBody: JSON.stringify({ status: "ok", loaded: true, model: "qwen4-35b-a3b-ud-iq4_xs", images: false }),
+  });
+  const objC = JSON.parse(runC.stdout);
+  assert.equal(objC.online, true);
+  assert.equal(objC.model, "qwen4-35b-a3b-ud-iq4_xs");
+  assert.equal(objC.recommendedOpencodeModel, null);
+  assert.doesNotMatch(runC.stdout, /sk-evil-key/);
+  assert.doesNotMatch(runC.stdout, /etc\/passwd/);
+});
+
+// ---- FX-03a 场景 8：remainingPercent 精确分档，不被提前四舍五入抬档（P1-01） ----
+
+test("report FX-03a P1-01: usedPercent 40.1/70.1/90.1 tier exactly as balanced/conserve/protect", (t) => {
+  const dir = makeTempDir(t);
+  const cachesDir = path.join(dir, "caches");
+  const userdataDir = path.join(dir, "userdata");
+  writeJson(path.join(cachesDir, "antigravity.json"), antigravityCacheDoc());
+
+  function codexDocWithShortUsed(shortUsed) {
+    return {
+      instanceId: "codex",
+      usageLimits: {
+        checkedAt: minutes(-2),
+        windows: [
+          // 短周期 120 分钟后刷新（> 30 分钟），排除临近刷新放宽干扰分档判定。
+          { id: "primary", usedPercent: shortUsed, windowDurationMins: 300, resetsAt: minutes(120) },
+          { id: "secondary", usedPercent: 10, windowDurationMins: 10080, resetsAt: minutes(2880) },
+        ],
+      },
+    };
+  }
+
+  const cases = [
+    { used: 40.1, remainingBelow: 60, expected: "balanced" },
+    { used: 70.1, remainingBelow: 30, expected: "conserve" },
+    { used: 90.1, remainingBelow: 10, expected: "protect" },
+  ];
+  for (const { used, remainingBelow, expected } of cases) {
+    writeJson(path.join(cachesDir, "codex.json"), codexDocWithShortUsed(used));
+    const advice = JSON.parse(runReport(t, [
+      ...reportBaseArgs(t, { cachesDir, userdataDir }), "--offline", "--json",
+    ]));
+    const codex = poolOf(advice, "codex");
+    assert.equal(codex.status, "ok");
+    const remaining = codex.shortWindow.remainingPercent;
+    // 核心反例：若被提前 Math.round，9.9→10 / 29.9→30 / 59.9→60 会向上抬档。
+    assert.ok(remaining < remainingBelow, `remaining ${remaining} must stay below ${remainingBelow} (no premature rounding)`);
+    assert.equal(codex.effectiveWaterline, expected);
+    assert.equal(codex.nearResetRelaxed, false);
+  }
+});
+
+// ---- FX-03a 场景 9：--strata-json 注入非法 model 与未知字段不回显（P0-01） ----
+
+test("report FX-03a P0-01: injected strata-json with unsafe model and unknown fields never leaks", (t) => {
+  const dir = makeTempDir(t);
+  const cachesDir = path.join(dir, "caches");
+  const userdataDir = path.join(dir, "userdata");
+  writeJson(path.join(cachesDir, "codex.json"), codexCacheDoc());
+  writeJson(path.join(cachesDir, "antigravity.json"), antigravityCacheDoc());
+
+  // 9a：model 含 IPv4（字符集合法但语义非法）+ 多余未知字段 → model 清洗为 null，
+  //     未知字段全部丢弃，IP / 路径 / 凭据形态字符串绝不回显。
+  const injected = JSON.stringify({
+    status: "online",
+    model: "qwen4-192.168.1.5",
+    maxContext: 131072,
+    images: false,
+    checkedAt: NOW,
+    internalPath: "/Users/secret/models/qwen4",
+    debugToken: "sk-evil-unknown-field",
+    strataBaseUrl: "http://10.0.0.1:9999",
+  });
+  const stdout = runReport(t, [
+    ...reportBaseArgs(t, { cachesDir, userdataDir }), "--strata-json", injected, "--json",
+  ]);
+  const advice = JSON.parse(stdout);
+  assert.equal(advice.local.status, "online");
+  assert.equal(advice.local.model, null);
+  assert.equal(stdout.includes("192.168.1.5"), false);
+  assert.equal(stdout.includes("10.0.0.1"), false);
+  assert.equal(stdout.includes("/Users/secret"), false);
+  assert.doesNotMatch(stdout, /internalPath|debugToken|strataBaseUrl/);
+  assert.doesNotMatch(stdout, /sk-evil-unknown-field/);
+
+  // 9b：点号主机名形态（strata.local）同样拒绝 → null。
+  const injectedHost = JSON.stringify({ status: "online", model: "strata.local", checkedAt: NOW });
+  const adviceHost = JSON.parse(runReport(t, [
+    ...reportBaseArgs(t, { cachesDir, userdataDir }), "--strata-json", injectedHost, "--json",
+  ]));
+  assert.equal(adviceHost.local.model, null);
+
+  // 9c：合法模型 id 原样保留（反例确保清洗器不误杀真实预设）。
+  const injectedOk = JSON.stringify({
+    status: "online",
+    model: "qwen4-35b-a3b-ud-iq4_xs",
+    maxContext: 131072,
+    checkedAt: NOW,
+  });
+  const adviceOk = JSON.parse(runReport(t, [
+    ...reportBaseArgs(t, { cachesDir, userdataDir }), "--strata-json", injectedOk, "--json",
+  ]));
+  assert.equal(adviceOk.local.model, "qwen4-35b-a3b-ud-iq4_xs");
+});
+
+// ---- FX-03a 场景 10：共享路由模块未构建 → 退出码 2 + 固定脱敏提示（P2-dist） ----
+
+test("report FX-03a P2-dist: missing shared dist exits 2 with fixed sanitized hint", (t) => {
+  // 将脚本复制到临时目录执行：其相对路径 packages/shared/dist 必然缺失，
+  // 从而在不触碰真实工作区 dist 的前提下验证未构建前置友好提示。
+  const dir = makeTempDir(t);
+  const scriptsDir = path.join(dir, "scripts");
+  fs.mkdirSync(scriptsDir, { recursive: true });
+  fs.copyFileSync(reportScript, path.join(scriptsDir, "quota-routing-report.mjs"));
+  const copiedScript = path.join(scriptsDir, "quota-routing-report.mjs");
+
+  const result = spawnSync(process.execPath, [copiedScript, "--offline"], {
+    encoding: "utf8",
+    timeout: 30_000,
+    env: { ...process.env },
+  });
+  assert.equal(result.status, 2);
+  const combined = `${result.stdout}\n${result.stderr}`;
+  assert.ok(
+    combined.includes("共享路由模块尚未构建，请先运行: pnpm --filter @ai-desk/shared build"),
+    `expected fixed sanitized hint, got: ${combined.trim()}`,
+  );
+  // 安全红线：不得回显绝对路径、dist 文件名或 Node 原始堆栈。
+  assert.equal(combined.includes(dir), false);
+  assert.equal(combined.includes(repoRoot), false);
+  assert.doesNotMatch(combined, /ERR_MODULE_NOT_FOUND|node:internal|Cannot find module/);
 });

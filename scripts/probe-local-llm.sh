@@ -53,6 +53,24 @@ function emit(obj) {
 
 // AGENTS.md v1.3 Mode B: dual-subscription only; paid channels (DeepSeek) stay
 // disabled with a fixed ¥0 daily extra budget. Never recommend payg models here.
+
+// FX-03a P0-01: strict whitelist sanitizer for model ids (h.model and opencode
+// config keys). Rejects traversal (..), protocol/scheme separators (//, ://),
+// userinfo/host ports (@, :), IPv4 literals and credential prefixes (sk-/ghp_/
+// bearer). Returns null for anything unsafe -- raw keys are NEVER concatenated
+// into output.
+function cleanModelId(value) {
+  if (typeof value !== "string") return null;
+  const token = value.trim();
+  if (token.length < 1 || token.length > 64) return null;
+  if (!/^[a-z0-9][a-z0-9._/-]{0,63}$/i.test(token)) return null;
+  if (token.includes("..") || token.includes("//") || token.includes("://")) return null;
+  if (token.includes("@") || token.includes(":")) return null;
+  if (/^(?:sk-|ghp_|bearer)/i.test(token)) return null;
+  if (/(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/.test(token)) return null;
+  return token;
+}
+
 function offlineResult(reason, latencyMs) {
   const obj = {
     online: false,
@@ -91,7 +109,12 @@ function offlineResult(reason, latencyMs) {
 
   const t0 = performance.now();
   try {
-    const res = await fetch(`${rootURL}/health`, { signal: AbortSignal.timeout(1500) });
+    // FX-03a P0-01: redirect: "error" -- a 30x to any target is rejected as
+    // offline; the probe never follows redirects from a LAN endpoint.
+    const res = await fetch(`${rootURL}/health`, {
+      signal: AbortSignal.timeout(1500),
+      redirect: "error",
+    });
     if (!res.ok) {
       emit(offlineResult(`http_${res.status}`, Math.round(performance.now() - t0)));
       return;
@@ -103,10 +126,17 @@ function offlineResult(reason, latencyMs) {
       return;
     }
 
-    const model = String(h.model || "unknown");
+    // FX-03a P0-01: sanitize h.model and configured model keys; unsafe values
+    // degrade to "unknown" / are dropped, never echoed raw.
+    const model = cleanModelId(h.model) ?? "unknown";
+    const cleanedConfigured = configuredModels.map(cleanModelId).filter((v) => v !== null);
     const maxContext = Number(h.max_context || 0) || null;
     const images = Boolean(h.images);
-    const matchedConfigured = configuredModels.includes(model) ? `strata/${model}` : `strata/${configuredModels[0] || model}`;
+    // All configured keys unsafe/missing -> recommend nothing (null) instead of
+    // concatenating a raw key that may contain IP / path / credentials.
+    const matchedConfigured = cleanedConfigured.length === 0
+      ? null
+      : `strata/${cleanedConfigured.includes(model) ? model : cleanedConfigured[0]}`;
 
     const notes = [];
     if (model.includes("balanced")) {
