@@ -177,7 +177,12 @@ export function classifyModelBillingCategory(
 
 const PUBLIC_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,63}$/i;
 const IPV4_PATTERN = /(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/;
-const CREDENTIAL_PREFIX_PATTERN = /^(?:sk-|ghp_|gho_|bearer)/i;
+// 凭据形态须逐 `/` 分段检查（命名空间后的 strata/sk-xxx 同样拒绝）。
+const CREDENTIAL_SEGMENT_PATTERN =
+  /(?:^|\/)(?:sk-|ghp_|gho_|ghu_|ghs_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i;
+// 主机名形态：内网后缀与常见公网 TLD（含 desk.local / strata.lan）。
+const HOSTNAME_SEGMENT_PATTERN =
+  /(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home|arpa|com|net|org|io|dev|app|ai|cn|co)(?:\/|$)/i;
 
 /**
  * 公开模型 ID 脱敏：仅允许 1..64 位安全字符；拒绝路径穿越、URL、凭据、IP、主机名端口形态。
@@ -190,7 +195,8 @@ export function sanitizePublicModelId(value: unknown): string | null {
   if (!PUBLIC_MODEL_ID_PATTERN.test(v)) return null;
   if (v.includes("..") || v.includes("//") || v.includes("://") || v.includes("@") || v.includes(":")) return null;
   if (IPV4_PATTERN.test(v)) return null;
-  if (CREDENTIAL_PREFIX_PATTERN.test(v)) return null;
+  if (CREDENTIAL_SEGMENT_PATTERN.test(v)) return null;
+  if (HOSTNAME_SEGMENT_PATTERN.test(v)) return null;
   if (/^https?(?:$|\/)/i.test(v)) return null;
   if (/localhost/i.test(v)) return null;
   return v;
@@ -313,7 +319,7 @@ function normalizeLocalComputeStatus(
     checkedAt,
     model,
     maxContext,
-    images: Boolean(raw?.["images"]),
+    images: raw?.["images"] === true,
     maxConcurrency: 1,
     ...(reason ? { reason } : {}),
   };
@@ -783,6 +789,23 @@ export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRou
     paidPolicy.deepseekEnabled &&
     paidPolicy.dailyExtraBudgetCny >= 0.01;
 
+  // 返回的 paidPolicy 必须与最终 paidUnlock 严格一致：未解锁一律回落默认预算 ¥0。
+  const effectivePaidPolicy: PaidChannelPolicy = paidUnlock
+    ? {
+        deepseekEnabled: true,
+        dailyExtraBudgetCny: paidPolicy.dailyExtraBudgetCny,
+        authorizationRequired: true,
+        autoBillingMutationAllowed: false,
+        blockedReason: "authorized",
+      }
+    : {
+        deepseekEnabled: false,
+        dailyExtraBudgetCny: 0,
+        authorizationRequired: true,
+        autoBillingMutationAllowed: false,
+        blockedReason: "default_budget_zero",
+      };
+
   let mode: RoutingMode;
   let modeLabel: string;
   if (localOnline) {
@@ -1019,7 +1042,7 @@ export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRou
       `已授权按量应急：仅限非禁区常规切片，日额外预算 ¥${paidPolicy.dailyExtraBudgetCny}；用后须复核实际额外现金支出`,
     );
   }
-  if (!paidPolicy.deepseekEnabled) {
+  if (!effectivePaidPolicy.deepseekEnabled) {
     pushWarning("DeepSeek 及额外按量付费通道默认关闭（日额外预算 ¥0），须项目负责人单独授权方可启用");
   }
 
@@ -1030,7 +1053,7 @@ export function evaluateQuotaRouting(input: EvaluateQuotaRoutingInput): QuotaRou
     modeLabel,
     codex63PromoNote: CODEX_63_PROMO_NOTE,
     local,
-    paidPolicy,
+    paidPolicy: effectivePaidPolicy,
     pools,
     recommendations: finalized,
     warnings,

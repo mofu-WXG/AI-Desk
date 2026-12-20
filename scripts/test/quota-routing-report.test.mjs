@@ -48,9 +48,10 @@ function reportBaseArgs(t, { cachesDir, userdataDir }) {
 
 // ---- 缓存 fixture（与 apps/server 只读缓存原始形状一致） ----
 
-function cacheWindow(id, remainingPercent, { windowMinutes = 300, resetsAt = null } = {}) {
+function cacheWindow(id, remainingPercent, { windowMinutes = 300, resetsAt = null, groupId } = {}) {
   return {
     id,
+    ...(groupId !== undefined ? { groupId } : {}),
     usedPercent: 100 - remainingPercent,
     windowDurationMins: windowMinutes,
     ...(resetsAt !== null ? { resetsAt } : {}),
@@ -83,10 +84,11 @@ function antigravityCacheDoc({
   if (needsUsageAccess) doc.needsUsageAccess = true;
   if (!noWindows) {
     doc.usageLimits.windows = [
-      cacheWindow("gemini-3-pro", geminiShort, { windowMinutes: 300, resetsAt: minutes(90) }),
-      cacheWindow("gemini-3-pro-week", geminiWeekly, { windowMinutes: 10080, resetsAt: minutes(2880) }),
-      cacheWindow("claude-sonnet", claudeShort, { windowMinutes: 300, resetsAt: minutes(60) }),
-      cacheWindow("claude-sonnet-week", claudeWeekly, { windowMinutes: 10080, resetsAt: minutes(2880) }),
+      // FX-R2 P0-03：报告脚本不再按 id 补写 groupId，正常夹具必须显式携带 groupId。
+      cacheWindow("gemini-3-pro", geminiShort, { windowMinutes: 300, resetsAt: minutes(90), groupId: "gemini" }),
+      cacheWindow("gemini-3-pro-week", geminiWeekly, { windowMinutes: 10080, resetsAt: minutes(2880), groupId: "gemini" }),
+      cacheWindow("claude-sonnet", claudeShort, { windowMinutes: 300, resetsAt: minutes(60), groupId: "claude-gpt" }),
+      cacheWindow("claude-sonnet-week", claudeWeekly, { windowMinutes: 10080, resetsAt: minutes(2880), groupId: "claude-gpt" }),
     ];
   }
   return doc;
@@ -595,4 +597,112 @@ test("report FX-03a P2-dist: missing shared dist exits 2 with fixed sanitized hi
   assert.equal(combined.includes(dir), false);
   assert.equal(combined.includes(repoRoot), false);
   assert.doesNotMatch(combined, /ERR_MODULE_NOT_FOUND|node:internal|Cannot find module/);
+});
+
+// ---- FX-R2 精确反例回归 ----
+
+function writeAntigravityWindows(dir, windows) {
+  const cachesDir = path.join(dir, "caches");
+  const userdataDir = path.join(dir, "userdata");
+  writeJson(path.join(cachesDir, "codex.json"), codexCacheDoc());
+  writeJson(path.join(cachesDir, "antigravity.json"), {
+    instanceId: "antigravity",
+    usageLimits: { checkedAt: minutes(-2), windows },
+  });
+  return { cachesDir, userdataDir };
+}
+
+function adviceFor(t, dirs) {
+  return JSON.parse(runReport(t, [...reportBaseArgs(t, dirs), "--offline", "--json"]));
+}
+
+test("report FX-R2 P0-03: explicit correct groupId keeps pools split (sharedPool=false, abundant)", (t) => {
+  const dir = makeTempDir(t);
+  const dirs = writeAntigravityWindows(dir, [
+    cacheWindow("gemini-5h", 90, { windowMinutes: 300, resetsAt: minutes(90), groupId: "gemini" }),
+    cacheWindow("gemini-7d", 90, { windowMinutes: 10080, resetsAt: minutes(2880), groupId: "gemini" }),
+    cacheWindow("claude-5h", 90, { windowMinutes: 300, resetsAt: minutes(90), groupId: "claude-gpt" }),
+    cacheWindow("claude-7d", 90, { windowMinutes: 10080, resetsAt: minutes(2880), groupId: "claude-gpt" }),
+  ]);
+  const advice = adviceFor(t, dirs);
+  for (const poolId of ["antigravity_gemini", "antigravity_claude_gpt"]) {
+    const pool = poolOf(advice, poolId);
+    assert.equal(pool.sharedPool, false, poolId);
+    assert.equal(pool.effectiveWaterline, "abundant", poolId);
+  }
+});
+
+test("report FX-R2 P0-03: missing groupId on gemini-5h falls into shared-pool conservative state", (t) => {
+  const dir = makeTempDir(t);
+  const dirs = writeAntigravityWindows(dir, [
+    cacheWindow("gemini-5h", 95, { windowMinutes: 300, resetsAt: minutes(90) }),
+    cacheWindow("gemini-7d", 95, { windowMinutes: 10080, resetsAt: minutes(2880) }),
+  ]);
+  const advice = adviceFor(t, dirs);
+  const gemini = poolOf(advice, "antigravity_gemini");
+  assert.equal(gemini.sharedPool, true);
+  assert.equal(gemini.effectiveWaterline, "conserve");
+  assert.notEqual(gemini.effectiveWaterline, "abundant");
+});
+
+test("report FX-R2 P0-03: conflicting groupId (claude-gpt on gemini-5h) is unattributed, never abundant", (t) => {
+  const dir = makeTempDir(t);
+  const dirs = writeAntigravityWindows(dir, [
+    cacheWindow("gemini-5h", 95, { windowMinutes: 300, resetsAt: minutes(90), groupId: "claude-gpt" }),
+    cacheWindow("gemini-7d", 95, { windowMinutes: 10080, resetsAt: minutes(2880), groupId: "claude-gpt" }),
+  ]);
+  const advice = adviceFor(t, dirs);
+  const gemini = poolOf(advice, "antigravity_gemini");
+  assert.equal(gemini.sharedPool, true);
+  assert.notEqual(gemini.effectiveWaterline, "abundant");
+  assert.notEqual(gemini.effectiveWaterline, "balanced");
+});
+
+test("report FX-R2 P0-01/#7: injected strata-json rejects namespaced credentials / hostnames and strict images", (t) => {
+  const dir = makeTempDir(t);
+  const cachesDir = path.join(dir, "caches");
+  const userdataDir = path.join(dir, "userdata");
+  writeJson(path.join(cachesDir, "codex.json"), codexCacheDoc());
+  writeJson(path.join(cachesDir, "antigravity.json"), antigravityCacheDoc());
+  const run = (strata) => JSON.parse(runReport(t, [
+    ...reportBaseArgs(t, { cachesDir, userdataDir }),
+    "--strata-json", JSON.stringify({ status: "online", checkedAt: NOW, ...strata }),
+    "--json",
+  ]));
+  for (const model of ["strata/sk-EXAMPLE", "opencode/ghp_xxx", "desk.local", "strata.local", "strata/desk.local"]) {
+    const advice = run({ model });
+    assert.equal(advice.local.model, null, `must reject ${model}`);
+    assert.doesNotMatch(JSON.stringify(advice), /sk-EXAMPLE|ghp_xxx|desk\.local|strata\.local/);
+  }
+  assert.equal(run({ model: "strata/qwen4-35b-a3b-ud-iq4_xs" }).local.model, "strata/qwen4-35b-a3b-ud-iq4_xs");
+  assert.equal(run({ images: "false" }).local.images, false);
+  assert.equal(run({ images: 1 }).local.images, false);
+  assert.equal(run({ images: true }).local.images, true);
+});
+
+test("probe FX-R2: namespaced credentials, hostnames and images:\"false\" are sanitized", (t) => {
+  const { dir, jsPath } = extractProbeJs(t);
+  const harnessPath = writeProbeHarness(t, dir);
+  const config = writeProbeConfig(t, {
+    baseURL: "http://127.0.0.1:9",
+    models: { "qwen4-35b-a3b-ud-iq4_xs": {}, "strata/sk-EXAMPLE": {}, "desk.local": {} },
+  });
+  for (const model of ["strata/sk-EXAMPLE", "desk.local", "opencode/ghp_xxx", "strata.local"]) {
+    const run = runProbeWithStub(t, {
+      dir, jsPath, harnessPath, configPath: config, scenario: "health",
+      healthBody: JSON.stringify({ status: "ok", loaded: true, model, max_context: 131072, images: "false" }),
+    });
+    const obj = JSON.parse(run.stdout);
+    assert.equal(obj.online, true);
+    assert.equal(obj.model, "unknown", `must sanitize ${model}`);
+    assert.equal(obj.images, false);
+    assert.equal(obj.visionReady, false);
+    assert.equal(obj.recommendedOpencodeModel, "strata/qwen4-35b-a3b-ud-iq4_xs");
+    assert.doesNotMatch(run.stdout, /sk-EXAMPLE|ghp_xxx|desk\.local|strata\.local/);
+  }
+  const ok = runProbeWithStub(t, {
+    dir, jsPath, harnessPath, configPath: config, scenario: "health",
+    healthBody: JSON.stringify({ status: "ok", loaded: true, model: "qwen4-35b-a3b-ud-iq4_xs", images: true }),
+  });
+  assert.equal(JSON.parse(ok.stdout).images, true);
 });

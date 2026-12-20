@@ -111,7 +111,15 @@ import type {
   ComputeCostSummary,
   LocalComputeReason,
   LocalComputeStatus,
+  QuotaPoolAssessment,
+  QuotaPoolId,
+  QuotaPoolReason,
   QuotaRoutingAdvice,
+  QuotaWaterline,
+  QuotaWindowAssessment,
+  RoleRoutingAction,
+  RoleRoutingRecommendation,
+  RoutingRoleId,
 } from "@ai-desk/shared/quota-routing";
 import {
   deskAvatarPath,
@@ -249,6 +257,40 @@ const ROUTING_MODE_IDS: ReadonlySet<string> = new Set([
   "B_DUAL_SUBSCRIPTION",
   "WAIT_FOR_RESET",
 ]);
+const QUOTA_POOL_IDS: ReadonlySet<string> = new Set([
+  "codex",
+  "antigravity_gemini",
+  "antigravity_claude_gpt",
+]);
+const QUOTA_POOL_PROVIDERS: ReadonlySet<string> = new Set(["codex", "antigravity"]);
+const QUOTA_POOL_STATUSES: ReadonlySet<string> = new Set(["ok", "stale", "unavailable"]);
+const QUOTA_WATERLINES: ReadonlySet<string> = new Set([
+  "abundant",
+  "balanced",
+  "conserve",
+  "protect",
+  "unknown",
+]);
+const QUOTA_POOL_REASONS: ReadonlySet<string> = new Set([
+  "snapshot_stale",
+  "quota_unavailable",
+  "usage_access_required",
+  "quota_pending",
+  "shared_pool_conservative",
+  "missing_window",
+]);
+const ROUTING_ROLE_IDS: ReadonlySet<string> = new Set([
+  "orchestrator",
+  "core_dev",
+  "routine_dev",
+  "visual_ui",
+  "cross_vendor_review",
+]);
+const ROLE_ROUTING_ACTIONS: ReadonlySet<string> = new Set([
+  "dispatch",
+  "conserve",
+  "wait_for_reset",
+]);
 const MODEL_USAGE_COST_KINDS: ReadonlySet<string> = new Set(["reported", "estimated", "unknown"]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -335,6 +377,120 @@ function parseComputeCostSummary(value: unknown): ComputeCostSummary | null {
   };
 }
 
+function parseQuotaWindowAssessment(value: unknown): QuotaWindowAssessment | null {
+  if (!isPlainRecord(value)) return null;
+  const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  if (
+    !finite(value.remainingPercent) ||
+    !finite(value.usedPercent) ||
+    !finite(value.windowMinutes) ||
+    value.windowMinutes <= 0 ||
+    !isNullableString(value.resetAt) ||
+    !isNullableFiniteNumber(value.minutesToReset) ||
+    typeof value.expired !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    remainingPercent: value.remainingPercent,
+    usedPercent: value.usedPercent,
+    windowMinutes: value.windowMinutes,
+    resetAt: value.resetAt,
+    minutesToReset: value.minutesToReset,
+    expired: value.expired,
+  };
+}
+
+function parseNullableQuotaWindowAssessment(
+  value: unknown,
+): { ok: true; value: QuotaWindowAssessment | null } | { ok: false } {
+  if (value === null) return { ok: true, value: null };
+  const parsed = parseQuotaWindowAssessment(value);
+  return parsed === null ? { ok: false } : { ok: true, value: parsed };
+}
+
+function parseQuotaPoolAssessment(value: unknown): QuotaPoolAssessment | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.poolId !== "string" || !QUOTA_POOL_IDS.has(value.poolId)) return null;
+  if (typeof value.label !== "string" || value.label.length === 0) return null;
+  if (
+    typeof value.providerInstanceId !== "string" ||
+    !QUOTA_POOL_PROVIDERS.has(value.providerInstanceId)
+  ) {
+    return null;
+  }
+  if (typeof value.status !== "string" || !QUOTA_POOL_STATUSES.has(value.status)) return null;
+  if (!isNullableString(value.observedAt)) return null;
+  const shortWindow = parseNullableQuotaWindowAssessment(value.shortWindow);
+  const weeklyWindow = parseNullableQuotaWindowAssessment(value.weeklyWindow);
+  if (!shortWindow.ok || !weeklyWindow.ok) return null;
+  if (typeof value.rawWaterline !== "string" || !QUOTA_WATERLINES.has(value.rawWaterline)) {
+    return null;
+  }
+  if (
+    typeof value.effectiveWaterline !== "string" ||
+    !QUOTA_WATERLINES.has(value.effectiveWaterline)
+  ) {
+    return null;
+  }
+  if (
+    typeof value.nearResetRelaxed !== "boolean" ||
+    typeof value.weeklyConstrained !== "boolean" ||
+    typeof value.sharedPool !== "boolean" ||
+    typeof value.reviewReserveActive !== "boolean"
+  ) {
+    return null;
+  }
+  if (typeof value.summary !== "string") return null;
+  if (
+    value.sourceReason !== undefined &&
+    (typeof value.sourceReason !== "string" || !QUOTA_POOL_REASONS.has(value.sourceReason))
+  ) {
+    return null;
+  }
+  return {
+    poolId: value.poolId as QuotaPoolId,
+    label: value.label,
+    providerInstanceId: value.providerInstanceId as QuotaPoolAssessment["providerInstanceId"],
+    status: value.status as QuotaPoolAssessment["status"],
+    ...(value.sourceReason !== undefined
+      ? { sourceReason: value.sourceReason as QuotaPoolReason }
+      : {}),
+    observedAt: value.observedAt,
+    shortWindow: shortWindow.value,
+    weeklyWindow: weeklyWindow.value,
+    rawWaterline: value.rawWaterline as QuotaWaterline,
+    effectiveWaterline: value.effectiveWaterline as QuotaWaterline,
+    nearResetRelaxed: value.nearResetRelaxed,
+    weeklyConstrained: value.weeklyConstrained,
+    sharedPool: value.sharedPool,
+    reviewReserveActive: value.reviewReserveActive,
+    summary: value.summary,
+  };
+}
+
+function parseRoleRoutingRecommendation(value: unknown): RoleRoutingRecommendation | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.roleId !== "string" || !ROUTING_ROLE_IDS.has(value.roleId)) return null;
+  if (typeof value.roleLabel !== "string") return null;
+  if (typeof value.action !== "string" || !ROLE_ROUTING_ACTIONS.has(value.action)) return null;
+  if (!isNullableString(value.recommendedModel) || !isNullableString(value.fallbackModel)) {
+    return null;
+  }
+  if (typeof value.reason !== "string" || typeof value.requiresApproval !== "boolean") {
+    return null;
+  }
+  return {
+    roleId: value.roleId as RoutingRoleId,
+    roleLabel: value.roleLabel,
+    action: value.action as RoleRoutingAction,
+    recommendedModel: value.recommendedModel,
+    fallbackModel: value.fallbackModel,
+    reason: value.reason,
+    requiresApproval: value.requiresApproval,
+  };
+}
+
 function parseQuotaRoutingAdvice(value: unknown): QuotaRoutingAdvice | null {
   if (!isPlainRecord(value)) return null;
   if (value.advisoryOnly !== true) return null;
@@ -352,14 +508,25 @@ function parseQuotaRoutingAdvice(value: unknown): QuotaRoutingAdvice | null {
     policy.authorizationRequired !== true ||
     policy.autoBillingMutationAllowed !== false ||
     typeof policy.deepseekEnabled !== "boolean" ||
+    (policy.blockedReason !== "authorized" && policy.blockedReason !== "default_budget_zero") ||
     typeof policy.dailyExtraBudgetCny !== "number" ||
     !Number.isFinite(policy.dailyExtraBudgetCny)
   ) {
     return null;
   }
-  if (!Array.isArray(value.pools) || !value.pools.every(isPlainRecord)) return null;
-  if (!Array.isArray(value.recommendations) || !value.recommendations.every(isPlainRecord)) {
-    return null;
+  if (!Array.isArray(value.pools)) return null;
+  const pools: QuotaPoolAssessment[] = [];
+  for (const rawPool of value.pools) {
+    const pool = parseQuotaPoolAssessment(rawPool);
+    if (pool === null) return null;
+    pools.push(pool);
+  }
+  if (!Array.isArray(value.recommendations)) return null;
+  const recommendations: RoleRoutingRecommendation[] = [];
+  for (const rawRec of value.recommendations) {
+    const rec = parseRoleRoutingRecommendation(rawRec);
+    if (rec === null) return null;
+    recommendations.push(rec);
   }
   if (
     !Array.isArray(value.warnings) ||
@@ -369,7 +536,24 @@ function parseQuotaRoutingAdvice(value: unknown): QuotaRoutingAdvice | null {
   }
   const local = parseLocalComputeStatus(value.local);
   if (local === null) return null;
-  return { ...(value as unknown as QuotaRoutingAdvice), local };
+  return {
+    advisoryOnly: true,
+    generatedAt: value.generatedAt,
+    mode: value.mode as QuotaRoutingAdvice["mode"],
+    modeLabel: value.modeLabel,
+    codex63PromoNote: value.codex63PromoNote,
+    local,
+    paidPolicy: {
+      deepseekEnabled: policy.deepseekEnabled,
+      dailyExtraBudgetCny: policy.dailyExtraBudgetCny,
+      authorizationRequired: true,
+      autoBillingMutationAllowed: false,
+      blockedReason: policy.blockedReason,
+    },
+    pools,
+    recommendations,
+    warnings: [...value.warnings],
+  };
 }
 
 function parseModelQuotaWindow(value: unknown): ModelQuotaWindow | null {

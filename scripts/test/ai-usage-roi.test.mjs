@@ -533,3 +533,145 @@ test("QR-03b FX-03b: 非法 --since 退出码 2 且不回显输入；人类输�
   const human = runRoi(t, { ...env, ratesPath, json: false });
   assert.match(human, /实际额外现金支出（按量付费）: ¥3\.05 \(\$0\.42，按量估算\)/);
 });
+// ---- FX-R2 精确反例回归 ----
+
+test("QR-03b FX-R2 P0-02: 缺 cache_read_input_token_cost 时 cache 费率保持 null，绝不以 input 补齐", (t) => {
+  const env = makeEnv(t);
+  const ratesPath = writeRates(t, env.dir, {
+    // 仅有 input/output：input $3/M；若误用 input 补 cache 将得到 $3.00。
+    "codex/gpt-ratetest": { input_cost_per_token: 3e-6, output_cost_per_token: 1.5e-5 },
+  });
+  insertTurn(t, env.dbPath, {
+    threadId: "th-cache-missing",
+    provider: "codex",
+    model: "codex/gpt-ratetest",
+    inputTokens: 1_000_000,
+    cachedInputTokens: 1_000_000,
+    outputTokens: 0,
+    startedAt: minutesAgo(20),
+  });
+  const report = runJson(t, { ...env, ratesPath });
+  const row = report.models.find((m) => m.model === "codex/gpt-ratetest");
+  assert.ok(row);
+  assert.equal(row.rateKnown, false);
+  assert.equal(row.usd, null);
+  assert.equal(row.cny, null);
+  assert.equal(report.costBreakdown.subscriptionApiEquivalent.status, "unknown");
+  assert.equal(report.costBreakdown.subscriptionApiEquivalent.usd, null);
+  assert.equal(report.totals.cloudEquivalentUsd, null);
+
+  // 合法非负 cache 费率齐全时才给出金额：1M cached × $0.3/M = $0.30。
+  const full = writeRates(t, env.dir, {
+    "codex/gpt-ratetest": {
+      input_cost_per_token: 3e-6,
+      output_cost_per_token: 1.5e-5,
+      cache_read_input_token_cost: 3e-7,
+    },
+  });
+  const known = runJson(t, { ...env, ratesPath: full }).models.find((m) => m.model === "codex/gpt-ratetest");
+  assert.equal(known.rateKnown, true);
+  assert.equal(known.usd, 0.3);
+});
+
+test("QR-03b FX-R2 P0-01: 脏 provider 归一为 unknown，命名空间凭据/主机名模型归 redacted-model，JSON 与表格均不回显", (t) => {
+  const env = makeEnv(t);
+  const dirtyProviders = ["desk.local", "strata/sk-EXAMPLE", "ghp_abcdef", "sk-EXAMPLE", "bearer-token", "host:8080", "a.b.com"];
+  dirtyProviders.forEach((provider, index) => {
+    insertTurn(t, env.dbPath, {
+      threadId: `th-dirty-provider-${index}`,
+      provider,
+      model: "gpt-6.3-astra",
+      inputTokens: 1_000,
+      outputTokens: 100,
+      startedAt: minutesAgo(30 + index),
+    });
+  });
+  const dirtyModels = ["desk.local", "strata/sk-EXAMPLE", "opencode/ghp_xxx", "strata.local"];
+  dirtyModels.forEach((model, index) => {
+    insertTurn(t, env.dbPath, {
+      threadId: `th-dirty-model-${index}`,
+      provider: "opencode",
+      model,
+      inputTokens: 1_000,
+      outputTokens: 100,
+      startedAt: minutesAgo(10 + index),
+    });
+  });
+  insertTurn(t, env.dbPath, {
+    threadId: "th-clean-suffix",
+    provider: "codex_pro",
+    model: "codex/gpt-6.3-astra",
+    inputTokens: 1_000,
+    outputTokens: 100,
+    startedAt: minutesAgo(5),
+  });
+
+  const jsonText = runRoi(t, { ...env, json: true });
+  const humanText = runRoi(t, { ...env, json: false });
+  const report = JSON.parse(jsonText);
+  const leaks = [
+    "desk.local", "strata.local", "sk-EXAMPLE", "ghp_abcdef", "ghp_xxx", "bearer-token", "8080", "a.b.com",
+  ];
+  for (const leak of leaks) {
+    assert.equal(jsonText.includes(leak), false, `JSON leaks ${leak}`);
+    assert.equal(humanText.includes(leak), false, `table leaks ${leak}`);
+  }
+  for (const row of report.models) {
+    assert.match(row.provider, /^[a-z][a-z0-9-]{0,23}$/);
+  }
+  assert.ok(report.models.some((m) => m.provider === "unknown"));
+  assert.ok(report.models.some((m) => m.provider === "codex" && m.model === "codex/gpt-6.3-astra"));
+  assert.ok(report.models.some((m) => m.model === "redacted-model" && m.redacted === true));
+});
+
+test("QR-03b FX-R2 P1-04: 不存在的日历日期（2026-02-30）被拒绝并返回退出码 2", (t) => {
+  const env = makeEnv(t);
+  for (const flag of ["--since", "--until", "--now"]) {
+    let failure = null;
+    try {
+      runRoi(t, { ...env, extraArgs: [flag, "2026-02-30T00:00:00Z"] });
+    } catch (err) {
+      failure = err;
+    }
+    assert.ok(failure, `${flag} 2026-02-30 必须非零退出`);
+    assert.equal(failure.status, 2);
+    assert.equal(failure.stderr, "无效的时间参数（须为 ISO-8601 格式）\n");
+    assert.equal(failure.stdout, "");
+  }
+  // 合法闰日仍可通过。
+  const ok = runJson(t, { ...env, extraArgs: ["--since", "2024-02-29T00:00:00Z"] });
+  assert.equal(ok.window.since, "2024-02-29T00:00:00.000Z");
+});
+
+test("QR-03b FX-R2 P1-04: 云端 $0.004 舍入为 0 时仍用原始金额计算节省比例，绝不产出虚假 100%", (t) => {
+  const env = makeEnv(t);
+  const ratesPath = writeRates(t, env.dir, {
+    "codex/gpt-cheap": {
+      input_cost_per_token: 1e-6,
+      output_cost_per_token: 1e-6,
+      cache_read_input_token_cost: 1e-7,
+    },
+  });
+  insertTurn(t, env.dbPath, {
+    threadId: "th-local",
+    provider: "opencode",
+    model: "strata/qwen4-35b-a3b-ud-iq4_xs",
+    inputTokens: 100_000,
+    outputTokens: 5_000,
+    startedAt: minutesAgo(30),
+  });
+  // 4000 未缓存输入 × $1/M = $0.004。
+  insertTurn(t, env.dbPath, {
+    threadId: "th-cloud",
+    provider: "codex",
+    model: "codex/gpt-cheap",
+    inputTokens: 4_000,
+    outputTokens: 0,
+    startedAt: minutesAgo(10),
+  });
+  const report = runJson(t, { ...env, ratesPath });
+  assert.equal(report.totals.cloudEquivalentUsd, 0);
+  const [solPct, neonPct] = report.localOffload.estimatedCloudSavedPctRange;
+  assert.ok(solPct > 0 && solPct < 100, `solPct=${solPct}`);
+  assert.ok(neonPct > 0 && neonPct < 100, `neonPct=${neonPct}`);
+});

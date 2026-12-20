@@ -66,7 +66,10 @@ function cleanModelId(value) {
   if (!/^[a-z0-9][a-z0-9._/-]{0,63}$/i.test(token)) return null;
   if (token.includes("..") || token.includes("//") || token.includes("://")) return null;
   if (token.includes("@") || token.includes(":")) return null;
-  if (/^(?:sk-|ghp_|bearer)/i.test(token)) return null;
+  // FX-R2 P0-01: credential shapes are rejected on EVERY "/" segment, and
+  // hostname-shaped segments (desk.local, strata.lan, example.com ...) are rejected.
+  if (/(?:^|\/)(?:sk-|ghp_|gho_|ghu_|ghs_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i.test(token)) return null;
+  if (/(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home|arpa|com|net|org|io|dev|app|ai|cn|co)(?:\/|$)/i.test(token)) return null;
   if (/(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/.test(token)) return null;
   return token;
 }
@@ -131,7 +134,7 @@ function offlineResult(reason, latencyMs) {
     const model = cleanModelId(h.model) ?? "unknown";
     const cleanedConfigured = configuredModels.map(cleanModelId).filter((v) => v !== null);
     const maxContext = Number(h.max_context || 0) || null;
-    const images = Boolean(h.images);
+    const images = h.images === true;
     // All configured keys unsafe/missing -> recommend nothing (null) instead of
     // concatenating a raw key that may contain IP / path / credentials.
     const matchedConfigured = cleanedConfigured.length === 0

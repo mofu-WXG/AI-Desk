@@ -1109,3 +1109,57 @@ test("parseStreamMessage validates model_usage messages", () => {
   }
   assert.equal(parseStreamMessage(JSON.stringify({ kind: "model_usage" })), null);
 });
+
+// ---- FX-R2 P1-05：routing.pools / routing.recommendations 逐字段严格校验 ----
+
+test("parseModelUsageSnapshot FX-R2: pools [{}] / recommendations [{}] drop routing instead of casting empty objects", () => {
+  const dropsRouting = (mutate, label) => {
+    const routing = makeValidRouting();
+    mutate(routing);
+    const parsed = parseModelUsageSnapshot({ ...makeExtendedSnapshot(), routing });
+    assert.ok(parsed, label);
+    assert.equal("routing" in parsed, false, label);
+    assert.equal(parsed.quotas.length, 1, label);
+    assert.ok(parsed.localCompute, label);
+    assert.ok(parsed.costSummary, label);
+  };
+
+  dropsRouting((r) => { r.pools = [{}]; }, "pools: [{}]");
+  dropsRouting((r) => { r.recommendations = [{}]; }, "recommendations: [{}]");
+  dropsRouting((r) => { r.pools.push({}); }, "extra empty pool");
+  dropsRouting((r) => { r.recommendations.push(null); }, "null recommendation");
+
+  // pool 字段逐项反例
+  dropsRouting((r) => { r.pools[0].poolId = "other_pool"; }, "bad poolId");
+  dropsRouting((r) => { r.pools[0].label = ""; }, "empty label");
+  dropsRouting((r) => { r.pools[0].providerInstanceId = "grok"; }, "bad providerInstanceId");
+  dropsRouting((r) => { r.pools[0].status = "great"; }, "bad status");
+  dropsRouting((r) => { r.pools[0].observedAt = 123; }, "bad observedAt");
+  dropsRouting((r) => { r.pools[0].shortWindow = {}; }, "empty shortWindow");
+  dropsRouting((r) => { r.pools[0].weeklyWindow = "x"; }, "bad weeklyWindow");
+  dropsRouting((r) => { r.pools[0].rawWaterline = "huge"; }, "bad rawWaterline");
+  dropsRouting((r) => { r.pools[0].effectiveWaterline = null; }, "bad effectiveWaterline");
+  for (const key of ["nearResetRelaxed", "weeklyConstrained", "sharedPool", "reviewReserveActive"]) {
+    dropsRouting((r) => { r.pools[0][key] = "false"; }, `non-boolean ${key}`);
+  }
+  dropsRouting((r) => { r.pools[0].summary = 5; }, "bad summary");
+  dropsRouting((r) => { r.pools[0].sourceReason = "because"; }, "bad sourceReason");
+
+  // recommendation 字段逐项反例
+  dropsRouting((r) => { r.recommendations[0].roleId = "god_mode"; }, "bad roleId");
+  dropsRouting((r) => { r.recommendations[0].roleLabel = 1; }, "bad roleLabel");
+  dropsRouting((r) => { r.recommendations[0].action = "yolo"; }, "bad action");
+  dropsRouting((r) => { r.recommendations[0].recommendedModel = 3; }, "bad recommendedModel");
+  dropsRouting((r) => { r.recommendations[0].fallbackModel = undefined; }, "missing fallbackModel");
+  dropsRouting((r) => { r.recommendations[0].reason = null; }, "bad reason");
+  dropsRouting((r) => { r.recommendations[0].requiresApproval = "yes"; }, "bad requiresApproval");
+  dropsRouting((r) => { r.paidPolicy.blockedReason = "whatever"; }, "bad blockedReason");
+
+  // 合法 routing 逐项保留，不被误删
+  const ok = parseModelUsageSnapshot(JSON.parse(JSON.stringify(makeExtendedSnapshot())));
+  assert.ok(ok.routing);
+  assert.equal(ok.routing.pools.length, 3);
+  assert.ok(ok.routing.recommendations.length > 0);
+  assert.deepEqual(ok.routing.pools, makeValidRouting().pools);
+  assert.deepEqual(ok.routing.recommendations, makeValidRouting().recommendations);
+});

@@ -78,6 +78,10 @@ function invalidTimeArgExit() {
 /** 严格校验并规范化 ISO-8601 时间；不合法直接退出码 2（不回显输入）。 */
 function parseStrictIso(val) {
   if (typeof val !== "string" || !STRICT_ISO_PATTERN.test(val)) invalidTimeArgExit();
+  // FX-R2 P1-04：拒绝不存在的日历日期（如 2026-02-30：Date.parse 会静默滚动到 3 月）。
+  const date = val.slice(0, 10);
+  const calendar = new Date(`${date}T00:00:00.000Z`);
+  if (!Number.isFinite(calendar.getTime()) || !calendar.toISOString().startsWith(date)) invalidTimeArgExit();
   const parsed = Date.parse(val);
   if (!Number.isFinite(parsed)) invalidTimeArgExit();
   return new Date(parsed).toISOString();
@@ -166,7 +170,7 @@ function ratePerMillionToken(value) {
  * - billingCategory === "local" → 0 成本（isLocal: true）；
  * - ratesDoc 显式命中该模型时逐项校验 input/cache/output，缺项保持 null，
  *   绝不以 `|| 0` 补齐，也绝不让内置回退表覆盖显式命中的残缺条目；
- * - cache 缺失且 input 已知时回退 input（cache read 通常不高于 input）；
+ * - cache 缺失保持 null（严禁以 input 回退补齐；有缓存 token 时该模型金额为未知）；
  * - 仅当 ratesDoc 完全未命中时才走内置回退表；
  * - 全部未命中 → 三项均 null（调用方必须显示「未知」而非 $0.00）。
  *
@@ -185,8 +189,8 @@ export function lookupRate(model, ratesDoc, billingCategory) {
       // 显式命中：逐项校验，缺项保持 null（严禁伪造 0）。
       const input = ratePerMillionToken(entry.input_cost_per_token);
       const output = ratePerMillionToken(entry.output_cost_per_token);
-      let cache = ratePerMillionToken(entry.cache_read_input_token_cost);
-      if (cache === null && input !== null) cache = input;
+      // FX-R2 P0-02：cache 费率缺失/非法保持 null，严禁用 input 费率回退补齐。
+      const cache = ratePerMillionToken(entry.cache_read_input_token_cost);
       return { input, cache, output, isLocal: false };
     }
   }
@@ -212,13 +216,23 @@ export function lookupRate(model, ratesDoc, billingCategory) {
 // FX-03b P0-01：provider 归一化与只读 schema 探测
 // ============================================================================
 
-/** provider 归一化：小写、去掉 `_` 后缀（codex_xxx -> codex）、仅白名单字符。 */
+const PROVIDER_CREDENTIAL_PATTERN =
+  /^(?:sk-|ghp_|gho_|ghu_|ghs_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i;
+
+/**
+ * FX-R2 P0-01：provider 严格脱敏归一化。仅接受纯字母短标识
+ * `/^[a-z][a-z0-9-]{0,23}$/`（先去掉 `_` 后缀：codex_xxx -> codex），
+ * 拒绝含 `.` `/` `:` 的路径/域名形态与凭据前缀；任何非法值一律归一为 "unknown"，
+ * 绝不把脏 provider 输出到 JSON 或表格。
+ */
 function normalizeProvider(raw) {
-  if (typeof raw !== "string") return null;
+  if (typeof raw !== "string") return "unknown";
   const lower = raw.trim().toLowerCase();
-  if (!lower) return null;
+  if (!lower || /[./:@\s\\]/.test(lower)) return "unknown";
+  if (PROVIDER_CREDENTIAL_PATTERN.test(lower)) return "unknown";
   const base = lower.split("_")[0];
-  if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(base)) return null;
+  if (!/^[a-z][a-z0-9-]{0,23}$/.test(base)) return "unknown";
+  if (PROVIDER_CREDENTIAL_PATTERN.test(base)) return "unknown";
   return base;
 }
 
@@ -366,7 +380,7 @@ function buildReport(opts, shared) {
     const billingCategory = redacted
       ? "unknown"
       : shared.classifyModelBillingCategory(model, provider);
-    const key = `${provider ?? ""}\u0000${model}`;
+    const key = `${provider}\u0000${model}`;
     const cur = byModel.get(key) || {
       provider,
       model,
@@ -525,9 +539,11 @@ function buildReport(opts, shared) {
   // 向后兼容：cloudEquivalentUsd = 非本地模型已知成本合计；存在缺价则诚实为 null。
   const nonLocalRows = groupStats.filter((g) => !g.isLocal);
   const anyCloudRateUnknown = nonLocalRows.some((g) => !g.rateKnown);
-  const cloudEquivalentUsd = anyCloudRateUnknown
+  // FX-R2 P1-04：节省比例必须使用未舍入的原始云端总额（$0.004 舍成 0 会算出虚假 100%）。
+  const grandCloudUsd = anyCloudRateUnknown
     ? null
-    : +nonLocalRows.reduce((acc, g) => acc + (g.rawUsd ?? 0), 0).toFixed(2);
+    : nonLocalRows.reduce((acc, g) => acc + (g.rawUsd ?? 0), 0);
+  const cloudEquivalentUsd = grandCloudUsd === null ? null : +grandCloudUsd.toFixed(2);
 
   // FX-03b P1-04：云端总费用未知时绝不按 0 算出虚假 100%，传播为 [null, null]。
   let estSaveSolPct = null;
@@ -535,11 +551,11 @@ function buildReport(opts, shared) {
   if (!anyCloudRateUnknown) {
     estSaveSolPct =
       localCounterfactualSolUsd > 0
-        ? +((localCounterfactualSolUsd / (localCounterfactualSolUsd + cloudEquivalentUsd)) * 100).toFixed(1)
+        ? +((localCounterfactualSolUsd / (localCounterfactualSolUsd + grandCloudUsd)) * 100).toFixed(1)
         : 0;
     estSaveNeonPct =
       localCounterfactualNeonUsd > 0
-        ? +((localCounterfactualNeonUsd / (localCounterfactualNeonUsd + cloudEquivalentUsd)) * 100).toFixed(1)
+        ? +((localCounterfactualNeonUsd / (localCounterfactualNeonUsd + grandCloudUsd)) * 100).toFixed(1)
         : 0;
   }
 

@@ -79,6 +79,11 @@ function safeToken(value) {
  * 凭据前缀（sk-/ghp_/bearer）以及点号主机名形态（如 strata.local、example.com）。
  * 任何不合法值一律返回 null，绝不把含 IP/路径/密钥的原始键拼入输出。
  */
+const CREDENTIAL_SEGMENT_PATTERN =
+  /(?:^|\/)(?:sk-|ghp_|gho_|ghu_|ghs_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i;
+const HOSTNAME_SEGMENT_PATTERN =
+  /(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|internal|lan|home|arpa|com|net|org|io|dev|app|ai|cn|co)(?:\/|$)/i;
+
 function cleanSafeModelId(value) {
   if (typeof value !== "string") return null;
   const token = value.trim();
@@ -86,7 +91,10 @@ function cleanSafeModelId(value) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(token)) return null;
   if (token.includes("..") || token.includes("//") || token.includes("://")) return null;
   if (token.includes("@") || token.includes(":")) return null;
-  if (/^(?:sk-|ghp_|bearer)/i.test(token)) return null;
+  // FX-R2 P0-01：凭据形态须逐 `/` 分段检查（strata/sk-xxx 同样拒绝）；
+  // 并拒绝内网后缀与常见公网 TLD 的主机名段（desk.local / strata.lan 等）。
+  if (CREDENTIAL_SEGMENT_PATTERN.test(token)) return null;
+  if (HOSTNAME_SEGMENT_PATTERN.test(token)) return null;
   if (/(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/.test(token)) return null;
   // 点号主机名形态：点号后出现纯字母段（TLD 样式，如 .local/.com）即拒绝；
   // 数字版本号形态（如 llama3.2）不受影响。
@@ -173,6 +181,8 @@ async function readJsonBodyCapped(res, maxBytes) {
   return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
 }
 
+const GROUP_BRANDS = new Set(["gemini", "claude", "codex", "grok", "deepseek", "unknown"]);
+
 /** 将 T3 缓存原始窗口（usedPercent/windowDurationMins/resetsAt）归一化为共享契约窗口。 */
 function normalizeCacheWindow(raw, nowMs) {
   const obj = plainObject(raw);
@@ -185,6 +195,15 @@ function normalizeCacheWindow(raw, nowMs) {
     || typeof minutes !== "number" || !Number.isSafeInteger(minutes) || minutes < 1) return undefined;
   const resetAt = isoTime(obj.resetsAt);
   const usedPercent = Math.max(0, Math.min(100, used));
+  // FX-R2 P0-03：保留原始合法 groupId（及可选合法 groupLabel/groupBrand），绝不丢弃或按 id 补写；
+  // 缺失/冲突 groupId 一律交给共享引擎判定共享池保守态。
+  const groupId = safeToken(obj.groupId);
+  const groupLabel = typeof obj.groupLabel === "string" && /^[A-Za-z0-9][A-Za-z0-9 &._-]{0,39}$/.test(obj.groupLabel.trim())
+    ? obj.groupLabel.trim()
+    : undefined;
+  const groupBrand = typeof obj.groupBrand === "string" && GROUP_BRANDS.has(obj.groupBrand)
+    ? obj.groupBrand
+    : undefined;
   return {
     id,
     label: quotaWindowLabel(minutes),
@@ -196,19 +215,10 @@ function normalizeCacheWindow(raw, nowMs) {
     windowMinutes: minutes,
     resetAt,
     expired: resetAt !== null && nowMs >= Date.parse(resetAt),
+    ...(groupId ? { groupId } : {}),
+    ...(groupId && groupLabel ? { groupLabel } : {}),
+    ...(groupId && groupBrand ? { groupBrand } : {}),
   };
-}
-
-/** Antigravity 窗口分组归因：gemini 组 vs Claude & GPT 组；未归因窗口留给引擎按共享池保守处理。 */
-function attributeAntigravityWindow(window) {
-  const id = window.id.toLowerCase();
-  if (/^gemini(?:[-_.]|$)/.test(id)) {
-    return { ...window, groupId: "gemini", groupLabel: "Gemini", groupBrand: "gemini" };
-  }
-  if (/^(?:3p|claude|gpt)(?:[-_.]|$)/.test(id)) {
-    return { ...window, groupId: "claude-gpt", groupLabel: "Claude & GPT", groupBrand: "claude" };
-  }
-  return window;
 }
 
 function unavailableSummary(instanceId, displayName, brand, reason) {
@@ -262,8 +272,7 @@ function readProviderCache({ instanceId, displayName, brand, cachesDir, disabled
     for (const raw of limits.windows) {
       const window = normalizeCacheWindow(raw, nowMs);
       if (!window) continue;
-      const attributed = attributeWindows ? attributeAntigravityWindow(window) : window;
-      windowsById.set(attributed.id, attributed);
+      windowsById.set(window.id, window);
     }
   }
   const observedAt = isoTime(limits?.checkedAt);
@@ -365,7 +374,7 @@ async function probeStrataHealth(opencodeConfigPath) {
     checkedAt: isoTime(obj.checkedAt) ?? new Date().toISOString(),
     model: cleanSafeModelId(obj.model),
     maxContext: finitePositiveInt(maxContextRaw),
-    images: Boolean(obj.images),
+    images: obj.images === true,
     maxConcurrency: 1,
     reason: "ok",
   };
@@ -395,7 +404,7 @@ function sanitizeInjectedStrata(rawJson) {
     // 未知字段一律丢弃，绝不回显。
     model: cleanSafeModelId(obj.model),
     maxContext: finitePositiveInt(maxContextRaw),
-    images: Boolean(obj.images),
+    images: obj.images === true,
     maxConcurrency: 1,
     reason,
   };

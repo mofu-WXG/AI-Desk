@@ -332,7 +332,12 @@ test("WAIT_FOR_RESET when both subscriptions are protective; DeepSeek unlock req
     quotas,
     local: { status: "offline", reason: "timeout" },
     nowMs: NOW_MS,
-    paidPolicy: { deepseekEnabled: true, explicitAuthorization: true, dailyExtraBudgetCny: 10 },
+    paidPolicy: {
+      deepseekEnabled: true,
+      explicitAuthorization: true,
+      dailyExtraBudgetCny: 10,
+      urgentCannotWait: true,
+    },
   });
   assert.equal(authorized.paidPolicy.deepseekEnabled, true);
   assert.equal(authorized.paidPolicy.dailyExtraBudgetCny, 10);
@@ -546,7 +551,7 @@ test("local compute status is an explicit whitelist projection: extra fields, IP
       checkedAt: NOW_ISO,
       model: "qwen4-35b-a3b-ud-iq4_xs",
       maxContext: 131_072,
-      images: 1,
+      images: true,
       maxConcurrency: 99,
       reason: "ok",
       baseUrl: "http://192.168.1.50:8080",
@@ -1027,4 +1032,116 @@ test("DeepSeek routine_dev is refused unless all 5 conditions hold", () => {
     assert.equal(rec.recommendedModel, null, `${rec.roleId} must not use protect pools`);
     assert.equal(rec.action, "wait_for_reset", rec.roleId);
   }
+});
+
+// ---------------------------------------------------------------------------
+// FX-R2 精确反例回归
+// ---------------------------------------------------------------------------
+
+function offlineProtectedQuotas() {
+  return [
+    dualWindowSummary("codex", "codex", 5),
+    providerSummary("antigravity", "gemini", "ok", [
+      quotaWindow("gemini-5h", { remaining: 3, minutes: 300, groupId: "gemini" }),
+      quotaWindow("gemini-7d", { remaining: 3, minutes: 10_080, groupId: "gemini" }),
+      quotaWindow("3p-claude-5h", { remaining: 2, minutes: 300, groupId: "claude-gpt" }),
+      quotaWindow("3p-claude-7d", { remaining: 2, minutes: 10_080, groupId: "claude-gpt" }),
+    ]),
+  ];
+}
+
+test("FX-R2 P0-01: credential shapes after a namespace and hostnames are rejected", () => {
+  for (const bad of [
+    "strata/sk-EXAMPLE",
+    "opencode/ghp_xxx",
+    "strata/gho_abc",
+    "strata/ghu_abc",
+    "strata/ghs_abc",
+    "x/github_pat_abc",
+    "x/AIzaSyExample",
+    "x/xoxb-123",
+    "strata/bearer-token",
+    "strata/bearer",
+    "desk.local",
+    "strata.local",
+    "strata/desk.local",
+    "host.internal/model",
+    "nas.lan",
+    "box.home",
+    "x.arpa",
+    "example.com",
+    "api.example.io/model",
+  ]) {
+    assert.equal(sanitizePublicModelId(bad), null, `must reject ${bad}`);
+  }
+  for (const good of ["strata/qwen4-35b-a3b-ud-iq4_xs", "codex/gpt-6.3-astra", "gemini-4-neon", "llama3.2"]) {
+    assert.equal(sanitizePublicModelId(good), good, `must keep ${good}`);
+  }
+  const advice = evaluateQuotaRouting({
+    quotas: [],
+    local: { status: "online", model: "strata/sk-EXAMPLE" },
+    nowMs: NOW_MS,
+  });
+  assert.equal(advice.local.model, null);
+});
+
+test("FX-R2 P1-03: paidPolicy always agrees with the final paidUnlock", () => {
+  const authorizedPolicy = { deepseekEnabled: true, explicitAuthorization: true, dailyExtraBudgetCny: 10 };
+  for (const urgentCannotWait of [false, undefined]) {
+    const advice = evaluateQuotaRouting({
+      quotas: offlineProtectedQuotas(),
+      local: { status: "offline", reason: "timeout" },
+      nowMs: NOW_MS,
+      paidPolicy: { ...authorizedPolicy, ...(urgentCannotWait === undefined ? {} : { urgentCannotWait }) },
+    });
+    assert.equal(advice.mode, "WAIT_FOR_RESET");
+    assert.deepEqual(advice.paidPolicy, {
+      deepseekEnabled: false,
+      dailyExtraBudgetCny: 0,
+      authorizationRequired: true,
+      autoBillingMutationAllowed: false,
+      blockedReason: "default_budget_zero",
+    });
+  }
+  // 本地未确认离线 / 云端仍可用：同样不得返回 authorized。
+  for (const [local, quotas] of [
+    [{ status: "unknown" }, offlineProtectedQuotas()],
+    [{ status: "offline", reason: "timeout" }, [dualWindowSummary("codex", "codex", 80)]],
+    [{ status: "online", reason: "ok" }, offlineProtectedQuotas()],
+  ]) {
+    const advice = evaluateQuotaRouting({
+      quotas,
+      local,
+      nowMs: NOW_MS,
+      paidPolicy: { ...authorizedPolicy, urgentCannotWait: true },
+    });
+    assert.equal(advice.paidPolicy.deepseekEnabled, false);
+    assert.equal(advice.paidPolicy.dailyExtraBudgetCny, 0);
+    assert.equal(advice.paidPolicy.blockedReason, "default_budget_zero");
+  }
+  const unlocked = evaluateQuotaRouting({
+    quotas: offlineProtectedQuotas(),
+    local: { status: "offline", reason: "timeout" },
+    nowMs: NOW_MS,
+    paidPolicy: { ...authorizedPolicy, urgentCannotWait: true },
+  });
+  assert.notEqual(unlocked.mode, "WAIT_FOR_RESET");
+  assert.deepEqual(unlocked.paidPolicy, {
+    deepseekEnabled: true,
+    dailyExtraBudgetCny: 10,
+    authorizationRequired: true,
+    autoBillingMutationAllowed: false,
+    blockedReason: "authorized",
+  });
+});
+
+test("FX-R2 #7: images is strictly === true (string \"false\" must not become true)", () => {
+  const imagesFor = (images) =>
+    evaluateQuotaRouting({ quotas: [], local: { status: "online", images }, nowMs: NOW_MS }).local.images;
+  assert.equal(imagesFor("false"), false);
+  assert.equal(imagesFor("true"), false);
+  assert.equal(imagesFor(1), false);
+  assert.equal(imagesFor({}), false);
+  assert.equal(imagesFor(undefined), false);
+  assert.equal(imagesFor(true), true);
 });
