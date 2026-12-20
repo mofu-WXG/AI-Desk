@@ -7,6 +7,9 @@ set -euo pipefail
 #   bash scripts/probe-local-llm.sh          # JSON output (default, always exits 0)
 #   bash scripts/probe-local-llm.sh --human  # Concise human-readable output
 #   bash scripts/probe-local-llm.sh --strict # Exit 1 when Strata is offline
+# Mode B (Strata offline) follows AGENTS.md v1.3: dual-subscription routing only
+# (Codex 6.3 Astra/6.2 Sol + Antigravity Neon/Claude); paid DeepSeek channels stay
+# DISABLED with a fixed ¥0 daily extra budget. See scripts/quota-routing-report.mjs.
 
 MODE_FMT="json"
 STRICT="0"
@@ -15,7 +18,7 @@ for arg in "$@"; do
     --human) MODE_FMT="human" ;;
     --strict) STRICT="1" ;;
     -h|--help)
-      sed -n '3,9p' "$0"
+      sed -n '3,11p' "$0"
       exit 0
       ;;
   esac
@@ -39,13 +42,31 @@ function emit(obj) {
       if (obj.note) console.log(`  note: ${obj.note}`);
     } else {
       console.log(
-        `[Mode B · Strata OFFLINE] reason=${obj.reason} -> primary=codex/gpt-6.2-sol helper=opencode/deepseek/deepseek-flash`
+        `[Mode B · Strata OFFLINE] reason=${obj.reason} -> dual-subscription (Codex 6.3 Astra/6.2 Sol + Antigravity Neon/Claude), paid DeepSeek DISABLED (¥0 budget)`
       );
     }
   } else {
     console.log(JSON.stringify(obj, null, 2));
   }
   if (strict && !obj.online) process.exit(1);
+}
+
+// AGENTS.md v1.3 Mode B: dual-subscription only; paid channels (DeepSeek) stay
+// disabled with a fixed ¥0 daily extra budget. Never recommend payg models here.
+function offlineResult(reason, latencyMs) {
+  const obj = {
+    online: false,
+    mode: "B_DUAL_SUBSCRIPTION",
+    reason,
+    recommendedCloudPrimary: "codex/gpt-6.3-astra",
+    recommendedCloudFallback: "codex/gpt-6.2-sol",
+    recommendedOpencodeModel: null,
+    paidChannelsDisabled: true,
+    dailyExtraBudgetCny: 0,
+    visionReady: false,
+  };
+  if (typeof latencyMs === "number") obj.latencyMs = latencyMs;
+  return obj;
 }
 
 (async () => {
@@ -59,26 +80,12 @@ function emit(obj) {
       rootURL = baseURL.replace(/\/+$/, "").replace(/\/v1$/, "");
     }
   } catch (err) {
-    emit({
-      online: false,
-      mode: "B_CLOUD_SOL_PRIMARY",
-      reason: "opencode_config_unreadable",
-      recommendedCloudPrimary: "codex/gpt-6.2-sol",
-      recommendedOpencodeModel: "deepseek/deepseek-flash",
-      visionReady: false,
-    });
+    emit(offlineResult("opencode_config_unreadable"));
     return;
   }
 
   if (!rootURL) {
-    emit({
-      online: false,
-      mode: "B_CLOUD_SOL_PRIMARY",
-      reason: "strata_not_configured",
-      recommendedCloudPrimary: "codex/gpt-6.2-sol",
-      recommendedOpencodeModel: "deepseek/deepseek-flash",
-      visionReady: false,
-    });
+    emit(offlineResult("strata_not_configured"));
     return;
   }
 
@@ -86,29 +93,13 @@ function emit(obj) {
   try {
     const res = await fetch(`${rootURL}/health`, { signal: AbortSignal.timeout(1500) });
     if (!res.ok) {
-      emit({
-        online: false,
-        mode: "B_CLOUD_SOL_PRIMARY",
-        reason: `http_${res.status}`,
-        latencyMs: Math.round(performance.now() - t0),
-        recommendedCloudPrimary: "codex/gpt-6.2-sol",
-        recommendedOpencodeModel: "deepseek/deepseek-flash",
-        visionReady: false,
-      });
+      emit(offlineResult(`http_${res.status}`, Math.round(performance.now() - t0)));
       return;
     }
     const h = await res.json();
     const loaded = h?.status === "ok" && h?.loaded !== false;
     if (!loaded) {
-      emit({
-        online: false,
-        mode: "B_CLOUD_SOL_PRIMARY",
-        reason: "model_not_loaded",
-        latencyMs: Math.round(performance.now() - t0),
-        recommendedCloudPrimary: "codex/gpt-6.2-sol",
-        recommendedOpencodeModel: "deepseek/deepseek-flash",
-        visionReady: false,
-      });
+      emit(offlineResult("model_not_loaded", Math.round(performance.now() - t0)));
       return;
     }
 
@@ -139,15 +130,12 @@ function emit(obj) {
       note: notes.join("；") || "UD-IQ4_XS 就绪，可按模式 A 串行派发 L0-L4 微切片任务",
     });
   } catch (err) {
-    emit({
-      online: false,
-      mode: "B_CLOUD_SOL_PRIMARY",
-      reason: err?.name === "TimeoutError" ? "timeout_1500ms" : "unreachable",
-      latencyMs: Math.round(performance.now() - t0),
-      recommendedCloudPrimary: "codex/gpt-6.2-sol",
-      recommendedOpencodeModel: "deepseek/deepseek-flash",
-      visionReady: false,
-    });
+    emit(
+      offlineResult(
+        err?.name === "TimeoutError" ? "timeout_1500ms" : "unreachable",
+        Math.round(performance.now() - t0),
+      ),
+    );
   }
 })();
 ' "$MODE_FMT" "$STRICT"
