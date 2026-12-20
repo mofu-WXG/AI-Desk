@@ -4,19 +4,21 @@ import {
   isHomeHvacMode, isHomeInventoryDeviceId, isPrivateHomeInventoryEntity, newHomeActionResponse, safeHomeState,
 } from "@ai-desk/ha-client";
 import {
+  DEFAULT_LOCAL_COMPUTE_STATUS, evaluateQuotaRouting, normalizePaidChannelPolicy, summarizeComputeCosts,
   cleanDisplayText, cleanModelToken, DEFAULT_VISION_SETTINGS, failureReasons, homeHvacActions, homeInventoryDomains, homeInventoryMeasurements,
   homeInventoryStates, homeInventoryUnits, isTerminalId, resolveModelBrand, safeSummary, source, VISION_CUSTOM_SIGN_LIMITS, VISION_SETTINGS_BOUNDS,
 } from "@ai-desk/shared";
 import type {
   ComponentStatusDetail, DeskPanelCommandEvent, DeskRightPanelId, HomeActionResponse, HomeInventoryDevice, HomeInventoryEntity,
   HostMetricsSnapshot,
-  ModelBrand, ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
+  LocalComputeStatus, ModelRoutingResponse, ModelBrand, ModelQuotaWindow, ModelUsageEntry, ModelUsageSnapshot, ProviderQuotaSummary, RunObservation, RunState,
   SmartHomeDevice, SmartHomeSnapshot, VisionActiveMode, VisionCalibrationBaseline, VisionCustomSignCreateRequest, VisionCustomSignRecordRequest,
   VisionCustomSignUpdateRequest, VisionForwardDirection, VisionGestureAction, VisionGestureKind, VisionModeConfig,
   VisionReminderLevel, VisionSettings, VisionSignRecordingProgress, VoiceLifecycleState, VoiceLlmStatus,
   VoicePermissionState, VoiceSnapshot,
-  VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
+  VoiceReminderAction, VoiceReminderSummary, VoiceToolCallRecord, VoiceTriggerSource, VoiceTtsVoiceId, VoiceTurnPresentation, VoiceTurnRecord,
 } from "@ai-desk/shared";
+import { parseScheduledAction } from "./scheduled-home-action.js";
 import { deskRole, safeDeskPreferences } from "./voice-preferences.js";
 
 const digest = /^[0-9a-f]{64}$/;
@@ -138,18 +140,27 @@ export function modelQuotaLabel(minutes: number): string {
   return `${minutes}分钟窗口`;
 }
 
+export const maxUsageEntries = 16;
+
+// Model versions may contain decimal points. Network addresses, hosts and ports are never model identifiers.
+export function publicUsageToken(value: unknown, namespaced = false): string | undefined {
+  const token = cleanPublicModelToken(value, namespaced);
+  if (!token || /:|localhost|(?:\d{1,3}\.){3}\d{1,3}|\.[a-z]|(?:api[-_]?key|secret|password|bearer|token)/i.test(token)) return;
+  return token;
+}
+
 const modelDisplayNames = new Set(["Codex", "Antigravity", "Grok", "OpenCode", "Claude"]);
 const modelBrands = new Set<ModelBrand>(["gemini", "claude", "codex", "grok", "deepseek", "unknown"]);
 const modelQuotaGroupIds = new Set(["gemini", "claude-gpt"]);
 const modelQuotaGroupLabels = new Set(["Gemini", "Claude & GPT"]);
 
 function safeQuotaWindow(window: ModelQuotaWindow): ModelQuotaWindow[] {
-  const id = cleanPublicModelToken(window?.id);
+  const id = publicUsageToken(window?.id);
   const usedPercent = metricValue(window?.usedPercent, 100);
   const windowMinutes = window?.windowMinutes;
   if (!id || usedPercent === null || !Number.isSafeInteger(windowMinutes) || windowMinutes < 1) return [];
   const resetAt = metricTime(window.resetAt);
-  const rawGroupId = cleanPublicModelToken(window.groupId);
+  const rawGroupId = publicUsageToken(window.groupId);
   const groupId = rawGroupId && modelQuotaGroupIds.has(rawGroupId) ? rawGroupId : undefined;
   const groupLabel = typeof window.groupLabel === "string" && modelQuotaGroupLabels.has(window.groupLabel)
     ? window.groupLabel
@@ -166,7 +177,7 @@ function safeQuotaWindow(window: ModelQuotaWindow): ModelQuotaWindow[] {
 }
 
 function safeQuota(quota: ProviderQuotaSummary): ProviderQuotaSummary[] {
-  const providerInstanceId = cleanPublicModelToken(quota?.providerInstanceId);
+  const providerInstanceId = publicUsageToken(quota?.providerInstanceId);
   if (!providerInstanceId) return [];
   const observedAt = metricTime(quota.observedAt);
   const windows = Array.isArray(quota.windows) ? quota.windows.slice(0, 32).flatMap(safeQuotaWindow) : [];
@@ -178,34 +189,100 @@ function safeQuota(quota: ProviderQuotaSummary): ProviderQuotaSummary[] {
     providerInstanceId, displayName, brand, status,
     observedAt: status === "unavailable" ? null : observedAt,
     windows: status === "unavailable" ? [] : windows,
-    ...(status === "unavailable" ? { reason: "quota_unavailable" } : {}),
+    ...(status === "unavailable" ? {
+      reason: quota.status === "unavailable" && providerInstanceId === "antigravity"
+        && (quota.reason === "usage_access_required" || quota.reason === "quota_pending")
+        ? quota.reason : "quota_unavailable",
+    } : {}),
     ...(status === "stale" ? { reason: "snapshot_stale" } : {}),
   }];
 }
 
 function safeUsageEntry(entry: ModelUsageEntry): ModelUsageEntry[] {
-  const provider = cleanPublicModelToken(entry?.provider);
-  const modelId = cleanPublicModelToken(entry?.modelId, true);
+  const provider = publicUsageToken(entry?.provider);
+  const modelId = publicUsageToken(entry?.modelId, true);
   if (!provider || !modelId) return [];
   const { todayTokens, weekTokens, todaySessions, weekSessions } = entry;
   if (![todayTokens, weekTokens, todaySessions, weekSessions].every((value) => Number.isSafeInteger(value) && value >= 0)) return [];
-  const weekCostUsd = entry.costKind === "reported" || entry.costKind === "estimated" ? metricValue(entry.weekCostUsd) : null;
+  const weekCostUsd = entry.costKind === "reported" || entry.costKind === "estimated" ? metricValue(entry.weekCostUsd, Number.MAX_SAFE_INTEGER) : null;
   return [{
     provider, modelId, brand: resolveModelBrand(modelId, provider), todayTokens, weekTokens, todaySessions, weekSessions,
     weekCostUsd, costKind: weekCostUsd === null ? "unknown" : entry.costKind,
   }];
 }
 
-export function safeModelUsage(snapshot: ModelUsageSnapshot): ModelUsageSnapshot {
-  const cacheObservedAt = metricTime(snapshot.cacheObservedAt);
-  const coverage = cacheObservedAt && (snapshot.coverage === "complete" || snapshot.coverage === "partial")
-    ? snapshot.coverage : "unavailable";
+export function safeLocalCompute(value?: LocalComputeStatus): LocalComputeStatus {
+  if (value?.status === "unknown") return { ...DEFAULT_LOCAL_COMPUTE_STATUS, checkedAt: metricTime(value.checkedAt) };
+  if (!value || (value.status !== "online" && value.status !== "offline")) return { ...DEFAULT_LOCAL_COMPUTE_STATUS };
+  const online = value.status === "online";
+  const model = online ? publicUsageToken(value.model, true) : undefined;
+  const { reason, maxContext } = value;
   return {
+    status: value.status, checkedAt: metricTime(value.checkedAt), maxConcurrency: 1,
+    model: model && (!model.includes("/") || /^strata\//i.test(model)) ? model : null,
+    maxContext: online && maxContext !== null && Number.isSafeInteger(maxContext) && maxContext > 0
+      ? Math.min(maxContext, 2_147_483_647) : null,
+    images: online && value.images === true,
+    reason: online ? "ok" : reason === "not_configured" || reason === "timeout" || reason === "model_not_loaded"
+      ? reason : "offline",
+  };
+}
+
+// Derive all prose, enums, amounts and policy from the allowlisted evidence. Never copy
+// provider-supplied advice, free text, billing settings or totals into a public response.
+export function derivedCosts({ usage, coverage }: Pick<ModelUsageSnapshot, "usage" | "coverage">) {
+  const summary = summarizeComputeCosts(usage, coverage);
+  // Older shared builds report zero when a partial scan has no visible pay-as-you-go rows.
+  if (coverage !== "complete" && summary.actualExtraSpendStatus === "zero") {
+    summary.actualExtraSpendStatus = "unknown";
+    summary.actualExtraSpendUsd = null;
+    summary.actualExtraSpendCny = null;
+  }
+  return {
+    ...summary,
+    paygModels: summary.paygModels.flatMap((model) => publicUsageToken(model, true) ?? []),
+  };
+}
+
+function derivedRouting(quotas: ProviderQuotaSummary[], local: LocalComputeStatus, nowMs: number) {
+  const advice = evaluateQuotaRouting({ quotas, local, nowMs });
+  return { ...advice, advisoryOnly: true as const, paidPolicy: normalizePaidChannelPolicy() };
+}
+
+export function safeModelUsage(snapshot: ModelUsageSnapshot, nowMs?: number): ModelUsageSnapshot {
+  const cacheObservedAt = metricTime(snapshot.cacheObservedAt);
+  let coverage: ModelUsageSnapshot["coverage"] = cacheObservedAt && (snapshot.coverage === "complete" || snapshot.coverage === "partial")
+    ? snapshot.coverage : "unavailable";
+  const usage = coverage !== "unavailable" && Array.isArray(snapshot.usage)
+    ? snapshot.usage.slice(0, maxUsageEntries).flatMap(safeUsageEntry) : [];
+  if (coverage === "complete" && (!Array.isArray(snapshot.usage) || usage.length !== snapshot.usage.length)) {
+    coverage = "partial";
+  }
+  const safe: ModelUsageSnapshot = {
     sampledAt: metricTime(snapshot.sampledAt), timezone: emptyModelUsage.timezone, coverage,
     cacheObservedAt: coverage === "unavailable" ? null : cacheObservedAt,
     quotas: Array.isArray(snapshot.quotas) ? snapshot.quotas.slice(0, 64).flatMap(safeQuota) : [],
-    usage: coverage !== "unavailable" && Array.isArray(snapshot.usage) ? snapshot.usage.slice(0, 8).flatMap(safeUsageEntry) : [],
+    usage, costSummary: derivedCosts({ usage, coverage }),
     ...(coverage === "unavailable" ? { reason: "usage_cache_unavailable" } : {}),
+  };
+  if (snapshot.localCompute) safe.localCompute = safeLocalCompute(snapshot.localCompute);
+  if (snapshot.routing) {
+    const stamp = safe.sampledAt ?? metricTime(snapshot.routing.generatedAt);
+    const time = nowMs ?? (stamp ? Date.parse(stamp) : Date.now());
+    safe.routing = derivedRouting(safe.quotas, safe.localCompute ?? safeLocalCompute(), time);
+  }
+  return safe;
+}
+
+export function safeModelRoutingResponse(snapshot: ModelUsageSnapshot, nowIso: string): ModelRoutingResponse {
+  const generatedAt = metricTime(nowIso) ?? new Date().toISOString();
+  const nowMs = Date.parse(generatedAt);
+  const safe = safeModelUsage(snapshot, nowMs);
+  const localCompute = safe.localCompute ?? safeLocalCompute();
+  return {
+    generatedAt, coverage: safe.coverage, quotas: safe.quotas, localCompute,
+    costSummary: safe.costSummary ?? derivedCosts(safe),
+    routing: safe.routing ?? derivedRouting(safe.quotas, localCompute, nowMs),
   };
 }
 
@@ -987,7 +1064,10 @@ export function visionSettingsFromUnknown(value: unknown): VisionSettings | unde
 }
 
 export function redactReminderUtterance(value: string): string {
-  return /闹钟|提醒|叫我/.test(value) && isSensitiveReminderContent(value) ? "[已脱敏]" : value;
+  const compact = value.normalize("NFKC").replace(/\s+/gu, "");
+  return /(?:闹钟|提醒|叫我|定时(?:任务|控制|执行)?|设备执行|(?:秒钟?|分钟?|小时|钟头|天)以?后|(?:[0-9一二两三四五六七八九十]+)[点:：时])/u.test(compact)
+    && isSensitiveReminderContent(value)
+    ? "[已脱敏]" : value;
 }
 
 const voiceTtsVoices = new Set<VoiceTtsVoiceId>(["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"]);
@@ -1066,6 +1146,18 @@ export function safeVoiceTurn(turn: VoiceTurnRecord): VoiceTurnRecord[] {
   }];
 }
 
+export function safeVoiceReminderAction(value: unknown, sensitiveValues: readonly string[] = []): VoiceReminderAction | null {
+  const action = parseScheduledAction(value);
+  if (!action || action.type !== "smart_home_control") return action ?? null;
+  const { request } = action;
+  if (isSensitiveReminderContent(request.entityId)
+    || sensitiveValues.some((secret) => secret.length >= 4 && request.entityId.includes(secret))) return null;
+  const name = cleanHomeLabel((value as { deviceName?: unknown }).deviceName, 64);
+  return name && !isSensitiveReminderContent(name) && !isForbiddenHomeDevice(request.entityId, name)
+    && !sensitiveValues.some((secret) => secret.length >= 4 && name.includes(secret))
+    ? { ...action, deviceName: name } : action;
+}
+
 function safeVoiceReminderSummary(
   summary: VoiceReminderSummary | null | undefined,
   status: "scheduled" | "ringing",
@@ -1073,7 +1165,7 @@ function safeVoiceReminderSummary(
   if (!summary || typeof summary !== "object" || summary.status !== status) return null;
   const { id, kind, label, fireAt, ringCount, maxRepeats, repeatIntervalSec, nextRingAt } = summary;
   const cleanedLabel = cleanDisplayText(label, Infinity);
-  if (typeof id !== "string" || !homeActionId.test(id) || (kind !== "alarm" && kind !== "reminder")
+  if (typeof id !== "string" || !homeActionId.test(id) || (kind !== "alarm" && kind !== "reminder" && (kind !== "action" || status !== "scheduled"))
     || typeof label !== "string" || !cleanedLabel || [...cleanedLabel].length > 80 || isSensitiveReminderContent(label)
     || typeof fireAt !== "string" || !isTimestamp(fireAt)
     || !Number.isSafeInteger(maxRepeats) || maxRepeats < 1 || maxRepeats > 20
@@ -1085,6 +1177,7 @@ function safeVoiceReminderSummary(
   }
   const origin = summary.originTerminalId;
   return { id, kind, label: cleanedLabel, fireAt, status, ringCount, maxRepeats, repeatIntervalSec, nextRingAt,
+    ...(kind === "action" && { action: safeVoiceReminderAction(summary.action) }),
     ...(isTerminalId(origin) ? { originTerminalId: origin } : {}) };
 }
 

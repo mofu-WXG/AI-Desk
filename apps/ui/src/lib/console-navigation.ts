@@ -22,6 +22,7 @@ const CONSOLE_PAGE_IDS: ReadonlySet<string> = new Set<ConsolePageId>([
   "dev/usage",
   "dev/timeline",
   "voice/dialogue",
+  "voice/live",
   "voice/reminders",
   "voice/memory-memo",
   "voice/desk-prefs",
@@ -59,9 +60,9 @@ export const CONSOLE_NAV_GROUPS: readonly ConsoleNavGroup[] = [
       },
       {
         id: "dev/usage",
-        label: "模型配额与用量",
+        label: "算力与额度",
         hash: "#/dev/usage",
-        description: "模型调用配额、用量统计与趋势",
+        description: "双套餐剩余与刷新、本地算力、路由建议与用量统计",
       },
       {
         id: "dev/timeline",
@@ -80,6 +81,12 @@ export const CONSOLE_NAV_GROUPS: readonly ConsoleNavGroup[] = [
         label: "对话与音色",
         hash: "#/voice/dialogue",
         description: "语音对话记录、音色选择与朗读回放",
+      },
+      {
+        id: "voice/live",
+        label: "实时多模态 Live",
+        hash: "#/voice/live",
+        description: "Gemini Live 全双工语音、单窗看屏排障与每日额度账本",
       },
       {
         id: "voice/reminders",

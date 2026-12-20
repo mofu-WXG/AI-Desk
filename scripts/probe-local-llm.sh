@@ -7,6 +7,9 @@ set -euo pipefail
 #   bash scripts/probe-local-llm.sh          # JSON output (default, always exits 0)
 #   bash scripts/probe-local-llm.sh --human  # Concise human-readable output
 #   bash scripts/probe-local-llm.sh --strict # Exit 1 when Strata is offline
+# Mode B (Strata offline) follows AGENTS.md v1.3: dual-subscription routing only
+# (Codex 6.3 Astra/6.2 Sol + Antigravity Neon/Claude); paid DeepSeek channels stay
+# DISABLED with a fixed ¥0 daily extra budget. See scripts/quota-routing-report.mjs.
 
 MODE_FMT="json"
 STRICT="0"
@@ -15,7 +18,7 @@ for arg in "$@"; do
     --human) MODE_FMT="human" ;;
     --strict) STRICT="1" ;;
     -h|--help)
-      sed -n '3,9p' "$0"
+      sed -n '3,11p' "$0"
       exit 0
       ;;
   esac
@@ -39,13 +42,52 @@ function emit(obj) {
       if (obj.note) console.log(`  note: ${obj.note}`);
     } else {
       console.log(
-        `[Mode B · Strata OFFLINE] reason=${obj.reason} -> primary=codex/gpt-6.2-sol helper=opencode/deepseek/deepseek-flash`
+        `[Mode B · Strata OFFLINE] reason=${obj.reason} -> dual-subscription (Codex 6.3 Astra/6.2 Sol + Antigravity Neon/Claude), paid DeepSeek DISABLED (¥0 budget)`
       );
     }
   } else {
     console.log(JSON.stringify(obj, null, 2));
   }
   if (strict && !obj.online) process.exit(1);
+}
+
+// AGENTS.md v1.3 Mode B: dual-subscription only; paid channels (DeepSeek) stay
+// disabled with a fixed ¥0 daily extra budget. Never recommend payg models here.
+
+// FX-03a P0-01: strict whitelist sanitizer for model ids (h.model and opencode
+// config keys). Rejects traversal (..), protocol/scheme separators (//, ://),
+// userinfo/host ports (@, :), IPv4 literals and credential prefixes (sk-/ghp_/
+// bearer). Returns null for anything unsafe -- raw keys are NEVER concatenated
+// into output.
+function cleanModelId(value) {
+  if (typeof value !== "string") return null;
+  const token = value.trim();
+  if (token.length < 1 || token.length > 64) return null;
+  if (!/^[a-z0-9][a-z0-9._/-]{0,63}$/i.test(token)) return null;
+  if (token.includes("..") || token.includes("//") || token.includes("://")) return null;
+  if (token.includes("@") || token.includes(":")) return null;
+  // FX-R2 P0-01: credential shapes are rejected on EVERY "/" segment, and
+  // hostname-shaped segments (desk.local, strata.lan, example.com ...) are rejected.
+  if (/(?:^|\/)(?:sk-|gh[pousr]_|github_pat_|aiza|xox[baprs]-|bearer(?:[-_]|$))/i.test(token)) return null;
+  if (/(?:^|\/)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:\/|$)/i.test(token)) return null;
+  if (/(?:^|[^0-9])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9])/.test(token)) return null;
+  return token;
+}
+
+function offlineResult(reason, latencyMs) {
+  const obj = {
+    online: false,
+    mode: "B_DUAL_SUBSCRIPTION",
+    reason,
+    recommendedCloudPrimary: "codex/gpt-6.3-astra",
+    recommendedCloudFallback: "codex/gpt-6.2-sol",
+    recommendedOpencodeModel: null,
+    paidChannelsDisabled: true,
+    dailyExtraBudgetCny: 0,
+    visionReady: false,
+  };
+  if (typeof latencyMs === "number") obj.latencyMs = latencyMs;
+  return obj;
 }
 
 (async () => {
@@ -59,63 +101,45 @@ function emit(obj) {
       rootURL = baseURL.replace(/\/+$/, "").replace(/\/v1$/, "");
     }
   } catch (err) {
-    emit({
-      online: false,
-      mode: "B_CLOUD_SOL_PRIMARY",
-      reason: "opencode_config_unreadable",
-      recommendedCloudPrimary: "codex/gpt-6.2-sol",
-      recommendedOpencodeModel: "deepseek/deepseek-flash",
-      visionReady: false,
-    });
+    emit(offlineResult("opencode_config_unreadable"));
     return;
   }
 
   if (!rootURL) {
-    emit({
-      online: false,
-      mode: "B_CLOUD_SOL_PRIMARY",
-      reason: "strata_not_configured",
-      recommendedCloudPrimary: "codex/gpt-6.2-sol",
-      recommendedOpencodeModel: "deepseek/deepseek-flash",
-      visionReady: false,
-    });
+    emit(offlineResult("strata_not_configured"));
     return;
   }
 
   const t0 = performance.now();
   try {
-    const res = await fetch(`${rootURL}/health`, { signal: AbortSignal.timeout(1500) });
+    // FX-03a P0-01: redirect: "error" -- a 30x to any target is rejected as
+    // offline; the probe never follows redirects from a LAN endpoint.
+    const res = await fetch(`${rootURL}/health`, {
+      signal: AbortSignal.timeout(1500),
+      redirect: "error",
+    });
     if (!res.ok) {
-      emit({
-        online: false,
-        mode: "B_CLOUD_SOL_PRIMARY",
-        reason: `http_${res.status}`,
-        latencyMs: Math.round(performance.now() - t0),
-        recommendedCloudPrimary: "codex/gpt-6.2-sol",
-        recommendedOpencodeModel: "deepseek/deepseek-flash",
-        visionReady: false,
-      });
+      emit(offlineResult(`http_${res.status}`, Math.round(performance.now() - t0)));
       return;
     }
     const h = await res.json();
     const loaded = h?.status === "ok" && h?.loaded !== false;
     if (!loaded) {
-      emit({
-        online: false,
-        mode: "B_CLOUD_SOL_PRIMARY",
-        reason: "model_not_loaded",
-        latencyMs: Math.round(performance.now() - t0),
-        recommendedCloudPrimary: "codex/gpt-6.2-sol",
-        recommendedOpencodeModel: "deepseek/deepseek-flash",
-        visionReady: false,
-      });
+      emit(offlineResult("model_not_loaded", Math.round(performance.now() - t0)));
       return;
     }
 
-    const model = String(h.model || "unknown");
+    // FX-03a P0-01: sanitize h.model and configured model keys; unsafe values
+    // degrade to "unknown" / are dropped, never echoed raw.
+    const model = cleanModelId(h.model) ?? "unknown";
+    const cleanedConfigured = configuredModels.map(cleanModelId).filter((v) => v !== null);
     const maxContext = Number(h.max_context || 0) || null;
-    const images = Boolean(h.images);
-    const matchedConfigured = configuredModels.includes(model) ? `strata/${model}` : `strata/${configuredModels[0] || model}`;
+    const images = h.images === true;
+    // All configured keys unsafe/missing -> recommend nothing (null) instead of
+    // concatenating a raw key that may contain IP / path / credentials.
+    const matchedConfigured = cleanedConfigured.length === 0
+      ? null
+      : `strata/${cleanedConfigured.includes(model) ? model : cleanedConfigured[0]}`;
 
     const notes = [];
     if (model.includes("balanced")) {
@@ -139,15 +163,12 @@ function emit(obj) {
       note: notes.join("；") || "UD-IQ4_XS 就绪，可按模式 A 串行派发 L0-L4 微切片任务",
     });
   } catch (err) {
-    emit({
-      online: false,
-      mode: "B_CLOUD_SOL_PRIMARY",
-      reason: err?.name === "TimeoutError" ? "timeout_1500ms" : "unreachable",
-      latencyMs: Math.round(performance.now() - t0),
-      recommendedCloudPrimary: "codex/gpt-6.2-sol",
-      recommendedOpencodeModel: "deepseek/deepseek-flash",
-      visionReady: false,
-    });
+    emit(
+      offlineResult(
+        err?.name === "TimeoutError" ? "timeout_1500ms" : "unreachable",
+        Math.round(performance.now() - t0),
+      ),
+    );
   }
 })();
 ' "$MODE_FMT" "$STRICT"

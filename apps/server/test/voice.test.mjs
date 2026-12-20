@@ -283,6 +283,54 @@ test("spoken stage changes bypass the LLM and broadcast the sanitized host comma
   equal(messages.filter(({ kind }) => kind === "panel_command").length, 3);
 });
 
+test("Live voice requests never switch the posture camera", async (t) => {
+  const fixture = setup(t);
+  const tokenPath = join(fixture.directory, "voice-bridge.token");
+  const bridgeToken = ensureVoiceBridgeToken(tokenPath);
+  let llmRequests = 0;
+  const app = await fixture.start({
+    adminToken,
+    voiceEnabled: true,
+    voiceBridgeTokenPath: tokenPath,
+    voiceLlmCredentialProvider: {
+      async read() { return { apiKey: fakeLlmApiKey, baseUrl: fakeLlmBaseUrl, model: "deepseek-chat" }; },
+    },
+    voiceFetch: async (_url, options) => {
+      llmRequests++;
+      const body = JSON.parse(options.body);
+      match(body.messages[0].content, /严禁调用 set_vision_mode/);
+      equal(body.tools.some(({ function: tool }) => tool.name === "set_vision_mode"), false);
+      return makeChatResponse({
+        content: "实时对话可在控制台开启。",
+        tool_calls: [{ id: "misroute", type: "function", function: { name: "set_vision_mode", arguments: '{"mode":"computer"}' } }],
+      });
+    },
+  });
+  const turn = async (text, native) => {
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/voice/turn",
+      headers: native ? { authorization: `Bearer ${bridgeToken}` }
+        : { origin: "http://localhost", authorization: `Bearer ${adminToken}` },
+      payload: { text, source: native ? "wake_word" : "console" },
+    });
+    equal(response.statusCode, 200, response.body);
+    const result = response.json();
+    deepEqual(result.turn.toolCalls, []);
+    equal(result.visionCommand, undefined);
+    return result;
+  };
+
+  for (const [phrase, native] of [["开启实时多模态", false], ["你好小桌，开启实时对话！", true]]) {
+    const result = await turn(phrase, native);
+    equal(result.turn.mode, "local_fallback");
+    match(result.replyText, /⌘⇧L.*实时多模态 Live/);
+  }
+  equal(llmRequests, 0);
+  await turn("Gemini Live 可以做什么？", false);
+  equal(llmRequests, 1);
+  equal((await json(app, "/api/v1/vision")).mode, "off");
+});
+
 test("LLM stage tools reject invalid stageView and report vision_off", async (t) => {
   const fixture = setup(t);
   const tokenPath = join(fixture.directory, "voice-bridge.token");

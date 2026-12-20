@@ -385,24 +385,138 @@
 
 ---
 
-## 14. Antigravity CLI 分组配额采集与副屏大字轮播契约（`QUOTA-AGY`）
+## 14. Antigravity 分组配额采集与副屏大字轮播契约（`QUOTA-AGY`）
 
 ### 14.1 数据模型扩展（向后兼容）
 - `ModelQuotaWindow` 新增 3 个可选、严格白名单脱敏字段：
   - `groupId?: string`：公开安全分组标识（如 `"gemini"`、`"claude-gpt"`），仅允许 `cleanPublicModelToken` 字符集。
   - `groupLabel?: string`：严格白名单分组展示名（当前仅允许 `"Gemini"`、`"Claude & GPT"`），严禁透传 CLI 原始描述或错误文本。
   - `groupBrand?: ModelBrand`：分组品牌图标标识（`"gemini"` / `"claude"` 等），归属 `modelBrands` 白名单。
-- `ProviderQuotaSummary` 保持原有常驻 Provider 列表（`codex` / `antigravity` / `grok` / `opencode`），不新增伪造 Provider ID；Antigravity CLI 采样成功时更新 `providerInstanceId === "antigravity"` 条目。
+- `ProviderQuotaSummary` 保持原有常驻 Provider 列表（`codex` / `antigravity` / `grok` / `opencode`），不新增伪造 Provider ID。
 
-### 14.2 Antigravity CLI 低频异步探针与安全边界
-- **只读零 Token 采集**：在 `ModelUsageSampler` 内以独立低频单飞任务（默认 `5 分钟`，超时 `15s`，`maxBuffer = 256 KiB`，严禁 `shell: true`）通过 `execFile` 调用本机 Antigravity CLI（`-p "/usage" --output-format json --print-timeout 15s`，兼容 `v1.5.18+` 及未来 `agy usage --json`）。
-- **二进制定位与禁用守卫**：依次按 `AI_DESK_AGY_BIN`（若配置）→ `~/.t3/tools/antigravity-cli/antigravity` → `PATH` 中 `agy` 解析；若 `~/.t3/caches/antigravity.json` 明确标记 `enabled === false` 或 `installed === false`，则不触发探测；若 T3 缓存原生已提供有效 `usageLimits`，则优先使用原生缓存。
-- **归一化与诚实降级**：
+### 14.2 Antigravity 后台只读采集与安全边界
+- 生产环境的 `ModelUsageSampler` 只读取 T3 本地缓存中的 `usageLimits`。服务启动、周期采样、缓存缺失或过期、读取失败时均禁止启动 `agy` 或触发交互式登录。设置 `AI_DESK_AGY_BIN` 或旧开关不能开启后台 CLI。
+- 有效观测保留原始时间，满 30 分钟或全部定时窗口到期时标记 `stale`（`snapshot_stale`）。无可用观测时标记 `unavailable`（`quota_unavailable`），禁止伪造余量或泄露本地路径和命令输出。
+- **显式注入测试探针与 CLI 解析器的兼容规则**（生产后台不注入）：
   - 按分组归一化为 `Gemini`（`gemini`）与 `Claude & GPT`（`claude-gpt`），组内按窗口时长升序排列（`5小时窗口` 在前、`7天窗口` 在后）。
   - `remaining_fraction` 钳位至 `[0, 1]`，推导 `usedPercent` 与 `remainingPercent`；`reset_time` 为 Unix 零点（`<= 0`，如未消耗满额窗口的 `1970-01-01T00:00:00Z`）时归一化为 `resetAt: null, expired: false`，UI 展示为“未触发窗口”而非“已过期”。
   - 探测失败、超时或解析异常时**保留上次成功观测**，按 30 分钟新鲜度与定时窗口到期规则自然降级为 `stale`（`reason: "snapshot_stale"`）；从未成功时保持 `unavailable`（`reason: "quota_unavailable"`），绝不伪造余量，绝不泄露 CLI stderr/stdout/路径。
+- Antigravity 原生窗口按 Gemini、Claude & GPT 顺序分组，组内按窗口时长升序。明确不可用保留 `quota_unavailable`。仅启用且无明确错误时允许返回 `usage_access_required`（需授权）或 `quota_pending`（等待同步），均不携带额度值。
 
 ### 14.3 分组展示与 `/desk` 副屏大字轮播
 - **控制台 `/console`**（首页看板、开发用量详情页、经典视图）：保持各 Provider 卡片结构；对含 `groupId` 的 Provider（如 Antigravity）按分组渲染清晰子区块（品牌图标 + 分组名 + `5小时窗口` / `7天窗口` 进度条与重置倒计时），与 Codex 风格完全一致且不截断任一分组。
 - **副屏 `/desk` 右侧「模型用量与期限」面板**：将所有可读 Provider/分组展平为大字轮播项（如 `Codex` → `Antigravity · Gemini` → `Antigravity · Claude & GPT`），每次仅展示 1 组（大字图标标题 + 2 条进度条，保持远距可读性），默认每 `5s` 自动轮播，展示 `当前/总数` 页标且支持点击切换。
+
+---
+
+## 15. V1.5 · Gemini Live 全双工实时多模态网关契约（Phase 1 线协议已锁定）
+
+> **状态**：`P0-MODEL` 与 `P0-WIRE` 实机探针已通过（2026-12-19，证据见 [docs/evidence/v1.5-live-probe.md](docs/evidence/v1.5-live-probe.md)），Phase 1 核心线协议与默认模型已锁定；`P0-PAD` 随 Phase 1 `/pad` UI 落地一并真机验收。  
+> **完整架构设计与两阶段排期见**：[docs/ai-desk-v1.5/gemini-live-design.md](docs/ai-desk-v1.5/gemini-live-design.md)。  
+> **实施顺位**：Phase 1 先交付服务端 `GeminiLiveGateway`（WSS 双向代理）+ `/pad` 移动全双工语音/看题伴学 + `/console` 桌面单窗看屏排障副驾驶（Swift 零改动）；Phase 2 在 `P0-AEC`（Apple `VoiceProcessingIO`）实测与 `VOICE-MIC` 就绪后再交付 Mac mini 原生 Swift 桌面双轨语音引擎。
+
+### 15.1 凭据安全、全链路服务端代理与并发/额度红线
+- **独立 Keychain 凭据**：Google Gemini Live API 凭据仅存 macOS Keychain（service `com.ai-desk.gemini-live`，accounts `api-key`、`base-url`、`model`；默认 `https://generativelanguage.googleapis.com`，默认主选模型已锁定为 **`models/gemini-4-live`**，控制台允许切换同账号已验证备选模型如 `models/gemini-3.8-live`、`models/gemini-2.5-flash-native-audio-latest`，并拒绝纯转写/翻译专用模型如 `*-transcribe-*`），通过 `pnpm --filter @ai-desk/server live:keychain` 经 stdin `security -i`（`-X` hex）写入；拒绝公网明文 HTTP、`userinfo` 与重定向（`redirect: "error"`）；严禁将 `api-key` 下发给浏览器、SQLite、WS 或日志。
+- **全链路服务端 WSS 代理（In-Path Control Plane）**：
+  - 浏览器与原生终端仅连接 AI Desk 内部鉴权通道 `WS /api/v1/live/ws?sessionId=<id>`；`apps/server` 代理建立出站 `wss://<host>/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`（**已实测锁定使用 `x-goog-api-key` HTTP 升级头鉴权，严禁将密钥拼入 URL query**），严禁浏览器直连暴露主 Key，亦严禁 24×7 保持空闲连接替代本地免费唤醒。
+  - 建连首帧 `setup` 默认启用 `generationConfig.responseModalities: ["AUDIO"]`、`speechConfig`、`outputAudioTranscription: {}`、`inputAudioTranscription: {}` 与 `contextWindowCompression: { slidingWindow: {} }`。
+  - 终端 WS 断开或超过 `25s` 无心跳时，服务端必须立即关闭上游 Gemini WSS 并落账，防止任何假死漏耗额度。
+- **并发、时长与每日额度硬熔断**：
+  - 全局活跃 Live 会话上限由 `AI_DESK_MAX_LIVE_SESSIONS` 控制（默认 **`1`**，范围 `1..2`），满额返回 HTTP **`409`**（`reason: "live_capacity_full"`）及当前占用脱敏终端概览，绝不静默踢掉在途会话；
+  - 默认单次会话硬上限 `maxSessionSeconds = 600`（范围 `60..900`）、静默自动断开 `idleTimeoutSeconds = 60`（范围 `20..180`）；
+  - **实测锁定的 `usageMetadata` 记账口径**：上游按单次模型回合上报 `usageMetadata`（含 `promptTokenCount`、`responseTokenCount`、`thoughtsTokenCount`、`totalTokenCount` 及 `promptTokensDetails`/`responseTokensDetails` 模态拆分），服务端必须**逐次累加**每回合 Token（绝不简单覆盖），按北京时间自然日写入 SQLite `live_usage_ledger`，支持同时设置日估算美元上限 `dailyBudgetUsd`（默认 `1.50`，范围 `0.10..20.00`）或日 Token 上限 `dailyMaxTokens`；超限后新建连返回 HTTP **`429`**（`reason: "live_budget_exceeded"`），在途会话触顶时温和收尾断开，原有 V0.5～V1.4 免费/低成本语音与护姿链路不受影响。
+
+### 15.2 原位 `toolCall` 工具边界、两段回合守卫与防幻觉规则
+- 在 `BidiGenerateContentSetup.tools` 中仅注册脱敏安全白名单函数；当上游下发 `toolCall` 时，**由 `apps/server` 原位拦截并路由至现有 `VoiceEngine` 确定性执行（单次超时 `12s`）**，脱敏结果以 `BidiGenerateContentToolResponse` 回传上游，绝不交由浏览器执行或伪造。
+- **实测锁定的两段回合与空字幕守卫**：模型发出 `toolCall` 后会紧接着下发一次第一回合 `turnComplete`（与 `toolResponse` 后的最终音频回复 `turnComplete` 相互独立），网关与前端状态机必须区分在途工具等待态，不得误将首次 `turnComplete` 当作整轮结束；对 `serverContent.outputTranscription` / `inputTranscription` 必须判空对象 `{}`（仅在 `typeof text === "string" && text.length > 0` 时推送字幕）。
+- 收到上游 `toolCallCancellation` 时立即取消尚未回传的对应 `toolResponse`（已受理的不可逆家居动作仍保持本地审计完整）。
+- **允许声明域**：L0 研发/主机/模型用量/天气/北京时间只读查询、L0～L2 智能家居目录查询/白名单设备控制/工作睡眠场景（强制复用三阶段回读与确定性事实文案，严禁模型猜测空调模式或伪造回执）、闹钟增删查应答、长期记忆增删查、`MEM-01` 备忘**待确认草稿**写入、`/desk` 右侧面板切换。
+- **严禁声明域**：L3 电脑关机、L4 门锁/安防/燃气/电热、家居控制白名单语音增删（仍限本机原生麦克风 3 位数字确认，见 §9.8）、直接写入 Obsidian Vault 终稿、直接修改源码或向 T3 Code 下发执行指令、修改管理凭据。
+
+### 15.3 媒体流格式、隐私隔离与多终端协同（Phase 1）
+- **原生音视频流契约**：
+  - 上行音频：`audio/pcm;rate=16000`（16-bit LE 单声道 PCM，每 40～100ms 一块）；下行音频：`audio/pcm;rate=24000`，端侧 `AudioWorklet` 收到 `serverContent.interrupted` 后毫秒级清空播放缓冲实现随时打断；
+  - 上行视频帧（仅 Opt-in 启用）：`image/jpeg`（默认 `1 fps`，上限 `2 fps`，单帧上限 `120 KiB`；桌面看屏静止 >10s 自动降频至 `0.2 fps` 省 Token），全链路内存直传零落盘。
+- **日常护姿零上传铁律不变**：Brio 505 与 `/pad` 日常坐姿/护眼/手势检测保持 100% Apple `Vision` 本地内存运行，零原图上传；Live 视频默认关闭（`videoMode: "none"`），仅支持：
+  1. **`/pad` `homework_tutor`（摄像头看题伴学）**：手动开启摄像头发 1fps 帧，期间自动暂停该终端的 V1.4 本地护姿 JPEG 抽帧并冻结计时（防抢摄像头且不误报离席），结束后自动恢复；
+  2. **`/console` `dev_screen_copilot`（桌面单窗看屏排障）**：开启前弹出一次性隐私提示，仅通过 `getDisplayMedia()` 共享用户手选单窗，监听 `videoTrack.onended` 立即停发帧；
+  3. **`/pad` `companion_audio`（全屋移动全双工语音）**：仅 16kHz/24kHz 音频，不影响任何视觉状态。
+- **全局视觉指示与防后台漏耗**：任意终端开启含视频/看屏的 Live 会话时，来源终端与 `/desk` 副屏必须持续显示醒目红色「LIVE 视频/看屏中」胶囊、时长与一键终止入口；移动端监听 `visibilitychange` / `pagehide` 立即断开 WS 释放媒体轨。
+
+### 15.4 SQLite 持久化模型与接口/流契约
+- 新增 3 张 SQLite 表（零密钥、零音频/图像原始数据）：
+  1. `live_settings`：`enabled`、`model`、`voice_name`、`vad_sensitivity`（`"low" | "medium" | "high"`）、`max_session_seconds`、`idle_timeout_seconds`、`daily_budget_usd`、`daily_max_tokens`、`max_concurrent_sessions`、`updated_at`；
+  2. `live_sessions`（保留 30 天）：`id`、`terminal_id`、`profile`（`"companion_audio" | "homework_tutor" | "dev_screen_copilot" | "desktop_voice"`）、`model`、`state`、`video_used`、`started_at`、`ended_at`、`end_reason`、`audio_seconds`、`video_frames`、`input_tokens`、`output_tokens`、`total_tokens`、`estimated_cost_usd`、`tool_call_count`；
+  3. `live_usage_ledger`（按 `Asia/Shanghai` 自然日聚合，保留 90 天）：`date_shanghai`、`session_count`、`audio_seconds`、`video_frames`、`input_audio_tokens`、`input_video_tokens`、`input_text_tokens`、`output_audio_tokens`、`output_text_tokens`、`total_tokens`、`estimated_cost_usd`、`updated_at`。
+- 新增接口（全部校验管理员会话/回环鉴权、同源 `Origin` 与限流；`lan-gateway.ts` 为 `/api/v1/live/ws` 单独放行 `256 KiB` 帧上限，保持 `/api/v1/stream` 原 `4 KiB` 上限不变）：
+  - `GET /api/v1/live/status`：返回 `{ configured, enabled, settings, activeSessions, todayUsage, remainingBudgetUsd, remainingTokens }`（零敏感字段）；
+  - `POST /api/v1/live/settings`：更新配置与每日额度上限；
+  - `POST /api/v1/live/sessions`：校验槽位与日额度后签发短时有效 `liveSessionId`（30s 内须建立 WS 连接，否则自动回收）；
+  - `POST /api/v1/live/sessions/:id/close`：来源终端或控制台管理员强制终止会话并落账；
+  - `WS /api/v1/live/ws?sessionId=<id>`：终端全双工媒体与脱敏控制帧通道（支持二进制 PCM/JPEG 帧头封装或受控 JSON 帧）。
+- `WS /api/v1/stream` 增量消息：
+  - `{ kind: "live_status", live }`（全局脱敏状态与今日额度消费，供 `/desk` 与 `/console` 展示）；
+  - `{ kind: "live_event", terminalId, liveSessionId, event }`（按 `terminalId` 定向推送的脱敏字幕、工具执行状态、额度预警与结束原因）。
+
+### 15.5 Phase 2 原生 Swift 桌面双轨语音约束（`P0-AEC` 已实机验证锁定）
+- **实机 `P0-AEC` 结论（2026-12-19，Mac mini M4 + `UGREEN USB MIC-CM769` + `Mac mini扬声器`）**：
+  - 实测在独立 USB 麦克风 + 内置扬声器组合下，若先调 `inputNode.setVoiceProcessingEnabled(true)` 再连接播放节点会触发 `kAudioUnitErr_FailedInitialization (-10875)`；
+  - **已验证稳定初始化顺序**：先挂载并连接 `AVAudioPlayerNode` → `mainMixerNode`（`24000 Hz Float32` 单声道），再启用 `inputNode.setVoiceProcessingEnabled(true)`（及 `outputNode.setVoiceProcessingEnabled(true)`），最后以 `format: nil` 在 `inputNode` bus 0 安装 tap（实测 `48000 Hz` 4 声道正常回调 `14400 frames / 0.4s`），在回调中动态混单声道并重采样为 `16000 Hz Int16 LE` 50ms 帧（`1,600 bytes`）；若极端音频设备切换导致 `VoiceProcessingIO` 启动失败，自动降级为标准 `AVAudioEngine` + 播放期软件回声门控，确保永不启动失败。
+- **零第三方依赖原生直连与双轨麦权交接**：
+  - `AI Desk.app`（Swift 6）直接通过 `URLSessionWebSocketTask`（持回环 `voice-bridge.token`，无 `Origin` 头，`Authorization: Bearer <bridgeToken>`）调用 `POST /api/v1/live/sessions`（`profile: "desktop_voice"`, `videoMode: "none"`）并连接 `WS /api/v1/live/ws?sessionId=<id>`；
+  - **双入口触发**：支持快捷键 **`⌘⇧L`**、菜单栏开关、以及语音口令（`"你好小桌"` + `"开启实时对话" / "开启实时多模态" / "进入实时语音" / "开启 Live"` 在 `VoiceController` 本地优先拦截，严禁落入离线 LLM 误触发护姿模式）；
+  - **严格单麦交接**：进入 Live 前先彻底停掉离线 `SFSpeechRecognizer` 与 `VoiceController` 的 `AVAudioEngine`；退出（快捷键、菜单、语音说 `"退出实时对话" / "挂断" / "结束通话"`、系统休眠、服务端超时/额度熔断）后先关闭 Live `AVAudioEngine` 与 WS，延迟 **`250ms`** 恢复离线唤醒监听。
+  - `/desk` 副屏在主机 Live 会话活跃时实时展示 `WS /api/v1/stream` 推送的脱敏流式字幕、在途工具徽章与今日额度消耗胶囊（视频/看屏态继续严格保留醒目红色胶囊）。
+
+---
+
+## 16. 定时任务扩展：提醒类与智能设备执行类（`SCHED-ACTION`）
+
+- **统一类型契约（`@ai-desk/shared`）**：
+  - `VoiceReminderKind = "alarm" | "reminder" | "action"`：
+    - `alarm` / `reminder`：提醒类，保持原有响铃、语音播报、应答与 10 分钟离线宽限语义不变；
+    - `action`：智能设备定时执行类，须携带受控 `action: VoiceReminderAction`（`smart_home_control` 或 `smart_home_scene`），到期单飞执行并回读确认，不循环响铃；仅回读确认（`confirmed`）写为 `executed`，仅 HA 受理但状态未回读确认（`accepted_unconfirmed`）写为 `failed`（`ackReason = "accepted_unconfirmed"`，在 `executionSummary` 与语音回执中如实标注未确认，不做假成功推断）。
+  - `VoiceReminderStatus = "scheduled" | "ringing" | "executing" | "executed" | "failed" | "acknowledged" | "expired" | "cancelled"`。
+  - `VoiceReminderRecord` 增量字段：`action?: VoiceReminderAction | null`、`executionSummary?: string | null`（纯脱敏结果摘要）。
+- **安全与权限分级红线（强约束）**：
+  - **仅允许已配置白名单内的 L1 灯光（`light`）与 L2 空调/窗帘（`climate` / `cover`）及合法白名单场景（`work` / `sleep`）**；
+  - 创建时与到期执行前均**双重校验**当前智能家居白名单实体、设备域与参数合法性（空调温度边界、模式、亮度/窗帘开合度 `0..100`）；严禁定时执行 L3 电脑关机及 L4 门锁、安防、燃气、高风险电热设备；
+  - 错过宽限期：**`action` 类默认 5 分钟**（超过 5 分钟标为 `expired` / `missed_offline`，绝不补执行）；进程崩溃重启后残留 `executing` 标为 `failed` / `interrupted_restart`（绝不盲目重试）。
+- **双语音入口与控制台**：
+  - 离线「你好小桌」（`parseLocalReminder` 本地确定性解析 + `VoiceEngine` `set_reminder` 工具）与 Gemini Live（复用 `liveVoiceToolDeclarations` 中的 `set_reminder`，`dev_screen_copilot` 只读模式除外）均支持定时设备控制（如「十点半关闭客厅空调」「半小时后打开书房灯」）、查询与取消；
+  - `/console#/voice/reminders` 支持按「时间提醒 / 闹钟 / 设备执行」三类创建、查看执行结果摘要与一键取消。
+
+---
+
+## 17. 双套餐动态额度路由建议、算力与额度面板与 ROI 审计契约（`QUOTA-ROUTE`）
+
+### 17.1 范围、只读安全边界与「建议 vs 执行」分离
+- **纯只读数据与严格脱敏**：所有配额、用量与本地算力状态仅读取获授权的本地只读缓存（`~/.t3/caches/*.json`、`~/.t3/userdata/statev2.sqlite` 只读 + `usage-scan-cache-v17.json` + `usage-model-rates.json` + `settings.json`）以及本地 OpenCode 配置对应的 Strata `/health` 只读端点（超时 `1.5s`，`redirect: "error"`）；**严禁向浏览器响应、WS 消息、CLI 报告或日志输出局域网 IP、主机名、端口、原始路径、API Key、凭据或原始错误栈**。
+- **仅路由建议，不擅改执行或计费**：所有模型推荐结果均显式标注 `advisoryOnly: true`（仅作开工前路由建议与控制台展示），不自动修改 T3 Code 的实际执行模型，亦严禁修改任何外部账号计费或 AI Credits 设置。
+- **零额外付费通道护栏**：DeepSeek 及一切按量付费通道默认关闭，日额外预算固定默认 **`¥0`**（`deepseekEnabled: false`, `dailyExtraBudgetCny: 0`, `authorizationRequired: true`），未经项目负责人明确单独授权严禁自动启用或推荐。
+
+### 17.2 纯函数动态水位与路由建议契约（`@ai-desk/shared/quota-routing`）
+- **初始水位分界**：`abundant`（`60%～100%`）、`balanced`（`30%～<60%`）、`conserve`（`10%～<30%`）、`protect`（`0%～<10%`）、`unknown`（缺失 / 过期 / 未授权 / 等待同步）。
+- **独立评估池**：`codex`（Codex 套餐）、`antigravity_gemini`（Antigravity · Gemini）、`antigravity_claude_gpt`（Antigravity · Claude & GPT）。
+- **临近刷新放宽与周限优先**：
+  - 仅当短周期（`≤ 1440m`）剩余处于 `10%～<30%`、距刷新 `0 < minutesToReset ≤ 30` 且对应周周期（`> 1440m`）未过期且剩余 `≥ 30%` 时，才允许放宽一档（`conserve -> balanced`，标记 `nearResetRelaxed: true`）；
+  - 只要周周期缺失、已过期或 `< 30%`，严禁放宽且按周限水位封顶（`weeklyConstrained: true`）；
+  - 未触发满额窗口（`resetAt === null && expired === false`）按其实测余量计入，不触发临近刷新放宽；已过期定时窗口（`expired === true`）不得按旧余量判为充裕。
+- **未知、陈旧与共享池保守原则**：
+  - `stale` / `unavailable` / `usage_access_required` / `quota_pending` 或缺少有效非过期窗口时，一律判 `unknown` 并激活 `reviewReserveActive: true`；
+  - 若提供方存在未拆分分组的共享窗口（如 Antigravity 无 `groupId` 窗口），标记 `sharedPool: true` 并保守封顶（最高 `conserve`），绝不跨组借用他组余量。
+- **角色建议（`RoleRoutingRecommendation`）**：覆盖 `orchestrator`、`core_dev`、`routine_dev`、`visual_ui`、`cross_vendor_review` 五类角色；保留 `Gemini 4 Neon` 主控、`Codex 6.3 Astra (high)` 核心开发、`Codex 6.2 Sol` 常规保额、本地 `Qwen4 128K` 在线串行承担非禁区（`max_concurrency = 1`）、异厂审查与审查额度预留、高耗能审批锁；离线优先双套餐，双套餐均保护/耗尽时输出 `wait_for_reset`；6.3 优惠文案严格限定在官方可核实范围（Standard 速度下相较 6.2 Astra 约 3× 套餐可用量，不直接套用 6.2 Sol，不以 API 标价推断套餐倍数）。
+
+### 17.3 成本分列、快照扩展与接口契约
+- **`ComputeCostSummary` 严格分列**：
+  - `actualExtraSpendUsd` / `actualExtraSpendCny` / `actualExtraSpendStatus`（`"zero" | "measured" | "estimated_payg" | "unknown"`）：仅统计按量付费额外现金通道（如 DeepSeek）；若存在按量付费记录但缺费率/金额证据，或覆盖度不可用，必须为 `null`（前端/CLI 展示「未知」），绝不伪造 `¥0`；
+  - `subscriptionApiEquivalentUsd` / `subscriptionApiEquivalentCny`：仅统计套餐内模型（Codex / Antigravity）的 API 等值参考，与实际现金支出分列展示，无证据时为 `null`（展示「未知」）；
+  - `localOffloadSharePercent`：本地免费算力（`strata/`、`local/`、`ollama/`、`lmstudio/`）近 7 日 Token 占比，无用量时为 `null`。
+- **数据流与端点**：
+  - `ModelUsageSnapshot` 向后兼容新增可选字段 `localCompute?: LocalComputeStatus`、`costSummary?: ComputeCostSummary`、`routing?: QuotaRoutingAdvice`（经 `safeModelUsage` 严格白名单脱敏后随 `GET /api/v1/desk` 与 `WS /api/v1/stream` 下发）；
+  - 新增只读端点 `GET /api/v1/model-routing`（遵循现有回环/局域网只读鉴权边界），返回脱敏后的 `{ generatedAt, localCompute, costSummary, routing, quotas, coverage }`；
+  - 控制台 `/console#/dev/usage` 展示「算力与额度调度面板（仅建议）」，支持 `800×480`、`1280×720` 与桌面宽屏无横向溢出；
+  - CLI 工具 `scripts/quota-routing-report.mjs` 与升级版 `scripts/ai-usage-roi.mjs`、`scripts/probe-local-llm.sh` 复用同一纯函数规则与分列口径。
+
+
 

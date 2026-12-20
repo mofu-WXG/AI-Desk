@@ -12,6 +12,13 @@ import type {
   HomeActionResponse,
   HomeSceneId,
   HomeSceneResult,
+  LiveStatusSnapshot,
+  LiveStreamEvent,
+  ModelBrand,
+  ModelQuotaWindow,
+  ModelRoutingResponse,
+  ModelUsageEntry,
+  ModelUsageSnapshot,
   NotifyTestResponse,
   PadLeaseActionRequest,
   PadLeaseSnapshot,
@@ -20,6 +27,7 @@ import type {
   PadVoiceTurnResponse,
   PermissionLevel,
   PostureIssueKind,
+  ProviderQuotaSummary,
   RemoteTerminalId,
   SmartHomeDevice,
   SmartHomeSnapshot,
@@ -41,6 +49,7 @@ import type {
   VoiceMemoryCreateRequest,
   VoiceMemoryRecord,
   VoicePermissionState,
+  VoiceReminderAction,
   VoiceReminderCreateRequest,
   VoiceReminderListResponse,
   VoiceReminderMutationResponse,
@@ -97,6 +106,21 @@ import type {
   homeInventoryStates,
   homeInventoryUnits,
 } from "@ai-desk/shared";
+import type {
+  ActualExtraSpendStatus,
+  ComputeCostSummary,
+  LocalComputeReason,
+  LocalComputeStatus,
+  QuotaPoolAssessment,
+  QuotaPoolId,
+  QuotaPoolReason,
+  QuotaRoutingAdvice,
+  QuotaWaterline,
+  QuotaWindowAssessment,
+  RoleRoutingAction,
+  RoleRoutingRecommendation,
+  RoutingRoleId,
+} from "@ai-desk/shared/quota-routing";
 import {
   deskAvatarPath,
   isDeskRoleVoice,
@@ -104,6 +128,7 @@ import {
   parseVoiceTurnPresentation,
   parseHomeInventoryDevices,
 } from "./desk-preferences.js";
+import { isLiveStatusSnapshot } from "./live-api.js";
 
 export interface ApiErrorResult {
   ok: false;
@@ -196,6 +221,471 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   return res;
 }
 
+// ============================================================================
+// FX-04 · model_usage / model-routing 运行时校验
+// 浏览器侧仅 `import type`，不引入 shared 运行时代码；所有字段逐项白名单重建，
+// 可选扩展字段（localCompute / costSummary / routing）非法时单独剔除，不拖垮有效主体。
+// ============================================================================
+
+const MODEL_USAGE_COVERAGES: ReadonlySet<string> = new Set(["complete", "partial", "unavailable"]);
+const MODEL_QUOTA_STATUSES: ReadonlySet<string> = new Set(["ok", "stale", "unavailable"]);
+const MODEL_BRAND_IDS: ReadonlySet<string> = new Set([
+  "gemini",
+  "claude",
+  "codex",
+  "grok",
+  "deepseek",
+  "unknown",
+]);
+const LOCAL_COMPUTE_STATES: ReadonlySet<string> = new Set(["online", "offline", "unknown"]);
+const LOCAL_COMPUTE_REASON_IDS: ReadonlySet<string> = new Set([
+  "ok",
+  "offline",
+  "timeout",
+  "not_configured",
+  "model_not_loaded",
+  "unprobed",
+]);
+const ACTUAL_EXTRA_SPEND_STATUSES: ReadonlySet<string> = new Set([
+  "zero",
+  "measured",
+  "estimated_payg",
+  "unknown",
+]);
+const ROUTING_MODE_IDS: ReadonlySet<string> = new Set([
+  "A_LOCAL_FIRST",
+  "B_DUAL_SUBSCRIPTION",
+  "WAIT_FOR_RESET",
+]);
+const QUOTA_POOL_IDS: ReadonlySet<string> = new Set([
+  "codex",
+  "antigravity_gemini",
+  "antigravity_claude_gpt",
+]);
+const QUOTA_POOL_PROVIDERS: ReadonlySet<string> = new Set(["codex", "antigravity"]);
+const QUOTA_POOL_STATUSES: ReadonlySet<string> = new Set(["ok", "stale", "unavailable"]);
+const QUOTA_WATERLINES: ReadonlySet<string> = new Set([
+  "abundant",
+  "balanced",
+  "conserve",
+  "protect",
+  "unknown",
+]);
+const QUOTA_POOL_REASONS: ReadonlySet<string> = new Set([
+  "snapshot_stale",
+  "quota_unavailable",
+  "usage_access_required",
+  "quota_pending",
+  "shared_pool_conservative",
+  "missing_window",
+]);
+const ROUTING_ROLE_IDS: ReadonlySet<string> = new Set([
+  "orchestrator",
+  "core_dev",
+  "routine_dev",
+  "visual_ui",
+  "cross_vendor_review",
+]);
+const ROLE_ROUTING_ACTIONS: ReadonlySet<string> = new Set([
+  "dispatch",
+  "conserve",
+  "wait_for_reset",
+]);
+const MODEL_USAGE_COST_KINDS: ReadonlySet<string> = new Set(["reported", "estimated", "unknown"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isNullableFiniteNumber(value: unknown): value is number | null {
+  return value === null || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseLocalComputeStatus(value: unknown): LocalComputeStatus | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.status !== "string" || !LOCAL_COMPUTE_STATES.has(value.status)) return null;
+  if (value.maxConcurrency !== 1) return null;
+  if (typeof value.images !== "boolean") return null;
+  if (!isNullableString(value.model)) return null;
+  if (!isNullableFiniteNumber(value.maxContext)) return null;
+  if (!isNullableString(value.checkedAt)) return null;
+  if (
+    value.reason !== undefined &&
+    (typeof value.reason !== "string" || !LOCAL_COMPUTE_REASON_IDS.has(value.reason))
+  ) {
+    return null;
+  }
+  return {
+    status: value.status as LocalComputeStatus["status"],
+    checkedAt: value.checkedAt,
+    model: value.model,
+    maxContext: value.maxContext,
+    images: value.images,
+    maxConcurrency: 1,
+    ...(value.reason !== undefined ? { reason: value.reason as LocalComputeReason } : {}),
+  };
+}
+
+function parseComputeCostSummary(value: unknown): ComputeCostSummary | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.currencyCnyRate !== "number" || !Number.isFinite(value.currencyCnyRate)) {
+    return null;
+  }
+  if (
+    typeof value.actualExtraSpendStatus !== "string" ||
+    !ACTUAL_EXTRA_SPEND_STATUSES.has(value.actualExtraSpendStatus)
+  ) {
+    return null;
+  }
+  if (
+    !isNullableFiniteNumber(value.actualExtraSpendUsd) ||
+    !isNullableFiniteNumber(value.actualExtraSpendCny) ||
+    !isNullableFiniteNumber(value.subscriptionApiEquivalentUsd) ||
+    !isNullableFiniteNumber(value.subscriptionApiEquivalentCny) ||
+    !isNullableFiniteNumber(value.localOffloadSharePercent)
+  ) {
+    return null;
+  }
+  if (!isNonNegativeInteger(value.localWeekTokens) || !isNonNegativeInteger(value.totalWeekTokens)) {
+    return null;
+  }
+  if (
+    !Array.isArray(value.paygModels) ||
+    !value.paygModels.every((model): model is string => typeof model === "string")
+  ) {
+    return null;
+  }
+  return {
+    currencyCnyRate: value.currencyCnyRate,
+    actualExtraSpendUsd: value.actualExtraSpendUsd,
+    actualExtraSpendCny: value.actualExtraSpendCny,
+    actualExtraSpendStatus: value.actualExtraSpendStatus as ActualExtraSpendStatus,
+    subscriptionApiEquivalentUsd: value.subscriptionApiEquivalentUsd,
+    subscriptionApiEquivalentCny: value.subscriptionApiEquivalentCny,
+    localWeekTokens: value.localWeekTokens,
+    totalWeekTokens: value.totalWeekTokens,
+    localOffloadSharePercent: value.localOffloadSharePercent,
+    paygModels: [...value.paygModels],
+  };
+}
+
+function parseQuotaWindowAssessment(value: unknown): QuotaWindowAssessment | null {
+  if (!isPlainRecord(value)) return null;
+  const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  if (
+    !finite(value.remainingPercent) ||
+    !finite(value.usedPercent) ||
+    !finite(value.windowMinutes) ||
+    value.windowMinutes <= 0 ||
+    !isNullableString(value.resetAt) ||
+    !isNullableFiniteNumber(value.minutesToReset) ||
+    typeof value.expired !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    remainingPercent: value.remainingPercent,
+    usedPercent: value.usedPercent,
+    windowMinutes: value.windowMinutes,
+    resetAt: value.resetAt,
+    minutesToReset: value.minutesToReset,
+    expired: value.expired,
+  };
+}
+
+function parseNullableQuotaWindowAssessment(
+  value: unknown,
+): { ok: true; value: QuotaWindowAssessment | null } | { ok: false } {
+  if (value === null) return { ok: true, value: null };
+  const parsed = parseQuotaWindowAssessment(value);
+  return parsed === null ? { ok: false } : { ok: true, value: parsed };
+}
+
+function parseQuotaPoolAssessment(value: unknown): QuotaPoolAssessment | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.poolId !== "string" || !QUOTA_POOL_IDS.has(value.poolId)) return null;
+  if (typeof value.label !== "string" || value.label.length === 0) return null;
+  if (
+    typeof value.providerInstanceId !== "string" ||
+    !QUOTA_POOL_PROVIDERS.has(value.providerInstanceId)
+  ) {
+    return null;
+  }
+  if (typeof value.status !== "string" || !QUOTA_POOL_STATUSES.has(value.status)) return null;
+  if (!isNullableString(value.observedAt)) return null;
+  const shortWindow = parseNullableQuotaWindowAssessment(value.shortWindow);
+  const weeklyWindow = parseNullableQuotaWindowAssessment(value.weeklyWindow);
+  if (!shortWindow.ok || !weeklyWindow.ok) return null;
+  if (typeof value.rawWaterline !== "string" || !QUOTA_WATERLINES.has(value.rawWaterline)) {
+    return null;
+  }
+  if (
+    typeof value.effectiveWaterline !== "string" ||
+    !QUOTA_WATERLINES.has(value.effectiveWaterline)
+  ) {
+    return null;
+  }
+  if (
+    typeof value.nearResetRelaxed !== "boolean" ||
+    typeof value.weeklyConstrained !== "boolean" ||
+    typeof value.sharedPool !== "boolean" ||
+    typeof value.reviewReserveActive !== "boolean"
+  ) {
+    return null;
+  }
+  if (typeof value.summary !== "string") return null;
+  if (
+    value.sourceReason !== undefined &&
+    (typeof value.sourceReason !== "string" || !QUOTA_POOL_REASONS.has(value.sourceReason))
+  ) {
+    return null;
+  }
+  return {
+    poolId: value.poolId as QuotaPoolId,
+    label: value.label,
+    providerInstanceId: value.providerInstanceId as QuotaPoolAssessment["providerInstanceId"],
+    status: value.status as QuotaPoolAssessment["status"],
+    ...(value.sourceReason !== undefined
+      ? { sourceReason: value.sourceReason as QuotaPoolReason }
+      : {}),
+    observedAt: value.observedAt,
+    shortWindow: shortWindow.value,
+    weeklyWindow: weeklyWindow.value,
+    rawWaterline: value.rawWaterline as QuotaWaterline,
+    effectiveWaterline: value.effectiveWaterline as QuotaWaterline,
+    nearResetRelaxed: value.nearResetRelaxed,
+    weeklyConstrained: value.weeklyConstrained,
+    sharedPool: value.sharedPool,
+    reviewReserveActive: value.reviewReserveActive,
+    summary: value.summary,
+  };
+}
+
+function parseRoleRoutingRecommendation(value: unknown): RoleRoutingRecommendation | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.roleId !== "string" || !ROUTING_ROLE_IDS.has(value.roleId)) return null;
+  if (typeof value.roleLabel !== "string") return null;
+  if (typeof value.action !== "string" || !ROLE_ROUTING_ACTIONS.has(value.action)) return null;
+  if (!isNullableString(value.recommendedModel) || !isNullableString(value.fallbackModel)) {
+    return null;
+  }
+  if (typeof value.reason !== "string" || typeof value.requiresApproval !== "boolean") {
+    return null;
+  }
+  return {
+    roleId: value.roleId as RoutingRoleId,
+    roleLabel: value.roleLabel,
+    action: value.action as RoleRoutingAction,
+    recommendedModel: value.recommendedModel,
+    fallbackModel: value.fallbackModel,
+    reason: value.reason,
+    requiresApproval: value.requiresApproval,
+  };
+}
+
+function parseQuotaRoutingAdvice(value: unknown): QuotaRoutingAdvice | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.advisoryOnly !== true) return null;
+  if (typeof value.mode !== "string" || !ROUTING_MODE_IDS.has(value.mode)) return null;
+  if (
+    typeof value.generatedAt !== "string" ||
+    typeof value.modeLabel !== "string" ||
+    typeof value.codex63PromoNote !== "string"
+  ) {
+    return null;
+  }
+  const policy = value.paidPolicy;
+  if (
+    !isPlainRecord(policy) ||
+    policy.authorizationRequired !== true ||
+    policy.autoBillingMutationAllowed !== false ||
+    typeof policy.deepseekEnabled !== "boolean" ||
+    (policy.blockedReason !== "authorized" && policy.blockedReason !== "default_budget_zero") ||
+    typeof policy.dailyExtraBudgetCny !== "number" ||
+    !Number.isFinite(policy.dailyExtraBudgetCny)
+  ) {
+    return null;
+  }
+  if (!Array.isArray(value.pools)) return null;
+  const pools: QuotaPoolAssessment[] = [];
+  for (const rawPool of value.pools) {
+    const pool = parseQuotaPoolAssessment(rawPool);
+    if (pool === null) return null;
+    pools.push(pool);
+  }
+  if (!Array.isArray(value.recommendations)) return null;
+  const recommendations: RoleRoutingRecommendation[] = [];
+  for (const rawRec of value.recommendations) {
+    const rec = parseRoleRoutingRecommendation(rawRec);
+    if (rec === null) return null;
+    recommendations.push(rec);
+  }
+  if (
+    !Array.isArray(value.warnings) ||
+    !value.warnings.every((warning): warning is string => typeof warning === "string")
+  ) {
+    return null;
+  }
+  const local = parseLocalComputeStatus(value.local);
+  if (local === null) return null;
+  return {
+    advisoryOnly: true,
+    generatedAt: value.generatedAt,
+    mode: value.mode as QuotaRoutingAdvice["mode"],
+    modeLabel: value.modeLabel,
+    codex63PromoNote: value.codex63PromoNote,
+    local,
+    paidPolicy: {
+      deepseekEnabled: policy.deepseekEnabled,
+      dailyExtraBudgetCny: policy.dailyExtraBudgetCny,
+      authorizationRequired: true,
+      autoBillingMutationAllowed: false,
+      blockedReason: policy.blockedReason,
+    },
+    pools,
+    recommendations,
+    warnings: [...value.warnings],
+  };
+}
+
+function parseModelQuotaWindow(value: unknown): ModelQuotaWindow | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.id !== "string" || typeof value.label !== "string") return null;
+  if (
+    typeof value.usedPercent !== "number" ||
+    !Number.isFinite(value.usedPercent) ||
+    typeof value.remainingPercent !== "number" ||
+    !Number.isFinite(value.remainingPercent) ||
+    typeof value.windowMinutes !== "number" ||
+    !Number.isFinite(value.windowMinutes) ||
+    value.windowMinutes <= 0
+  ) {
+    return null;
+  }
+  if (!isNullableString(value.resetAt) || typeof value.expired !== "boolean") return null;
+  const groupId = typeof value.groupId === "string" ? value.groupId : undefined;
+  const groupLabel = typeof value.groupLabel === "string" ? value.groupLabel : undefined;
+  const groupBrand =
+    typeof value.groupBrand === "string" && MODEL_BRAND_IDS.has(value.groupBrand)
+      ? (value.groupBrand as ModelBrand)
+      : undefined;
+  return {
+    id: value.id,
+    label: value.label,
+    usedPercent: value.usedPercent,
+    remainingPercent: value.remainingPercent,
+    windowMinutes: value.windowMinutes,
+    resetAt: value.resetAt,
+    expired: value.expired,
+    ...(groupId !== undefined ? { groupId } : {}),
+    ...(groupLabel !== undefined ? { groupLabel } : {}),
+    ...(groupBrand !== undefined ? { groupBrand } : {}),
+  };
+}
+
+function parseProviderQuotaSummary(value: unknown): ProviderQuotaSummary | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.providerInstanceId !== "string" || typeof value.displayName !== "string") {
+    return null;
+  }
+  if (typeof value.status !== "string" || !MODEL_QUOTA_STATUSES.has(value.status)) return null;
+  if (!isNullableString(value.observedAt) || !Array.isArray(value.windows)) return null;
+  const windows = value.windows.flatMap((win) => parseModelQuotaWindow(win) ?? []);
+  const brand =
+    typeof value.brand === "string" && MODEL_BRAND_IDS.has(value.brand)
+      ? (value.brand as ModelBrand)
+      : "unknown";
+  return {
+    providerInstanceId: value.providerInstanceId,
+    displayName: value.displayName,
+    brand,
+    status: value.status as ProviderQuotaSummary["status"],
+    observedAt: value.observedAt,
+    windows,
+    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+  };
+}
+
+function parseModelUsageEntry(value: unknown): ModelUsageEntry | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.provider !== "string" || typeof value.modelId !== "string") return null;
+  if (
+    !isNonNegativeInteger(value.todayTokens) ||
+    !isNonNegativeInteger(value.weekTokens) ||
+    !isNonNegativeInteger(value.todaySessions) ||
+    !isNonNegativeInteger(value.weekSessions)
+  ) {
+    return null;
+  }
+  if (!isNullableFiniteNumber(value.weekCostUsd)) return null;
+  if (typeof value.costKind !== "string" || !MODEL_USAGE_COST_KINDS.has(value.costKind)) {
+    return null;
+  }
+  const brand =
+    typeof value.brand === "string" && MODEL_BRAND_IDS.has(value.brand)
+      ? (value.brand as ModelBrand)
+      : "unknown";
+  return {
+    provider: value.provider,
+    modelId: value.modelId,
+    brand,
+    todayTokens: value.todayTokens,
+    weekTokens: value.weekTokens,
+    todaySessions: value.todaySessions,
+    weekSessions: value.weekSessions,
+    weekCostUsd: value.weekCostUsd,
+    costKind: value.costKind as ModelUsageEntry["costKind"],
+  };
+}
+
+/**
+ * 校验并重建 `ModelUsageSnapshot`：主体（timezone / coverage / quotas / usage）不合法返回 null；
+ * 可选 `localCompute` / `costSummary` / `routing` 非法时仅剔除该字段（控制台会由共享纯函数
+ * 就地重新派生）。被剔除的非法条目会让 `complete` 覆盖度诚实降为 `partial`。
+ */
+export function parseModelUsageSnapshot(value: unknown): ModelUsageSnapshot | null {
+  if (!isPlainRecord(value)) return null;
+  if (typeof value.timezone !== "string") return null;
+  if (typeof value.coverage !== "string" || !MODEL_USAGE_COVERAGES.has(value.coverage)) return null;
+  if (!Array.isArray(value.quotas) || !Array.isArray(value.usage)) return null;
+
+  const quotas = value.quotas.flatMap((quota) => parseProviderQuotaSummary(quota) ?? []);
+  const usage = value.usage.flatMap((entry) => parseModelUsageEntry(entry) ?? []);
+  let coverage = value.coverage as ModelUsageSnapshot["coverage"];
+  if (coverage === "complete" && usage.length !== value.usage.length) coverage = "partial";
+
+  const snapshot: ModelUsageSnapshot = {
+    sampledAt: typeof value.sampledAt === "string" ? value.sampledAt : null,
+    timezone: value.timezone,
+    coverage,
+    cacheObservedAt: typeof value.cacheObservedAt === "string" ? value.cacheObservedAt : null,
+    quotas,
+    usage,
+    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+  };
+  if (value.localCompute !== undefined) {
+    const localCompute = parseLocalComputeStatus(value.localCompute);
+    if (localCompute) snapshot.localCompute = localCompute;
+  }
+  if (value.costSummary !== undefined) {
+    const costSummary = parseComputeCostSummary(value.costSummary);
+    if (costSummary) snapshot.costSummary = costSummary;
+  }
+  if (value.routing !== undefined) {
+    const routing = parseQuotaRoutingAdvice(value.routing);
+    if (routing) snapshot.routing = routing;
+  }
+  return snapshot;
+}
+
 export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotResponse> {
   const res = await apiFetch("/api/v1/desk", { cache: "no-store", signal });
   if (!res.ok) {
@@ -223,6 +713,16 @@ export async function fetchDesk(signal?: AbortSignal): Promise<DeskSnapshotRespo
     if (terminals) snapshot.terminals = terminals;
     else delete snapshot.terminals;
   }
+  if (snapshot.live !== undefined) {
+    if (!isLiveStatusSnapshot(snapshot.live)) {
+      delete snapshot.live;
+    }
+  }
+  if (snapshot.modelUsage !== undefined) {
+    const modelUsage = parseModelUsageSnapshot(snapshot.modelUsage);
+    if (modelUsage) snapshot.modelUsage = modelUsage;
+    else delete snapshot.modelUsage;
+  }
   return snapshot;
 }
 
@@ -246,6 +746,39 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
     throw new Error(`health_http_${res.status}`);
   }
   return (await res.json()) as HealthResponse;
+}
+
+export async function fetchModelRouting(signal?: AbortSignal): Promise<ModelRoutingResponse> {
+  const res = await apiFetch("/api/v1/model-routing", { cache: "no-store", signal });
+  if (!res.ok) {
+    await throwIfLanSessionExpired(res);
+    throw new Error(`model_routing_http_${res.status}`);
+  }
+  const body: unknown = await res.json();
+  if (!isPlainRecord(body) || typeof body.generatedAt !== "string") {
+    throw new Error("model_routing_invalid");
+  }
+  const localCompute = parseLocalComputeStatus(body.localCompute);
+  const costSummary = parseComputeCostSummary(body.costSummary);
+  const routing = parseQuotaRoutingAdvice(body.routing);
+  // 复用快照校验保证 coverage / quotas 结构同口径；该响应不含 usage，补空数组仅用于通过主体校验。
+  const base = parseModelUsageSnapshot({
+    timezone: "",
+    coverage: body.coverage,
+    quotas: body.quotas,
+    usage: [],
+  });
+  if (!localCompute || !costSummary || !routing || !base) {
+    throw new Error("model_routing_invalid");
+  }
+  return {
+    generatedAt: body.generatedAt,
+    coverage: base.coverage,
+    quotas: base.quotas,
+    localCompute,
+    costSummary,
+    routing,
+  };
 }
 
 export async function acknowledgeRun(
@@ -741,6 +1274,9 @@ const VALID_VOICE_MEMORY_SOURCES = new Set<VoiceMemoryRecord["source"]>(["voice"
 const VALID_VOICE_REMINDER_STATUSES = new Set<VoiceReminderStatus>([
   "scheduled",
   "ringing",
+  "executing",
+  "executed",
+  "failed",
   "acknowledged",
   "expired",
   "cancelled",
@@ -788,12 +1324,52 @@ function isReminderTimestamp(value: unknown): value is string {
   return new Date(`${day}T00:00:00Z`).toISOString().startsWith(day);
 }
 
+const VALID_VOICE_REMINDER_HVAC_MODES = new Set(["off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"]);
+
+export function isVoiceReminderAction(value: unknown): value is VoiceReminderAction {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (obj.type === "smart_home_scene") {
+    return obj.scene === "work" || obj.scene === "sleep";
+  }
+  if (obj.type === "smart_home_control") {
+    if (obj.deviceName !== undefined && typeof obj.deviceName !== "string") return false;
+    if (typeof obj.request !== "object" || obj.request === null || Array.isArray(obj.request)) return false;
+    const req = obj.request as Record<string, unknown>;
+    if (typeof req.entityId !== "string" || !/^(?:light|climate|cover)\.[a-z0-9_]+$/i.test(req.entityId)) {
+      return false;
+    }
+    switch (req.action) {
+      case "turn_on":
+      case "turn_off":
+      case "open":
+      case "close":
+      case "stop":
+        return true;
+      case "set_brightness":
+        return typeof req.brightnessPercent === "number" && Number.isSafeInteger(req.brightnessPercent)
+          && req.brightnessPercent >= 0 && req.brightnessPercent <= 100;
+      case "set_temperature":
+        return typeof req.temperature === "number" && Number.isFinite(req.temperature)
+          && req.temperature >= 10 && req.temperature <= 35;
+      case "set_hvac_mode":
+        return typeof req.hvacMode === "string" && VALID_VOICE_REMINDER_HVAC_MODES.has(req.hvacMode);
+      case "set_position":
+        return typeof req.positionPercent === "number" && Number.isSafeInteger(req.positionPercent)
+          && req.positionPercent >= 0 && req.positionPercent <= 100;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSummary {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
   return (
     typeof obj.id === "string" && obj.id.trim().length > 0 &&
-    (obj.kind === "alarm" || obj.kind === "reminder") &&
+    (obj.kind === "alarm" || obj.kind === "reminder" || obj.kind === "action") &&
     typeof obj.label === "string" && obj.label.trim().length > 0 &&
     isReminderTimestamp(obj.fireAt) &&
     typeof obj.status === "string" &&
@@ -802,6 +1378,7 @@ export function isVoiceReminderSummary(value: unknown): value is VoiceReminderSu
     isIntegerInRange(obj.maxRepeats, 1, 20) &&
     isIntegerInRange(obj.ringCount, 0, obj.maxRepeats) &&
     (obj.nextRingAt === null || isReminderTimestamp(obj.nextRingAt)) &&
+    (obj.action === undefined || obj.action === null || isVoiceReminderAction(obj.action)) &&
     (obj.status !== "ringing" || obj.ringCount > 0) &&
     (obj.status !== "scheduled" || obj.ringCount === 0)
   );
@@ -814,6 +1391,7 @@ export function isVoiceReminderRecord(value: unknown): value is VoiceReminderRec
     (record.lastRingAt === null || isReminderTimestamp(record.lastRingAt)) &&
     (record.acknowledgedAt === null || isReminderTimestamp(record.acknowledgedAt)) &&
     isStringOrNull(record.ackReason) &&
+    (record.executionSummary === undefined || isStringOrNull(record.executionSummary)) &&
     (record.source === "voice" || record.source === "console") &&
     isReminderTimestamp(record.createdAt) &&
     isReminderTimestamp(record.updatedAt)
@@ -1068,6 +1646,40 @@ function voiceReminderMutationError(res: Response, reason?: string): VoiceRemind
   if (reason === "sensitive_reminder_rejected") {
     return { ok: false, reason, message: "提醒标题包含疑似密钥或本地路径，已被安全策略拦截" };
   }
+  if (reason === "entity_not_allowed") {
+    return { ok: false, reason, message: "目标设备不在智能家居白名单内，或属于受限安全级别设备" };
+  }
+  if (reason === "forbidden_l4_device") {
+    return { ok: false, reason, message: "高风险设备（L3/L4）禁止设为定时自动执行" };
+  }
+  if (reason === "scene_unconfigured") {
+    return { ok: false, reason, message: "所选家居场景尚未配置，请先在智能家居设置中配置" };
+  }
+  if (reason === "temperature_out_of_range") {
+    return { ok: false, reason, message: "目标温度超出设备允许范围，请调整后重试" };
+  }
+  if (reason === "hvac_mode_unsupported") {
+    return { ok: false, reason, message: "该空调不支持所选运行模式" };
+  }
+  if (reason === "capability_unsupported" || reason === "action_not_supported"
+    || reason === "brightness_not_supported" || reason === "position_not_supported") {
+    return { ok: false, reason, message: "该设备不支持此控制动作或调节能力" };
+  }
+  if (reason === "brightness_out_of_range" || reason === "position_out_of_range") {
+    return { ok: false, reason, message: "亮度或窗帘开合度须为 0 到 100 的整数" };
+  }
+  if (reason === "reminder_executing") {
+    return { ok: false, reason, message: "该定时任务正在执行中，暂时无法取消或删除" };
+  }
+  if (reason === "reminder_already_finished") {
+    return { ok: false, reason, message: "该定时任务已结束，无需取消，已刷新最新记录" };
+  }
+  if (reason === "reminder_still_active") {
+    return { ok: false, reason, message: "该任务仍在生效中，请先取消后再删除" };
+  }
+  if (reason === "invalid_reminder_action") {
+    return { ok: false, reason, message: "定时执行的设备动作或参数不合法，请重新选择" };
+  }
   const retryAfterSec = parseRetryAfterSeconds(res);
   let message = "提醒操作失败，请稍后重试";
   switch (res.status) {
@@ -1201,10 +1813,12 @@ export async function deleteVoiceReminder(
   adminToken: string,
   id: string,
   signal?: AbortSignal,
+  mode?: "cancel" | "delete",
 ): Promise<VoiceReminderMutationResult> {
   const path = voiceReminderPath(id);
   if (!path) return invalidReminderId;
-  return mutateVoiceReminder(adminToken, path, "DELETE", undefined, signal);
+  const query = mode ? `?mode=${mode}` : "";
+  return mutateVoiceReminder(adminToken, `${path}${query}`, "DELETE", undefined, signal);
 }
 
 function fallbackVoiceTurnMessage(status: number, retryAfterSec?: number): string {
@@ -2203,6 +2817,7 @@ export function isVisionSnapshot(value: unknown): value is VisionSnapshot {
     (value.signRecording === undefined || value.signRecording === null || isVisionSignRecordingProgress(value.signRecording)) &&
     isStringOrNull(value.pauseUntil) &&
     (value.pauseUntil === null || isParseableTimestamp(value.pauseUntil)) &&
+    (value.pauseVersion === undefined || (typeof value.pauseVersion === "number" && Number.isInteger(value.pauseVersion) && value.pauseVersion >= 1)) &&
     isVisionSettings(value.settings) &&
     isModeKeyedRecord(value.todayStats, isVisionDailySummary) &&
     isStringOrNull(value.lastUpdatedAt) &&
@@ -2255,6 +2870,7 @@ export type VisionWriteResult =
       snapshot: VisionSnapshot;
       command?: VisionCommandEvent;
       message?: string;
+      pauseApplied?: boolean;
     }
   | {
       ok: false;
@@ -2340,6 +2956,7 @@ async function postVision(
       snapshot,
       ...(command ? { command } : {}),
       ...(rawMessage ? { message: rawMessage } : {}),
+      ...(typeof body.pauseApplied === "boolean" ? { pauseApplied: body.pauseApplied } : {}),
     };
   }
 
@@ -2384,10 +3001,19 @@ export function resumeVision(
   adminToken: string,
   terminalId?: TerminalId,
   leaseId?: string,
+  options?: { expectedPauseVersion?: number | null; expectedPauseUntil?: string | null },
 ): Promise<VisionWriteResult> {
+  const payload: Record<string, unknown> = {};
+  if (terminalId) payload.terminalId = terminalId;
+  if (typeof options?.expectedPauseVersion === "number" && Number.isInteger(options.expectedPauseVersion) && options.expectedPauseVersion >= 1) {
+    payload.expectedPauseVersion = options.expectedPauseVersion;
+  }
+  if (typeof options?.expectedPauseUntil === "string" && options.expectedPauseUntil.trim()) {
+    payload.expectedPauseUntil = options.expectedPauseUntil;
+  }
   return postVision(
     "/api/v1/vision/resume",
-    terminalId ? { terminalId } : {},
+    payload,
     adminToken,
     "POST",
     leaseId,
@@ -2575,17 +3201,17 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
       kind === "terminal_vision" ||
       kind === "terminal_evicted" ||
       kind === "terminal_reminder" ||
+      kind === "live_status" ||
+      kind === "live_event" ||
       kind === "health" ||
       kind === "resync" ||
       kind === "heartbeat"
     ) {
-      if (
-        kind === "model_usage" &&
-        (!("modelUsage" in parsed) ||
-          typeof (parsed as { modelUsage: unknown }).modelUsage !== "object" ||
-          (parsed as { modelUsage: unknown }).modelUsage === null)
-      ) {
-        return null;
+      if (kind === "model_usage") {
+        const modelUsage = parseModelUsageSnapshot(
+          "modelUsage" in parsed ? parsed.modelUsage : undefined,
+        );
+        return modelUsage ? { kind, modelUsage } : null;
       }
       if (kind === "home") {
         const home = parseSmartHomeSnapshot("home" in parsed ? parsed.home : undefined);
@@ -2636,6 +3262,29 @@ export function parseStreamMessage(raw: string): StreamServerMessage | null {
         const event =
           "event" in parsed && isTerminalReminderEvent(parsed.event) ? parsed.event : null;
         return event ? { kind, event } : null;
+      }
+      if (kind === "live_status") {
+        const live = "live" in parsed && isLiveStatusSnapshot(parsed.live) ? parsed.live : null;
+        return live ? { kind, live } : null;
+      }
+      if (kind === "live_event") {
+        const obj = parsed as Record<string, unknown>;
+        if (
+          typeof obj.terminalId === "string" &&
+          typeof obj.liveSessionId === "string" &&
+          typeof obj.event === "object" &&
+          obj.event !== null &&
+          typeof (obj.event as Record<string, unknown>).kind === "string" &&
+          typeof (obj.event as Record<string, unknown>).at === "string"
+        ) {
+          return {
+            kind,
+            terminalId: obj.terminalId as TerminalId,
+            liveSessionId: obj.liveSessionId,
+            event: obj.event as LiveStreamEvent,
+          };
+        }
+        return null;
       }
       return parsed as StreamServerMessage;
     }

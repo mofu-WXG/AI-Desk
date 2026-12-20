@@ -1,8 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync } from "node:fs";
+import { Server as HttpServer } from "node:http";
+import type { IncomingMessage } from "node:http";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import type { Duplex } from "node:stream";
 import { T3CodeWatcher } from "@ai-desk/agent-watcher";
 import type { WatcherOptions } from "@ai-desk/agent-watcher";
 import {
@@ -15,7 +19,7 @@ import type {
   HomeActionResponse, HomeAllowlistChange, HomeAllowlistResult, HomeConnectionConfigResult,
   HostMetricsProvider, ModelUsageProvider, ModelUsageSnapshot, NotifyTestResponse,
   SmartHomeProvider, SmartHomeSnapshot, SourceAppProvider, StreamServerMessage, VoiceLifecycleState,
-  VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
+  VoiceMemoryCategory, VoicePermissionState, VoiceReminderListResponse, VoiceReminderRecord, VoiceSnapshot, VoiceStateUpdateRequest, VoiceTriggerSource,
   RemoteTerminalId, TerminalId, TerminalSessionSnapshot, TerminalsOverview,
   VisionActionResponse, VisionSnapshot, VoiceTtsVoiceId, VoiceTurnResponse,
 } from "@ai-desk/shared";
@@ -28,7 +32,9 @@ import type { DeskTiming } from "./desk-state.js";
 import { FeishuTaskQuery } from "./feishu-query/index.js";
 import type { FeishuTaskQueryOptions } from "./feishu-query/index.js";
 import type { FeishuFetch } from "./feishu.js";
-import { HomeScenes } from "./home-scenes.js";
+import { GeminiLiveGateway, liveWsMaxPayload, liveWsPath, parseLiveSettings } from "./gemini-live-gateway.js";
+import type { LiveCredentialProvider } from "./gemini-live-gateway.js";
+import { HomeScenes, homeActionReasonMessage } from "./home-scenes.js";
 import type { HomeSceneConfig } from "./home-scenes.js";
 import { createMacKeychainFeishuCredentialProvider } from "./keychain.js";
 import type { FeishuCredentialProvider } from "./keychain.js";
@@ -50,17 +56,19 @@ import {
   parseTerminalSessionAction, TerminalSessionRegistry, terminalIdHeader, terminalLeaseHeader, validatePcm16Mono16kWav,
 } from "./pad-terminal.js";
 import {
-  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isDigest, isTimestamp, runKeyPattern, safeHomeActionResponse,
-  safeHomeSnapshot, safeMetrics, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
+  emptyMetrics, emptyModelUsage, emptyVoiceSnapshot, isSensitiveReminderContent, isDigest, isTimestamp, runKeyPattern, safeHomeActionResponse,
+  safeHomeSnapshot, safeMetrics, safeModelRoutingResponse, safeModelUsage, safePanelCommand, safeSourceAppStatus, safeVoiceHealth, safeVoiceSnapshot,
 } from "./safe-data.js";
+import { validateScheduledAction } from "./scheduled-home-action.js";
 import { streamEvents, streamTerminal } from "./stream.js";
 import { DeskStore, isNotificationDate } from "./store.js";
 import { registerUiRoutes } from "./ui-static.js";
 import { avatarRequestLimit, parseVoiceAvatar } from "./voice-avatar.js";
 import { defaultVoiceBridgeTokenPath, ensureVoiceBridgeToken } from "./voice-bridge.js";
 import { maxVisionPreviewFrameBytes, VisionEngine, VisionEnginePool } from "./vision-engine.js";
-import { expiredVoiceTurn, TerminalVoiceSessions, VoiceEngine } from "./voice-engine.js";
+import { expiredVoiceTurn, homeActionLabels, TerminalVoiceSessions, VoiceEngine } from "./voice-engine.js";
 import type { VoiceEngineOptions } from "./voice-engine.js";
+import { isBareTimeUtterance, isTimedSmartHomeControlIntent } from "./voice-reminders.js";
 import { createMacKeychainVoiceLlmCredentialProvider } from "./voice-keychain.js";
 import type { VoiceLlmCredentialProvider } from "./voice-keychain.js";
 import { deskRole, parseDeskPreferencesPatch } from "./voice-preferences.js";
@@ -118,6 +126,7 @@ export interface ServerOptions {
   feishuAllowLoopback?: boolean;
   feishuTimeoutMs?: number;
   feishuQuery?: FeishuTaskQueryOptions;
+  liveCredentialProvider?: LiveCredentialProvider;
   voiceEnabled?: boolean;
   voiceBridgeTokenPath?: string;
   voiceLlmCredentialProvider?: VoiceLlmCredentialProvider;
@@ -370,6 +379,7 @@ export function createServer(
     panel_command: [Extract<StreamServerMessage, { kind: "panel_command" }>];
   }>().setMaxListeners(0);
   let lastKnownSeq = 0;
+  const liveToolSignal = new AsyncLocalStorage<AbortSignal>();
 
   async function executeHomeAction(
     input: unknown, ownsSceneLock = false, confirmation?: NonNullable<Parameters<SmartHomeProvider["executeAction"]>[1]>["confirmation"],
@@ -383,6 +393,7 @@ export function createServer(
     const fallback = newHomeActionResponse(body?.entityId, new Date(checkedAt).toISOString());
     const action = parseHomeActionRequest(body);
     let result: HomeActionResponse;
+    if (liveToolSignal.getStore()?.aborted) return { result: rejectHomeAction(fallback, "home_busy") };
     if (isForbiddenHomeDevice(body?.entityId) || restrictedHomeIds.has(fallback.entityId)) {
       result = rejectHomeAction(fallback, "forbidden_l4_device", "L4");
     } else if (!action) {
@@ -415,7 +426,7 @@ export function createServer(
   }
 
   type TerminalMessage = Extract<StreamServerMessage, {
-    kind: "terminal_vision" | "terminal_evicted" | "terminal_reminder" | "pad_speech";
+    kind: "terminal_vision" | "terminal_evicted" | "terminal_reminder" | "pad_speech" | "live_event" | "live_status";
   }>;
   const terminalBus = new EventEmitter<{
     overview: [Extract<StreamServerMessage, { kind: "terminals" }>];
@@ -533,11 +544,24 @@ export function createServer(
     visionBus.emit("vision_command", { kind: "vision_command", command });
   });
 
-  const homeScenes = new HomeScenes(options.homeSceneConfig ?? {}, {
+  const homeSceneConfig = options.homeSceneConfig ?? {};
+  const homeScenes = new HomeScenes(homeSceneConfig, {
     readHome: () => home,
     execute: (action) => executeHomeAction(action, true),
     isForbidden: (entityId) => restrictedHomeIds.has(entityId),
   });
+
+  function validateReminderAction(input: unknown) {
+    const isRestricted = (entityId: string) => restrictedHomeIds.has(entityId);
+    const result = validateScheduledAction(input, home, (scene) => homeScenes.isConfigured(scene), isRestricted);
+    if (result.ok && result.action.type === "smart_home_scene") {
+      for (const request of homeSceneConfig[result.action.scene] ?? []) {
+        const step = validateScheduledAction({ type: "smart_home_control", request }, home, undefined, isRestricted);
+        if (!step.ok) return step;
+      }
+    }
+    return result;
+  }
 
   const qWeatherCredentials = options.readQWeatherCredentials ?? (options.voiceEnabled ? readQWeatherCredentials : undefined);
   const voiceOptions: VoiceEngineOptions = {
@@ -551,6 +575,7 @@ export function createServer(
     context: {
       getDefaultWeatherLocation: () => store.getDefaultWeatherLocation(),
       runHomeScene: (scene) => homeScenes.run(scene),
+      validateReminderAction,
       ...(homeProvider?.getAllowlist && homeProvider.editAllowlist && { homeAllowlist: {
         read: () => homeProvider.getAllowlist!(),
         edit: (change) => homeProvider.editAllowlist!(change),
@@ -611,6 +636,66 @@ export function createServer(
     },
   };
   const voiceEngine = new VoiceEngine(voiceOptions);
+  const live = new GeminiLiveGateway({
+    store, now, credentialProvider: options.liveCredentialProvider,
+    maxConcurrentEnv: process.env.AI_DESK_MAX_LIVE_SESSIONS,
+    secrets: [...voiceSecrets, options.lanGatewaySecret ?? ""],
+    isOwnerCurrent: (owner, id) => (owner === "bridge" || currentLanOwner(owner))
+      && (id === HOST_TERMINAL_ID || terminals.isCurrentOwner(id, owner)),
+    executeTool: async (name, args, { terminalId, signal, secrets, userTranscript }) => {
+      if (signal.aborted) return { ok: false, reason: "tool_cancelled" };
+      const blockImmediateHomeControl = Boolean(
+        userTranscript && (isTimedSmartHomeControlIntent(userTranscript, home.devices, now())
+          || isBareTimeUtterance(userTranscript)),
+      );
+      if (name === "create_memo_draft") {
+        const input = parseMemoInput(args);
+        if (!input) return { ok: false, reason: "invalid_memo" };
+        cleanMemos();
+        const draft = memos.create(input);
+        return "reason" in draft ? { ok: false, reason: draft.reason }
+          : { ok: true, summary: "已创建待确认的备忘草稿。" };
+      }
+      if (name === "run_home_scene") {
+        if (blockImmediateHomeControl) {
+          return {
+            ok: false,
+            reason: "scheduled_action_must_use_set_reminder",
+            summary: "这是定时场景请求，不会立即执行；请使用 set_reminder（kind=action）创建定时任务",
+          };
+        }
+        if (args.scene !== "work" && args.scene !== "sleep") return { ok: false, reason: "invalid_scene" };
+        const scene = args.scene;
+        const result = await liveToolSignal.run(signal, () => homeScenes.run(scene));
+        const ok = result.status === "finished" && result.steps.every(({ status }) =>
+          status === "confirmed" || status === "accepted_unconfirmed");
+        return { ok, ...result, summary: result.message };
+      }
+      const engine = new VoiceEngine({
+        ...voiceOptions,
+        terminalId: name === "switch_desk_panel" ? HOST_TERMINAL_ID : terminalId,
+        isSessionCurrent: () => !signal.aborted,
+        extraSecrets: [...voiceSecrets, ...secrets],
+      });
+      const result = await liveToolSignal.run(signal, () => engine.executeLiveTool(name, args, (input) => {
+        const command = safePanelCommand(input);
+        if (command) voiceBus.emit("panel_command", { kind: "panel_command", command });
+      }, { blockImmediateHomeControl }));
+      if (name === "remember_memory" || name === "forget_memory") voiceEngine.syncMetadata(true);
+      return result;
+    },
+  });
+
+  function liveSnapshot() {
+    if (!options.liveCredentialProvider) return;
+    try {
+      return live.snapshot();
+    } catch {
+      // Live's storage path has its own health and must not blank the core desk.
+      return undefined;
+    }
+  }
+
   const remoteVoice = new TerminalVoiceSessions((terminalId, leaseId, ownerKey) => new VoiceEngine({
     ...voiceOptions,
     terminalId,
@@ -659,6 +744,7 @@ export function createServer(
       ...(sourceAppProvider ? { sourceApp: safeSourceAppStatus(sourceAppProvider.getStatus()) } : {}),
       ...(voiceHealthEnabled ? { voice: safeVoiceHealth(voiceEngine.getHealth()) } : {}),
       vision: visionEngine.healthDetail(),
+      ...(options.liveCredentialProvider && { live: live.health() }),
     };
     // Home connectivity and desk vision stay outside the core development observation service.
     health.overall = worstHealth(
@@ -840,6 +926,34 @@ export function createServer(
     if (denied) return reply.code(denied).send({ ok: false, reason: denied === 403 ? "origin_rejected" : "session_required" });
   }
 
+  function liveOwnerKey(request: FastifyRequest): string {
+    return !hasGatewayHeaders(request) && bridgeTokenAccess(request) === undefined ? "bridge" : padOwnerKey(request);
+  }
+
+  function liveAccess(request: FastifyRequest, allowBridge = false): 403 | 401 | undefined {
+    if (!isLoopbackIp(request.raw.socket.remoteAddress) || !localOrigin(request)) return 403;
+    if (hasGatewayHeaders(request)) {
+      if (!isViaLanGateway(request) || !currentLanOwner(padOwnerKey(request))) return 403;
+    } else if (allowBridge && bridgeTokenAccess(request) === undefined) {
+      return;
+    }
+    return padAccess(request);
+  }
+
+  function liveWsAccess(request: FastifyRequest): 403 | 401 | undefined {
+    const origin = localOrigin(request);
+    if (!origin || !isLoopbackIp(request.raw.socket.remoteAddress)) return 403;
+    if (hasGatewayHeaders(request)) {
+      if (request.headers.origin !== origin || !isViaLanGateway(request)
+        || !currentLanOwner(padOwnerKey(request))) return 403;
+      return;
+    }
+    if (bridgeTokenAccess(request) === undefined || writeAccess(request, true) === undefined) return;
+    // Browser WebSocket cannot supply Authorization. The same-origin request must redeem
+    // the one-time ticket minted by an authenticated local administrator below.
+    if (request.headers.origin !== origin) return 403;
+  }
+
   function visionControlAccess(request: FastifyRequest): 403 | 401 | undefined {
     const origin = localOrigin(request);
     if (!origin) return 403;
@@ -913,6 +1027,9 @@ export function createServer(
     return isRemoteTerminalId(id) && terminals.isCurrentOwner(id, owner) ? `${owner}:${id}` : owner;
   }
 
+  const guardLiveAdmin = rateLimitedWrite(liveAccess, 10_000, 30, liveOwnerKey);
+  const guardLiveSession = rateLimitedWrite((request) => liveAccess(request, true), 10_000, 20, liveOwnerKey);
+  const guardLiveWs = rateLimitedWrite(liveWsAccess, 10_000, 20, liveOwnerKey);
   const guardVoiceReminderWrite = rateLimitedWrite(voiceWriteAccess);
   const guardVoicePresentationWrite = rateLimitedWrite(writeAccess);
   const guardConsoleSettingsWrite = rateLimitedWrite(writeAccess);
@@ -965,9 +1082,63 @@ export function createServer(
     voiceBus.emit("voice", voiceRevision, { kind: "voice", voice });
   }
 
+  let reminderActionsInFlight: Promise<void> | undefined;
+
+  async function executeReminderAction(record: VoiceReminderRecord): Promise<{ ok: boolean; reason?: string; summary: string }> {
+    const validated = validateReminderAction(record.action);
+    if (!validated.ok) {
+      const summary = validated.reason === "entity_not_allowed" ? "设备已移出白名单，未执行"
+        : validated.reason === "scene_unconfigured" ? "场景已停用，未执行"
+        : homeActionReasonMessage(validated.reason) ?? "定时动作校验失败，未执行";
+      return { ok: false, reason: validated.reason, summary };
+    }
+    const { action } = validated;
+    if (action.type === "smart_home_scene") {
+      const result = await homeScenes.run(action.scene);
+      const ok = result.status === "finished" && result.steps.length > 0 && result.steps.every(({ status, reason }) =>
+        status === "confirmed" && reason !== "audit_unavailable");
+      const unconfirmed = !ok && result.status === "finished" && result.steps.length > 0
+        && result.steps.some(({ status }) => status === "accepted_unconfirmed")
+        && result.steps.every(({ status, reason }) =>
+          (status === "confirmed" || status === "accepted_unconfirmed") && reason !== "audit_unavailable");
+      return { ok, reason: unconfirmed ? "accepted_unconfirmed" : result.status, summary: result.message };
+    }
+
+    const { result, auditFailed } = await executeHomeAction(action.request);
+    if (auditFailed) return { ok: false, reason: "audit_unavailable", summary: "审计记录写入失败，状态未确认" };
+    const command = homeActionLabels[action.request.action] ?? "控制";
+    const message = result.outcome === "confirmed" ? `${command}成功`
+      : result.outcome === "accepted_unconfirmed" ? `已发送${command}指令，设备状态尚未确认`
+      : homeActionReasonMessage(result.reason) ?? result.message;
+    return { ok: result.outcome === "confirmed", reason: result.reason ?? result.outcome, summary: `${action.deviceName}：${message}` };
+  }
+
+  async function executeReminderActions(records: VoiceReminderRecord[]): Promise<void> {
+    for (const record of records) {
+      const result = await executeReminderAction(record).catch(() =>
+        ({ ok: false, reason: "scheduled_action_failed", summary: "定时任务执行失败" }));
+      try {
+        const summary = isSensitiveReminderContent(result.summary)
+          || voiceSecrets.some((secret) => secret.length >= 4 && result.summary.includes(secret))
+          ? result.ok ? "定时任务已执行" : "定时任务执行失败" : result.summary;
+        const completed = store.completeVoiceReminderAction(record.id, { ...result, summary }, now());
+        if (!completed) continue;
+        if (completed.originTerminalId === HOST_TERMINAL_ID) voiceEngine.publishScheduledActionReceipt(completed);
+        voiceEngine.syncMetadata(true);
+      } catch {
+        // Keep the claim durable. A storage fault must never cause redispatch.
+      }
+    }
+  }
+
   function tickReminders(): void {
     try {
-      if (store.tickVoiceReminders(now()).changed) voiceEngine.syncMetadata(true);
+      // Leave queued actions scheduled so they can still be cancelled or expire while readback is in flight.
+      const { changed, dueActions } = store.tickVoiceReminders(now(), { maxDueActions: reminderActionsInFlight ? 0 : 1 });
+      if (dueActions.length) {
+        reminderActionsInFlight = executeReminderActions(dueActions).finally(() => { reminderActionsInFlight = undefined; });
+      }
+      if (changed) voiceEngine.syncMetadata(true);
     } catch {
       // Store health records SQLite failures. Try again on the next tick.
     }
@@ -976,7 +1147,7 @@ export function createServer(
   function updateModelUsage(snapshot: ModelUsageSnapshot) {
     let safe = emptyModelUsage;
     try {
-      safe = safeModelUsage(snapshot);
+      safe = safeModelUsage(snapshot, now());
     } catch {
       // An invalid provider snapshot should not affect collecting runs or serving the desk.
     }
@@ -1067,6 +1238,7 @@ export function createServer(
       }
     }, 1_000);
     visionTimer.unref();
+    live.start();
     await voiceEngine.refreshCredentials();
     updateVoice(voiceEngine.getSnapshot());
     if (ttsService) {
@@ -1089,12 +1261,14 @@ export function createServer(
   }
 
   app.addHook("onClose", async () => {
+    live.stop();
     clearInterval(reminderTimer);
     clearInterval(visionTimer);
     clearInterval(memoTimer);
     clearTimeout(terminalExpiryTimer);
     memos.close();
     try {
+      await reminderActionsInFlight;
       const stopped = await Promise.allSettled([
         collector.stop(),
         notifier.stop(),
@@ -1163,14 +1337,73 @@ export function createServer(
   });
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: "not_found" }));
 
-  app.register(websocket, {
-    options: { maxPayload: 4_096 },
-    preClose(done) {
-      for (const client of this.websocketServer.clients) client.terminate();
-      this.websocketServer.close(done);
-    },
+  // The Fastify plugin applies its payload limit per listener. Dispatch upgrades before
+  // routing so the existing event/native sockets retain their original receiver limit.
+  const standardUpgrades = new HttpServer();
+  const liveUpgrades = new HttpServer();
+  const isLiveUpgrade = (url?: string) => url?.split("?", 1)[0] === liveWsPath;
+  const routeUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const listener = isLiveUpgrade(request.url) ? liveUpgrades : standardUpgrades;
+    if (!listener.emit("upgrade", request, socket, head)) socket.destroy();
+  };
+  let injectStandardWs: FastifyInstance["injectWS"];
+  let injectLiveWs: FastifyInstance["injectWS"];
+  app.decorate<FastifyInstance["websocketServer"] | undefined>("websocketServer", undefined);
+  const injectWs: FastifyInstance["injectWS"] = async (path, context, options) => {
+    await app.ready();
+    return (isLiveUpgrade(path) ? injectLiveWs : injectStandardWs)(path, context, options);
+  };
+  app.decorate("injectWS", injectWs);
+  app.server.on("upgrade", routeUpgrade);
+  app.addHook("preClose", async () => {
+    app.server.off("upgrade", routeUpgrade);
+    live.stop();
   });
+
   app.register(async (routes) => {
+    await routes.register(websocket, {
+      options: { maxPayload: liveWsMaxPayload, server: liveUpgrades },
+      errorHandler(_error, socket) {
+        if (socket.readyState === socket.OPEN) socket.terminate();
+      },
+      preClose(done) {
+        for (const client of this.websocketServer.clients) client.terminate();
+        this.websocketServer.close(done);
+      },
+    });
+    injectLiveWs = routes.injectWS;
+    routes.get<{ Querystring: { sessionId?: string; terminalId?: string; ticket?: string } }>(liveWsPath, {
+      websocket: true,
+      onRequest: guardLiveWs,
+      preValidation: async (request, reply) => {
+        const terminalSpecified = request.query.terminalId !== undefined || request.headers[terminalIdHeader] !== undefined;
+        const terminalId = terminalSpecified ? requestTerminalId(request) : undefined;
+        const owner = liveOwnerKey(request);
+        const needsTicket = owner === "loopback" && writeAccess(request, true) !== undefined;
+        if ((terminalSpecified && terminalId === undefined) || (needsTicket && typeof request.query.ticket !== "string")
+          || !live.canAttach(request.query.sessionId, owner, terminalId, needsTicket ? request.query.ticket : undefined)) {
+          return reply.code(403).send({ ok: false, reason: "live_owner_mismatch" });
+        }
+      },
+    }, (socket, request) => {
+      const terminalId = request.query.terminalId === undefined && request.headers[terminalIdHeader] === undefined
+        ? undefined : requestTerminalId(request);
+      const owner = liveOwnerKey(request);
+      const ticket = owner === "loopback" && writeAccess(request, true) !== undefined ? request.query.ticket : undefined;
+      live.attach(request.query.sessionId!, owner, socket, terminalId, ticket);
+    });
+  });
+
+  app.register(async (routes) => {
+    await routes.register(websocket, {
+      options: { maxPayload: 4_096, server: standardUpgrades },
+      preClose(done) {
+        for (const client of this.websocketServer.clients) client.terminate();
+        this.websocketServer.close(done);
+      },
+    });
+    injectStandardWs = routes.injectWS;
+    app.websocketServer = routes.websocketServer;
     routes.addContentTypeParser(["image/jpeg", "audio/wav"], { parseAs: "buffer" }, (_request, body, done) => {
       done(null, body);
     });
@@ -1181,9 +1414,41 @@ export function createServer(
 
     registerUiRoutes(routes, options.uiDistDir);
 
+    routes.get("/api/v1/live/status", { onRequest: guardLiveAdmin }, async () => {
+      await live.refreshCredentials();
+      return live.snapshot();
+    });
+    routes.post("/api/v1/live/settings", { onRequest: guardLiveAdmin, bodyLimit: 4_096 }, async (request, reply) => {
+      await live.refreshCredentials();
+      const patch = parseLiveSettings(request.body);
+      const result = patch && live.updateSettings(patch);
+      return result ?? reply.code(400).send({ ok: false, reason: "invalid_live_settings" });
+    });
+    routes.post("/api/v1/live/sessions", { onRequest: guardLiveSession, bodyLimit: 4_096 }, async (request, reply) => {
+      const body = recordBody(request);
+      const id = requestTerminalId(request);
+      if (!body || !id) return reply.code(400).send({ ok: false, reason: "invalid_live_session" });
+      if (isRemoteTerminalId(id) && !ownedSession(request, id)) {
+        return reply.code(403).send({ ok: false, reason: "live_owner_mismatch" });
+      }
+      const result = await live.create(body, id, liveOwnerKey(request));
+      return reply.code(result.status).send(result.response);
+    });
+    routes.post<{ Params: { id: string } }>("/api/v1/live/sessions/:id/close", {
+      onRequest: guardLiveSession, bodyLimit: 4_096,
+    }, (request, reply) => {
+      if (!/^[0-9a-f-]{36}$/.test(request.params.id)) {
+        return reply.code(400).send({ ok: false, reason: "invalid_live_session" });
+      }
+      const closeBody = recordBody(request);
+      const result = live.closeSession(request.params.id, liveOwnerKey(request), closeBody?.reason);
+      return reply.code(result.ok ? 200 : 404).send(result);
+    });
+
     routes.get("/api/v1/desk", (): DeskSnapshotResponse => {
       const checkedAt = now();
       const visionSnapshot = currentVision();
+      const liveStatus = liveSnapshot();
       try {
         const { seq, runs, latestEvent, outbox } = store.readDesk();
         lastKnownSeq = seq;
@@ -1191,6 +1456,7 @@ export function createServer(
         return {
           schemaVersion, seq, generatedAt: new Date(checkedAt).toISOString(), runs, latestEvent, metrics, modelUsage,
           home, voice, vision: visionSnapshot, terminals: terminals.overview(), health, freshness,
+          ...(liveStatus && { live: liveStatus }),
           ...deskState(runs, freshness, checkedAt, timing.terminalHighlightMs),
         };
       } catch {
@@ -1209,6 +1475,7 @@ export function createServer(
           home,
           voice,
           vision: visionSnapshot,
+          ...(liveStatus && { live: liveStatus }),
           terminals: terminals.overview(),
           health,
           freshness,
@@ -1224,6 +1491,9 @@ export function createServer(
         return store.readEvents(after, limit);
       },
     );
+
+    routes.get("/api/v1/model-routing", () =>
+      safeModelRoutingResponse(modelUsage ?? emptyModelUsage, new Date(now()).toISOString()));
 
     routes.get("/api/v1/home", (): SmartHomeSnapshot => home);
 
@@ -1369,7 +1639,7 @@ export function createServer(
       runVisionAction(request, reply, (engine, body) => engine.pause(body)));
 
     routes.post("/api/v1/vision/resume", { onRequest: guardVisionWrite }, (request, reply) =>
-      runVisionAction(request, reply, (engine) => engine.resume()));
+      runVisionAction(request, reply, (engine, body) => engine.resume(body)));
 
     routes.post("/api/v1/vision/settings", { onRequest: guardVisionWrite }, (request, reply) =>
       runVisionAction(request, reply, (engine, body) => engine.updateSettings(body)));
@@ -1637,15 +1907,28 @@ export function createServer(
           const closeSession = (id: RemoteTerminalId, targetLease: string) => {
             if (id === terminalId && targetLease === leaseId) close();
           };
+          const forwardLive = (owner: string, message: Extract<StreamServerMessage, { kind: "live_event" }>) => {
+            if (owner === ownerKey && message.terminalId === terminalId && current()) send(message);
+          };
+          const forwardLiveStatus = () => {
+            const snapshot = liveSnapshot();
+            if (snapshot && current()) send({ kind: "live_status", live: snapshot });
+          };
+          live.events.on("event", forwardLive);
+          live.events.on("status", forwardLiveStatus);
           terminalBus.on("message", forward);
           terminalBus.on("close", closeSession);
           return () => {
+            live.events.off("event", forwardLive);
+            live.events.off("status", forwardLiveStatus);
             terminalBus.off("message", forward);
             terminalBus.off("close", closeSession);
           };
         }, () => {
           const vision = visionPool.get(terminalId)?.snapshot();
           const messages: TerminalMessage[] = vision ? [{ kind: "terminal_vision", terminalId, vision }] : [];
+          const snapshot = liveSnapshot();
+          if (snapshot) messages.push({ kind: "live_status", live: snapshot });
           const ring = terminals.matches(terminalId, leaseId, ownerKey) && currentTerminalRing(terminalId);
           if (ring) messages.push(ring);
           return messages;
@@ -1659,6 +1942,32 @@ export function createServer(
         home: () => ({ revision: homeRevision, message: { kind: "home", home } }),
         modelUsage: () => modelUsage && {
           revision: modelUsageRevision, message: { kind: "model_usage", modelUsage },
+        },
+        live: () => liveSnapshot(),
+        onLiveStatus: (listener) => {
+          live.events.on("status", listener);
+          return () => live.events.off("status", listener);
+        },
+        onLiveEvent: (listener) => {
+          const owner = liveOwnerKey(request);
+          const isLoopback = !hasGatewayHeaders(request);
+          const authenticatedLan = isViaLanGateway(request) && currentLanOwner(owner);
+          const authenticatedLoopback = isLoopback && (owner === "bridge" || writeAccess(request, true) === undefined);
+          if (!isLoopback && !authenticatedLan) return () => {};
+          const forward = (eventOwner: string, message: Extract<StreamServerMessage, { kind: "live_event" }>) => {
+            if (message.terminalId !== HOST_TERMINAL_ID) return;
+            if (authenticatedLan) {
+              if ((eventOwner === owner || eventOwner === "bridge") && currentLanOwner(owner)) {
+                listener(message);
+              }
+              return;
+            }
+            if (eventOwner === "bridge" || (authenticatedLoopback && eventOwner === owner)) {
+              listener(message);
+            }
+          };
+          live.events.on("event", forward);
+          return () => live.events.off("event", forward);
         },
         voice: () => ({ revision: voiceRevision, message: { kind: "voice", voice } }),
         onVoiceUpdate: (listener) => {
@@ -1809,9 +2118,16 @@ export function createServer(
     });
 
     routes.post<{ Body: unknown }>(voiceRemindersPath, { onRequest: guardVoiceReminderWrite }, (request, reply) => {
-      const id = reminderTerminal(request, reply, recordBody(request)?.originTerminalId);
+      const body = recordBody(request);
+      const id = reminderTerminal(request, reply, body?.originTerminalId);
       if (!id) return reply;
-      const result = store.createVoiceReminder(request.body, "console", voiceSecrets, id);
+      let input = request.body;
+      if (body?.kind === "action") {
+        const validated = validateReminderAction(body.action);
+        if (!validated.ok) return reply.code(400).send(validated);
+        input = { ...body, action: validated.action };
+      }
+      const result = store.createVoiceReminder(input, "console", voiceSecrets, id);
       if (!result.ok) return reply.code(400).send(result);
       voiceEngine.syncMetadata(true);
       return result;
@@ -1841,15 +2157,25 @@ export function createServer(
       return { ok: true, count };
     });
 
-    routes.delete<{ Params: { id: string } }>(`${voiceRemindersPath}/:id`, {
+    routes.delete<{ Params: { id: string }; Querystring: { mode?: string } }>(`${voiceRemindersPath}/:id`, {
       onRequest: guardVoiceReminderWrite,
     }, (request, reply) => {
       const origin = reminderTerminal(request, reply);
       if (!origin) return reply;
+      const mode = request.query?.mode;
+      if (mode !== undefined && mode !== "cancel" && mode !== "delete") {
+        return reply.code(400).send({ ok: false, reason: "invalid_reminder" });
+      }
       const { id } = request.params;
-      if ((origin !== HOST_TERMINAL_ID && store.getVoiceReminderById(id)?.originTerminalId !== origin)
-        || !store.deleteOrCancelVoiceReminder(id, "console_cancel")) {
+      if (origin !== HOST_TERMINAL_ID && store.getVoiceReminderById(id)?.originTerminalId !== origin) {
         return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
+      }
+      const result = store.deleteOrCancelVoiceReminder(id, "console_cancel", now(), mode);
+      if (!result) return reply.code(404).send({ ok: false, reason: "reminder_not_found" });
+      if ("conflict" in result) {
+        const reason = result.status === "executing" ? "reminder_executing"
+          : mode === "delete" ? "reminder_still_active" : "reminder_already_finished";
+        return reply.code(409).send({ ok: false, reason });
       }
       voiceEngine.syncMetadata(true);
       return { ok: true, id };

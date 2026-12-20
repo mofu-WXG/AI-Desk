@@ -1,4 +1,21 @@
-import type { ModelBrand, ModelQuotaWindow, ProviderQuotaSummary } from "@ai-desk/shared";
+import type {
+  ModelBrand,
+  ModelQuotaWindow,
+  ModelUsageSnapshot,
+  ProviderQuotaSummary,
+} from "@ai-desk/shared";
+import type {
+  ComputeCostSummary,
+  LocalComputeStatus,
+  QuotaRoutingAdvice,
+  QuotaWaterline,
+  RoleRoutingAction,
+} from "@ai-desk/shared/quota-routing";
+import {
+  DEFAULT_LOCAL_COMPUTE_STATUS,
+  evaluateQuotaRouting,
+  summarizeComputeCosts,
+} from "@ai-desk/shared/quota-routing";
 
 export const DEFAULT_QUOTA_SLIDE_INTERVAL_MS = 5_000;
 
@@ -176,4 +193,137 @@ export function stepQuotaSlideKey(
   const index = resolveQuotaSlideIndex(currentKey, slides);
   const nextIndex = (((index + delta) % slides.length) + slides.length) % slides.length;
   return slides[nextIndex]!.key;
+}
+
+// ============================================================================
+// QR-04 · 控制台「算力与额度面板」文案与水位纯函数
+// 运行时纯函数仅从浏览器安全的 `@ai-desk/shared/quota-routing` 子路径导入，
+// 与服务端派生逻辑保持单一真源；文案映射本身无副作用、可单测。
+// ============================================================================
+
+const QUOTA_UNAVAILABLE_REASON_LABELS: Readonly<Record<string, string>> = {
+  usage_access_required: "请在 T3 用量页授权",
+  quota_pending: "等待 T3 同步",
+  snapshot_stale: "快照已过期",
+  shared_pool_conservative: "共享池保守",
+  missing_window: "窗口缺失",
+};
+
+/** 额度不可读原因 → 控制台文案；未知/缺失原因诚实回退「余量不可读」。 */
+export function formatQuotaUnavailableReason(reason?: string | null): string {
+  if (typeof reason !== "string") return "余量不可读";
+  return QUOTA_UNAVAILABLE_REASON_LABELS[reason] ?? "余量不可读";
+}
+
+const QUOTA_WATERLINE_LABELS: Readonly<Record<QuotaWaterline, string>> = {
+  abundant: "充裕",
+  balanced: "平衡",
+  conserve: "保额",
+  protect: "保护",
+  unknown: "未知",
+};
+
+export function formatWaterlineLabel(waterline: QuotaWaterline): string {
+  return QUOTA_WATERLINE_LABELS[waterline] ?? "未知";
+}
+
+const ROLE_ACTION_LABELS: Readonly<Record<RoleRoutingAction, string>> = {
+  dispatch: "正常派发",
+  conserve: "保守降级",
+  wait_for_reset: "等待刷新",
+};
+
+export function formatRoleActionLabel(action: RoleRoutingAction): string {
+  return ROLE_ACTION_LABELS[action] ?? "保守降级";
+}
+
+/** 配额窗口刷新倒计时文案；过期/未触发/非法分钟数均诚实降级，不伪造倒计时。 */
+export function formatMinutesCountdown(minutes: number | null, expired: boolean): string {
+  if (expired) return "已到期待刷新";
+  if (minutes === null || !Number.isFinite(minutes)) return "未触发窗口";
+  if (minutes <= 0) return "即将刷新";
+  if (minutes < 60) return `${Math.round(minutes)} 分钟后刷新`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ${Math.round(minutes % 60)}m 后刷新`;
+  return `${Math.floor(minutes / 1440)}天 ${Math.floor((minutes % 1440) / 60)}h 后刷新`;
+}
+
+/** 配额快照 / 本地探活的新鲜度上限：满 30 分钟未刷新即诚实降级为「未知」。 */
+const CONSOLE_OBSERVATION_STALE_MS = 30 * 60_000;
+
+function parseIsoMs(value: string | null | undefined): number | null {
+  if (typeof value !== "string") return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** 本地 Strata 探活按 `nowMs` 实时判新鲜：在线结论过期或时间逆序时降级为未探测，绝不永驻「在线」。 */
+function deriveEffectiveLocalCompute(
+  local: LocalComputeStatus | undefined,
+  nowMs: number,
+): LocalComputeStatus {
+  if (!local) return { ...DEFAULT_LOCAL_COMPUTE_STATUS };
+  if (local.status === "online") {
+    const checkedMs = parseIsoMs(local.checkedAt);
+    if (
+      checkedMs === null ||
+      nowMs < checkedMs ||
+      nowMs - checkedMs > CONSOLE_OBSERVATION_STALE_MS
+    ) {
+      return {
+        ...DEFAULT_LOCAL_COMPUTE_STATUS,
+        checkedAt: local.checkedAt,
+        status: "unknown",
+        reason: "unprobed",
+      };
+    }
+  }
+  return { ...local };
+}
+
+/**
+ * 以 `nowMs` 刷新窗口 `expired` 标志；`ok` 配额一旦观测满 30 分钟、或所有定时窗口均已到
+ * 刷新时间，则降级为 `stale / snapshot_stale`（与服务端共享纯函数口径配合，保证断流后
+ * 水位不再沿用旧余量）。`unavailable` / 已 `stale` 的配额仅刷新窗口标志。
+ */
+function deriveFreshQuota(quota: ProviderQuotaSummary, nowMs: number): ProviderQuotaSummary {
+  const windows = quota.windows.map((win) => {
+    const resetMs = parseIsoMs(win.resetAt);
+    const expired = win.expired === true || (resetMs !== null && resetMs <= nowMs);
+    return expired === win.expired ? win : { ...win, expired };
+  });
+  if (quota.status !== "ok") return { ...quota, windows };
+
+  const observedMs = parseIsoMs(quota.observedAt);
+  const aged = observedMs === null || nowMs - observedMs >= CONSOLE_OBSERVATION_STALE_MS;
+  const timed = windows.filter((win) => parseIsoMs(win.resetAt) !== null);
+  const allTimedWindowsPast = timed.length > 0 && timed.every((win) => win.expired);
+  if (aged || allTimedWindowsPast) {
+    return { ...quota, windows, status: "stale", reason: "snapshot_stale" };
+  }
+  return { ...quota, windows };
+}
+
+/**
+ * 解析控制台「算力与额度面板」所需数据。`localCompute` / `quotas` / `routing` 始终以传入的
+ * `nowMs` 经 `@ai-desk/shared/quota-routing` 纯函数（与服务端同一真源）实时重新派生，
+ * 因此 WS 断流或页面长时间停留时，倒计时、临近刷新放宽与过期降级仍随时间推进，
+ * 服务端下发的旧 `routing` 不会被直接透传。`costSummary` 优先复用快照中的合法值，
+ * 缺失时用 `usage + coverage` 派生。`modelUsage` 为 null 时返回 null，绝不编造数据。
+ */
+export function resolveConsoleModelRouting(
+  modelUsage: ModelUsageSnapshot | null,
+  nowMs: number,
+): {
+  localCompute: LocalComputeStatus;
+  costSummary: ComputeCostSummary;
+  routing: QuotaRoutingAdvice;
+} | null {
+  if (!modelUsage) return null;
+
+  const localCompute = deriveEffectiveLocalCompute(modelUsage.localCompute, nowMs);
+  const freshQuotas = modelUsage.quotas.map((quota) => deriveFreshQuota(quota, nowMs));
+  const costSummary =
+    modelUsage.costSummary ?? summarizeComputeCosts(modelUsage.usage, modelUsage.coverage);
+  const routing = evaluateQuotaRouting({ quotas: freshQuotas, local: localCompute, nowMs });
+  return { localCompute, costSummary, routing };
 }

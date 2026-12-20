@@ -1350,6 +1350,7 @@ let afterBlockedSize = (try FileManager.default.attributesOfItem(atPath: rotFile
 expect(afterBlockedSize == 4_100, "stops appending when log rotation fails")
 
 print("VoiceLogic: \(checks - voiceChecksStart) checks passed (total \(checks))")
+try runGeminiLiveTests()
 runVisionLogicTests()
 runVisionReminderTests()
 try await runPadBridgeLogicTests()

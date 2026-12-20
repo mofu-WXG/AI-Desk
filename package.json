@@ -7,7 +7,7 @@
   "scripts": {
     "typecheck": "pnpm -r --if-present typecheck",
     "build": "pnpm -r --if-present build",
-    "test": "pnpm -r --if-present test"
+    "test": "pnpm -r --if-present test && node --test scripts/test/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "22.20.7",

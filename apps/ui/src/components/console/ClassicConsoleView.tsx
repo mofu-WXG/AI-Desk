@@ -1,4 +1,6 @@
 import type { DeskRunCard } from "@ai-desk/shared";
+import type { LiveStatusSnapshot } from "@ai-desk/shared";
+import type { FetchLiveStatusResult } from "../../lib/live-api";
 import {
   Activity,
   AlertTriangle,
@@ -23,6 +25,7 @@ import { ConsoleMemos } from "../ConsoleMemos";
 import { ConsoleNotificationReview } from "../ConsoleNotificationReview";
 import { ConsoleSmartHomeSection } from "../ConsoleSmartHomeSection";
 import { ConsoleVisionSection } from "../ConsoleVisionSection";
+import { ConsoleLiveSection } from "../ConsoleLiveSection";
 import { ConsoleVoiceSection } from "../ConsoleVoiceSection";
 import { ModelBrandBadge, ModelBrandIcon } from "../ModelBrandIcon";
 import { LanCredentialsPanel } from "./LanCredentialsPanel";
@@ -59,6 +62,10 @@ export interface ClassicConsoleViewProps {
   nowMs: number;
   /** 主动刷新快照；确认后需要重拉投影。 */
   refreshSnapshot: () => Promise<boolean>;
+  /** 将 HTTP 刷新得到的 Gemini Live 状态同步回唯一 useDeskStream 状态源。 */
+  syncLiveStatus?: (live: LiveStatusSnapshot) => void;
+  /** 绑定连接代次的 HTTP /api/v1/live/status 刷新入口。 */
+  refreshLiveStatus?: (adminToken: string, signal?: AbortSignal) => Promise<FetchLiveStatusResult>;
   /** 拉取更早事件（时间线分页）。 */
   loadOlderEvents: () => Promise<{ eventsAdded: number; floorReached: boolean; ok?: boolean; error?: string }>;
   /** 跨布局共享的管理会话 / 导航 / 布局模式上下文。 */
@@ -73,6 +80,8 @@ export function ClassicConsoleView({
   state,
   nowMs,
   refreshSnapshot,
+  syncLiveStatus,
+  refreshLiveStatus,
   loadOlderEvents,
   shared,
 }: ClassicConsoleViewProps) {
@@ -788,9 +797,20 @@ export function ClassicConsoleView({
         {/* Voice Interaction & LLM Dialogue Hub */}
         <ConsoleVoiceSection
           voice={snapshot?.voice}
+          home={snapshot?.home}
           adminToken={adminToken}
           nowMs={nowMs}
           onTurnComplete={refreshSnapshot}
+        />
+
+        {/* Gemini Live Realtime Multimodal Hub (V1.5) */}
+        <ConsoleLiveSection
+          sectionMode="all"
+          liveStatus={state.liveStatus ?? snapshot?.live ?? null}
+          adminToken={adminToken}
+          onLiveStatusSync={syncLiveStatus}
+          onRefreshLiveStatus={refreshLiveStatus}
+          onRefresh={refreshSnapshot}
         />
 
         <ConsoleMemos key={adminToken} adminToken={adminToken.trim()} />

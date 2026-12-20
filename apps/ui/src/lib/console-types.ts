@@ -18,6 +18,7 @@ export type ConsolePageId =
   | "dev/usage"
   | "dev/timeline"
   | "voice/dialogue"
+  | "voice/live"
   | "voice/reminders"
   | "voice/memory-memo"
   | "voice/desk-prefs"

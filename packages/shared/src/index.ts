@@ -14,7 +14,8 @@ export type EventType =
   | "home.action"
   | "home.health"
   | "voice.turn"
-  | "vision.event";
+  | "vision.event"
+  | "live.session";
 export type ModelBrand = "gemini" | "claude" | "codex" | "grok" | "deepseek" | "unknown";
 export type ModelQuotaStatus = "ok" | "stale" | "unavailable";
 export type DeskRightPanelId = "host_metrics" | "model_usage" | "smart_home";
@@ -202,8 +203,22 @@ export interface ModelUsageSnapshot {
   cacheObservedAt: string | null;
   quotas: ProviderQuotaSummary[];
   usage: ModelUsageEntry[];
+  localCompute?: import("./quota-routing.js").LocalComputeStatus;
+  costSummary?: import("./quota-routing.js").ComputeCostSummary;
+  routing?: import("./quota-routing.js").QuotaRoutingAdvice;
   reason?: string;
 }
+
+export interface ModelRoutingResponse {
+  generatedAt: string;
+  coverage: ModelUsageSnapshot["coverage"];
+  quotas: ProviderQuotaSummary[];
+  localCompute: import("./quota-routing.js").LocalComputeStatus;
+  costSummary: import("./quota-routing.js").ComputeCostSummary;
+  routing: import("./quota-routing.js").QuotaRoutingAdvice;
+}
+
+export * from "./quota-routing.js";
 
 export interface ModelUsageProvider {
   start(): void;
@@ -480,14 +495,28 @@ export interface VoiceTurnPresentation {
   scrollCommand?: "pause" | "resume" | "back";
 }
 
-export type VoiceReminderKind = "alarm" | "reminder";
+export type VoiceReminderKind = "alarm" | "reminder" | "action";
 
 export type VoiceReminderStatus =
   | "scheduled"
   | "ringing"
+  | "executing"
+  | "executed"
+  | "failed"
   | "acknowledged"
   | "expired"
   | "cancelled";
+
+export type VoiceReminderAction =
+  | {
+      type: "smart_home_control";
+      request: HomeActionRequest;
+      deviceName?: string;
+    }
+  | {
+      type: "smart_home_scene";
+      scene: HomeSceneId;
+    };
 
 export interface VoiceReminderRecord {
   id: string;
@@ -502,6 +531,8 @@ export interface VoiceReminderRecord {
   lastRingAt: string | null;
   acknowledgedAt: string | null;
   ackReason: string | null;
+  action?: VoiceReminderAction | null;
+  executionSummary?: string | null;
   source: "voice" | "console";
   originTerminalId?: TerminalId | null;
   createdAt: string;
@@ -518,6 +549,7 @@ export interface VoiceReminderSummary {
   maxRepeats: number;
   repeatIntervalSec: number;
   nextRingAt: string | null;
+  action?: VoiceReminderAction | null;
   originTerminalId?: TerminalId | null;
 }
 
@@ -528,6 +560,7 @@ export interface VoiceReminderCreateRequest {
   delaySeconds?: number;
   repeatIntervalSec?: number;
   maxRepeats?: number;
+  action?: VoiceReminderAction;
   source?: "voice" | "console";
   originTerminalId?: TerminalId | null;
 }
@@ -1077,6 +1110,8 @@ export interface VisionSnapshot {
   customSigns?: VisionCustomSignPhrase[];
   signRecording?: VisionSignRecordingProgress | null;
   pauseUntil: string | null;
+  /** Monotonic pause counter incremented on each pause() so automatic resume can perform atomic compare-and-resume. */
+  pauseVersion?: number;
   settings: VisionSettings;
   todayStats: Partial<Record<VisionActiveMode, VisionDailySummary>>;
   lastUpdatedAt: string | null;
@@ -1177,6 +1212,8 @@ export interface VisionPauseRequest {
   terminalId?: TerminalId;
   minutes: number;
   source?: "voice" | "console" | "shell" | "pad";
+  /** When true, preserve any existing active pause atomically instead of overwriting it. */
+  ifNotPaused?: boolean;
 }
 
 export interface VisionSettingsUpdateRequest {
@@ -1201,6 +1238,8 @@ export interface VisionActionResponse {
   command?: VisionCommandEvent;
   message?: string;
   reason?: string;
+  /** Present on pause() responses: true when a new pause was created, false when ifNotPaused preserved an existing pause. */
+  pauseApplied?: boolean;
 }
 
 export interface DeskHealthSummary {
@@ -1213,6 +1252,7 @@ export interface DeskHealthSummary {
   sourceApp?: ComponentStatusDetail;
   voice?: ComponentStatusDetail;
   vision?: ComponentStatusDetail;
+  live?: ComponentStatusDetail;
 }
 
 export interface DeskFreshness {
@@ -1262,6 +1302,7 @@ export interface DeskSnapshotResponse {
   voice?: VoiceSnapshot;
   vision?: VisionSnapshot;
   terminals?: TerminalsOverview;
+  live?: LiveStatusSnapshot;
   health: DeskHealthSummary;
   freshness: DeskFreshness;
 }
@@ -1320,6 +1361,8 @@ export type StreamServerMessage =
   | { kind: "terminal_reminder"; event: TerminalReminderEvent }
   | { kind: "pad_lease"; lease: PadLeaseSnapshot }
   | { kind: "pad_speech"; speech: PadSpeechEvent }
+  | { kind: "live_status"; live: LiveStatusSnapshot }
+  | { kind: "live_event"; terminalId: TerminalId; liveSessionId: string; event: LiveStreamEvent }
   | { kind: "health"; health: DeskHealthSummary; freshness: DeskFreshness; checkedAt: string }
   | { kind: "resync"; reason: string; seq: number }
   | { kind: "heartbeat"; seq: number; sentAt: string };
@@ -1429,3 +1472,233 @@ export function safeSummary(
     ? `${project} · ${taskTitle} · ${status}`
     : `${project} · #${run.runId.slice(0, 12)} · ${status}`;
 }
+
+// ============================================================================
+// V1.5 · Gemini Live Realtime Multimodal Gateway Contracts (SPEC.md §15)
+// ============================================================================
+
+export const LIVE_KEYCHAIN_SERVICE = "com.ai-desk.gemini-live";
+export const DEFAULT_LIVE_BASE_URL = "https://generativelanguage.googleapis.com";
+export const DEFAULT_LIVE_MODEL = "models/gemini-4-live";
+
+export const LIVE_RECOMMENDED_MODELS = [
+  "models/gemini-4-live",
+  "models/gemini-3.8-live",
+  "models/gemini-3.8-live-extended-thinking",
+  "models/gemini-3.1-flash-live-preview",
+  "models/gemini-2.5-flash-native-audio-latest",
+] as const;
+
+export const LIVE_VOICES = ["Aoede", "Puck", "Charon", "Kore", "Fenrir"] as const;
+export type LiveVoiceName = (typeof LIVE_VOICES)[number];
+
+export type LiveProfile =
+  | "companion_audio"
+  | "homework_tutor"
+  | "dev_screen_copilot"
+  | "desktop_voice";
+
+export type LiveVideoMode = "none" | "camera" | "screen";
+export type LiveVadSensitivity = "low" | "medium" | "high";
+export type LiveSessionState = "pending" | "connecting" | "active" | "closing" | "closed" | "failed";
+
+export const LIVE_SETTINGS_BOUNDS = {
+  maxSessionSeconds: { min: 60, max: 900 },
+  idleTimeoutSeconds: { min: 20, max: 180 },
+  dailyBudgetUsd: { min: 0.1, max: 20.0 },
+  dailyMaxTokens: { min: 50_000, max: 50_000_000 },
+  maxConcurrentSessions: { min: 1, max: 2 },
+} as const;
+
+export const LIVE_RATES_USD_PER_MILLION = {
+  inputAudio: 3.0,
+  outputAudio: 12.0,
+  inputVideo: 1.0,
+  inputText: 0.75,
+  outputText: 4.5,
+} as const;
+
+export interface LiveSettings {
+  enabled: boolean;
+  model: string;
+  voiceName: LiveVoiceName;
+  vadSensitivity: LiveVadSensitivity;
+  maxSessionSeconds: number;
+  idleTimeoutSeconds: number;
+  dailyBudgetUsd: number;
+  dailyMaxTokens: number | null;
+  maxConcurrentSessions: number;
+  updatedAt: string | null;
+}
+
+export const DEFAULT_LIVE_SETTINGS: LiveSettings = {
+  enabled: true,
+  model: DEFAULT_LIVE_MODEL,
+  voiceName: "Aoede",
+  vadSensitivity: "medium",
+  maxSessionSeconds: 600,
+  idleTimeoutSeconds: 60,
+  dailyBudgetUsd: 1.5,
+  dailyMaxTokens: null,
+  maxConcurrentSessions: 1,
+  updatedAt: null,
+};
+
+export interface LiveSettingsUpdateRequest {
+  enabled?: boolean;
+  model?: string;
+  voiceName?: LiveVoiceName;
+  vadSensitivity?: LiveVadSensitivity;
+  maxSessionSeconds?: number;
+  idleTimeoutSeconds?: number;
+  dailyBudgetUsd?: number;
+  dailyMaxTokens?: number | null;
+  maxConcurrentSessions?: number;
+}
+
+export interface LiveActiveSessionSummary {
+  id: string;
+  terminalId: TerminalId;
+  profile: LiveProfile;
+  videoMode: LiveVideoMode;
+  videoActive: boolean;
+  model: string;
+  state: LiveSessionState;
+  startedAt: string;
+  expiresAt: string;
+  audioSeconds: number;
+  videoFrames: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  toolCallCount: number;
+}
+
+export interface LiveSessionRecord {
+  id: string;
+  terminalId: TerminalId;
+  profile: LiveProfile;
+  model: string;
+  state: LiveSessionState;
+  videoUsed: boolean;
+  startedAt: string;
+  endedAt: string | null;
+  endReason: string | null;
+  audioSeconds: number;
+  videoFrames: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  toolCallCount: number;
+}
+
+export interface LiveDailyUsage {
+  date: string;
+  sessionCount: number;
+  audioSeconds: number;
+  videoFrames: number;
+  inputAudioTokens: number;
+  inputVideoTokens: number;
+  inputTextTokens: number;
+  outputAudioTokens: number;
+  outputTextTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  updatedAt: string | null;
+}
+
+export interface LiveStatusSnapshot {
+  configured: boolean;
+  enabled: boolean;
+  settings: LiveSettings;
+  activeSessions: LiveActiveSessionSummary[];
+  todayUsage: LiveDailyUsage;
+  recentSessions: LiveSessionRecord[];
+  recentDays: LiveDailyUsage[];
+  remainingBudgetUsd: number;
+  remainingTokens: number | null;
+  /** Per-gateway-instance UUIDv4 epoch identifier. */
+  statusEpoch?: string;
+  /** Monotonic server snapshot version shared by HTTP /api/v1/live/status and WS live_status within a process. */
+  statusVersion?: number;
+  lastError?: string | null;
+}
+
+export interface LiveCreateSessionRequest {
+  terminalId?: TerminalId;
+  profile: LiveProfile;
+  videoMode?: LiveVideoMode;
+}
+
+export interface LiveSessionLimits {
+  maxSessionSeconds: number;
+  idleTimeoutSeconds: number;
+  maxVideoFps: number;
+  maxVideoFrameBytes: number;
+  heartbeatIntervalMs: number;
+}
+
+export interface LiveCreateSessionResponse {
+  ok: boolean;
+  liveSessionId?: string;
+  wsPath?: string;
+  model?: string;
+  voiceName?: LiveVoiceName;
+  limits?: LiveSessionLimits;
+  expiresAt?: string;
+  reason?: string;
+  message?: string;
+  activeSessions?: LiveActiveSessionSummary[];
+}
+
+export interface LiveCloseSessionResponse {
+  ok: boolean;
+  liveSessionId: string;
+  state: LiveSessionState;
+  reason?: string;
+  message?: string;
+}
+
+export type LiveClientWsMessage =
+  | { kind: "audio_pcm16"; dataBase64: string; sampleRate?: 16000 }
+  | { kind: "video_jpeg"; dataBase64: string; width?: number; height?: number }
+  | { kind: "video_state"; active: boolean; mode?: LiveVideoMode }
+  | { kind: "text_turn"; text: string }
+  | { kind: "heartbeat"; videoActive?: boolean }
+  | { kind: "ping"; ts: number }
+  | { kind: "close"; reason?: string };
+
+export type LiveServerWsMessage =
+  | {
+      kind: "ready";
+      liveSessionId: string;
+      model: string;
+      voiceName: LiveVoiceName;
+      limits: LiveSessionLimits;
+      expiresAt: string;
+    }
+  | { kind: "audio_pcm24"; dataBase64: string; sampleRate: 24000 }
+  | { kind: "interrupted" }
+  | { kind: "turn_complete" }
+  | { kind: "pong"; ts: number }
+  | { kind: "transcript"; role: "user" | "assistant"; text: string; final?: boolean; turnSeq?: number }
+  | { kind: "tool_status"; callId?: string; toolName: string; label: string; state: "running" | "done" | "cancelled" | "failed" }
+  | {
+      kind: "usage";
+      audioSeconds: number;
+      videoFrames: number;
+      totalTokens: number;
+      estimatedCostUsd: number;
+      remainingBudgetUsd: number;
+      remainingTokens: number | null;
+    }
+  | { kind: "warning"; code: "idle_soon" | "session_expiring" | "budget_low"; message: string; remainingSec?: number }
+  | { kind: "closed"; reason: string; message?: string; totalTokens: number; estimatedCostUsd: number }
+  | { kind: "error"; code: string; message: string; fatal?: boolean };
+
+export type LiveStreamEvent =
+  | { kind: "transcript"; role: "user" | "assistant"; text: string; turnSeq?: number; at: string }
+  | { kind: "tool_status"; callId?: string; toolName: string; label: string; state: "running" | "done" | "cancelled" | "failed"; at: string }
+  | { kind: "warning"; code: string; message: string; at: string }
+  | { kind: "closed"; reason: string; message?: string; at: string };
+

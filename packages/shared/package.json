@@ -11,10 +11,15 @@
     "./vision-tiers": {
       "types": "./src/vision-tiers.ts",
       "default": "./dist/vision-tiers.js"
+    },
+    "./quota-routing": {
+      "types": "./src/quota-routing.ts",
+      "default": "./dist/quota-routing.js"
     }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "pnpm build && node --test test/*.test.mjs"
   }
 }

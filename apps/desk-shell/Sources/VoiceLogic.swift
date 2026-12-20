@@ -80,7 +80,7 @@ enum VoiceSpeechHints {
         "校准坐姿", "校验坐姿", "坐姿", "写作业模式", "电脑模式", "飞书推送",
         "客厅空调", "除湿", "制冷", "制热", "灯光", "窗帘", "智能家居",
         "闹钟", "提醒", "取消闹钟", "停止响铃", "备忘", "记住", "晓晓", "云希",
-        "模型用量", "主机指标",
+        "模型用量", "主机指标", "开启实时对话", "开启实时多模态", "进入实时语音", "开启 Live",
     ]
 }
 
@@ -455,6 +455,7 @@ enum VoiceReplyParts {
 enum VoiceReminderKind: String, Codable, Equatable, Sendable {
     case alarm
     case reminder
+    case action
 }
 
 struct VoiceReminderItem: Codable, Equatable, Sendable {
@@ -486,6 +487,8 @@ enum VoiceReminderSpeech {
                 return "第\(item.ringCount)次提醒，\(item.label)。"
             }
             return "时间到了，提醒你：\(item.label)。"
+        case .action:
+            return "定时任务：\(item.label)。"
         }
     }
 }
