@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import Darwin
 import Foundation
 
@@ -55,6 +56,7 @@ enum VoiceEndpointTimings {
     static let wakeSpeechExtendMilliseconds = 240
     static let wakeSpeechMaxExtensions = 3
     static let postReminderEchoGuardMilliseconds: Int = 200
+    static let postWakeFeedbackEchoGuardMilliseconds = 120
     static let postSpeechEchoGuardMilliseconds: Int = 180
     static let normalRestartDelayMilliseconds: Int = 20
     static let preRollMaxSeconds: TimeInterval = 0.65
@@ -82,6 +84,145 @@ enum VoiceSpeechHints {
         "闹钟", "提醒", "取消闹钟", "停止响铃", "备忘", "记住", "晓晓", "云希",
         "模型用量", "主机指标", "开启实时对话", "开启实时多模态", "进入实时语音", "开启 Live",
     ]
+}
+
+/// Edge responses may contain over a second of digital silence. Keep both the
+/// encoded bytes and decoded PCM in memory, and leave unrecognised audio alone.
+enum VoiceAudioSilenceTrimmer {
+    private static let maxBytes = 8 * 1_024 * 1_024
+    private static let maxSeconds = 45
+
+    static func trimmedWAV(
+        samples: [Int16], sampleRate: Int, channelCount: Int, leadPaddingMs: Int, trailPaddingMs: Int
+    ) -> Data? {
+        guard (8_000...192_000).contains(sampleRate), (1...2).contains(channelCount),
+              samples.count <= maxBytes / 2, samples.count.isMultiple(of: channelCount),
+              (0...45_000).contains(leadPaddingMs), (0...45_000).contains(trailPaddingMs) else { return nil }
+        let frames = samples.count / channelCount
+        let window = sampleRate / 100
+        guard frames >= window, frames <= sampleRate * maxSeconds else { return nil }
+
+        // Compare mean square to an RMS of 64 (~ -54 dBFS). Scan from both ends
+        // on the same 10 ms grid so internal pauses and quiet consonants survive.
+        func isActive(_ start: Int) -> Bool {
+            let lower = start * channelCount
+            let upper = min(start + window, frames) * channelCount
+            var energy: Int64 = 0
+            for index in lower..<upper {
+                let sample = Int64(samples[index])
+                energy += sample * sample
+            }
+            return energy >= Int64(upper - lower) * 64 * 64
+        }
+        guard let first = stride(from: 0, to: frames, by: window).first(where: isActive),
+              let last = stride(from: (frames - 1) / window * window, through: first, by: -window)
+                .first(where: isActive) else { return nil }
+        let start = max(0, first - sampleRate * leadPaddingMs / 1_000)
+        let speechEnd = min(frames, last + window)
+        let end = min(frames, speechEnd + sampleRate * trailPaddingMs / 1_000)
+        guard (start + frames - end) * 1_000 >= sampleRate * 40 else { return nil }
+
+        var pcm = Array(samples[(start * channelCount)..<(end * channelCount)])
+        // Only fade the retained tail, never attenuate a word that ends at EOF.
+        let fade = min(end - speechEnd, sampleRate * 15 / 1_000)
+        for offset in 0..<fade {
+            for channel in 0..<channelCount {
+                let index = pcm.count - (offset + 1) * channelCount + channel
+                pcm[index] = Int16(Int(pcm[index]) * offset / fade)
+            }
+        }
+        return encodeWAV(pcm, sampleRate: sampleRate, channelCount: channelCount)
+    }
+
+    private static func encodeWAV(_ pcm: [Int16], sampleRate: Int, channelCount: Int) -> Data {
+        let size = pcm.count * 2
+        var data = Data(capacity: 44 + size)
+        func write<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        data.append(contentsOf: "RIFF".utf8)
+        write(UInt32(36 + size))
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        write(UInt32(16))
+        write(UInt16(1))
+        write(UInt16(channelCount))
+        write(UInt32(sampleRate))
+        write(UInt32(sampleRate * channelCount * 2))
+        write(UInt16(channelCount * 2))
+        write(UInt16(16))
+        data.append(contentsOf: "data".utf8)
+        write(UInt32(size))
+        // Both supported macOS architectures use little-endian PCM.
+        pcm.withUnsafeBytes { data.append(contentsOf: $0) }
+        return data
+    }
+
+    static func trimmedWAV(encoded: Data, leadPaddingMs: Int, trailPaddingMs: Int) -> Data? {
+        guard !encoded.isEmpty, encoded.count <= maxBytes else { return nil }
+        let bytes = encoded as NSData
+        defer { withExtendedLifetime(bytes) {} }
+        var fileID: AudioFileID?
+        let status = AudioFileOpenWithCallbacks(
+            Unmanaged.passUnretained(bytes).toOpaque(),
+            { context, position, count, destination, actual in
+                let source = Unmanaged<NSData>.fromOpaque(context).takeUnretainedValue()
+                actual.pointee = 0
+                guard position >= 0 else { return kAudioFilePositionError }
+                guard position < source.length else { return noErr }
+                let length = min(Int(count), source.length - Int(position))
+                memcpy(destination, source.bytes.advanced(by: Int(position)), length)
+                actual.pointee = UInt32(length)
+                return noErr
+            }, nil,
+            { context in Int64(Unmanaged<NSData>.fromOpaque(context).takeUnretainedValue().length) },
+            nil, 0, &fileID
+        )
+        guard status == noErr, let fileID else { return nil }
+        defer { AudioFileClose(fileID) }
+        var wrapped: ExtAudioFileRef?
+        guard ExtAudioFileWrapAudioFileID(fileID, false, &wrapped) == noErr, let wrapped else { return nil }
+        defer { ExtAudioFileDispose(wrapped) }
+
+        var format = AudioStreamBasicDescription()
+        let formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var size = formatSize
+        guard ExtAudioFileGetProperty(wrapped, kExtAudioFileProperty_FileDataFormat, &size, &format) == noErr,
+              (8_000...192_000).contains(format.mSampleRate), format.mSampleRate.rounded() == format.mSampleRate,
+              (1...2).contains(format.mChannelsPerFrame) else { return nil }
+        let channels = Int(format.mChannelsPerFrame)
+        let rate = Int(format.mSampleRate)
+        let frameBytes = UInt32(channels * 2)
+        var client = AudioStreamBasicDescription(
+            mSampleRate: format.mSampleRate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: frameBytes, mFramesPerPacket: 1, mBytesPerFrame: frameBytes,
+            mChannelsPerFrame: format.mChannelsPerFrame, mBitsPerChannel: 16, mReserved: 0
+        )
+        guard ExtAudioFileSetProperty(wrapped, kExtAudioFileProperty_ClientDataFormat, formatSize, &client) == noErr
+        else { return nil }
+
+        // Bound actual decoded output even when compressed file length metadata is inaccurate.
+        let limit = min(maxBytes / 2, rate * maxSeconds * channels)
+        var samples = [Int16]()
+        var chunk = [Int16](repeating: 0, count: 4_096 * channels)
+        while true {
+            var frames: UInt32 = 4_096
+            let result = chunk.withUnsafeMutableBytes { buffer in
+                var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                    mNumberChannels: format.mChannelsPerFrame, mDataByteSize: UInt32(buffer.count),
+                    mData: buffer.baseAddress
+                ))
+                return ExtAudioFileRead(wrapped, &frames, &list)
+            }
+            guard result == noErr, frames <= 4_096 else { return nil }
+            if frames == 0 { break }
+            let count = Int(frames) * channels
+            guard samples.count + count <= limit else { return nil }
+            samples.append(contentsOf: chunk.prefix(count))
+        }
+        return trimmedWAV(samples: samples, sampleRate: rate, channelCount: channels,
+                          leadPaddingMs: leadPaddingMs, trailPaddingMs: trailPaddingMs)
+    }
 }
 
 enum VoicePostPlaybackGuardState: Equatable, Sendable {
@@ -394,12 +535,17 @@ enum VoiceWakeFeedback: String, Equatable {
 }
 
 struct VoiceWakeExchange {
-    let quietDeadline: ContinuousClock.Instant
+    private(set) var quietDeadline: ContinuousClock.Instant
     private(set) var command: String?
     private(set) var acknowledged = false
 
     init(startedAt: ContinuousClock.Instant = .now) {
         quietDeadline = startedAt.advanced(by: .seconds(VoiceEndpointTimings.noSpeechTimeoutSeconds))
+    }
+
+    mutating func extendQuietDeadline(from now: ContinuousClock.Instant = .now) {
+        guard acknowledged, command == nil else { return }
+        quietDeadline = max(quietDeadline, now.advanced(by: .seconds(VoiceEndpointTimings.noSpeechTimeoutSeconds)))
     }
 
     mutating func revise(transcript: String?, wakeMatch: VoiceWakeMatch?, includesAcceptedWake: Bool = false) {
@@ -562,7 +708,8 @@ enum VoiceTextCleaner {
         "再见", "拜拜", "退下", "先退下", "结束对话", "结束聊天", "停止对话", "关闭对话", "退出对话", "取消对话",
         "不用听了", "别听了", "不要听了", "停止聆听", "关闭聆听", "没事了", "没别的事", "不用了", "闭嘴",
     ]
-    private static let otherDismissals = ["没什么事", "好了没事", "不需要了", "先这样", "谢谢没事"]
+    private static let embeddedDismissals = ["没什么事", "好了没事", "不需要了", "先这样", "谢谢没事"]
+    private static let otherDismissals = ["没你啥事", "没啥事", "没你什么事"]
     private static let standaloneDismissals: Set<String> = ["关闭", "关掉", "退出", "结束", "算了", "好了", "没事"]
     private static let restDismissals: Set<String> = ["休息吧", "去休息", "先休息"]
     private static let dismissalPrefixes = [
@@ -580,7 +727,14 @@ enum VoiceTextCleaner {
     static func isDismissalPhrase(_ text: String) -> Bool {
         guard var command = dismissalCommand(text) else { return false }
         if immediateDismissals.contains(where: { command.contains($0) })
-            || otherDismissals.contains(where: { command.contains($0) }) {
+            || embeddedDismissals.contains(where: { command.contains($0) })
+            || otherDismissals.contains(where: { phrase in
+                guard command.hasPrefix(phrase) else { return false }
+                var suffix = command.dropFirst(phrase.count)
+                if suffix.first == "儿" { suffix = suffix.dropFirst() }
+                if suffix.last == "你" { suffix = suffix.dropLast() }
+                return suffix.allSatisfy { dismissalParticles.contains($0) }
+            }) {
             return true
         }
         repeat {

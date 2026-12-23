@@ -586,11 +586,13 @@ for text in [
     "再见", "拜拜", "退下", "小周，先退下啦", "小桌，请你结束对话吧！", "结束聊天", "停止对话",
     "关闭对话", "退出对话", "取消对话", "不用听了", "别听了", "不要听了", "停止聆听", "关闭聆听",
     "没事了", "没别的事", "没什么事", "不用了", "不需要了", "闭嘴", "先这样", "谢谢没事",
+    "好的没你啥事儿了你", "没你啥事", "没啥事了", "没你什么事",
     "好的，小卓，你可以去休息吧", "休息吧", "先休息", "关闭", "关掉", "退出", "结束", "算了", "小桌，好了吧", "没事",
 ] {
     expect(VoiceTextCleaner.isDismissalPhrase(text), "dismisses completed utterance \(text)")
 }
 for text in [
+    "今天没啥事帮我打开灯", "没啥事的话提醒我散步", "他说没你什么事吗", "没你啥事是什么意思",
     "关闭灯光", "关闭视觉感知", "关闭客厅灯", "关掉空调", "关闭姿态仪", "退出写作业模式",
     "关闭坐姿监测", "关闭监控", "开始休息", "开始休息吧", "我要休息一下", "结束休息",
     "帮我查一下关闭的PR", "请你先帮我关闭然后重新打开卧室的灯",
@@ -999,6 +1001,17 @@ expect(oneShotWake.command == nil && oneShotWake.takeAcknowledgement(),
        "a first revision back to wake-only retracts the request and still permits one acknowledgement")
 
 let wakeStartedAt = ContinuousClock.now
+var refreshedWake = VoiceWakeExchange(startedAt: wakeStartedAt)
+let feedbackEnd = wakeStartedAt.advanced(by: .milliseconds(1_300))
+refreshedWake.extendQuietDeadline(from: feedbackEnd)
+expect(refreshedWake.quietDeadline == wakeStartedAt.advanced(by: .seconds(8)), "only actual feedback extends the deadline")
+expect(refreshedWake.takeAcknowledgement(now: wakeStartedAt), "starts feedback before resetting the quiet window")
+refreshedWake.extendQuietDeadline(from: feedbackEnd)
+expect(refreshedWake.quietDeadline == feedbackEnd.advanced(by: .seconds(8)), "allows eight full seconds after wake audio")
+expect(!refreshedWake.shouldAcknowledge, "refresh never replays the prompt")
+refreshedWake.revise(transcript: "查下天气", wakeMatch: nil)
+refreshedWake.extendQuietDeadline(from: feedbackEnd.advanced(by: .seconds(1)))
+expect(refreshedWake.quietDeadline == feedbackEnd.advanced(by: .seconds(8)), "barge-in keeps the existing deadline")
 var interruptedWake = VoiceWakeExchange(startedAt: wakeStartedAt)
 let nearWakeDeadline = wakeStartedAt.advanced(by: .milliseconds(7_999))
 let wakeDeadline = wakeStartedAt.advanced(by: .seconds(8))
@@ -1075,6 +1088,57 @@ expect(VoiceWakeFeedback.ready.commandText(from: "我在家里，客厅几度") 
        "keeps a real command that begins like the ready prompt")
 
 // Pre-roll audio ring queue tests
+do {
+    // 200 ms lead, two 100 ms bursts separated by a pause, 600 ms quiet tail.
+    let lead = [Int16](repeating: 0, count: 3_200)
+    let speech = [Int16](repeating: -8_192, count: 1_600) + [Int16](repeating: 0, count: 800)
+        + [Int16](repeating: 4_096, count: 1_600)
+    let tail = [Int16](repeating: 48, count: 9_600)
+    let samples = lead + speech + tail
+    func trim(_ input: [Int16], rate: Int = 16_000, channels: Int = 1, pad: Int = 15) -> Data? {
+        VoiceAudioSilenceTrimmer.trimmedWAV(samples: input, sampleRate: rate, channelCount: channels,
+                                            leadPaddingMs: pad, trailPaddingMs: 40)
+    }
+    let wav = trim(samples)!
+    expect(wav.prefix(4) == Data("RIFF".utf8) && wav[8..<12] == Data("WAVE".utf8), "produces RIFF/WAVE")
+    let decoded = PadWavDecoder.decodePcm16Mono16k(wav)!
+    expect(decoded.count == 240 + speech.count + 640, "retains 15 ms lead and 40 ms trail")
+    expect(Array(decoded[240..<(240 + speech.count)]) == speech.map { Float($0) / 32_768 },
+           "preserves signed samples and internal pauses")
+    expect(decoded.last == 0 && decoded[decoded.count - 120] > 0
+           && decoded[decoded.count - 120] < decoded[decoded.count - 241], "fades the last 15 ms to zero")
+    let player = try? AVAudioPlayer(data: wav)
+    expect(player?.numberOfChannels == 1 && abs((player?.duration ?? 0) - 0.305) < 0.001,
+           "AVAudioPlayer accepts trimmed PCM and reports the shortened duration")
+
+    let longWAV = VoiceAudioSilenceTrimmer.trimmedWAV(
+        samples: samples, sampleRate: 16_000, channelCount: 1, leadPaddingMs: 160, trailPaddingMs: 300
+    )!
+    expect(VoiceAudioSilenceTrimmer.trimmedWAV(encoded: longWAV, leadPaddingMs: 15, trailPaddingMs: 40) == wav,
+           "decodes and retrims both ends of an in-memory WAV through AudioToolbox")
+    let reply = VoiceAudioSilenceTrimmer.trimmedWAV(encoded: longWAV, leadPaddingMs: 20, trailPaddingMs: 50)
+    expect(PadWavDecoder.decodePcm16Mono16k(reply ?? Data())?.count == 320 + speech.count + 800,
+           "reply retains 20 ms lead and 50 ms trail")
+    expect(VoiceAudioSilenceTrimmer.trimmedWAV(encoded: wav, leadPaddingMs: 15, trailPaddingMs: 40) == nil,
+           "does not transcode when less than 40 ms can be saved")
+    let stereo = samples.flatMap { [Int16(0), $0] }
+    let stereoWAV = trim(stereo, channels: 2)!
+    let stereoPlayer = try? AVAudioPlayer(data: stereoWAV)
+    expect(stereoPlayer?.numberOfChannels == 2 && stereoWAV.count == 44 + decoded.count * 4,
+           "uses both channels for energy and preserves stereo frame boundaries")
+    expect(VoiceAudioSilenceTrimmer.trimmedWAV(encoded: Data([1, 2, 3]), leadPaddingMs: 20, trailPaddingMs: 50) == nil,
+           "unrecognised encoded input falls back to the original bytes")
+    expect(trim([]) == nil && trim([1, 2]) == nil && trim(lead) == nil && trim(tail) == nil,
+           "rejects empty, tiny, silent and sub-threshold PCM")
+    expect(trim(samples, rate: 0) == nil && trim(samples, channels: 0) == nil && trim(samples, pad: -1) == nil
+           && trim([1, 2, 3], channels: 2) == nil, "rejects invalid format, padding and partial frames")
+    expect(trim(speech) == nil && trim([Int16](repeating: 0, count: 480) + speech) == nil,
+           "preserves speech with no or insignificant outer silence")
+    expect(trim([Int16](repeating: 0, count: 720_001) + speech) == nil, "rejects more than 45 seconds")
+    expect(trim([Int16](repeating: 0, count: 4_194_305) + speech, rate: 96_000) == nil,
+           "rejects more than 8 MiB of PCM independently of duration")
+}
+
 let preRollBase = ContinuousClock.now
 var preRoll = VoicePreRollQueue<String>(maxDuration: 0.6)
 preRoll.append("f1", duration: 0.25, capturedAt: preRollBase)
@@ -1137,6 +1201,32 @@ for interleaved in [false, true] {
 
 let playbackTail = "卧室空调已关闭，下一步还想查哪个？"
 let visionOffTranscript = "关闭视觉感知"
+do {
+    let guardSeconds = Double(VoiceEndpointTimings.postWakeFeedbackEchoGuardMilliseconds) / 1_000
+    expect(guardSeconds == 0.12, "wake feedback uses a shorter guard than reply playback")
+    let echoSegment = ("请说", NSRange(location: 0, length: 2), 0.0, 0.11)
+    for opening in ["", "上海有没有一点点可能下雪", "有一点点可能下雪"] {
+        let filtered = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+            "请说" + opening, tail: VoiceWakeFeedback.ready.rawValue, guardState: .voiceDetected,
+            segments: [echoSegment], guardSeconds: guardSeconds
+        )
+        expect(filtered.transcript == (opening.isEmpty ? nil : opening) && filtered.blockedByPlayback == opening.isEmpty,
+               "strips only the timed wake echo, preserving the opening \(opening)")
+        if !opening.isEmpty {
+            let clean = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+                opening, tail: VoiceWakeFeedback.ready.rawValue, guardState: .voiceDetected,
+                segments: [(opening, NSRange(location: 0, length: opening.utf16.count), 0.5, 1.0)], guardSeconds: guardSeconds
+            )
+            expect(clean.transcript == opening && !clean.blockedByPlayback, "keeps speech beginning 500 ms after wake")
+        }
+    }
+    let late = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+        "请说天气", tail: VoiceWakeFeedback.ready.rawValue, guardState: .voiceDetected,
+        segments: [("请说", NSRange(location: 0, length: 2), 0.0, 0.15)], guardSeconds: guardSeconds
+    )
+    expect(late.transcript == "请说天气", "does not apply the 180 ms follow-up guard to a wake response")
+}
+
 let waitingForFollowUp = VoiceFollowUpAudio.guardState(guardHostTime: 100, heardAfterGuard: false)
 expect(waitingForFollowUp == .waitingForVoice, "an armed follow-up guard waits for voice")
 let guardedVisionCommand = VoiceFollowUpAudio.filterPostPlaybackTranscript(
