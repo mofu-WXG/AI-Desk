@@ -1128,6 +1128,13 @@ do {
            "uses both channels for energy and preserves stereo frame boundaries")
     expect(VoiceAudioSilenceTrimmer.trimmedWAV(encoded: Data([1, 2, 3]), leadPaddingMs: 20, trailPaddingMs: 50) == nil,
            "unrecognised encoded input falls back to the original bytes")
+    expect(VoiceAudioSilenceTrimmer.trimmedWAV(encoded: Data(longWAV.prefix(44)), leadPaddingMs: 15, trailPaddingMs: 40) == nil,
+           "header-only WAV falls back cleanly without crashing")
+    var corruptSizeWAV = longWAV
+    corruptSizeWAV.replaceSubrange(40..<44, with: [0xFF, 0xFF, 0xFF, 0xFF])
+    let corruptTrimmed = VoiceAudioSilenceTrimmer.trimmedWAV(encoded: corruptSizeWAV, leadPaddingMs: 15, trailPaddingMs: 40)
+    expect(corruptTrimmed == nil || corruptTrimmed?.prefix(4) == Data("RIFF".utf8),
+           "malformed WAV data size returns nil or valid WAV without crashing")
     expect(trim([]) == nil && trim([1, 2]) == nil && trim(lead) == nil && trim(tail) == nil,
            "rejects empty, tiny, silent and sub-threshold PCM")
     expect(trim(samples, rate: 0) == nil && trim(samples, channels: 0) == nil && trim(samples, pad: -1) == nil
@@ -1220,6 +1227,12 @@ do {
             expect(clean.transcript == opening && !clean.blockedByPlayback, "keeps speech beginning 500 ms after wake")
         }
     }
+    let waitingWake = VoiceFollowUpAudio.filterPostPlaybackTranscript(
+        "请说", tail: VoiceWakeFeedback.ready.rawValue, guardState: .waitingForVoice,
+        segments: [echoSegment], guardSeconds: guardSeconds
+    )
+    expect(waitingWake.transcript == nil && waitingWake.blockedByPlayback && waitingWake.postPlaybackVoice == false,
+           "wake 120 ms guard blocks echo while waiting for voice")
     let late = VoiceFollowUpAudio.filterPostPlaybackTranscript(
         "请说天气", tail: VoiceWakeFeedback.ready.rawValue, guardState: .voiceDetected,
         segments: [("请说", NSRange(location: 0, length: 2), 0.0, 0.15)], guardSeconds: guardSeconds

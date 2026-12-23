@@ -1623,14 +1623,14 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
 
         // Buffer from the acoustic boundary, not from the end of the guard.
         // A command arriving on the old task during this wait cancels the switch.
+        // Without Float32 pre-roll replay, replacing the task after 120 ms would drop opening speech.
+        guard engine.inputNode.outputFormat(forBus: 0).commonFormat == .pcmFormatFloat32 else {
+            audioTapBridge.setPreRollBuffering(true, preRollFromNow: true)
+            return
+        }
         let milliseconds = VoiceEndpointTimings.postWakeFeedbackEchoGuardMilliseconds
         let guardSeconds = Double(milliseconds) / 1_000
-        let canReplay = engine.inputNode.outputFormat(forBus: 0).commonFormat == .pcmFormatFloat32
-        if canReplay {
-            audioTapBridge.armPostPlaybackBuffer(echoGuardSeconds: guardSeconds)
-        } else {
-            audioTapBridge.setPreRollBuffering(true, preRollFromNow: true)
-        }
+        audioTapBridge.armPostPlaybackBuffer(echoGuardSeconds: guardSeconds)
         let generation = recognitionGeneration
         restartRetryTask?.cancel()
         restartRetryTask = nil
@@ -1645,8 +1645,8 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
             self.recognitionIncludesAcceptedWake = false
             self.allowEmbeddedWakeInCurrentSession = false
             guard self.startRecognitionSession(
-                replayPreRoll: canReplay, acceptFromNow: false,
-                postPlaybackTail: canReplay ? VoiceWakeFeedback.ready.rawValue : nil,
+                replayPreRoll: true, acceptFromNow: false,
+                postPlaybackTail: VoiceWakeFeedback.ready.rawValue,
                 postPlaybackGuardSeconds: guardSeconds
             ) else {
                 self.scheduleRecognitionRestart(hadError: true)
@@ -1869,12 +1869,17 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
         stopAudioPlayer()
         do {
             let trimmed = VoiceAudioSilenceTrimmer.trimmedWAV(encoded: data, leadPaddingMs: 20, trailPaddingMs: 50)
-            let player = try AVAudioPlayer(data: trimmed ?? data)
-            player.delegate = self
-            guard player.prepareToPlay() else {
-                player.delegate = nil
-                return false
+            let player: AVAudioPlayer
+            if let trimmed, let trimmedPlayer = try? AVAudioPlayer(data: trimmed), trimmedPlayer.prepareToPlay() {
+                player = trimmedPlayer
+            } else {
+                let fallbackPlayer = try AVAudioPlayer(data: data)
+                guard fallbackPlayer.prepareToPlay() else {
+                    return false
+                }
+                player = fallbackPlayer
             }
+            player.delegate = self
             // Assign before play() so synchronous didFinish callbacks on very short buffers always match.
             audioPlayer = player
             activeFallbackSpeechText = fallbackText

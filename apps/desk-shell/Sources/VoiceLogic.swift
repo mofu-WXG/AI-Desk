@@ -157,71 +157,80 @@ enum VoiceAudioSilenceTrimmer {
         return data
     }
 
+    private struct MemoryAudioSource {
+        let baseAddress: UnsafeRawPointer
+        let count: Int
+    }
+
     static func trimmedWAV(encoded: Data, leadPaddingMs: Int, trailPaddingMs: Int) -> Data? {
         guard !encoded.isEmpty, encoded.count <= maxBytes else { return nil }
-        let bytes = encoded as NSData
-        defer { withExtendedLifetime(bytes) {} }
-        var fileID: AudioFileID?
-        let status = AudioFileOpenWithCallbacks(
-            Unmanaged.passUnretained(bytes).toOpaque(),
-            { context, position, count, destination, actual in
-                let source = Unmanaged<NSData>.fromOpaque(context).takeUnretainedValue()
-                actual.pointee = 0
-                guard position >= 0 else { return kAudioFilePositionError }
-                guard position < source.length else { return noErr }
-                let length = min(Int(count), source.length - Int(position))
-                memcpy(destination, source.bytes.advanced(by: Int(position)), length)
-                actual.pointee = UInt32(length)
-                return noErr
-            }, nil,
-            { context in Int64(Unmanaged<NSData>.fromOpaque(context).takeUnretainedValue().length) },
-            nil, 0, &fileID
-        )
-        guard status == noErr, let fileID else { return nil }
-        defer { AudioFileClose(fileID) }
-        var wrapped: ExtAudioFileRef?
-        guard ExtAudioFileWrapAudioFileID(fileID, false, &wrapped) == noErr, let wrapped else { return nil }
-        defer { ExtAudioFileDispose(wrapped) }
+        return encoded.withUnsafeBytes { rawBuffer -> Data? in
+            guard let baseAddress = rawBuffer.baseAddress else { return nil }
+            var source = MemoryAudioSource(baseAddress: baseAddress, count: rawBuffer.count)
+            return withUnsafePointer(to: &source) { sourcePtr -> Data? in
+                var fileID: AudioFileID?
+                let status = AudioFileOpenWithCallbacks(
+                    UnsafeMutableRawPointer(mutating: sourcePtr),
+                    { context, position, count, destination, actual in
+                        let src = context.assumingMemoryBound(to: MemoryAudioSource.self).pointee
+                        actual.pointee = 0
+                        guard position >= 0 else { return kAudioFilePositionError }
+                        guard position < src.count else { return noErr }
+                        let length = min(Int(count), src.count - Int(position))
+                        memcpy(destination, src.baseAddress.advanced(by: Int(position)), length)
+                        actual.pointee = UInt32(length)
+                        return noErr
+                    }, nil,
+                    { context in Int64(context.assumingMemoryBound(to: MemoryAudioSource.self).pointee.count) },
+                    nil, 0, &fileID
+                )
+                guard status == noErr, let fileID else { return nil }
+                defer { AudioFileClose(fileID) }
+                var wrapped: ExtAudioFileRef?
+                guard ExtAudioFileWrapAudioFileID(fileID, false, &wrapped) == noErr, let wrapped else { return nil }
+                defer { ExtAudioFileDispose(wrapped) }
 
-        var format = AudioStreamBasicDescription()
-        let formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        var size = formatSize
-        guard ExtAudioFileGetProperty(wrapped, kExtAudioFileProperty_FileDataFormat, &size, &format) == noErr,
-              (8_000...192_000).contains(format.mSampleRate), format.mSampleRate.rounded() == format.mSampleRate,
-              (1...2).contains(format.mChannelsPerFrame) else { return nil }
-        let channels = Int(format.mChannelsPerFrame)
-        let rate = Int(format.mSampleRate)
-        let frameBytes = UInt32(channels * 2)
-        var client = AudioStreamBasicDescription(
-            mSampleRate: format.mSampleRate, mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: frameBytes, mFramesPerPacket: 1, mBytesPerFrame: frameBytes,
-            mChannelsPerFrame: format.mChannelsPerFrame, mBitsPerChannel: 16, mReserved: 0
-        )
-        guard ExtAudioFileSetProperty(wrapped, kExtAudioFileProperty_ClientDataFormat, formatSize, &client) == noErr
-        else { return nil }
+                var format = AudioStreamBasicDescription()
+                let formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                var size = formatSize
+                guard ExtAudioFileGetProperty(wrapped, kExtAudioFileProperty_FileDataFormat, &size, &format) == noErr,
+                      (8_000...192_000).contains(format.mSampleRate), format.mSampleRate.rounded() == format.mSampleRate,
+                      (1...2).contains(format.mChannelsPerFrame) else { return nil }
+                let channels = Int(format.mChannelsPerFrame)
+                let rate = Int(format.mSampleRate)
+                let frameBytes = UInt32(channels * 2)
+                var client = AudioStreamBasicDescription(
+                    mSampleRate: format.mSampleRate, mFormatID: kAudioFormatLinearPCM,
+                    mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                    mBytesPerPacket: frameBytes, mFramesPerPacket: 1, mBytesPerFrame: frameBytes,
+                    mChannelsPerFrame: format.mChannelsPerFrame, mBitsPerChannel: 16, mReserved: 0
+                )
+                guard ExtAudioFileSetProperty(wrapped, kExtAudioFileProperty_ClientDataFormat, formatSize, &client) == noErr
+                else { return nil }
 
-        // Bound actual decoded output even when compressed file length metadata is inaccurate.
-        let limit = min(maxBytes / 2, rate * maxSeconds * channels)
-        var samples = [Int16]()
-        var chunk = [Int16](repeating: 0, count: 4_096 * channels)
-        while true {
-            var frames: UInt32 = 4_096
-            let result = chunk.withUnsafeMutableBytes { buffer in
-                var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
-                    mNumberChannels: format.mChannelsPerFrame, mDataByteSize: UInt32(buffer.count),
-                    mData: buffer.baseAddress
-                ))
-                return ExtAudioFileRead(wrapped, &frames, &list)
+                // Bound actual decoded output even when compressed file length metadata is inaccurate.
+                let limit = min(maxBytes / 2, rate * maxSeconds * channels)
+                var samples = [Int16]()
+                var chunk = [Int16](repeating: 0, count: 4_096 * channels)
+                while true {
+                    var frames: UInt32 = 4_096
+                    let result = chunk.withUnsafeMutableBytes { buffer in
+                        var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                            mNumberChannels: format.mChannelsPerFrame, mDataByteSize: UInt32(buffer.count),
+                            mData: buffer.baseAddress
+                        ))
+                        return ExtAudioFileRead(wrapped, &frames, &list)
+                    }
+                    guard result == noErr, frames <= 4_096 else { return nil }
+                    if frames == 0 { break }
+                    let count = Int(frames) * channels
+                    guard samples.count + count <= limit else { return nil }
+                    samples.append(contentsOf: chunk.prefix(count))
+                }
+                return trimmedWAV(samples: samples, sampleRate: rate, channelCount: channels,
+                                  leadPaddingMs: leadPaddingMs, trailPaddingMs: trailPaddingMs)
             }
-            guard result == noErr, frames <= 4_096 else { return nil }
-            if frames == 0 { break }
-            let count = Int(frames) * channels
-            guard samples.count + count <= limit else { return nil }
-            samples.append(contentsOf: chunk.prefix(count))
         }
-        return trimmedWAV(samples: samples, sampleRate: rate, channelCount: channels,
-                          leadPaddingMs: leadPaddingMs, trailPaddingMs: trailPaddingMs)
     }
 }
 
