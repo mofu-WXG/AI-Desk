@@ -1,5 +1,6 @@
-import { equal, match, ok } from "node:assert/strict";
+import { deepEqual, equal, match, ok } from "node:assert/strict";
 import test from "node:test";
+import { matchSpokenClimateCommand } from "../dist/voice-home.js";
 import { formatSpeechText, VoiceEngine } from "../dist/voice-engine.js";
 
 const dsmlCall = (name, parameters = {}) => [
@@ -46,7 +47,7 @@ const homeActionResult = (overrides = {}) => ({
   message: "设备状态已确认", device: climateDevice(), ...overrides,
 });
 
-function makeEngine(fetchImpl, { homeAction = async () => homeActionResult(), home = homeSnapshot() } = {}) {
+function makeEngine(fetchImpl, { homeAction = async () => homeActionResult(), home = homeSnapshot(), now } = {}) {
   return new VoiceEngine({
     context: {
       getDeskStatus: deskStatus,
@@ -58,7 +59,7 @@ function makeEngine(fetchImpl, { homeAction = async () => homeActionResult(), ho
         return { apiKey: "sk-synthetic-markup-key-0123456789", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" };
       },
     },
-    fetch: fetchImpl,
+    fetch: fetchImpl, now,
   });
 }
 
@@ -343,4 +344,154 @@ test("a whitelist miss tells the model how to resolve the entity instead of gues
   equal(toolResult.reason, "entity_not_allowed");
   match(toolResult.hint, /get_smart_home_status/);
   equal(result.replyText, "家居设备：家居动作已拦截。");
+});
+
+const childAc = climateDevice({ entityId: "climate.child", alias: "大宝房间空调", room: "大宝房间" });
+const controlMessage = {
+  content: null,
+  tool_calls: [{
+    id: "heat", type: "function",
+    function: { name: "control_smart_home", arguments: '{"entityId":"climate.ac","action":"set_hvac_mode","hvacMode":"heat"}' },
+  }],
+};
+
+test("spoken AC settings resolve only allowlisted devices and execute mode before temperature", async () => {
+  const writes = [];
+  let calls = 0;
+  const home = homeSnapshot([childAc, climateDevice()]);
+  const engine = makeEngine(async () => { calls++; return chatResponse({ content: "未下发。" }); }, {
+    home, homeAction: async (input) => {
+      writes.push(input);
+      return homeActionResult({ device: home.devices.find((device) => device.entityId === input.entityId) });
+    },
+  });
+  const mode = (hvacMode) => ({ action: "set_hvac_mode", hvacMode });
+  const temp = (temperature) => ({ action: "set_temperature", temperature });
+  for (const [text, device, actions] of [
+    ["打开大宝空调", childAc, [{ action: "turn_on" }]],
+    ["打开大宝房间空调", childAc, [{ action: "turn_on" }]],
+    ["打开大宝房间空调制热功能", childAc, [mode("heat")]],
+    ["把大宝房间的空调设置成制热模式", childAc, [mode("heat")]],
+    ["把大宝房间的空调调开为制热模式26度", childAc, [mode("heat"), temp(26)]],
+    ["设置大宝房间空调温度为26度", childAc, [temp(26)]],
+    ["打开大宝空调制热", childAc, [mode("heat")]],
+    ["打开客厅空调制热", climateDevice(), [mode("heat")]],
+    ["打开客厅空调制暖26度", climateDevice(), [mode("heat"), temp(26)]],
+    ["大宝的空调切到制冷模式", childAc, [mode("cool")]],
+    ["把大宝房间空调调到二十六度", childAc, [temp(26)]],
+    ["大宝空调设成 ２６.５ 度", childAc, [temp(26.5)]],
+    ["大宝空调二十六度半暖风", childAc, [mode("heat"), temp(26.5)]],
+    ["大宝空调冷风", childAc, [mode("cool")]],
+    ["大宝空调送风", childAc, [mode("fan_only")]],
+    ["大宝空调自动模式", childAc, [mode("auto")]],
+    ["climate.child除湿", childAc, [mode("dry")]],
+    ["关闭客厅空调", climateDevice(), [{ action: "turn_off" }]],
+  ]) {
+    const result = await engine.handleTurn({ text, source: "console" });
+    equal(result.turn.mode, "local_fallback", text);
+    deepEqual(writes.splice(0), actions.map((action) => ({ ...action, entityId: device.entityId })), text);
+  }
+  for (const text of ["所有空调", "全家空调", "全部空调"]) {
+    await engine.handleTurn({ text: text + "制热26度", source: "console" });
+    deepEqual(writes.splice(0), home.devices.flatMap(({ entityId }) => [
+      { ...mode("heat"), entityId }, { ...temp(26), entityId },
+    ]));
+  }
+  home.devices.push(climateDevice({ entityId: "climate.study", alias: "大宝书房空调", room: "大宝书房" }));
+  for (const text of ["打开大宝空调制热", "打开大宝的空调", "空调切到制冷模式"]) {
+    match((await engine.handleTurn({ text, source: "console" })).replyText, /多台空调/);
+  }
+  equal(writes.length, 0);
+  equal(calls, 0);
+});
+
+test("local AC parsing leaves questions, schedules, mixed intents and restricted devices alone", () => {
+  for (const text of [
+    "帮我打开客厅空调，再告诉我目标温度", "半小时后把大宝房间空调设为制热26度", "大宝房间空调现在是什么模式",
+    "打开客厅空调吗", "打开客厅空调？", "客厅空调制热然后关灯", "客厅空调调到多少度", "不要打开大宝空调",
+    "提醒我打开客厅空调", "客厅空调打开并且关闭灯", "大宝空调制热顺便打开灯", "大宝空调暖风再告诉我温度",
+  ]) equal(matchSpokenClimateCommand(text, [childAc, climateDevice()]), undefined, text);
+  for (const devices of [
+    [], [climateDevice({ permissionLevel: "L3" })], [climateDevice({ permissionLevel: "L4" })],
+    [climateDevice({ category: "cover", entityId: "cover.blind" })], [climateDevice({ entityId: "lock.door" })],
+  ]) equal(matchSpokenClimateCommand("打开客厅空调制热", devices), undefined);
+  deepEqual(matchSpokenClimateCommand("空调设成26度", [childAc]).matches, [childAc]);
+});
+
+test("LLM replay keeps recent conversation and excludes expired turns, rejected and fabricated dispatches and actual writes", async () => {
+  let now = Date.parse("2026-12-26T10:00:00Z");
+  const bodies = [];
+  const home = homeSnapshot([climateDevice({ url: "https://hidden.invalid", token: "hidden-token" })]);
+  home.inventory.entities.push({ entityId: "climate.private", alias: "非授权设备" });
+  const engine = makeEngine(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    bodies.push(body);
+    const last = body.messages.at(-1);
+    if (last.content === "帮我打开客厅空调，再告诉我目标温度") return chatResponse(controlMessage);
+    if (last.content === "试说一段话") return chatResponse({ content: "客厅空调已下发！" });
+    return chatResponse({ content: "普通回答。" });
+  }, { home, now: () => now });
+  const ask = (text) => engine.handleTurn({ text, source: "wake_word", homeReceipts: true }, true);
+  await ask("过期话题");
+  now += 30 * 60_000 + 1;
+  await ask("聊聊星星");
+  const weather = await ask("今天天气怎么样");
+  equal(weather.turn.toolCalls[0].name, "get_weather");
+  equal((await ask("帮我调高客厅空调")).replyText, "未下发。");
+  equal((await engine.handleTurn({ text: "帮我调低客厅空调", source: "console" })).replyText, "这次没有下发家居控制指令。");
+  equal((await ask("打开客厅空调")).replyText, "客厅空调已下发。");
+  equal((await ask("帮我打开客厅空调，再告诉我目标温度")).replyText, "客厅空调已下发。");
+  await ask("试说一段话");
+  await ask("继续说");
+  const [system, ...rest] = bodies.at(-1).messages;
+  match(system.content, /客厅空调（客厅，climate，climate\.ac）/);
+  ok(!/hidden|climate\.private|非授权设备/u.test(system.content));
+  deepEqual(rest.map(({ content }) => content), ["聊聊星星", "普通回答。", "今天天气怎么样", weather.replyText, "继续说"]);
+  equal(engine.getSnapshot().turns.length, 9);
+});
+
+test("a tool-less home reply gets exactly one clean required retry followed by normal rounds", async () => {
+  for (const success of [true, false]) {
+    const bodies = [];
+    const writes = [];
+    const engine = makeEngine(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      if (body.tool_choice === "required" && success) return chatResponse(controlMessage);
+      return chatResponse({ content: bodies.length === 1 ? "你好。" : "已下发。" });
+    }, {
+      home: success ? homeSnapshot([climateDevice()]) : homeSnapshot(),
+      homeAction: async (input) => { writes.push(input); return homeActionResult(); },
+    });
+    await engine.handleTurn({ text: "打个招呼", source: "console" });
+    const text = success ? "帮我打开客厅空调，再告诉我目标温度" : "打开客厅空调制暖26度";
+    const result = await engine.handleTurn({ text, source: "wake_word", homeReceipts: true }, true);
+    deepEqual(bodies.map(({ tool_choice }) => tool_choice), success ? ["auto", "auto", "required", "auto"] : ["auto", "auto", "required"]);
+    equal(bodies[1].messages.length, 4);
+    equal(bodies[1].messages[0].content.includes("当前白名单可控设备"), success);
+    deepEqual(bodies[2].messages, [bodies[1].messages[0], { role: "user", content: text }]);
+    deepEqual(bodies[2].tools, bodies[1].tools);
+    equal(result.replyText, success ? "客厅空调已下发。" : "未下发。");
+    equal(result.homeReceiptIds?.length, success ? 1 : undefined);
+    deepEqual(writes, success ? [JSON.parse(controlMessage.tool_calls[0].function.arguments)] : []);
+    if (success) deepEqual(bodies[3].messages.map(({ role }) => role), ["system", "user", "assistant", "tool"]);
+  }
+});
+
+test("timed and read-only climate turns never trigger a forced tool retry or immediate control", async () => {
+  const choices = [];
+  const writes = [];
+  const engine = makeEngine(async (_url, init) => {
+    choices.push(JSON.parse(init.body).tool_choice);
+    return chatResponse({ content: "请补充信息。" });
+  }, {
+    home: homeSnapshot([childAc]),
+    homeAction: async (input) => { writes.push(input); return homeActionResult(); },
+  });
+  for (const text of ["半小时后把大宝房间空调设为制热26度", "大宝房间空调现在是什么模式"]) {
+    const { turn } = await engine.handleTurn({ text, source: "console" });
+    ok(!turn.toolCalls.some(({ name }) => name === "control_smart_home"));
+  }
+  ok(choices.every((choice) => choice === "auto"));
+  deepEqual(writes, []);
 });

@@ -1,5 +1,6 @@
+import { isForbiddenHomeDevice, isHomeEntityId } from "@ai-desk/ha-client";
 import { homeInventoryDomains } from "@ai-desk/shared";
-import type { HomeInventoryDevice, HomeInventoryEntity, SmartHomeSnapshot, VoiceTurnPresentation } from "@ai-desk/shared";
+import type { HomeActionCommand, SmartHomeDevice, HomeInventoryDevice, HomeInventoryEntity, SmartHomeSnapshot, VoiceTurnPresentation } from "@ai-desk/shared";
 
 // The HA adapter owns the physical inventory contract. This projection uses only its public fields.
 type Inventory = NonNullable<SmartHomeSnapshot["inventory"]>;
@@ -28,6 +29,107 @@ export function matchSpokenClimatePower(text: string) {
   if (!verb || !target) return;
   const action = (verb.startsWith("开") || verb === "打开") ? "turn_on" : "turn_off";
   return { action, target: target.trim() } as const;
+}
+
+export function isControllableVoiceDevice(device: SmartHomeDevice): boolean {
+  const { alias, room, category, entityId, permissionLevel } = device;
+  return typeof alias === "string" && typeof room === "string"
+    && (category === "light" ? permissionLevel === "L1"
+    : (category === "cover" || category === "climate") && permissionLevel === "L2")
+    && isHomeEntityId(entityId) && entityId.startsWith(category + ".")
+    && !isForbiddenHomeDevice(entityId, alias, room);
+}
+
+const climateModes: Record<string, string> = {
+  制热: "heat", 制暖: "heat", 暖风: "heat", 制冷: "cool", 冷风: "cool",
+  除湿: "dry", 送风: "fan_only", 自动: "auto",
+};
+
+function spokenTemperature(value: string): number {
+  if (/^\d/u.test(value)) return Number(value);
+  const digits = "零一二三四五六七八九";
+  const [whole, half] = value.replace(/两/gu, "二").split("点");
+  const [first, last] = whole!.split("十");
+  const integer = last === undefined ? digits.indexOf(first!)
+    : (first ? digits.indexOf(first) : 1) * 10 + digits.indexOf(last);
+  return integer + (half ? 0.5 : 0);
+}
+
+function climateSettings(suffix: string): HomeActionCommand[] | undefined {
+  let mode: string | undefined;
+  let temperature: number | undefined;
+  // Consume the entire suffix. A leftover clause must never become a partial write.
+  while (suffix) {
+    const setting = suffix.replace(/^(?:的)?(?:目标温度|温度)?(?:打开|开启|开到|开|调开为|调到|调至|调成|设置成|设置为|设到|设为|设成|切换到|切到|改成|为)?/u, "");
+    const hvac = /^(制暖|制热|暖风|制冷|冷风|除湿|送风|自动)(?:模式|功能)?/u.exec(setting);
+    if (hvac && !mode) {
+      mode = climateModes[hvac[1]!];
+      suffix = setting.slice(hvac[0].length);
+      continue;
+    }
+    const temp = /^(\d+(?:\.5)?|(?:[一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九])(?:点五)?)(?:度|°c)(半)?/u.exec(setting);
+    if (!temp || temperature !== undefined || (temp[2] && /[.点]/u.test(temp[1]!))) return;
+    temperature = spokenTemperature(temp[1]!) + (temp[2] ? 0.5 : 0);
+    suffix = setting.slice(temp[0].length);
+  }
+  const actions: HomeActionCommand[] = [];
+  if (mode) actions.push({ action: "set_hvac_mode", hvacMode: mode });
+  if (temperature !== undefined) actions.push({ action: "set_temperature", temperature });
+  return actions.length ? actions : undefined;
+}
+
+export function matchSpokenClimateCommand(text: string, devices: readonly SmartHomeDevice[]) {
+  const climates = devices.filter((device) => device.category === "climate" && isControllableVoiceDevice(device));
+  if (!climates.length) return;
+  const compact = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
+  const spoken = compact(text).replace(/^(?:(?:你好小桌|小桌|请帮我|帮我|请|麻烦你),*)+/u, "")
+    .replace(/[。!]+$/u, "").replace(/(?:一下|吧)$/u, "");
+  if (/[,;。!?、]|后|分钟|小时|定时|提醒|闹钟|吗|多少度|几度|怎么样|如何|什么模式|再告诉我|顺便|然后|并且|如果|不要|别/u.test(spoken)) return;
+
+  const all = /^(?:所有|全部|全家)的?空调$/u;
+  const verb = /^(打开|开启|开|关闭|关掉|关上|关|设置|把|将)(?:一下)?/u.exec(spoken);
+  const rest = spoken.slice(verb?.[0].length ?? 0);
+  const generic = /^(?:(?:所有|全部|全家)的?)?空调/u.exec(rest)?.[0];
+  let target = generic ?? "";
+  let matches = generic ? climates : [];
+  let shortRoom: string | undefined;
+  for (const device of climates) {
+    const room = compact(device.room);
+    const short = room.replace(/(?:房间|房|室)$/u, "");
+    const names = [compact(device.alias), device.entityId, room + "空调", room + "的空调"];
+    if (short && short !== room) names.push(short + "空调", short + "的空调");
+    for (const name of names) {
+      if (!name || name === generic || name.length < target.length || !rest.startsWith(name)) continue;
+      if (name.length > target.length) {
+        target = name;
+        matches = [];
+        shortRoom = undefined;
+      }
+      if (!matches.includes(device)) matches.push(device);
+      if (short && short !== room && (name === short + "空调" || name === short + "的空调")) shortRoom = short;
+    }
+  }
+  // A longer room sharing the prefix can veto shorthand, never create it.
+  const ambiguous = !all.test(target) && (matches.length > 1 || (shortRoom !== undefined
+    && climates.some((device) => device !== matches[0] && compact(device.room).startsWith(shortRoom!))));
+  const resolve = (actions: HomeActionCommand[]) => ({ target, actions, matches, ambiguous });
+  if (!target) {
+    const power = matchSpokenClimatePower(spoken);
+    if (power && !/和|以及|再|同时/u.test(power.target)) {
+      return { target: power.target, actions: [{ action: power.action }], matches: [], ambiguous: false };
+    }
+    return;
+  }
+  const suffix = rest.slice(target.length);
+  const trailingPower = /^(?:都)?(打开|开启|开|关闭|关掉|关上|关)$/u.exec(suffix)?.[1];
+  if (trailingPower && verb && !/^(?:把|将)$/u.test(verb[1]!)) return;
+  const power = suffix ? trailingPower : verb?.[1];
+  if (power && /^(?:打开|开|关)/u.test(power)) {
+    return resolve([{ action: power.startsWith("关") ? "turn_off" : "turn_on" }]);
+  }
+  if (verb?.[1]?.startsWith("关")) return;
+  const actions = climateSettings(suffix);
+  if (actions) return resolve(actions);
 }
 
 const stateNames: Record<HomeInventoryEntity["state"], string> = {
@@ -143,7 +245,7 @@ export function isSpokenHomeControlRequest(
     }
     const searchTerm = normalize(clause);
     const device = homeControlDevice.test(clause) || devices.some(({ alias }) => {
-      const name = normalize(alias);
+      const name = normalize(alias ?? "");
       return name.length >= 2 && searchTerm.includes(name);
     });
     if (device && (homeControlVerb.test(clause)

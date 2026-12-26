@@ -847,3 +847,47 @@ test("native voice allowlist changes require a separate matching confirmation an
   equal(ha.posts().length, 0);
   equal(llmReads, initialLlmReads);
 });
+
+test("spoken mode and temperature share HA confirmation tracking and audit each write", async (t) => {
+  const fixture = setup(t);
+  const ha = await mockHa(t, fixture.directory, {
+    entries: [{ ...entity("climate.child", "大宝房间空调", "climate"), room: "大宝房间" }],
+    states: [state("climate.child", "off", { hvac_modes: ["off", "heat"], min_temp: 18, max_temp: 28 })],
+  });
+  const homeProvider = createHomeAssistantProvider({
+    entitiesPath: ha.entitiesPath, credentialProvider: ha.credentialProvider, pollMs: 60_000,
+  });
+  const voiceBridgeTokenPath = join(fixture.directory, "voice-bridge.token");
+  const app = await fixture.start({ adminToken: token, homeProvider, voiceBridgeTokenPath });
+  const nativeHeaders = { authorization: `Bearer ${(await readFile(voiceBridgeTokenPath, "utf8")).trim()}` };
+  await until(() => json(app, homePath), ({ onlineCount }) => onlineCount === 1);
+  const turn = async (text) => (await app.inject({
+    method: "POST", url: "/api/v1/voice/turn", headers: nativeHeaders,
+    payload: { source: "wake_word", text, homeReceipts: true },
+  })).json();
+
+  const invalid = await turn("打开大宝空调制热29度");
+  match(invalid.replyText, /设定温度超出允许范围/);
+  equal(invalid.homeReceiptIds, undefined);
+  equal(ha.posts().length, 0);
+  const result = await turn("把大宝房间的空调调开为制热模式26度");
+  equal(result.replyText, "大宝房间空调已下发。");
+  equal(result.homeReceiptIds.length, 2);
+  deepEqual(ha.posts().map(({ path, body }) => [path, body]), [
+    ["/api/services/climate/set_hvac_mode", { entity_id: "climate.child", hvac_mode: "heat" }],
+    ["/api/services/climate/set_temperature", { entity_id: "climate.child", temperature: 26 }],
+  ]);
+  const { events } = await json(app, eventsPath);
+  equal(events.filter(({ type }) => type === "home.action").length, 2);
+  await homeProvider.refreshPendingDevice("climate.child");
+  const receipts = await Promise.all(result.homeReceiptIds.map(async (id) => (await app.inject({
+    method: "GET", url: `/api/v1/voice/home-receipts/${id}`, headers: nativeHeaders,
+  })).json()));
+  deepEqual(receipts, [
+    { status: "confirmed", text: "大宝房间空调已切到制热。" },
+    { status: "confirmed", text: "大宝房间空调已设为26度。" },
+  ]);
+  const unsupported = await turn("打开大宝空调制冷24度");
+  equal(unsupported.turn.toolCalls[0].ok, false);
+  equal(ha.posts().length, 2, "failed mode must not be followed by a temperature write");
+});
