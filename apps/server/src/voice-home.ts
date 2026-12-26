@@ -92,25 +92,31 @@ export function matchSpokenClimateCommand(text: string, devices: readonly SmartH
   const generic = /^(?:(?:所有|全部|全家)的?)?空调/u.exec(rest)?.[0];
   let target = generic ?? "";
   let matches = generic ? climates : [];
+  let matchedExact = false;
   let shortRoom: string | undefined;
   for (const device of climates) {
     const room = compact(device.room);
     const short = room.replace(/(?:房间|房|室)$/u, "");
-    const names = [compact(device.alias), device.entityId, room + "空调", room + "的空调"];
-    if (short && short !== room) names.push(short + "空调", short + "的空调");
-    for (const name of names) {
-      if (!name || name === generic || name.length < target.length || !rest.startsWith(name)) continue;
-      if (name.length > target.length) {
-        target = name;
-        matches = [];
-        shortRoom = undefined;
+    const exactNames = [compact(device.alias), device.entityId, room + "空调", room + "的空调"];
+    const shortNames = short && short !== room ? [short + "空调", short + "的空调"] : [];
+    for (const [isExact, candidateNames] of [[true, exactNames], [false, shortNames]] as const) {
+      for (const name of candidateNames) {
+        if (!name || name === generic || name.length < target.length || !rest.startsWith(name)) continue;
+        if (name.length > target.length || (isExact && !matchedExact)) {
+          target = name;
+          matches = [];
+          matchedExact = isExact;
+          shortRoom = undefined;
+        } else if (!isExact && matchedExact) {
+          continue;
+        }
+        if (!matches.includes(device)) matches.push(device);
+        if (!isExact) shortRoom = short;
       }
-      if (!matches.includes(device)) matches.push(device);
-      if (short && short !== room && (name === short + "空调" || name === short + "的空调")) shortRoom = short;
     }
   }
   // A longer room sharing the prefix can veto shorthand, never create it.
-  const ambiguous = !all.test(target) && (matches.length > 1 || (shortRoom !== undefined
+  const ambiguous = !all.test(target) && (matches.length > 1 || (!matchedExact && shortRoom !== undefined
     && climates.some((device) => device !== matches[0] && compact(device.room).startsWith(shortRoom!))));
   const resolve = (actions: HomeActionCommand[]) => ({ target, actions, matches, ambiguous });
   if (!target) {
@@ -129,7 +135,11 @@ export function matchSpokenClimateCommand(text: string, devices: readonly SmartH
   }
   if (verb?.[1]?.startsWith("关")) return;
   const actions = climateSettings(suffix);
-  if (actions) return resolve(actions);
+  if (actions) {
+    const needsTurnOn = Boolean(verb?.[1] && /^(?:打开|开启|开)$/u.test(verb[1])
+      && !actions.some((action) => action.action === "set_hvac_mode"));
+    return resolve(needsTurnOn ? [{ action: "turn_on" }, ...actions] : actions);
+  }
 }
 
 const stateNames: Record<HomeInventoryEntity["state"], string> = {

@@ -1590,9 +1590,14 @@ export class VoiceEngine {
     const allowedTools = new Set<string>(tools.map(({ function: tool }) => tool.name));
     const devices = this.#homeTurn?.snapshot?.devices ?? [];
     const controllable = devices.filter(isControllableVoiceDevice);
-    // An empty snapshot still allows a lookup. Never force a write against malformed entries.
-    const canRetry = forceHomeToolRetry && allowedTools.has("control_smart_home")
-      && (!devices.length || controllable.length > 0);
+    const retryTools = tools.filter(({ function: tool }) =>
+      tool.name === "control_smart_home" || tool.name === "get_smart_home_status");
+    const retryAllowedTools = new Set<string>(retryTools.map(({ function: tool }) => tool.name));
+    const isAnaphoricFollowUp = /^(?:(?:你好小桌|小桌|请帮我|帮我|请|麻烦你)[,，\s]*)*(?:把)?(?:它|这台|那台|刚才那台)/u
+      .test(userText.trim());
+    // Force a clean retry only when controllable devices exist and the command is not anaphoric.
+    const canRetry = forceHomeToolRetry && retryAllowedTools.has("control_smart_home")
+      && controllable.length > 0 && !isAnaphoricFollowUp;
     const system: ChatMessage = { role: "system", content: this.#buildSystemPrompt(controllable, secrets) };
     const user: ChatMessage = { role: "user", content: userText };
     let messages: ChatMessage[] = [system];
@@ -1611,7 +1616,10 @@ export class VoiceEngine {
     messages.push(user);
 
     let retrying = false;
+    let firstPassContent: string | undefined;
     for (let step = 0; step <= maxToolRounds;) {
+      const roundTools = retrying ? retryTools : tools;
+      const roundAllowedTools = retrying ? retryAllowedTools : allowedTools;
       const body: Record<string, unknown> = {
         model: creds.model,
         messages,
@@ -1619,7 +1627,7 @@ export class VoiceEngine {
       };
       // Always advertise tools. Omitting them on the last round made DeepSeek
       // fall back to printing its DSML tool-call markup as plain content.
-      body.tools = tools;
+      body.tools = roundTools;
       body.tool_choice = retrying ? "required" : "auto";
 
       let response: Response;
@@ -1635,6 +1643,7 @@ export class VoiceEngine {
           signal: AbortSignal.timeout(this.#timeoutMs),
         });
       } catch {
+        if (retrying) return firstPassContent || "好的，已收到。";
         this.#setLlmStatus("error", cleanModelToken(creds.model, 128) ?? null, "voice_llm_error");
         return null;
       }
@@ -1644,6 +1653,7 @@ export class VoiceEngine {
         return null;
       }
       if (!response.ok) {
+        if (retrying) return firstPassContent || "好的，已收到。";
         this.#setLlmStatus("error", cleanModelToken(creds.model, 128) ?? null, "voice_llm_error");
         return null;
       }
@@ -1652,12 +1662,14 @@ export class VoiceEngine {
       try {
         payload = await response.json() as ChatCompletionPayload;
       } catch {
+        if (retrying) return firstPassContent || "好的，已收到。";
         this.#setLlmStatus("error", cleanModelToken(creds.model, 128) ?? null, "voice_llm_error");
         return null;
       }
 
       const message = payload?.choices?.[0]?.message;
       if (!message) {
+        if (retrying) return firstPassContent || "好的，已收到。";
         this.#setLlmStatus("error", cleanModelToken(creds.model, 128) ?? null, "voice_llm_error");
         return null;
       }
@@ -1671,10 +1683,14 @@ export class VoiceEngine {
             id: "",
             type: "function",
             function: { name: call.name, arguments: JSON.stringify(call.args) },
-          }))).filter(({ function: tool }) => (!inventoryOnly && !liveMention)
-            || (typeof tool?.name === "string" && allowedTools.has(tool.name)));
+          }))).filter(({ function: tool }) => (!inventoryOnly && !liveMention && !retrying)
+            || (typeof tool?.name === "string" && roundAllowedTools.has(tool.name)));
 
-      if (!requestedCalls.length && !toolCalls.length && step === 0 && canRetry && !retrying) {
+      const cleanedContent = stripToolCallMarkup(rawContent).trim();
+      const isClarification = /[?？]/u.test(cleanedContent)
+        || /(?:哪个|哪台|哪间|哪一|请问|确认一下|想控制哪)/u.test(cleanedContent);
+      if (!requestedCalls.length && !toolCalls.length && step === 0 && canRetry && !retrying && !isClarification) {
+        firstPassContent = cleanedContent;
         retrying = true;
         messages = [system, user];
         continue;
@@ -1697,7 +1713,7 @@ export class VoiceEngine {
         return toolCalls.length > 0 ? toolCalls.map((t) => t.summary).join("；") : "已完成处理。";
       }
 
-      const content = stripToolCallMarkup(rawContent).trim();
+      const content = cleanedContent;
       this.#llmStatus = "configured";
       this.#llmModel = cleanModelToken(creds.model, 128) ?? null;
       this.#lastOkAt = this.#isoNow();

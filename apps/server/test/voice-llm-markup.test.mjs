@@ -416,6 +416,13 @@ test("local AC parsing leaves questions, schedules, mixed intents and restricted
     [climateDevice({ category: "cover", entityId: "cover.blind" })], [climateDevice({ entityId: "lock.door" })],
   ]) equal(matchSpokenClimateCommand("打开客厅空调制热", devices), undefined);
   deepEqual(matchSpokenClimateCommand("空调设成26度", [childAc]).matches, [childAc]);
+  const openWithTemp = matchSpokenClimateCommand("打开客厅空调26度", [childAc, climateDevice()]);
+  deepEqual(openWithTemp?.actions, [{ action: "turn_on" }, { action: "set_temperature", temperature: 26 }]);
+  const master = climateDevice({ entityId: "climate.master", alias: "主卧空调", room: "主卧" });
+  const masterSuite = climateDevice({ entityId: "climate.master_suite", alias: "主卧室空调", room: "主卧室" });
+  const exactRoom = matchSpokenClimateCommand("主卧空调26度", [master, masterSuite]);
+  equal(exactRoom?.ambiguous, false);
+  deepEqual(exactRoom?.matches, [master]);
 });
 
 test("LLM replay keeps recent conversation and excludes expired turns, rejected and fabricated dispatches and actual writes", async () => {
@@ -450,7 +457,7 @@ test("LLM replay keeps recent conversation and excludes expired turns, rejected 
   equal(engine.getSnapshot().turns.length, 9);
 });
 
-test("a tool-less home reply gets exactly one clean required retry followed by normal rounds", async () => {
+test("a tool-less home reply gets exactly one clean required retry scoped to home tools", async () => {
   for (const success of [true, false]) {
     const bodies = [];
     const writes = [];
@@ -460,22 +467,48 @@ test("a tool-less home reply gets exactly one clean required retry followed by n
       if (body.tool_choice === "required" && success) return chatResponse(controlMessage);
       return chatResponse({ content: bodies.length === 1 ? "你好。" : "已下发。" });
     }, {
-      home: success ? homeSnapshot([climateDevice()]) : homeSnapshot(),
+      home: homeSnapshot([climateDevice()]),
       homeAction: async (input) => { writes.push(input); return homeActionResult(); },
     });
     await engine.handleTurn({ text: "打个招呼", source: "console" });
-    const text = success ? "帮我打开客厅空调，再告诉我目标温度" : "打开客厅空调制暖26度";
+    const text = "帮我打开客厅空调，再告诉我目标温度";
     const result = await engine.handleTurn({ text, source: "wake_word", homeReceipts: true }, true);
     deepEqual(bodies.map(({ tool_choice }) => tool_choice), success ? ["auto", "auto", "required", "auto"] : ["auto", "auto", "required"]);
     equal(bodies[1].messages.length, 4);
-    equal(bodies[1].messages[0].content.includes("当前白名单可控设备"), success);
+    equal(bodies[1].messages[0].content.includes("当前白名单可控设备"), true);
     deepEqual(bodies[2].messages, [bodies[1].messages[0], { role: "user", content: text }]);
-    deepEqual(bodies[2].tools, bodies[1].tools);
+    deepEqual(bodies[2].tools.map((t) => t.function.name).sort(), ["control_smart_home", "get_smart_home_status"]);
     equal(result.replyText, success ? "客厅空调已下发。" : "未下发。");
     equal(result.homeReceiptIds?.length, success ? 1 : undefined);
     deepEqual(writes, success ? [JSON.parse(controlMessage.tool_calls[0].function.arguments)] : []);
     if (success) deepEqual(bodies[3].messages.map(({ role }) => role), ["system", "user", "assistant", "tool"]);
   }
+});
+
+test("clarifications, anaphoric follow-ups, empty devices and HTTP 400 retry errors fail safely", async () => {
+  const choices = [];
+  const engine = makeEngine(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    choices.push(body.tool_choice);
+    if (body.messages.at(-1).content === "关灯") return chatResponse({ content: "请问要关闭哪个房间的灯？" });
+    if (body.tool_choice === "required") return new Response("bad request", { status: 400 });
+    return chatResponse({ content: "已下发。" });
+  }, { home: homeSnapshot([climateDevice()]) });
+
+  const clarify = await engine.handleTurn({ text: "关灯", source: "console" });
+  equal(clarify.replyText, "这次没有下发家居控制指令。");
+  deepEqual(choices, ["auto"]);
+
+  choices.length = 0;
+  const anaphora = await engine.handleTurn({ text: "把它关了", source: "console" });
+  equal(anaphora.replyText, "这次没有下发家居控制指令。");
+  deepEqual(choices, ["auto"]);
+
+  choices.length = 0;
+  const retry400 = await engine.handleTurn({ text: "帮我打开客厅空调，再告诉我目标温度", source: "wake_word", homeReceipts: true }, true);
+  equal(retry400.replyText, "未下发。");
+  deepEqual(choices, ["auto", "required"]);
+  equal(engine.getSnapshot().llmStatus, "configured");
 });
 
 test("timed and read-only climate turns never trigger a forced tool retry or immediate control", async () => {
